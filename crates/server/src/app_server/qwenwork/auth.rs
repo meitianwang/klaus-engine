@@ -941,24 +941,47 @@ fn normalized_credit(source: &Value, organization: bool) -> Option<Value> {
     } else {
         &["total"]
     };
-    let total = finite_number(source, total_keys).unwrap_or_default();
-    let used = finite_number(source, &["used"]).unwrap_or_default();
-    let remaining = finite_number(source, &["remaining"]).unwrap_or((total - used).max(0.0));
+    let total = finite_number(source, total_keys);
+    let used = finite_number(source, &["used"]);
+    let remaining = finite_number(source, &["remaining"]);
+    if total.is_none() && used.is_none() && remaining.is_none() {
+        return None;
+    }
     let unit = first_string(source, &["unit"]).unwrap_or_else(|| "credits".into());
-    let mut normalized = Map::from_iter([
-        ("used".into(), json!(used)),
-        ("remaining".into(), json!(remaining)),
-        ("unit".into(), json!(unit)),
-    ]);
-    if organization {
-        normalized.insert("cap".into(), json!(total));
-        let available = source
-            .get("available")
-            .and_then(Value::as_bool)
-            .unwrap_or(total > 0.0);
-        normalized.insert("available".into(), json!(available));
+    let mut normalized = Map::from_iter([("unit".into(), json!(unit))]);
+    if let Some(total) = total {
+        let used = used
+            .or_else(|| remaining.map(|value| (total - value).max(0.0)))
+            .unwrap_or_default();
+        let remaining = remaining.unwrap_or((total - used).max(0.0));
+        normalized.insert("used".into(), json!(used));
+        normalized.insert("remaining".into(), json!(remaining));
+        if organization {
+            normalized.insert("cap".into(), json!(total));
+            let available = source
+                .get("available")
+                .and_then(Value::as_bool)
+                .unwrap_or(total > 0.0);
+            normalized.insert("available".into(), json!(available));
+        } else {
+            normalized.insert("total".into(), json!(total));
+        }
     } else {
-        normalized.insert("total".into(), json!(total));
+        // Personal QwenWork accounts can report a remaining credit balance with
+        // null total and used; keep the balance without fabricating a 0/0 cap.
+        if let Some(used) = used {
+            normalized.insert("used".into(), json!(used));
+        }
+        if let Some(remaining) = remaining {
+            normalized.insert("remaining".into(), json!(remaining));
+        }
+        if organization {
+            let available = source
+                .get("available")
+                .and_then(Value::as_bool)
+                .unwrap_or(remaining.is_some_and(|value| value > 0.0));
+            normalized.insert("available".into(), json!(available));
+        }
     }
     Some(Value::Object(normalized))
 }
@@ -975,6 +998,9 @@ fn quota_from_account_context(response: &Value) -> Result<Value, String> {
         .or_else(|| quota.get("userQuota"))
         .filter(|value| !value.is_null())
         .unwrap_or(&quota_value);
+    if !user_quota.is_object() {
+        return Err("account context user quota is not an object".to_string());
+    }
     let mut out = Map::new();
     let is_business = normalized
         .get("is_biz")
@@ -993,11 +1019,9 @@ fn quota_from_account_context(response: &Value) -> Result<Value, String> {
             })
         ),
     );
-    out.insert(
-        "userQuota".into(),
-        normalized_credit(user_quota, false)
-            .ok_or_else(|| "account context user quota is not an object".to_string())?,
-    );
+    if let Some(personal) = normalized_credit(user_quota, false) {
+        out.insert("userQuota".into(), personal);
+    }
     if let Some(organization) = quota
         .get("org_resource_package")
         .or_else(|| quota.get("orgResourcePackage"))
@@ -1020,19 +1044,20 @@ fn quota_from_enterprise_response(response: &Value) -> Result<Value, String> {
         .as_object()
         .ok_or_else(|| "enterprise quota is not an object".to_string())?;
     let data_value = Value::Object(data.clone());
-    let empty_quota = json!({});
-    let user_quota = data
+    let mut out = Map::new();
+    out.insert("userType".into(), json!("enterprise"));
+    if let Some(user_quota) = data
         .get("user_quota")
         .or_else(|| data.get("userQuota"))
         .filter(|value| !value.is_null())
-        .unwrap_or(&empty_quota);
-    let mut out = Map::new();
-    out.insert("userType".into(), json!("enterprise"));
-    out.insert(
-        "userQuota".into(),
-        normalized_credit(user_quota, false)
-            .ok_or_else(|| "enterprise user quota is not an object".to_string())?,
-    );
+    {
+        if !user_quota.is_object() {
+            return Err("enterprise user quota is not an object".to_string());
+        }
+        if let Some(personal) = normalized_credit(user_quota, false) {
+            out.insert("userQuota".into(), personal);
+        }
+    }
     if let Some(organization) = data
         .get("org_resource_package")
         .or_else(|| data.get("orgResourcePackage"))
@@ -1507,6 +1532,50 @@ mod tests {
                 "userType": "enterprise",
                 "expiresAt": 1_800_000_000,
                 "userQuota": { "total": 20.0, "used": 4.0, "remaining": 16.0, "unit": "credits" },
+                "orgResourcePackage": { "cap": 80.0, "used": 10.0, "remaining": 70.0, "available": true, "unit": "credits" }
+            })
+        );
+    }
+
+    #[test]
+    fn personal_remaining_only_account_context_quota_omits_missing_total_and_used() {
+        let context = json!({
+            "code": "ok",
+            "data": {
+                "user": { "id": "user-personal", "is_biz": false },
+                "plan": { "pid": "subscription-cn-free", "user_type": "personal" },
+                "quota": {
+                    "total": null,
+                    "used": null,
+                    "remaining": 2065.9378,
+                    "exceeded": false
+                }
+            }
+        });
+
+        assert_eq!(
+            quota_from_account_context(&context).expect("personal quota"),
+            json!({
+                "userType": "personal",
+                "userQuota": { "remaining": 2065.9378, "unit": "credits" }
+            })
+        );
+    }
+
+    #[test]
+    fn enterprise_null_user_quota_does_not_fabricate_zero_pool() {
+        let response = json!({
+            "data": {
+                "user_id": "user-42",
+                "user_quota": null,
+                "org_resource_package": { "cap": 80, "used": 10, "remaining": 70 }
+            }
+        });
+
+        assert_eq!(
+            quota_from_enterprise_response(&response).expect("enterprise quota"),
+            json!({
+                "userType": "enterprise",
                 "orgResourcePackage": { "cap": 80.0, "used": 10.0, "remaining": 70.0, "available": true, "unit": "credits" }
             })
         );

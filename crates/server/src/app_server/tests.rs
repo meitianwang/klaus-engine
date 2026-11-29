@@ -3233,6 +3233,9 @@ mod r20261017_qwenwork_capabilities;
 #[path = "../../tests/r20261128_qwenwork_client_headers.rs"]
 mod r20261128_qwenwork_client_headers;
 
+#[path = "../../tests/r20261129_qwenwork_remaining_only_quota.rs"]
+mod r20261129_qwenwork_remaining_only_quota;
+
 #[tokio::test]
 async fn lazy_runtime_policy_ack_reaches_the_first_materialized_turn() {
     use klaus_agent_core::planning::CollaborationMode;
