@@ -98,14 +98,70 @@ pub fn process_env() -> Env {
     std::env::vars().collect()
 }
 
-/// Locate a real bash (git-bash / MSYS / WSL) on Windows, or `None`.
+/// Locate a native POSIX bash (Git for Windows / MSYS) on Windows, or `None`.
+///
+/// Inbox WSL launcher stubs (`System32\bash.exe`, `Sysnative\bash.exe`,
+/// `SysWOW64\bash.exe`, and `Microsoft\WindowsApps\bash.exe` Store aliases) are
+/// intentionally excluded: on hosts without an installed Linux distribution they
+/// exit non-zero immediately, and on hosts with one they enter a separate Linux
+/// guest filesystem instead of the Windows workspace environment.
 pub fn find_windows_bash(env: &Env) -> Option<String> {
     find_windows_bash_with(env, bin_exists)
 }
 
 /// [`find_windows_bash`] with the presence probe supplied; see [`BinExists`].
 pub(crate) fn find_windows_bash_with(env: &Env, exists: BinExists) -> Option<String> {
-    which_windows(exists, "bash.exe", env)
+    which_windows_filtered(exists, "bash.exe", env, |path| !is_wsl_bash_stub(path, env))
+}
+
+/// True when `path` points to a Windows WSL launcher or Store execution alias
+/// rather than a native Windows POSIX shell such as Git for Windows / MSYS.
+pub(crate) fn is_wsl_bash_stub(path: &std::path::Path, env: &Env) -> bool {
+    let raw = path.to_string_lossy();
+    let normalized = raw
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    let base = normalized.rsplit('/').next().unwrap_or("");
+    if base != "bash.exe" && base != "bash" {
+        return false;
+    }
+    if normalized.contains("/microsoft/windowsapps/") {
+        return true;
+    }
+    for suffix in [
+        "/windows/system32/bash.exe",
+        "/windows/system32/bash",
+        "/windows/syswow64/bash.exe",
+        "/windows/syswow64/bash",
+        "/windows/sysnative/bash.exe",
+        "/windows/sysnative/bash",
+    ] {
+        if normalized.ends_with(suffix) {
+            return true;
+        }
+    }
+    let system_root = env
+        .iter()
+        .find_map(|(key, value)| {
+            (key.eq_ignore_ascii_case("SystemRoot") || key.eq_ignore_ascii_case("windir"))
+                .then_some(value.as_str())
+        })
+        .filter(|value| !value.is_empty());
+    if let Some(root) = system_root {
+        let root_norm = root
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        for sub in ["system32", "syswow64", "sysnative"] {
+            if normalized == format!("{root_norm}/{sub}/bash.exe")
+                || normalized == format!("{root_norm}/{sub}/bash")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether a candidate executable is present.
@@ -122,22 +178,35 @@ pub(crate) fn bin_exists(path: &std::path::Path) -> bool {
 
 /// Locate `bin` on the Windows PATH (× known fallbacks). Pure, synchronous.
 fn which_windows(exists: BinExists, bin: &str, env: &Env) -> Option<String> {
+    which_windows_filtered(exists, bin, env, |_| true)
+}
+
+fn which_windows_filtered<F>(exists: BinExists, bin: &str, env: &Env, accept: F) -> Option<String>
+where
+    F: Fn(&std::path::Path) -> bool,
+{
     let path_var = env
         .get("Path")
         .or_else(|| env.get("PATH"))
+        .or_else(|| {
+            env.iter()
+                .find_map(|(key, value)| key.eq_ignore_ascii_case("Path").then_some(value))
+        })
         .map(String::as_str)
         .unwrap_or("");
     for dir in path_var.split(';') {
+        let dir = dir.trim().trim_matches('"');
         if dir.is_empty() {
             continue;
         }
         let full = std::path::Path::new(dir).join(bin);
-        if exists(&full) {
+        if exists(&full) && accept(&full) {
             return Some(full.to_string_lossy().into_owned());
         }
     }
     for wk in well_known(bin) {
-        if exists(std::path::Path::new(wk)) {
+        let full = std::path::Path::new(wk);
+        if exists(full) && accept(full) {
             return Some((*wk).to_string());
         }
     }
@@ -150,10 +219,11 @@ static CACHED_WINDOWS_SHELL: Mutex<Option<ShellResolution>> = Mutex::new(None);
 /// Resolve the Windows shell. Order matters for FIDELITY: the model writes POSIX
 /// shell (bash) for the `bash` tool, and bash/PowerShell are not interchangeable
 /// (`&&`, `ls -la`, `grep`, `$(...)`, `export`, text-vs-object pipes all differ).
-/// So REAL bash is preferred — Git for Windows / WSL bash run the agent's
-/// commands verbatim with full coreutils. Only when no bash is installed does it
-/// fall back to PowerShell -> cmd, a DEGRADED mode where bash-specific syntax may
-/// fail. A `KLAUS_SHELL` override wins over all of it. Memoized.
+/// So native POSIX bash (Git for Windows / MSYS) is preferred while WSL launcher
+/// stubs (`System32\bash.exe`, `WindowsApps\bash.exe`) are skipped. Only when no
+/// native bash is installed does it fall back to PowerShell -> cmd, a DEGRADED
+/// mode where bash-specific syntax may fail. A `KLAUS_SHELL` override wins over
+/// all of it. Memoized.
 pub fn resolve_windows_shell(env: &Env) -> ShellResolution {
     let mut guard = CACHED_WINDOWS_SHELL
         .lock()
@@ -176,8 +246,8 @@ fn compute_windows_shell(exists: BinExists, env: &Env) -> ShellResolution {
             };
         }
     }
-    // 1) Real bash (git-bash / MSYS / WSL on PATH) — full POSIX fidelity.
-    if let Some(bash) = which_windows(exists, "bash.exe", env) {
+    // 1) Native Windows POSIX bash (git-bash / MSYS) — full POSIX fidelity.
+    if let Some(bash) = find_windows_bash_with(env, exists) {
         return ShellResolution {
             path: bash,
             kind: ShellKind::Bash,
@@ -547,6 +617,62 @@ mod tests {
             ShellResolution {
                 path: "C:\\Windows\\System32\\cmd.exe".to_string(),
                 kind: ShellKind::Cmd,
+            }
+        );
+        reset_shell_cache();
+    }
+
+    #[test]
+    fn skips_wsl_bash_stubs_in_system32_and_windowsapps_during_discovery() {
+        let _g = TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        reset_shell_cache();
+        let stubs_and_pwsh = env(&[
+            (
+                "Path",
+                "C:\\Windows\\System32;C:\\Users\\fixture\\AppData\\Local\\Microsoft\\WindowsApps;C:\\Program Files\\PowerShell\\7",
+            ),
+            ("SystemRoot", "C:\\Windows"),
+        ]);
+        let r = compute_windows_shell(
+            |p| {
+                let s = p.to_string_lossy().replace('/', "\\");
+                matches!(
+                    s.as_str(),
+                    "C:\\Windows\\System32\\bash.exe"
+                        | "C:\\Users\\fixture\\AppData\\Local\\Microsoft\\WindowsApps\\bash.exe"
+                        | "C:\\Program Files\\PowerShell\\7\\pwsh.exe"
+                )
+            },
+            &stubs_and_pwsh,
+        );
+        assert_eq!(
+            r,
+            ShellResolution {
+                path: std::path::Path::new("C:\\Program Files\\PowerShell\\7")
+                    .join("pwsh.exe")
+                    .to_string_lossy()
+                    .into_owned(),
+                kind: ShellKind::Pwsh,
+            }
+        );
+
+        let r_with_well_known_git_bash = compute_windows_shell(
+            |p| {
+                let s = p.to_string_lossy().replace('/', "\\");
+                matches!(
+                    s.as_str(),
+                    "C:\\Windows\\System32\\bash.exe"
+                        | "C:\\Users\\fixture\\AppData\\Local\\Microsoft\\WindowsApps\\bash.exe"
+                        | "C:\\Program Files\\Git\\bin\\bash.exe"
+                )
+            },
+            &stubs_and_pwsh,
+        );
+        assert_eq!(
+            r_with_well_known_git_bash,
+            ShellResolution {
+                path: "C:\\Program Files\\Git\\bin\\bash.exe".to_string(),
+                kind: ShellKind::Bash,
             }
         );
         reset_shell_cache();

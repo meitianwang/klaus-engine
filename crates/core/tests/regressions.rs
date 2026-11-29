@@ -879,3 +879,6 @@ mod r20261126_antigravity_and_cross_mode_cache_guards;
 
 #[path = "regressions/r20261126_orchestration_prompt_and_executor_role.rs"]
 mod r20261126_orchestration_prompt_and_executor_role;
+
+#[path = "regressions/r20261129_windows_skill_dependencies_and_wsl_stub_shell.rs"]
+mod r20261129_windows_skill_dependencies_and_wsl_stub_shell;

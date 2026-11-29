@@ -2,27 +2,36 @@
 //! resolver as shell tools. Only missing requirement names leave this module.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::sync::Arc;
+#[cfg(not(windows))]
 use std::time::Duration;
 
+#[cfg(not(windows))]
 use tokio::sync::Mutex;
 
-use super::shell::{build_shell_invocation, BuildShellOptions, ShellKind};
+#[cfg(not(windows))]
+use super::shell::{build_shell_invocation, BuildShellOptions};
+#[cfg(not(windows))]
 use super::shell_env_snapshot::{capture_login_shell_env, CaptureShellEnvOptions};
-use crate::runtime_process::{
-    ParentEnvSnapshot, RuntimeCompletedProcessRequest, RuntimeCompletedProcessSurface, RuntimeEnv,
-    RuntimeProcessContext,
-};
+use crate::runtime_process::{ParentEnvSnapshot, RuntimeEnv, RuntimeProcessContext};
+#[cfg(not(windows))]
+use crate::runtime_process::{RuntimeCompletedProcessRequest, RuntimeCompletedProcessSurface};
+#[cfg(not(windows))]
 use crate::runtime_values::{RuntimePath, RuntimeString};
 
 /// Endpoint-scoped, single-flight cache. Failed captures are retried.
 #[derive(Default)]
 pub struct SkillDependencyChecker {
+    #[cfg(not(windows))]
     environments: Mutex<HashMap<String, CapturedEnvironment>>,
-    #[cfg(test)]
+    #[cfg(all(test, not(windows)))]
     shell: Option<String>,
 }
 
+#[cfg(not(windows))]
 type CapturedEnvironment = Arc<Mutex<Option<RuntimeEnv>>>;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -41,17 +50,23 @@ impl SkillDependencyChecker {
         env: &[String],
         os: &[String],
     ) -> Result<SkillDependencyResult, String> {
-        validate_requirements(cwd, bins, env, os)?;
-        if bins.is_empty() && env.is_empty() {
-            return Ok(SkillDependencyResult {
-                missing_bins: Vec::new(),
-                missing_env: Vec::new(),
-                unsupported: !os.is_empty() && !os.iter().any(|value| value == platform()),
-            });
+        #[cfg(windows)]
+        {
+            let _ = context;
+            let parent = ParentEnvSnapshot::capture();
+            let environment = crate::sandbox::process::scrub_env(&parent, &RuntimeEnv::new());
+            check_windows_with_environment(cwd, bins, env, os, &environment)
         }
-        let recovered = if cfg!(windows) {
-            RuntimeEnv::new()
-        } else {
+        #[cfg(not(windows))]
+        {
+            validate_requirements(cwd, bins, env, os)?;
+            if bins.is_empty() && env.is_empty() {
+                return Ok(SkillDependencyResult {
+                    missing_bins: Vec::new(),
+                    missing_env: Vec::new(),
+                    unsupported: !os.is_empty() && !os.iter().any(|value| value == platform()),
+                });
+            }
             let cell = {
                 let mut environments = self.environments.lock().await;
                 if environments.len() >= 64 && !environments.contains_key(cwd) {
@@ -59,34 +74,36 @@ impl SkillDependencyChecker {
                 }
                 environments.entry(cwd.to_owned()).or_default().clone()
             };
-            let mut captured = cell.lock().await;
-            if let Some(existing) = captured.as_ref() {
-                existing.clone()
-            } else {
-                #[cfg(test)]
-                let shell = self.shell.clone();
-                #[cfg(not(test))]
-                let shell = None;
-                let recovered = capture_login_shell_env(
-                    context,
-                    &CaptureShellEnvOptions {
-                        shell,
-                        cwd: RuntimePath::from(cwd),
-                        timeout_ms: None,
-                    },
-                )
-                .await
-                .filter(|environment| {
-                    environment
-                        .get(&RuntimeString::from("PATH"))
-                        .is_some_and(|value| !value.is_empty())
-                })
-                .ok_or("Unable to recover the login-shell PATH for dependency checks")?;
-                *captured = Some(recovered.clone());
-                recovered
-            }
-        };
-        check_with_environment(context, cwd, bins, env, os, recovered).await
+            let recovered = {
+                let mut captured = cell.lock().await;
+                if let Some(existing) = captured.as_ref() {
+                    existing.clone()
+                } else {
+                    #[cfg(test)]
+                    let shell = self.shell.clone();
+                    #[cfg(not(test))]
+                    let shell = None;
+                    let recovered = capture_login_shell_env(
+                        context,
+                        &CaptureShellEnvOptions {
+                            shell,
+                            cwd: RuntimePath::from(cwd),
+                            timeout_ms: None,
+                        },
+                    )
+                    .await
+                    .filter(|environment| {
+                        environment
+                            .get(&RuntimeString::from("PATH"))
+                            .is_some_and(|value| !value.is_empty())
+                    })
+                    .ok_or("Unable to recover the login-shell PATH for dependency checks")?;
+                    *captured = Some(recovered.clone());
+                    recovered
+                }
+            };
+            check_with_environment(context, cwd, bins, env, os, recovered).await
+        }
     }
 }
 
@@ -97,10 +114,7 @@ pub fn validate_requirements(
     env: &[String],
     os: &[String],
 ) -> Result<(), String> {
-    if cwd.contains('\0')
-        || !std::path::Path::new(cwd).is_absolute()
-        || !std::path::Path::new(cwd).is_dir()
-    {
+    if cwd.contains('\0') || !Path::new(cwd).is_absolute() || !Path::new(cwd).is_dir() {
         return Err("cwd must be an existing absolute directory".into());
     }
     if [bins, env, os].iter().any(|values| {
@@ -121,37 +135,184 @@ pub fn validate_requirements(
     Ok(())
 }
 
+/// Resolve skill dependency requirements against a scrubbed Windows environment
+/// directly on the filesystem without spawning a shell subprocess.
+pub fn check_windows_with_environment(
+    cwd: &str,
+    bins: &[String],
+    env: &[String],
+    os: &[String],
+    environment: &RuntimeEnv,
+) -> Result<SkillDependencyResult, String> {
+    validate_requirements(cwd, bins, env, os)?;
+    let unsupported = !os.is_empty() && !os.iter().any(|value| value == "win32");
+    if bins.is_empty() && env.is_empty() {
+        return Ok(SkillDependencyResult {
+            missing_bins: Vec::new(),
+            missing_env: Vec::new(),
+            unsupported,
+        });
+    }
+    let missing_env = env
+        .iter()
+        .filter(|key| {
+            !environment.entries().any(|(name, _)| {
+                name.try_to_utf8()
+                    .is_ok_and(|name| name.eq_ignore_ascii_case(key))
+            })
+        })
+        .cloned()
+        .collect();
+    let missing_bins = if bins.is_empty() {
+        Vec::new()
+    } else {
+        missing_windows_bins(cwd, bins, environment)
+    };
+    Ok(SkillDependencyResult {
+        missing_bins,
+        missing_env,
+        unsupported,
+    })
+}
+
+fn missing_windows_bins(cwd: &str, bins: &[String], environment: &RuntimeEnv) -> Vec<String> {
+    let mut env_map = HashMap::new();
+    let mut path_dirs = Vec::new();
+    let mut raw_pathext: Option<String> = None;
+
+    for (key, value) in environment.entries() {
+        let key_text = String::from_utf8_lossy(&key.to_node_utf8()).into_owned();
+        let value_text = String::from_utf8_lossy(&value.to_node_utf8()).into_owned();
+        if key_text.eq_ignore_ascii_case("PATH") {
+            for entry in value_text.split(';') {
+                let trimmed = entry.trim().trim_matches('"');
+                if !trimmed.is_empty() {
+                    path_dirs.push(trimmed.to_owned());
+                }
+            }
+        } else if key_text.eq_ignore_ascii_case("PATHEXT")
+            && raw_pathext.is_none()
+            && !value_text.trim().is_empty()
+        {
+            raw_pathext = Some(value_text.clone());
+        }
+        env_map.insert(key_text, value_text);
+    }
+
+    let pathext_source = raw_pathext.as_deref().unwrap_or(".COM;.EXE;.BAT;.CMD;.PS1");
+    let mut pathext: Vec<String> = pathext_source
+        .split(';')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            if entry.starts_with('.') {
+                entry.to_owned()
+            } else {
+                format!(".{entry}")
+            }
+        })
+        .collect();
+    if pathext.is_empty() {
+        pathext.extend(
+            [".COM", ".EXE", ".BAT", ".CMD", ".PS1"]
+                .into_iter()
+                .map(str::to_owned),
+        );
+    } else if !pathext.iter().any(|ext| ext.eq_ignore_ascii_case(".ps1")) {
+        pathext.push(".PS1".to_owned());
+    }
+
+    bins.iter()
+        .filter(|bin| !windows_bin_exists(cwd, bin, &path_dirs, &pathext, &env_map))
+        .cloned()
+        .collect()
+}
+
+fn windows_bin_exists(
+    cwd: &str,
+    bin: &str,
+    path_dirs: &[String],
+    pathext: &[String],
+    env_map: &HashMap<String, String>,
+) -> bool {
+    let is_explicit_path = bin.contains('/') || bin.contains('\\') || bin.contains(':');
+    if is_explicit_path {
+        let candidate = Path::new(bin);
+        let base = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            Path::new(cwd).join(candidate)
+        };
+        return windows_base_has_executable(&base, bin, pathext, env_map);
+    }
+    path_dirs
+        .iter()
+        .any(|dir| windows_base_has_executable(&Path::new(dir).join(bin), bin, pathext, env_map))
+}
+
+fn windows_base_has_executable(
+    base: &Path,
+    raw_bin: &str,
+    pathext: &[String],
+    env_map: &HashMap<String, String>,
+) -> bool {
+    let raw_bytes = raw_bin.as_bytes();
+    let has_known_ext = pathext.iter().any(|ext| {
+        let ext_bytes = ext.as_bytes();
+        raw_bytes.len() > ext_bytes.len()
+            && raw_bytes[raw_bytes.len() - ext_bytes.len()..].eq_ignore_ascii_case(ext_bytes)
+    });
+    if has_known_ext && is_runnable_windows_file(base, env_map) {
+        return true;
+    }
+    for ext in pathext {
+        if is_runnable_windows_file(&with_appended_suffix(base, ext), env_map) {
+            return true;
+        }
+        #[cfg(not(windows))]
+        {
+            let lower = ext.to_ascii_lowercase();
+            if lower != *ext
+                && is_runnable_windows_file(&with_appended_suffix(base, &lower), env_map)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn with_appended_suffix(base: &Path, suffix: &str) -> PathBuf {
+    let mut os = OsString::from(base.as_os_str());
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn is_runnable_windows_file(candidate: &Path, env_map: &HashMap<String, String>) -> bool {
+    std::fs::metadata(candidate).is_ok_and(|meta| meta.is_file())
+        && !super::shell::is_wsl_bash_stub(candidate, env_map)
+}
+
+#[cfg(any(not(windows), test))]
 fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn probe_script(bins: &[String], kind: ShellKind) -> Result<String, String> {
+#[cfg(any(not(windows), test))]
+fn probe_script(bins: &[String]) -> String {
     let mut script = String::new();
-    match kind {
-        ShellKind::Bash => {
-            for (index, bin) in bins.iter().enumerate() {
-                // The resolver can return a non-executable fallback, so check its mode.
-                script.push_str(&format!(
-                    "resolved=$(type -P -- {} 2>/dev/null) && [ -f \"$resolved\" ] && [ -x \"$resolved\" ] || printf 'b{index}\\n';\n",
-                    quote(bin)
-                ));
-            }
-            script.push_str("printf 'done\\n'\n");
-        }
-        ShellKind::Pwsh | ShellKind::Powershell => {
-            for (index, bin) in bins.iter().enumerate() {
-                let literal = bin.replace('\'', "''");
-                script.push_str(&format!(
-                    "if (-not (Get-Command -Name ([WildcardPattern]::Escape('{literal}')) -CommandType Application,ExternalScript -ErrorAction SilentlyContinue)) {{ Write-Output 'b{index}' }}\n"
-                ));
-            }
-            script.push_str("Write-Output 'done'\nexit 0\n");
-        }
-        ShellKind::Cmd => return Err("Dependency checks require Bash or PowerShell".into()),
+    for (index, bin) in bins.iter().enumerate() {
+        // The resolver can return a non-executable fallback, so check its mode.
+        script.push_str(&format!(
+            "resolved=$(type -P -- {} 2>/dev/null) && [ -f \"$resolved\" ] && [ -x \"$resolved\" ] || printf 'b{index}\\n';\n",
+            quote(bin)
+        ));
     }
-    Ok(script)
+    script.push_str("printf 'done\\n'\n");
+    script
 }
 
+#[cfg(not(windows))]
 async fn check_with_environment(
     context: &RuntimeProcessContext,
     cwd: &str,
@@ -165,15 +326,8 @@ async fn check_with_environment(
     let missing_env = env
         .iter()
         .filter(|key| {
-            if cfg!(windows) {
-                !environment.entries().any(|(name, _)| {
-                    name.try_to_utf8()
-                        .is_ok_and(|name| name.eq_ignore_ascii_case(key))
-                })
-            } else {
-                let key = RuntimeString::from(key.as_str());
-                !environment.contains_key(&key)
-            }
+            let key = RuntimeString::from(key.as_str());
+            !environment.contains_key(&key)
         })
         .cloned()
         .collect();
@@ -184,13 +338,7 @@ async fn check_with_environment(
             unsupported: !os.is_empty() && !os.iter().any(|value| value == platform()),
         });
     }
-    let kind = if cfg!(windows) {
-        super::shell::resolve_windows_shell(&super::shell::process_env()).kind
-    } else {
-        ShellKind::Bash
-    };
-    let invocation =
-        build_shell_invocation(&probe_script(bins, kind)?, BuildShellOptions::default());
+    let invocation = build_shell_invocation(&probe_script(bins), BuildShellOptions::default());
     let output = context
         .exec_completed(
             RuntimeCompletedProcessRequest::new(
@@ -218,6 +366,7 @@ async fn check_with_environment(
     Ok(result)
 }
 
+#[cfg(any(not(windows), test))]
 fn parse_result(
     output: &[u8],
     bins: &[String],
@@ -248,6 +397,7 @@ fn parse_result(
     Ok(result)
 }
 
+#[cfg(any(not(windows), test))]
 fn platform() -> &'static str {
     if cfg!(windows) {
         "win32"
@@ -262,10 +412,8 @@ fn platform() -> &'static str {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
-    struct TempDir(std::path::PathBuf);
+    struct TempDir(PathBuf);
 
-    #[cfg(unix)]
     impl TempDir {
         fn new() -> Self {
             let path =
@@ -274,12 +422,11 @@ mod tests {
             Self(path)
         }
 
-        fn path(&self) -> &std::path::Path {
+        fn path(&self) -> &Path {
             &self.0
         }
     }
 
-    #[cfg(unix)]
     impl Drop for TempDir {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.0).ok();
@@ -330,6 +477,56 @@ mod tests {
     }
 
     #[test]
+    fn windows_dependency_check_resolves_pathext_without_spawning_a_shell() {
+        let root = TempDir::new();
+        let tools = root.path().join("tools");
+        let wsl_stub = root.path().join("Windows/System32");
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::create_dir_all(&wsl_stub).unwrap();
+        std::fs::write(tools.join("ssh.exe"), "pe").unwrap();
+        std::fs::write(tools.join("npm.cmd"), "@echo off").unwrap();
+        std::fs::write(tools.join("helper.ps1"), "Write-Host ok").unwrap();
+        std::fs::write(tools.join("not-executable"), "plain-data").unwrap();
+        std::fs::write(wsl_stub.join("bash.exe"), "wsl-stub").unwrap();
+
+        let mut env = RuntimeEnv::new();
+        env.insert(
+            "Path".into(),
+            format!("{};{}", wsl_stub.display(), tools.display()).into(),
+        );
+        env.insert("PATHEXT".into(), ".COM;.EXE;.BAT;.CMD".into());
+        env.insert(
+            "SystemRoot".into(),
+            root.path().join("Windows").to_str().unwrap().into(),
+        );
+        env.insert("Skill_Mixed_Case".into(), "".into());
+
+        let result = check_windows_with_environment(
+            root.path().to_str().unwrap(),
+            &[
+                "ssh".into(),
+                "npm".into(),
+                "helper".into(),
+                "ssh.exe".into(),
+                "not-executable".into(),
+                "bash".into(),
+                "python3".into(),
+            ],
+            &["SKILL_MIXED_CASE".into(), "MISSING_SKILL_ENV".into()],
+            &["win32".into()],
+            &env,
+        )
+        .unwrap();
+
+        assert_eq!(
+            result.missing_bins,
+            vec!["not-executable", "bash", "python3"]
+        );
+        assert_eq!(result.missing_env, vec!["MISSING_SKILL_ENV"]);
+        assert!(!result.unsupported);
+    }
+
+    #[test]
     fn dependency_probe_rejects_incomplete_and_unexpected_output() {
         for output in [
             b"".as_slice(),
@@ -343,8 +540,7 @@ mod tests {
 
     #[test]
     fn dependency_probe_quotes_binary_names_as_data() {
-        let script =
-            probe_script(&["tool'; touch /tmp/forbidden; '".into()], ShellKind::Bash).unwrap();
+        let script = probe_script(&["tool'; touch /tmp/forbidden; '".into()]);
         assert!(script.contains("'tool'\\''; touch /tmp/forbidden; '\\'''"));
     }
 
