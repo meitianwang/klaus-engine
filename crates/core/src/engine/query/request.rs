@@ -84,6 +84,7 @@ pub(super) enum QueryEnvelopeProducer {
     TruncationContinuation,
     ReasoningOverLimit,
     EmptyClosingRetry,
+    StreamToolCallRetry,
 }
 
 /// One testable seam for Query-owned envelope producers.
@@ -109,7 +110,8 @@ pub(super) fn render_query_envelope_producer(
         | QueryEnvelopeProducer::StopHookContinuation
         | QueryEnvelopeProducer::TruncationContinuation
         | QueryEnvelopeProducer::ReasoningOverLimit
-        | QueryEnvelopeProducer::EmptyClosingRetry => render_provider_text_envelope(
+        | QueryEnvelopeProducer::EmptyClosingRetry
+        | QueryEnvelopeProducer::StreamToolCallRetry => render_provider_text_envelope(
             ProviderTextEnvelopeKind::SystemReminder,
             text,
             profile,
@@ -140,6 +142,36 @@ pub(super) fn render_structured_output_retry(profile: &ProviderBehaviorProfile) 
         "Your previous response was not valid JSON. Respond again with ONLY a single valid JSON value matching the required schema — no prose, no code fences.".into(),
         profile,
     )
+}
+
+/// Ephemeral corrective hint injected onto the retry request when a stream
+/// attempt fails before producing any valid tool call because the model emitted
+/// malformed tool-call syntax or an undeclared tool call. Kept out of canonical
+/// session history so successful retries leave no extra turn artifacts.
+pub(super) fn render_stream_retry_recovery_nudge(
+    error: &ProviderError,
+    has_tools: bool,
+    profile: &ProviderBehaviorProfile,
+) -> Option<RuntimeString> {
+    let code = error.code.as_ref()?;
+    let body = if code == "MALFORMED_FUNCTION_CALL"
+        || code == "FINISH_REASON_MALFORMED_FUNCTION_CALL"
+    {
+        "Your previous response failed because a tool call had invalid argument syntax (MALFORMED_FUNCTION_CALL). Re-emit the tool call with strictly valid JSON arguments where every string value is properly quoted and escaped, and issue one simple tool call at a time rather than batching multiple complex tool calls together."
+    } else if code == "UNEXPECTED_TOOL_CALL" || code == "FINISH_REASON_UNEXPECTED_TOOL_CALL" {
+        if has_tools {
+            "Your previous response failed because it attempted to call an undeclared tool (UNEXPECTED_TOOL_CALL). Only call tools explicitly listed in the declared tool definitions, or respond in plain text."
+        } else {
+            "Your previous response failed because it attempted a tool call while no tools are declared (UNEXPECTED_TOOL_CALL). Respond directly in plain text without calling any tools."
+        }
+    } else {
+        return None;
+    };
+    Some(render_query_envelope_producer(
+        QueryEnvelopeProducer::StreamToolCallRetry,
+        body.into(),
+        profile,
+    ))
 }
 
 pub(super) fn render_stop_hook_continuation(

@@ -13913,3 +13913,152 @@ fn static_fallback_gate_matrix_covers_providers_and_endpoints() {
         &no_search, &pool, true, false
     ));
 }
+
+#[tokio::test]
+async fn malformed_function_call_retry_injects_transient_nudge_without_persisting_history() {
+    let requests = Arc::new(Mutex::new(Vec::<ModelRequest>::new()));
+    let mut valid_tool_turn = vec![ev::message_start(Some("gemini-4-pro"))];
+    valid_tool_turn.extend(exact_tool_use_events("call_1", "echo", &runtime_json!({})));
+    valid_tool_turn.push(ev::stop(Some(ModelStopReason::ToolUse), None));
+    let scripted = Arc::new(Mutex::new(vec![
+        vec![
+            ev::message_start(Some("gemini-4-pro")),
+            ev::error(ProviderError {
+                code: Some("MALFORMED_FUNCTION_CALL".into()),
+                error_type: None,
+                media_origins: None,
+                media_repair_complete: false,
+                credential_recovery: None,
+                kind: ProviderErrorKind::Overloaded,
+                message: "Gemini generation stopped with MALFORMED_FUNCTION_CALL: unquoted command"
+                    .into(),
+                status: None,
+                retry_after_ms: Some(1),
+                request_id: None,
+            }),
+        ],
+        valid_tool_turn,
+        vec![
+            ev::message_start(Some("gemini-4-pro")),
+            ev::text("recovered cleanly"),
+            ev::stop(None, None),
+        ],
+    ]));
+    let deps = deps_with(Box::new({
+        let requests = Arc::clone(&requests);
+        let scripted = Arc::clone(&scripted);
+        move |request: ModelRequest, _signal: AbortSignal| -> ModelStream {
+            requests.lock().unwrap().push(request);
+            Box::pin(futures::stream::iter(scripted.lock().unwrap().remove(0)))
+        }
+    }));
+    let persisted = Arc::new(Mutex::new(Vec::<Message>::new()));
+    let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(EchoTool {
+        schema: JsonSchema::new(),
+    })];
+    let mut params = mk_params(vec![user_msg("run check")], tools);
+    params.model = "gemini-4-pro".into();
+    params.provider_info = Some(ProviderInfo {
+        name: "gemini".into(),
+        base_url: None,
+        env_key: None,
+        default_model: "gemini-4-pro".into(),
+    });
+    let sink = Arc::clone(&persisted);
+    params.on_message = Some(immediate_message_observer(move |message| {
+        sink.lock().unwrap().push(message);
+    }));
+
+    let events: Vec<EngineEvent> = query(params, deps).collect().await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, EngineEvent::TurnCompleted { .. })),
+        "{events:?}"
+    );
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[0]
+        .messages
+        .iter()
+        .all(|message| !matches!(message, Message::User(user) if user.is_meta == Some(true))));
+
+    let retry_meta: Vec<_> = requests[1]
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User(user) if user.is_meta == Some(true) => Some(user),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(retry_meta.len(), 1);
+    assert!(text_block_text(&retry_meta[0].content[0])
+        .try_to_utf8()
+        .unwrap()
+        .contains("invalid argument syntax (MALFORMED_FUNCTION_CALL)"));
+
+    // Once the retried request succeeds, the transient recovery nudge is stripped
+    // before the post-tool continuation step and never enters persisted history.
+    assert!(requests[2]
+        .messages
+        .iter()
+        .all(|message| !matches!(message, Message::User(user) if user.is_meta == Some(true))));
+    let persisted = persisted.lock().unwrap();
+    assert!(persisted
+        .iter()
+        .all(|message| !matches!(message, Message::User(user) if user.is_meta == Some(true))));
+}
+
+#[tokio::test]
+async fn unexpected_tool_call_retry_nudges_plain_text_when_no_tools_are_declared() {
+    let requests = Arc::new(Mutex::new(Vec::<ModelRequest>::new()));
+    let scripted = Arc::new(Mutex::new(vec![
+        vec![
+            ev::message_start(Some("gemini-4-pro")),
+            ev::error(ProviderError {
+                code: Some("UNEXPECTED_TOOL_CALL".into()),
+                error_type: None,
+                media_origins: None,
+                media_repair_complete: false,
+                credential_recovery: None,
+                kind: ProviderErrorKind::Overloaded,
+                message: "Gemini generation stopped with UNEXPECTED_TOOL_CALL".into(),
+                status: None,
+                retry_after_ms: Some(1),
+                request_id: None,
+            }),
+        ],
+        vec![
+            ev::message_start(Some("gemini-4-pro")),
+            ev::text("plain text answer"),
+            ev::stop(None, None),
+        ],
+    ]));
+    let deps = deps_with(Box::new({
+        let requests = Arc::clone(&requests);
+        let scripted = Arc::clone(&scripted);
+        move |request: ModelRequest, _signal: AbortSignal| -> ModelStream {
+            requests.lock().unwrap().push(request);
+            Box::pin(futures::stream::iter(scripted.lock().unwrap().remove(0)))
+        }
+    }));
+    let mut params = mk_params(vec![user_msg("hello")], Vec::new());
+    params.model = "gemini-4-pro".into();
+
+    let events: Vec<EngineEvent> = query(params, deps).collect().await;
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, EngineEvent::TurnCompleted { .. })));
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let last_msg = requests[1].messages.last().expect("retry message");
+    let Message::User(user) = last_msg else {
+        panic!("expected trailing meta user reminder: {last_msg:?}");
+    };
+    assert_eq!(user.is_meta, Some(true));
+    assert!(text_block_text(&user.content[0])
+        .try_to_utf8()
+        .unwrap()
+        .contains("no tools are declared (UNEXPECTED_TOOL_CALL)"));
+}

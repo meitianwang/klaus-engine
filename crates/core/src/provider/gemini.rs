@@ -1327,7 +1327,13 @@ impl ChunkMapper {
                 }
             }
             if let Some(fr) = &cand.finish_reason {
-                if let Some(error) =
+                if is_malformed_function_call_finish_reason(fr) && self.saw_function_call {
+                    // Earlier parts in this response already yielded complete
+                    // functionCall payloads; execute those valid calls instead
+                    // of discarding the turn over a malformed trailing sibling.
+                    self.stop_reason = ModelStopReason::ToolUse;
+                    self.terminal_received = true;
+                } else if let Some(error) =
                     classify_terminal_finish_reason(fr, cand.finish_message.as_ref())
                 {
                     self.terminal_error = Some(error);
@@ -1358,8 +1364,16 @@ impl ChunkMapper {
     pub fn finish(&mut self) -> Vec<ModelStreamEvent> {
         let mut out = Vec::new();
         if let Some(error) = self.terminal_error.take() {
-            out.push(ModelStreamEvent::Error { error });
-            return out;
+            let malformed_after_valid_call = self.saw_function_call
+                && error
+                    .code
+                    .as_ref()
+                    .is_some_and(is_malformed_function_call_finish_reason);
+            if !malformed_after_valid_call {
+                out.push(ModelStreamEvent::Error { error });
+                return out;
+            }
+            self.stop_reason = ModelStopReason::ToolUse;
         }
         // Empty stream: synthesize the start so a start/stop pair is always seen.
         if !self.started {
@@ -1570,6 +1584,10 @@ fn map_finish_reason(reason: &RuntimeString) -> ModelStopReason {
     } else {
         ModelStopReason::EndTurn
     }
+}
+
+fn is_malformed_function_call_finish_reason(reason: &RuntimeString) -> bool {
+    reason == "MALFORMED_FUNCTION_CALL" || reason == "FINISH_REASON_MALFORMED_FUNCTION_CALL"
 }
 
 fn classify_terminal_finish_reason(
@@ -6357,6 +6375,139 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn gemini_chunk_mapper_preserves_preceding_valid_function_calls_on_malformed_sibling() {
+        let mut mapper = ChunkMapper::new("gemini-4-pro".into());
+        let first_chunk: GenerateContentResponse = runtime_codec::decode_value(&exact_json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "thought": true, "text": "inspecting state" },
+                        {
+                            "functionCall": {
+                                "id": "call_read",
+                                "name": "read",
+                                "args": { "path": "a.txt" }
+                            },
+                            "thoughtSignature": "sig-valid-1"
+                        },
+                        {
+                            "functionCall": {
+                                "id": "call_bash",
+                                "name": "bash",
+                                "args": { "command": "pwd" }
+                            }
+                        }
+                    ]
+                }
+            }]
+        }))
+        .unwrap();
+        let trailing_malformed: GenerateContentResponse =
+            runtime_codec::decode_value(&exact_json!({
+                "candidates": [{
+                    "finishReason": "MALFORMED_FUNCTION_CALL",
+                    "finishMessage": "Malformed function call: unquoted command argument"
+                }],
+                "usageMetadata": {
+                    "promptTokenCount": 120,
+                    "candidatesTokenCount": 40,
+                    "totalTokenCount": 160
+                }
+            }))
+            .unwrap();
+
+        let mut events = mapper.handle_chunk(&first_chunk);
+        events.extend(mapper.handle_chunk(&trailing_malformed));
+        assert!(mapper.take_terminal_error().is_none());
+        events.extend(mapper.finish());
+
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, ModelStreamEvent::Error { .. })),
+            "valid preceding function calls must not fail the stream: {events:?}"
+        );
+        let stopped_ids: Vec<RuntimeString> = events
+            .iter()
+            .filter_map(|event| match event {
+                ModelStreamEvent::ToolUseStop { id } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            stopped_ids,
+            vec![
+                RuntimeString::from("call_read"),
+                RuntimeString::from("call_bash"),
+            ]
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            ModelStreamEvent::ToolUseStart {
+                id,
+                thought_signature: Some(sig),
+                ..
+            } if id == "call_read" && sig == "sig-valid-1"
+        )));
+        assert!(matches!(
+            events.last(),
+            Some(ModelStreamEvent::MessageStop {
+                stop_reason: ModelStopReason::ToolUse,
+                ..
+            })
+        ));
+
+        // Same-chunk variant with FINISH_REASON_MALFORMED_FUNCTION_CALL.
+        let mut single_chunk_mapper = ChunkMapper::new("gemini-4-pro".into());
+        let same_chunk: GenerateContentResponse = runtime_codec::decode_value(&exact_json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [{
+                        "functionCall": {
+                            "name": "read",
+                            "args": { "path": "b.txt" }
+                        }
+                    }]
+                },
+                "finishReason": "FINISH_REASON_MALFORMED_FUNCTION_CALL"
+            }]
+        }))
+        .unwrap();
+        let mut same_chunk_events = single_chunk_mapper.handle_chunk(&same_chunk);
+        assert!(single_chunk_mapper.take_terminal_error().is_none());
+        same_chunk_events.extend(single_chunk_mapper.finish());
+        assert!(matches!(
+            same_chunk_events.last(),
+            Some(ModelStreamEvent::MessageStop {
+                stop_reason: ModelStopReason::ToolUse,
+                ..
+            })
+        ));
+
+        // Non-malformed terminal errors still fail even after a functionCall.
+        let mut error_mapper = ChunkMapper::new("gemini-4-pro".into());
+        let error_chunk: GenerateContentResponse = runtime_codec::decode_value(&exact_json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [{
+                        "functionCall": {
+                            "name": "read",
+                            "args": { "path": "c.txt" }
+                        }
+                    }]
+                },
+                "finishReason": "UNEXPECTED_TOOL_CALL"
+            }]
+        }))
+        .unwrap();
+        let _ = error_mapper.handle_chunk(&error_chunk);
+        assert!(error_mapper.take_terminal_error().is_some());
     }
 
     #[test]

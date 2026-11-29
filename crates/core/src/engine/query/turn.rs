@@ -41,6 +41,7 @@ use super::request::abortable_sleep;
 use super::request::fixed_prefix_tokens;
 use super::request::render_empty_closing_retry;
 use super::request::render_reasoning_over_limit_reminder;
+use super::request::render_stream_retry_recovery_nudge;
 use super::request::render_truncation_continuation;
 use super::request_contains_document;
 use super::resolve_system_prompt;
@@ -3052,15 +3053,24 @@ async fn run_turn_stream_with_retry(
     let mut hint_fallback_used = false;
     let mut failure_recovery = "not-retryable";
     let mut credential_failures = HashSet::new();
+    let mut retry_recovery_nudge: Option<Message> = None;
     loop {
         append_admitted_messages(&mut prepared.request.messages, &admitted_messages);
         append_admitted_system(&mut prepared.request.system, &admitted_system);
+        let attempt_request = if let Some(nudge) = &retry_recovery_nudge {
+            let mut req = prepared.request.clone();
+            req.messages.push(nudge.clone());
+            std::borrow::Cow::Owned(req)
+        } else {
+            std::borrow::Cow::Borrowed(&prepared.request)
+        };
+        let attempt_messages_len = attempt_request.messages.len();
         let current_attempt = attempt + 1;
-        let metadata = provider_metadata(shared, &prepared.request);
+        let metadata = provider_metadata(shared, &attempt_request);
         shared.q.bind(
             shared
                 .bundle()
-                .map(|bundle| bundle.identity(prepared.request.model.clone())),
+                .map(|bundle| bundle.identity(attempt_request.model.clone())),
         );
         shared
             .q
@@ -3077,12 +3087,13 @@ async fn run_turn_stream_with_retry(
             .and_then(|bundle| bundle.provider.credential_account_id());
         let mut out = stream_and_dispatch(
             shared,
-            &prepared.request,
+            &attempt_request,
             &prepared.profile,
             current_attempt,
             loop_detector.as_mut(),
         )
         .await;
+        drop(attempt_request);
         // The prepared request owns transport projections. Rebuild the next
         // conversation from its canonical base plus newly produced output, so
         // image gating and instruction injection cannot become durable history.
@@ -3091,8 +3102,8 @@ async fn run_turn_stream_with_retry(
             ..
         } = &mut out
         {
-            let produced = response_history
-                .split_off(prepared.request.messages.len().min(response_history.len()));
+            let produced =
+                response_history.split_off(attempt_messages_len.min(response_history.len()));
             *response_history = messages.to_vec();
             append_admitted_messages(response_history, &admitted_messages);
             let insertion = response_history.len();
@@ -3393,6 +3404,15 @@ async fn run_turn_stream_with_retry(
                     ),
                 });
                 attempt = next_attempt;
+                if !private_review && !prediction_query {
+                    if let Some(rendered) = render_stream_retry_recovery_nudge(
+                        error,
+                        !prepared.request.tools.is_empty(),
+                        &prepared.profile,
+                    ) {
+                        retry_recovery_nudge = Some(provider_meta_nudge(shared, rendered));
+                    }
+                }
                 if *emitted_text {
                     shared.q.push(EngineEvent::Tombstone {
                         uuid: partial_uuid.clone(),
