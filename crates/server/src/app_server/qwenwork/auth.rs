@@ -113,9 +113,19 @@ pub(crate) fn local_catalog_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn machine_os() -> &'static str {
-    match std::env::consts::OS {
+pub(crate) fn client_platform_for(os: &str) -> &str {
+    match os {
         "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    }
+}
+
+pub(crate) fn client_arch_for(arch: &str) -> &str {
+    match arch {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        "x86" => "ia32",
         other => other,
     }
 }
@@ -135,8 +145,11 @@ pub(crate) fn with_client_headers(request: reqwest::RequestBuilder) -> reqwest::
         .header("X-QwenWork-Version", CLIENT_VERSION)
         .header("X-QwenWork-Release-Version", CLIENT_RELEASE_VERSION)
         .header("X-QwenWork-Build", CLIENT_BUILD)
-        .header("X-QwenWork-Platform", machine_os())
-        .header("X-QwenWork-Arch", std::env::consts::ARCH)
+        .header(
+            "X-QwenWork-Platform",
+            client_platform_for(std::env::consts::OS),
+        )
+        .header("X-QwenWork-Arch", client_arch_for(std::env::consts::ARCH))
         .header("X-QwenWork-Channel", "stable")
 }
 
