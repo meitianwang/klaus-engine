@@ -72,6 +72,9 @@ fn same_connection_identity(left: &McpServerConfig, right: &McpServerConfig) -> 
             | McpServerConfig::HostManaged { options, .. } => options,
         };
         options.native_origin = None;
+        if options.protocol == Some(crate::mcp::types::McpProtocolMode::Auto) {
+            options.protocol = None;
+        }
         options.enabled = None;
         options.required = None;
         options.startup_timeout_ms = None;

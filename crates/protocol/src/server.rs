@@ -12564,12 +12564,32 @@ fn mcp_server_config_from_init(server: &ProtocolMcpServerInit) -> Result<McpServ
                 .map(|values| runtime_string_vec(values, "MCP disabled tool"))
                 .transpose()
         };
+    let parse_protocol = |protocol: &Option<RuntimeString>,
+                          is_sse: bool|
+     -> Result<
+        Option<klaus_agent_core::mcp::types::McpProtocolMode>,
+        String,
+    > {
+        let Some(raw) = protocol else {
+            return Ok(None);
+        };
+        let text = required_runtime_string(raw, "MCP protocol")?;
+        let mode =
+            klaus_agent_core::mcp::types::McpProtocolMode::parse(&text).ok_or_else(|| {
+                format!("unsupported MCP protocol '{text}'; expected 'auto' or '2026-07-28'")
+            })?;
+        if is_sse && mode == klaus_agent_core::mcp::types::McpProtocolMode::Stateless20260728 {
+            return Err("MCP protocol '2026-07-28' is not supported on sse transport".to_string());
+        }
+        Ok(Some(mode))
+    };
     match server {
         ProtocolMcpServerInit::Stdio {
             name,
             command,
             args,
             env,
+            protocol,
             always_load,
             disabled_tools,
         } => Ok(McpServerConfig::Stdio {
@@ -12581,6 +12601,7 @@ fn mcp_server_config_from_init(server: &ProtocolMcpServerInit) -> Result<McpServ
                 .transpose()?,
             env: env.clone(),
             options: McpServerOptions {
+                protocol: parse_protocol(protocol, false)?,
                 always_load: *always_load,
                 disabled_tools: deny(disabled_tools)?,
                 ..Default::default()
@@ -12591,6 +12612,7 @@ fn mcp_server_config_from_init(server: &ProtocolMcpServerInit) -> Result<McpServ
             url,
             headers,
             oauth,
+            protocol,
             always_load,
             disabled_tools,
         } => Ok(McpServerConfig::Http {
@@ -12603,6 +12625,7 @@ fn mcp_server_config_from_init(server: &ProtocolMcpServerInit) -> Result<McpServ
                 .transpose()?
                 .flatten(),
             options: McpServerOptions {
+                protocol: parse_protocol(protocol, false)?,
                 always_load: *always_load,
                 disabled_tools: deny(disabled_tools)?,
                 ..Default::default()
@@ -12613,6 +12636,7 @@ fn mcp_server_config_from_init(server: &ProtocolMcpServerInit) -> Result<McpServ
             url,
             headers,
             oauth,
+            protocol,
             always_load,
             disabled_tools,
         } => Ok(McpServerConfig::Sse {
@@ -12625,6 +12649,7 @@ fn mcp_server_config_from_init(server: &ProtocolMcpServerInit) -> Result<McpServ
                 .transpose()?
                 .flatten(),
             options: McpServerOptions {
+                protocol: parse_protocol(protocol, true)?,
                 always_load: *always_load,
                 disabled_tools: deny(disabled_tools)?,
                 ..Default::default()

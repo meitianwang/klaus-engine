@@ -10,6 +10,9 @@
 //! - The file header records what broke, the one-line root cause, and the
 //!   fixing commit / work item for traceability.
 
+#[path = "regressions/r20261128_mcp_stateless_protocol.rs"]
+mod r20261128_mcp_stateless_protocol;
+
 #[path = "regressions/r20261128_linux_bwrap_sealing.rs"]
 mod r20261128_linux_bwrap_sealing;
 

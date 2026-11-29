@@ -340,6 +340,32 @@ pub trait Transport: Send + Sync {
         self.send(message).await.map_err(TransportSendError::from)
     }
 
+    /// Send a frame with optional per-request transport headers (HTTP only).
+    async fn send_classified_with_headers(
+        &self,
+        message: RuntimeJson,
+        _extra_headers: Option<&HashMap<String, String>>,
+    ) -> Result<(), TransportSendError> {
+        self.send_classified(message).await
+    }
+
+    /// Whether this transport speaks HTTP POST requests (supports `Mcp-*` headers).
+    fn is_http_transport(&self) -> bool {
+        false
+    }
+
+    /// Whether this transport supports the stateless `2026-07-28` protocol revision.
+    fn supports_stateless_protocol(&self) -> bool {
+        true
+    }
+
+    /// Switch this transport into or out of stateless `2026-07-28` mode.
+    fn set_stateless_mode(&self, _stateless: bool) {}
+
+    /// Cancel an in-flight streaming request by JSON-RPC request id without sending
+    /// a protocol notification.
+    fn cancel_request(&self, _request_id: i64) {}
+
     /// Close the transport and release its resources. Idempotent.
     async fn close(&self) -> McpResult<()>;
     /// The session id the server assigned (streamable HTTP), if any.
@@ -386,6 +412,8 @@ pub struct OAuthTransport {
     provider: Arc<dyn OAuthClientProvider>,
     fetch: Option<Arc<dyn McpFetch>>,
     inner: AsyncMutex<Option<Arc<dyn Transport>>>,
+    current_inner: Mutex<Option<Arc<dyn Transport>>>,
+    stateless: AtomicBool,
     sink: Mutex<Option<mpsc::UnboundedSender<TransportEvent>>>,
     started: AtomicBool,
     auth_lock: AsyncMutex<()>,
@@ -437,6 +465,8 @@ impl OAuthTransport {
             provider,
             fetch,
             inner: AsyncMutex::new(None),
+            current_inner: Mutex::new(None),
+            stateless: AtomicBool::new(false),
             sink: Mutex::new(None),
             started: AtomicBool::new(false),
             auth_lock: AsyncMutex::new(()),
@@ -462,6 +492,9 @@ impl OAuthTransport {
                 Arc::new(SseTransport::new(self.server_url.clone(), headers))
             }
         };
+        if self.stateless.load(Ordering::SeqCst) {
+            transport.set_stateless_mode(true);
+        }
         Ok(transport)
     }
 
@@ -471,6 +504,7 @@ impl OAuthTransport {
     ) -> McpResult<Arc<dyn Transport>> {
         let transport = self.build_inner().await?;
         transport.start(sink).await?;
+        *self.current_inner.lock().unwrap() = Some(transport.clone());
         *self.inner.lock().await = Some(transport.clone());
         Ok(transport)
     }
@@ -556,6 +590,7 @@ impl Transport for OAuthTransport {
         let transport = self.build_inner().await?;
         match transport.start(sink).await {
             Ok(()) => {
+                *self.current_inner.lock().unwrap() = Some(transport.clone());
                 *self.inner.lock().await = Some(transport);
                 Ok(())
             }
@@ -587,6 +622,14 @@ impl Transport for OAuthTransport {
     }
 
     async fn send_classified(&self, message: RuntimeJson) -> Result<(), TransportSendError> {
+        self.send_classified_with_headers(message, None).await
+    }
+
+    async fn send_classified_with_headers(
+        &self,
+        message: RuntimeJson,
+        extra_headers: Option<&HashMap<String, String>>,
+    ) -> Result<(), TransportSendError> {
         let auth_generation = self.auth_generation.load(Ordering::SeqCst);
         let transport = self
             .inner
@@ -594,11 +637,17 @@ impl Transport for OAuthTransport {
             .await
             .clone()
             .ok_or_else(|| McpError::new("OAuth transport is not started"))?;
-        match transport.send_classified(message.clone()).await {
+        match transport
+            .send_classified_with_headers(message.clone(), extra_headers)
+            .await
+        {
             Ok(()) => Ok(()),
             Err(error) if is_auth_error(&error.error) => {
+                let extra_owned = extra_headers.cloned();
                 self.retry_after_auth(auth_generation, move |transport| async move {
-                    transport.send_classified(message).await
+                    transport
+                        .send_classified_with_headers(message, extra_owned.as_ref())
+                        .await
                 })
                 .await
             }
@@ -606,7 +655,31 @@ impl Transport for OAuthTransport {
         }
     }
 
+    fn is_http_transport(&self) -> bool {
+        matches!(self.kind, RemoteTransportKind::Http)
+    }
+
+    fn supports_stateless_protocol(&self) -> bool {
+        matches!(self.kind, RemoteTransportKind::Http)
+    }
+
+    fn set_stateless_mode(&self, stateless: bool) {
+        self.stateless.store(stateless, Ordering::SeqCst);
+        let inner = self.current_inner.lock().unwrap().clone();
+        if let Some(transport) = inner {
+            transport.set_stateless_mode(stateless);
+        }
+    }
+
+    fn cancel_request(&self, request_id: i64) {
+        let inner = self.current_inner.lock().unwrap().clone();
+        if let Some(transport) = inner {
+            transport.cancel_request(request_id);
+        }
+    }
+
     async fn close(&self) -> McpResult<()> {
+        *self.current_inner.lock().unwrap() = None;
         let transport = self.inner.lock().await.take();
         if let Some(transport) = transport {
             transport.close().await?;
@@ -1195,6 +1268,10 @@ impl Transport for SseTransport {
         Ok(())
     }
 
+    fn supports_stateless_protocol(&self) -> bool {
+        false
+    }
+
     fn replace_bearer_token(&self, access_token: String) -> bool {
         replace_bearer_header(&mut self.headers.lock().unwrap(), &access_token);
         true
@@ -1209,6 +1286,8 @@ pub struct HttpTransport {
     headers: Mutex<HashMap<String, String>>,
     client: reqwest::Client,
     session_id: Arc<Mutex<Option<String>>>,
+    stateless: AtomicBool,
+    in_flight_streams: Arc<Mutex<HashMap<i64, AbortSignal>>>,
     started: AtomicBool,
     sink: Mutex<Option<mpsc::UnboundedSender<TransportEvent>>>,
     closed: AbortSignal,
@@ -1221,6 +1300,8 @@ impl HttpTransport {
             headers: Mutex::new(headers),
             client: reqwest::Client::new(),
             session_id: Arc::new(Mutex::new(None)),
+            stateless: AtomicBool::new(false),
+            in_flight_streams: Arc::new(Mutex::new(HashMap::new())),
             started: AtomicBool::new(false),
             sink: Mutex::new(None),
             closed: AbortSignal::new(),
@@ -1245,6 +1326,19 @@ impl Transport for HttpTransport {
     }
 
     async fn send_classified(&self, message: RuntimeJson) -> Result<(), TransportSendError> {
+        self.send_classified_with_headers(message, None).await
+    }
+
+    async fn send_classified_with_headers(
+        &self,
+        message: RuntimeJson,
+        extra_headers: Option<&HashMap<String, String>>,
+    ) -> Result<(), TransportSendError> {
+        let stateless = self.stateless.load(Ordering::SeqCst);
+        let is_notification = message.get("method").is_some() && message.get("id").is_none();
+        if stateless && is_notification {
+            return Ok(());
+        }
         let is_request = is_rpc_request(&message);
         let sink = self.sink.lock().unwrap().clone();
         let sink = match sink {
@@ -1265,7 +1359,13 @@ impl Transport for HttpTransport {
         let is_reply = message.get("method").is_none()
             && message.get("id").is_some()
             && (message.get("result").is_some() || message.get("error").is_some());
-        let headers = self.headers.lock().unwrap().clone();
+        let mut headers = self.headers.lock().unwrap().clone();
+        if let Some(extra) = extra_headers {
+            for (name, value) in extra {
+                headers.retain(|existing, _| !existing.eq_ignore_ascii_case(name));
+                headers.insert(name.clone(), value.clone());
+            }
+        }
         let body = runtime_json::stringify(&message).to_node_utf8();
         let mut req = self
             .client
@@ -1277,7 +1377,11 @@ impl Transport for HttpTransport {
             )
             .headers(header_map(&headers))
             .body(body);
-        let sent_session_id = self.session_id.lock().unwrap().clone();
+        let sent_session_id = if stateless {
+            None
+        } else {
+            self.session_id.lock().unwrap().clone()
+        };
         if let Some(sid) = &sent_session_id {
             req = req.header("mcp-session-id", sid);
         }
@@ -1303,14 +1407,16 @@ impl Transport for HttpTransport {
                     && reqwest::Url::parse(&self.url).ok().as_ref() == Some(resp.url()),
             });
         }
-        if let Some(sid) = resp
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|v| v.to_str().ok())
-        {
-            let mut session_id = self.session_id.lock().unwrap();
-            if status != reqwest::StatusCode::NOT_FOUND && !self.closed.is_cancelled() {
-                *session_id = Some(sid.to_string());
+        if !stateless {
+            if let Some(sid) = resp
+                .headers()
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok())
+            {
+                let mut session_id = self.session_id.lock().unwrap();
+                if status != reqwest::StatusCode::NOT_FOUND && !self.closed.is_cancelled() {
+                    *session_id = Some(sid.to_string());
+                }
             }
         }
         if status == reqwest::StatusCode::ACCEPTED
@@ -1319,6 +1425,47 @@ impl Transport for HttpTransport {
             return Ok(());
         }
         if !status.is_success() {
+            if is_request
+                && status.is_client_error()
+                && !matches!(
+                    status,
+                    reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+                )
+            {
+                let body_bytes = tokio::select! {
+                    biased;
+                    _ = self.closed.cancelled() => None,
+                    bytes = resp.bytes() => bytes.ok(),
+                };
+                if let Some(bytes) = body_bytes {
+                    let text = whatwg_decode_complete(&bytes);
+                    if let Ok(parsed) = decode_ndjson(&text) {
+                        if let Some(err_obj) = parsed.get("error").and_then(RuntimeJson::as_object)
+                        {
+                            if let Some(rpc_code) =
+                                err_obj.get("code").and_then(RuntimeJson::as_i64)
+                            {
+                                let msg = err_obj
+                                    .get("message")
+                                    .and_then(RuntimeJson::as_str)
+                                    .cloned()
+                                    .unwrap_or_else(|| {
+                                        RuntimeString::from(format!(
+                                            "HTTP POST failed: HTTP {}",
+                                            status.as_u16()
+                                        ))
+                                    });
+                                return Err(McpError {
+                                    message: msg,
+                                    code: Some(rpc_code),
+                                    aborted: false,
+                                }
+                                .into());
+                            }
+                        }
+                    }
+                }
+            }
             return Err(http_error(status, "HTTP POST failed").into());
         }
         if !is_request {
@@ -1347,6 +1494,14 @@ impl Transport for HttpTransport {
         if content_type.contains("text/event-stream") {
             let closed = self.closed.clone();
             let request_id = message.get("id").and_then(RuntimeJson::as_i64);
+            let req_cancel = AbortSignal::new();
+            if let Some(id) = request_id {
+                self.in_flight_streams
+                    .lock()
+                    .unwrap()
+                    .insert(id, req_cancel.clone());
+            }
+            let in_flight = self.in_flight_streams.clone();
             tokio::spawn(async move {
                 let mut stream = resp.bytes_stream();
                 let mut decoder = SseDecoder::new();
@@ -1354,7 +1509,8 @@ impl Transport for HttpTransport {
                 loop {
                     let chunk = tokio::select! {
                         biased;
-                        _ = closed.cancelled() => return,
+                        _ = closed.cancelled() => break,
+                        _ = req_cancel.cancelled() => break,
                         chunk = stream.next() => chunk,
                     };
                     let eof = chunk.is_none();
@@ -1368,7 +1524,7 @@ impl Transport for HttpTransport {
                             delivered |= v.get("method").is_none()
                                 && v.get("id").and_then(RuntimeJson::as_i64) == request_id;
                             if sink.send(TransportEvent::Message(v)).is_err() {
-                                return;
+                                break;
                             }
                         }
                     }
@@ -1376,7 +1532,12 @@ impl Transport for HttpTransport {
                         break;
                     }
                 }
-                if let Some(id) = request_id.filter(|_| !delivered && !closed.is_cancelled()) {
+                if let Some(id) = request_id {
+                    in_flight.lock().unwrap().remove(&id);
+                }
+                if let Some(id) = request_id
+                    .filter(|_| !delivered && !closed.is_cancelled() && !req_cancel.is_cancelled())
+                {
                     let mut error = RuntimeObject::new();
                     error.insert("code", RuntimeJson::from(-32000_i64));
                     error.insert(
@@ -1405,10 +1566,37 @@ impl Transport for HttpTransport {
         Ok(())
     }
 
+    fn is_http_transport(&self) -> bool {
+        true
+    }
+
+    fn set_stateless_mode(&self, stateless: bool) {
+        self.stateless.store(stateless, Ordering::SeqCst);
+        if stateless {
+            *self.session_id.lock().unwrap() = None;
+        }
+    }
+
+    fn cancel_request(&self, request_id: i64) {
+        if let Some(signal) = self.in_flight_streams.lock().unwrap().remove(&request_id) {
+            signal.cancel();
+        }
+    }
+
     async fn close(&self) -> McpResult<()> {
         // Local completion must not depend on the server acknowledging DELETE.
         // Take the identity once so concurrent/repeated closes are idempotent.
         self.closed.cancel();
+        let active_streams: Vec<_> = self
+            .in_flight_streams
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, sig)| sig)
+            .collect();
+        for sig in active_streams {
+            sig.cancel();
+        }
         if let Some(sink) = self.sink.lock().unwrap().take() {
             let _ = sink.send(TransportEvent::Close);
         }

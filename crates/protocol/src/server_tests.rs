@@ -215,6 +215,7 @@ fn mcp_stdio_init_preserves_exact_environment_carrier() {
         command: RuntimeString::from("node"),
         args: None,
         env: Some(environment.clone()),
+        protocol: None,
         always_load: None,
         disabled_tools: None,
     };
@@ -251,6 +252,7 @@ fn mcp_init_carries_the_per_tool_deny_list_on_every_transport() {
         command: RuntimeString::from("node"),
         args: None,
         env: None,
+        protocol: None,
         always_load: None,
         disabled_tools: deny.clone(),
     })
@@ -262,6 +264,7 @@ fn mcp_init_carries_the_per_tool_deny_list_on_every_transport() {
         url: RuntimeString::from("https://example.invalid/mcp"),
         headers: None,
         oauth: None,
+        protocol: None,
         always_load: None,
         disabled_tools: deny.clone(),
     })
@@ -273,6 +276,7 @@ fn mcp_init_carries_the_per_tool_deny_list_on_every_transport() {
         url: RuntimeString::from("https://example.invalid/sse"),
         headers: None,
         oauth: None,
+        protocol: None,
         always_load: None,
         disabled_tools: deny,
     })
@@ -286,11 +290,54 @@ fn mcp_init_carries_the_per_tool_deny_list_on_every_transport() {
         command: RuntimeString::from("node"),
         args: None,
         env: None,
+        protocol: None,
         always_load: None,
         disabled_tools: None,
     })
     .expect("valid stdio MCP init");
     assert_eq!(none.options().disabled_tools, None);
+}
+
+#[test]
+fn mcp_init_carries_protocol_and_rejects_stateless_on_sse() {
+    use klaus_agent_core::mcp::types::McpProtocolMode;
+
+    let stateless_http = mcp_server_config_from_init(&ProtocolMcpServerInit::Http {
+        name: RuntimeString::from("srv"),
+        url: RuntimeString::from("https://example.invalid/mcp"),
+        headers: None,
+        oauth: None,
+        protocol: Some(RuntimeString::from("2026-07-28")),
+        always_load: None,
+        disabled_tools: None,
+    })
+    .expect("valid stateless http MCP init");
+    assert_eq!(
+        stateless_http.options().protocol,
+        Some(McpProtocolMode::Stateless20260728)
+    );
+
+    let sse_rejected = mcp_server_config_from_init(&ProtocolMcpServerInit::Sse {
+        name: RuntimeString::from("srv"),
+        url: RuntimeString::from("https://example.invalid/sse"),
+        headers: None,
+        oauth: None,
+        protocol: Some(RuntimeString::from("2026-07-28")),
+        always_load: None,
+        disabled_tools: None,
+    });
+    assert!(sse_rejected.is_err());
+
+    let unknown_rejected = mcp_server_config_from_init(&ProtocolMcpServerInit::Stdio {
+        name: RuntimeString::from("srv"),
+        command: RuntimeString::from("node"),
+        args: None,
+        env: None,
+        protocol: Some(RuntimeString::from("2099-01-01")),
+        always_load: None,
+        disabled_tools: None,
+    });
+    assert!(unknown_rejected.is_err());
 }
 
 fn text_turn(t: &str) -> Vec<ModelStreamEvent> {
@@ -5198,6 +5245,7 @@ async fn mcp_oauth_status_and_revoke_use_the_endpoint_credential_store() {
                         url: mcp_url.into(),
                         headers: None,
                         oauth: Some(ProtocolMcpOAuthOption::Advertised(true)),
+                        protocol: None,
                         always_load: None,
                         disabled_tools: None,
                     }],
@@ -5259,6 +5307,7 @@ async fn mcp_runtime_ops_return_authoritative_snapshot() {
         command: "/definitely/missing/klaus-mcp-server".into(),
         args: None,
         env: None,
+        protocol: None,
         always_load: Some(true),
         disabled_tools: None,
     };
@@ -12030,6 +12079,7 @@ async fn init_session_host_capabilities_adopt_browser_mapping_without_engine_bui
                         command: "browser-mcp".into(),
                         args: None,
                         env: None,
+                        protocol: None,
                         always_load: Some(true),
                         disabled_tools: None,
                     }],

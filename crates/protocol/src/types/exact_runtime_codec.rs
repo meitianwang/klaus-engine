@@ -1457,6 +1457,7 @@ impl RuntimeEncode for ProtocolMcpServerInit {
                 command,
                 args,
                 env,
+                protocol,
                 always_load,
                 disabled_tools,
             } => {
@@ -1467,6 +1468,9 @@ impl RuntimeEncode for ProtocolMcpServerInit {
                 }
                 if let Some(env) = env {
                     fields.field("env", env)?;
+                }
+                if let Some(protocol) = protocol {
+                    fields.field("protocol", protocol)?;
                 }
                 if let Some(always_load) = always_load {
                     fields.field("alwaysLoad", always_load)?;
@@ -1481,6 +1485,7 @@ impl RuntimeEncode for ProtocolMcpServerInit {
                 url,
                 headers,
                 oauth,
+                protocol,
                 always_load,
                 disabled_tools,
             } => {
@@ -1491,6 +1496,9 @@ impl RuntimeEncode for ProtocolMcpServerInit {
                 }
                 if let Some(oauth) = oauth {
                     fields.field("oauth", oauth)?;
+                }
+                if let Some(protocol) = protocol {
+                    fields.field("protocol", protocol)?;
                 }
                 if let Some(always_load) = always_load {
                     fields.field("alwaysLoad", always_load)?;
@@ -1505,6 +1513,7 @@ impl RuntimeEncode for ProtocolMcpServerInit {
                 url,
                 headers,
                 oauth,
+                protocol,
                 always_load,
                 disabled_tools,
             } => {
@@ -1515,6 +1524,9 @@ impl RuntimeEncode for ProtocolMcpServerInit {
                 }
                 if let Some(oauth) = oauth {
                     fields.field("oauth", oauth)?;
+                }
+                if let Some(protocol) = protocol {
+                    fields.field("protocol", protocol)?;
                 }
                 if let Some(always_load) = always_load {
                     fields.field("alwaysLoad", always_load)?;
@@ -1547,6 +1559,7 @@ impl RuntimeDecode for ProtocolMcpServerInit {
                     command: object.required("command", &[])?,
                     args: object.optional("args", &[])?,
                     env: object.optional::<RuntimeEnv>("env", &[])?,
+                    protocol: object.optional("protocol", &[])?,
                     always_load: object.optional("alwaysLoad", &[])?,
                     disabled_tools: object.optional("disabledTools", &[])?,
                 }),
@@ -1557,6 +1570,7 @@ impl RuntimeDecode for ProtocolMcpServerInit {
                         .optional::<RuntimeStringMap>("headers", &[])?
                         .map(|headers| headers.0),
                     oauth: object.optional("oauth", &[])?,
+                    protocol: object.optional("protocol", &[])?,
                     always_load: object.optional("alwaysLoad", &[])?,
                     disabled_tools: object.optional("disabledTools", &[])?,
                 }),
@@ -1567,6 +1581,7 @@ impl RuntimeDecode for ProtocolMcpServerInit {
                         .optional::<RuntimeStringMap>("headers", &[])?
                         .map(|headers| headers.0),
                     oauth: object.optional("oauth", &[])?,
+                    protocol: object.optional("protocol", &[])?,
                     always_load: object.optional("alwaysLoad", &[])?,
                     disabled_tools: object.optional("disabledTools", &[])?,
                 }),

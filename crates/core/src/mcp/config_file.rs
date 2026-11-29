@@ -18,7 +18,7 @@
 use crate::context::env_info::{current_platform, Platform};
 use crate::fs::node_path::{dirname_runtime, project_runtime_path, resolve_runtime};
 use crate::fs::paths::config_home;
-use crate::mcp::types::{McpOAuthOption, McpServerConfig, McpServerOptions};
+use crate::mcp::types::{McpOAuthOption, McpProtocolMode, McpServerConfig, McpServerOptions};
 use crate::permission::bash::node_path::{dirname, resolve};
 use crate::runtime_process::RuntimeEnv;
 use crate::runtime_values::{
@@ -239,6 +239,11 @@ fn parse_mcp_server_entry_resolved(name: &str, raw: &Value) -> Option<McpServerC
     // off on this server. Absent and empty both mean "nothing denied", so an
     // emptied list does not survive as a meaningless `Some([])`.
     let disabled_tools = string_list(r.get("disabledTools"));
+    let protocol = match r.get("protocol") {
+        None => None,
+        Some(Value::String(s)) => Some(McpProtocolMode::parse(s)?),
+        Some(_) => return None,
+    };
     // `hostManaged: true` declares a server the HOST application owns and
     // binds at runtime; its endpoint never appears in JSON, so the engine
     // keeps the declaration for attribution and enablement but never
@@ -271,6 +276,7 @@ fn parse_mcp_server_entry_resolved(name: &str, raw: &Value) -> Option<McpServerC
             args,
             env,
             options: McpServerOptions {
+                protocol,
                 always_load,
                 enabled,
                 disabled_tools,
@@ -280,6 +286,9 @@ fn parse_mcp_server_entry_resolved(name: &str, raw: &Value) -> Option<McpServerC
     }
     if let Some(url) = r.get("url").and_then(Value::as_str) {
         let is_sse = r.get("type").and_then(Value::as_str) == Some("sse");
+        if is_sse && protocol == Some(McpProtocolMode::Stateless20260728) {
+            return None;
+        }
         let headers = string_record(r.get("headers"));
         let oauth = parse_oauth_option(r.get("oauth"));
         let name = name.to_string();
@@ -291,6 +300,7 @@ fn parse_mcp_server_entry_resolved(name: &str, raw: &Value) -> Option<McpServerC
                 headers,
                 oauth,
                 options: McpServerOptions {
+                    protocol,
                     always_load,
                     enabled,
                     disabled_tools: disabled_tools.clone(),
@@ -304,6 +314,7 @@ fn parse_mcp_server_entry_resolved(name: &str, raw: &Value) -> Option<McpServerC
                 headers,
                 oauth,
                 options: McpServerOptions {
+                    protocol,
                     always_load,
                     enabled,
                     disabled_tools,
@@ -339,6 +350,14 @@ pub fn parse_mcp_server_entry_exact(
     let r = raw.as_object()?;
     let always_load = (r.get("alwaysLoad") == Some(&RuntimeJson::Bool(true))).then_some(true);
     let enabled = (r.get("enabled") == Some(&RuntimeJson::Bool(false))).then_some(false);
+    let protocol = match r.get("protocol") {
+        None => None,
+        Some(RuntimeJson::String(s)) => {
+            let text = s.try_to_utf8().ok()?;
+            Some(McpProtocolMode::parse(&text)?)
+        }
+        Some(_) => return None,
+    };
     if r.get("hostManaged") == Some(&RuntimeJson::Bool(true)) {
         return Some(McpServerConfig::HostManaged {
             name: project_runtime_transport_string(name),
@@ -367,6 +386,7 @@ pub fn parse_mcp_server_entry_exact(
             args,
             env,
             options: McpServerOptions {
+                protocol,
                 always_load,
                 enabled,
                 ..Default::default()
@@ -378,6 +398,9 @@ pub fn parse_mcp_server_entry_exact(
             .get("type")
             .and_then(RuntimeJson::as_string)
             .is_some_and(|kind| kind == "sse");
+        if is_sse && protocol == Some(McpProtocolMode::Stateless20260728) {
+            return None;
+        }
         let headers = runtime_string_record(r.get("headers"));
         let oauth = parse_oauth_option_exact(r.get("oauth"));
         let name = project_runtime_transport_string(name);
@@ -389,6 +412,7 @@ pub fn parse_mcp_server_entry_exact(
                 headers,
                 oauth,
                 options: McpServerOptions {
+                    protocol,
                     always_load,
                     enabled,
                     ..Default::default()
@@ -401,6 +425,7 @@ pub fn parse_mcp_server_entry_exact(
                 headers,
                 oauth,
                 options: McpServerOptions {
+                    protocol,
                     always_load,
                     enabled,
                     ..Default::default()

@@ -184,6 +184,7 @@ fn mcp_server(config: &McpServerConfig) -> Option<ProtocolMcpServerInit> {
                     .collect()
             }),
             env: env.clone(),
+            protocol: options.protocol.map(|p| RuntimeString::from(p.as_str())),
             always_load: options.always_load,
             disabled_tools: disabled_tools(options),
         }),
@@ -198,6 +199,7 @@ fn mcp_server(config: &McpServerConfig) -> Option<ProtocolMcpServerInit> {
             url: RuntimeString::from(url.as_str()),
             headers: wire_headers(headers.as_ref()),
             oauth: wire_oauth(oauth.as_ref()),
+            protocol: options.protocol.map(|p| RuntimeString::from(p.as_str())),
             always_load: options.always_load,
             disabled_tools: disabled_tools(options),
         }),
@@ -212,6 +214,7 @@ fn mcp_server(config: &McpServerConfig) -> Option<ProtocolMcpServerInit> {
             url: RuntimeString::from(url.as_str()),
             headers: wire_headers(headers.as_ref()),
             oauth: wire_oauth(oauth.as_ref()),
+            protocol: options.protocol.map(|p| RuntimeString::from(p.as_str())),
             always_load: options.always_load,
             disabled_tools: disabled_tools(options),
         }),

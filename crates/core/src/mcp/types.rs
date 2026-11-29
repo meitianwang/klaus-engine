@@ -37,6 +37,33 @@ fn decode_provider_unit_enum<T: Copy>(
     })
 }
 
+/// Protocol negotiation mode for an MCP server declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpProtocolMode {
+    /// Try standard `initialize` first and fall back to stateless `server/discover`
+    /// when the server speaks the `2026-07-28` revision.
+    Auto,
+    /// Skip `initialize` and speak the stateless `2026-07-28` revision directly.
+    Stateless20260728,
+}
+
+impl McpProtocolMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Stateless20260728 => "2026-07-28",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "auto" => Some(Self::Auto),
+            "2026-07-28" => Some(Self::Stateless20260728),
+            _ => None,
+        }
+    }
+}
+
 /// Per-server configuration options shared across all transport variants.
 ///
 /// Every field is optional because host-injected servers (in-process, plugin-
@@ -46,6 +73,8 @@ fn decode_provider_unit_enum<T: Copy>(
 pub struct McpServerOptions {
     /// Native loader receipt; client declarations cannot construct this value.
     pub native_origin: Option<crate::mcp::approval_provenance::NativeMcpOrigin>,
+    /// Optional MCP protocol version negotiation mode (`"auto"` or `"2026-07-28"`).
+    pub protocol: Option<McpProtocolMode>,
     /// Opt this server's tools out of deferred loading (eager-load all its
     /// schemas regardless of the model's search-tool capability).
     pub always_load: Option<bool>,

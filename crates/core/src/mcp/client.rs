@@ -12,7 +12,7 @@
 //! `failed` (or `needs-auth` for a 401/403) with no tools and a no-op close.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -42,6 +42,12 @@ use super::oauth::McpFetch;
 use super::oauth_provider::{
     mcp_oauth_server_key, McpAuthStatus, McpOAuthConfig, McpOAuthProvider, McpOAuthProviderOptions,
 };
+use super::stateless::{
+    is_stateless_handshake_error_code, parse_discover_result, parse_stateless_outcome,
+    standard_request_headers, tool_header_bindings, tool_param_headers, with_stateless_meta,
+    StatelessOutcome, StatelessSubRequest, ToolHeaderBinding, HEADER_MISMATCH_ERROR_CODE,
+    STATELESS_PROTOCOL_VERSION,
+};
 use super::stdio_catalog_cache::{
     default_stdio_catalog_cache, stdio_catalog_fingerprint, StdioCatalogCache,
     StdioCatalogSnapshot, STDIO_CATALOG_TTL_MS,
@@ -52,7 +58,7 @@ use super::transports::{
     Transport, TransportEvent,
 };
 use super::types::{
-    McpCallResult, McpConnectionState, McpContentBlock, McpEmbeddedResource,
+    McpCallResult, McpConnectionState, McpContentBlock, McpEmbeddedResource, McpProtocolMode,
     McpResourceTemplateDescriptor, McpServerConfig, McpServerInfo, McpStartupFailureReason,
     McpToolAnnotations, McpToolDescriptor,
 };
@@ -336,10 +342,11 @@ impl RecoverableRemoteConnection {
         let mut opts = self.opts.clone();
         opts.signal = signal.clone();
         let transport = create_transport(&config, &opts).await?;
-        let client = Client::new_for_server(
+        let client = Client::new_for_server_with_protocol(
             opts.cwd.clone(),
             config_name(&config).to_string(),
             opts.mcp_elicitation_router.clone(),
+            config.options().protocol.unwrap_or(McpProtocolMode::Auto),
         );
         let mut cleanup = PendingDialCleanup(Some((client.clone(), transport.clone())));
         let timeout = remaining_timeout_ms(start, self.call_timeout_ms)?;
@@ -474,6 +481,27 @@ impl RecoverableRemoteConnection {
     }
 
     fn install_listener(self: &Arc<Self>, client: &Client) {
+        {
+            let weak = Arc::downgrade(self);
+            *client.inner.on_tools_refreshed.lock().unwrap() = Some(Arc::new(move |listed| {
+                let Some(remote) = weak.upgrade() else {
+                    return;
+                };
+                let Some(tools) = remote.tools.upgrade() else {
+                    return;
+                };
+                let _guard = remote.tool_refresh_lock.lock().unwrap();
+                let config = remote.tool_config.lock().unwrap().clone();
+                *remote.raw_tools.lock().unwrap() = listed.clone();
+                *tools.lock().unwrap() = wrap_listed_with_call(
+                    make_recoverable_tool_call(remote.clone()),
+                    config_name(&config),
+                    config_always_load(&config),
+                    listed,
+                    &config,
+                );
+            }));
+        }
         if !server_capabilities_tools_list_changed(client) {
             return;
         }
@@ -856,6 +884,8 @@ pub struct RequestOptions {
     pub max_total_timeout_ms: Option<u64>,
 }
 
+type ToolsRefreshedCallback = Arc<dyn Fn(Vec<McpToolDescriptor>) + Send + Sync>;
+
 struct ClientInner {
     transport: Mutex<Option<Arc<dyn Transport>>>,
     next_id: AtomicI64,
@@ -877,6 +907,53 @@ struct ClientInner {
     server_caps: Mutex<Option<Value>>,
     instructions: Mutex<Option<RuntimeString>>,
     server_info: Mutex<Option<McpServerInfo>>,
+    configured_protocol: Mutex<McpProtocolMode>,
+    negotiated_stateless: AtomicBool,
+    stateless_handshake_rejected: AtomicBool,
+    stateless_log_level: Mutex<Option<String>>,
+    http_tool_bindings: Mutex<HashMap<String, Vec<ToolHeaderBinding>>>,
+    on_tools_refreshed: Mutex<Option<ToolsRefreshedCallback>>,
+}
+
+impl ClientInner {
+    fn client_capabilities_json(&self) -> Value {
+        let mut capabilities = runtime_object([("roots", Value::Object(RuntimeObject::new()))]);
+        if self.supports_elicitation {
+            capabilities.as_object_mut().unwrap().insert(
+                "elicitation",
+                runtime_object([
+                    ("form", Value::Object(RuntimeObject::new())),
+                    ("url", Value::Object(RuntimeObject::new())),
+                ]),
+            );
+            capabilities.as_object_mut().unwrap().insert(
+                "extensions",
+                runtime_object([("openai/form", Value::Object(RuntimeObject::new()))]),
+            );
+        }
+        capabilities
+    }
+
+    fn client_info_json() -> Value {
+        runtime_object([
+            ("name", Value::from(CLIENT_NAME)),
+            ("version", Value::from(CLIENT_VERSION)),
+        ])
+    }
+
+    fn is_stateless(&self) -> bool {
+        self.negotiated_stateless.load(Ordering::SeqCst)
+    }
+
+    fn is_stateless_http(&self) -> bool {
+        self.is_stateless()
+            && self
+                .transport
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|t| t.is_http_transport())
+    }
 }
 
 /// A JSON-RPC MCP client. Cheap to clone (an `Arc` handle).
@@ -896,6 +973,20 @@ impl Client {
         cwd: Option<RuntimePath>,
         server_name: String,
         elicitation_router: Option<McpElicitationRouter>,
+    ) -> Client {
+        Self::new_for_server_with_protocol(
+            cwd,
+            server_name,
+            elicitation_router,
+            McpProtocolMode::Auto,
+        )
+    }
+
+    fn new_for_server_with_protocol(
+        cwd: Option<RuntimePath>,
+        server_name: String,
+        elicitation_router: Option<McpElicitationRouter>,
+        protocol_mode: McpProtocolMode,
     ) -> Client {
         let root = cwd.unwrap_or_else(|| {
             std::env::current_dir()
@@ -926,6 +1017,12 @@ impl Client {
             server_caps: Mutex::new(None),
             instructions: Mutex::new(None),
             server_info: Mutex::new(None),
+            configured_protocol: Mutex::new(protocol_mode),
+            negotiated_stateless: AtomicBool::new(false),
+            stateless_handshake_rejected: AtomicBool::new(false),
+            stateless_log_level: Mutex::new(None),
+            http_tool_bindings: Mutex::new(HashMap::new()),
+            on_tools_refreshed: Mutex::new(None),
         });
         let ru = root_uri;
         inner.request_handlers.lock().unwrap().insert(
@@ -987,10 +1084,68 @@ impl Client {
         Client { inner }
     }
 
-    /// Start the transport, run the initialize handshake, and send the
-    /// `initialized` notification.
+    /// Configure the MCP protocol mode before calling [`Client::connect`].
+    pub fn set_protocol_mode(&self, mode: McpProtocolMode) {
+        *self.inner.configured_protocol.lock().unwrap() = mode;
+    }
+
+    /// Whether this client negotiated the stateless `2026-07-28` revision.
+    pub fn is_stateless_protocol(&self) -> bool {
+        self.inner.is_stateless()
+    }
+
+    pub(crate) fn saw_stateless_handshake_rejection(&self) -> bool {
+        self.inner
+            .stateless_handshake_rejected
+            .load(Ordering::SeqCst)
+    }
+
+    /// Update the server log threshold (`logging/setLevel` in stateful mode, or
+    /// local `_meta["io.modelcontextprotocol/logLevel"]` state in `2026-07-28`).
+    pub async fn set_logging_level(
+        &self,
+        level: &str,
+        opts: RequestOptions,
+    ) -> Result<(), McpError> {
+        *self.inner.stateless_log_level.lock().unwrap() = Some(level.to_string());
+        if self.inner.is_stateless() {
+            return Ok(());
+        }
+        request(
+            &self.inner,
+            "logging/setLevel",
+            Some(runtime_object([("level", Value::from(level))])),
+            opts,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Start the transport, run the initialize or stateless `server/discover`
+    /// handshake, and send `notifications/initialized` when stateful.
     pub(crate) fn is_closed(&self) -> bool {
         self.inner.close_signal.is_cancelled()
+    }
+
+    async fn run_stateless_discover(
+        &self,
+        transport: &Arc<dyn Transport>,
+        opts: RequestOptions,
+    ) -> Result<(), McpError> {
+        transport.set_stateless_mode(true);
+        self.inner
+            .negotiated_stateless
+            .store(true, Ordering::SeqCst);
+        let raw = request(&self.inner, "server/discover", None, opts).await?;
+        let summary = parse_discover_result(&raw)?;
+        *self.inner.server_caps.lock().unwrap() = Some(summary.capabilities);
+        if let Some(instr) = summary.instructions {
+            *self.inner.instructions.lock().unwrap() = Some(instr);
+        }
+        if let Some(info) = summary.server_info {
+            *self.inner.server_info.lock().unwrap() = Some(info);
+        }
+        Ok(())
     }
 
     pub async fn connect(
@@ -998,6 +1153,16 @@ impl Client {
         transport: Arc<dyn Transport>,
         opts: RequestOptions,
     ) -> Result<(), McpError> {
+        let configured_mode = *self.inner.configured_protocol.lock().unwrap();
+        if configured_mode == McpProtocolMode::Stateless20260728
+            && !transport.supports_stateless_protocol()
+        {
+            return Err(McpError::new(
+                "MCP protocol 2026-07-28 is not supported on legacy SSE transport",
+            ));
+        }
+
+        let connect_start = Instant::now();
         *self.inner.transport.lock().unwrap() = Some(transport.clone());
         let (tx, rx) = mpsc::unbounded_channel();
         let started = tokio::select! {
@@ -1024,30 +1189,36 @@ impl Client {
         let inner = self.inner.clone();
         tokio::spawn(async move { pump(inner, rx).await });
 
-        let mut capabilities = runtime_object([("roots", Value::Object(RuntimeObject::new()))]);
-        if self.inner.supports_elicitation {
-            capabilities.as_object_mut().unwrap().insert(
-                "elicitation",
-                runtime_object([
-                    ("form", Value::Object(RuntimeObject::new())),
-                    ("url", Value::Object(RuntimeObject::new())),
-                ]),
-            );
-            capabilities.as_object_mut().unwrap().insert(
-                "extensions",
-                runtime_object([("openai/form", Value::Object(RuntimeObject::new()))]),
-            );
+        if configured_mode == McpProtocolMode::Stateless20260728 {
+            let remaining = match remaining_timeout_ms(connect_start, opts.timeout_ms) {
+                Ok(ms) => ms,
+                Err(error) => {
+                    safe_close_client(self).await;
+                    return Err(error);
+                }
+            };
+            if let Err(error) = self
+                .run_stateless_discover(
+                    &transport,
+                    RequestOptions {
+                        timeout_ms: remaining,
+                        signal: opts.signal.clone(),
+                        ..Default::default()
+                    },
+                )
+                .await
+            {
+                safe_close_client(self).await;
+                return Err(error);
+            }
+            return Ok(());
         }
+
+        let capabilities = self.inner.client_capabilities_json();
         let params = runtime_object([
             ("protocolVersion", Value::from(PROTOCOL_VERSION)),
             ("capabilities", capabilities),
-            (
-                "clientInfo",
-                runtime_object([
-                    ("name", Value::from(CLIENT_NAME)),
-                    ("version", Value::from(CLIENT_VERSION)),
-                ]),
-            ),
+            ("clientInfo", ClientInner::client_info_json()),
         ]);
         let result = request(
             &self.inner,
@@ -1062,11 +1233,100 @@ impl Client {
         .await;
         let result = match result {
             Ok(result) => result,
-            Err(error) => {
-                safe_close_client(self).await;
-                return Err(error);
+            Err(init_error) => {
+                let stateless_code = is_stateless_handshake_error_code(init_error.code);
+                if stateless_code {
+                    self.inner
+                        .stateless_handshake_rejected
+                        .store(true, Ordering::SeqCst);
+                }
+                let can_try_stateless = transport.supports_stateless_protocol()
+                    && !init_error.aborted
+                    && !is_auth_error(&init_error)
+                    && init_error.code != Some(-32001)
+                    && !self.is_closed()
+                    && !opts.signal.as_ref().is_some_and(AbortSignal::is_cancelled);
+                if !can_try_stateless {
+                    safe_close_client(self).await;
+                    return Err(init_error);
+                }
+                let Ok(remaining) = remaining_timeout_ms(connect_start, opts.timeout_ms) else {
+                    safe_close_client(self).await;
+                    return Err(init_error);
+                };
+                let fallback_timeout = if stateless_code {
+                    remaining
+                } else if remaining == 0 {
+                    10_000
+                } else {
+                    remaining.min(10_000)
+                };
+                match self
+                    .run_stateless_discover(
+                        &transport,
+                        RequestOptions {
+                            timeout_ms: fallback_timeout,
+                            signal: opts.signal.clone(),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                {
+                    Ok(()) => return Ok(()),
+                    Err(discover_error) => {
+                        safe_close_client(self).await;
+                        if is_auth_error(&discover_error) || stateless_code {
+                            return Err(discover_error);
+                        }
+                        return Err(init_error);
+                    }
+                }
             }
         };
+
+        if result
+            .get("protocolVersion")
+            .and_then(Value::as_str)
+            .is_some_and(|ver| ver == STATELESS_PROTOCOL_VERSION)
+        {
+            transport.set_stateless_mode(true);
+            self.inner
+                .negotiated_stateless
+                .store(true, Ordering::SeqCst);
+            if let Some(caps) = result.get("capabilities") {
+                *self.inner.server_caps.lock().unwrap() = Some(caps.clone());
+            }
+            if let Some(instr) = result.get("instructions").and_then(Value::as_str) {
+                *self.inner.instructions.lock().unwrap() = Some(instr.clone());
+            }
+            if let Some(info) = result.get("serverInfo") {
+                *self.inner.server_info.lock().unwrap() = Some(McpServerInfo {
+                    name: info.get("name").and_then(Value::as_str).cloned(),
+                    version: info.get("version").and_then(Value::as_str).cloned(),
+                    title: info.get("title").and_then(Value::as_str).cloned(),
+                });
+            }
+            if self.inner.server_caps.lock().unwrap().is_none() {
+                if let Ok(remaining) = remaining_timeout_ms(connect_start, opts.timeout_ms) {
+                    if let Err(error) = self
+                        .run_stateless_discover(
+                            &transport,
+                            RequestOptions {
+                                timeout_ms: remaining,
+                                signal: opts.signal.clone(),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                    {
+                        safe_close_client(self).await;
+                        return Err(error);
+                    }
+                }
+            }
+            return Ok(());
+        }
+
         if let Some(caps) = result.get("capabilities") {
             *self.inner.server_caps.lock().unwrap() = Some(caps.clone());
         }
@@ -1120,11 +1380,29 @@ impl Client {
         opts: RequestOptions,
     ) -> Result<Vec<McpToolDescriptor>, McpError> {
         let result = request(&self.inner, "tools/list", None, opts).await?;
-        let tools = result
+        let mut tools: Vec<McpToolDescriptor> = result
             .get("tools")
             .and_then(Value::as_array)
             .map(|arr| arr.iter().map(parse_tool_descriptor).collect())
             .unwrap_or_default();
+        if self.inner.is_stateless_http() {
+            let mut bindings_map = HashMap::new();
+            tools.retain(|tool| {
+                let tool_key = String::from_utf8_lossy(&tool.name.to_node_utf8()).into_owned();
+                let Some(schema_obj) = tool.input_schema.as_ref().and_then(Value::as_object) else {
+                    bindings_map.insert(tool_key, Vec::new());
+                    return true;
+                };
+                match tool_header_bindings(schema_obj) {
+                    Ok(bindings) => {
+                        bindings_map.insert(tool_key, bindings);
+                        true
+                    }
+                    Err(_) => false,
+                }
+            });
+            *self.inner.http_tool_bindings.lock().unwrap() = bindings_map;
+        }
         Ok(tools)
     }
 
@@ -1189,16 +1467,55 @@ impl Client {
                 None
             },
         };
-        let raw = request_classified(
+        let tool_key = String::from_utf8_lossy(&name.to_node_utf8()).into_owned();
+        let build_param_headers = || -> Option<HashMap<String, String>> {
+            if !self.inner.is_stateless_http() {
+                return None;
+            }
+            let guard = self.inner.http_tool_bindings.lock().unwrap();
+            let bindings = guard.get(&tool_key).map(Vec::as_slice).unwrap_or(&[]);
+            Some(tool_param_headers(bindings, args.as_object()))
+        };
+        let call_params = runtime_object([
+            ("name", Value::String(name.clone())),
+            ("arguments", args.clone()),
+        ]);
+        let mut raw = request_stateless_capable(
             &self.inner,
             "tools/call",
-            Some(runtime_object([
-                ("name", Value::String(name.clone())),
-                ("arguments", args),
-            ])),
-            opts,
+            Some(call_params.clone()),
+            opts.clone(),
+            build_param_headers(),
         )
         .await;
+        if let Err(ref failure) = raw {
+            if self.inner.is_stateless_http()
+                && failure.error.code == Some(HEADER_MISMATCH_ERROR_CODE)
+                && !failure.error.aborted
+            {
+                if let Ok(relisted) = self
+                    .list_tools(RequestOptions {
+                        timeout_ms,
+                        signal: opts.signal.clone(),
+                        ..Default::default()
+                    })
+                    .await
+                {
+                    let cb = self.inner.on_tools_refreshed.lock().unwrap().clone();
+                    if let Some(cb) = cb {
+                        cb(relisted);
+                    }
+                    raw = request_stateless_capable(
+                        &self.inner,
+                        "tools/call",
+                        Some(call_params),
+                        opts,
+                        build_param_headers(),
+                    )
+                    .await;
+                }
+            }
+        }
         // request sends cancellation before this wait, so physical cancellation
         // remains reachable while accepted progress is waiting for persistence.
         progress_delivery.close_and_wait().await;
@@ -1238,7 +1555,7 @@ impl Client {
         timeout_ms: u64,
         signal: Option<AbortSignal>,
     ) -> Result<Value, TransportSendError> {
-        request_classified(
+        request_stateless_capable(
             &self.inner,
             "resources/read",
             Some(runtime_object([("uri", Value::String(uri.clone()))])),
@@ -1247,6 +1564,7 @@ impl Client {
                 signal,
                 ..Default::default()
             },
+            None,
         )
         .await
     }
@@ -1278,7 +1596,7 @@ impl Client {
         if let Some(args) = args {
             params.insert("arguments", Value::Object(args));
         }
-        request_classified(
+        request_stateless_capable(
             &self.inner,
             "prompts/get",
             Some(Value::Object(params)),
@@ -1287,6 +1605,7 @@ impl Client {
                 signal,
                 ..Default::default()
             },
+            None,
         )
         .await
     }
@@ -1598,6 +1917,136 @@ fn attach_progress_token(params: Option<Value>, id: i64) -> Value {
     obj
 }
 
+const MAX_STATELESS_ELICITATION_ROUNDS: usize = 16;
+
+async fn dispatch_stateless_subrequest(
+    inner: &Arc<ClientInner>,
+    sub: StatelessSubRequest,
+    call_signal: Option<AbortSignal>,
+) -> Result<Value, TransportSendError> {
+    if inner.close_signal.is_cancelled() {
+        return Err(McpError::new("connection closed").into());
+    }
+    if call_signal.as_ref().is_some_and(AbortSignal::is_cancelled) {
+        return Err(McpError::aborted().into());
+    }
+    let handler = inner
+        .request_handlers
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(candidate, _)| sub.method == candidate.as_str())
+        .map(|(_, handler)| handler.clone());
+    let Some(handler) = handler else {
+        return Ok(runtime_object([
+            ("jsonrpc", Value::from("2.0")),
+            ("id", sub.id),
+            (
+                "error",
+                runtime_object([
+                    ("code", Value::from(-32601_i64)),
+                    (
+                        "message",
+                        Value::String(
+                            RuntimeString::from("Method not found: ").concat(&sub.method),
+                        ),
+                    ),
+                ]),
+            ),
+        ]));
+    };
+
+    let sub_cancel = AbortSignal::new();
+    let handler_fut = handler(sub.params, sub_cancel.clone());
+    let outcome = tokio::select! {
+        biased;
+        _ = inner.close_signal.cancelled() => {
+            sub_cancel.cancel();
+            return Err(McpError::new("connection closed").into());
+        }
+        _ = async {
+            match call_signal.as_ref() {
+                Some(sig) => sig.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        } => {
+            sub_cancel.cancel();
+            return Err(McpError::aborted().into());
+        }
+        res = handler_fut => res,
+    };
+
+    Ok(match outcome {
+        Ok(result) => runtime_object([
+            ("jsonrpc", Value::from("2.0")),
+            ("id", sub.id),
+            ("result", result),
+        ]),
+        Err(error) => runtime_object([
+            ("jsonrpc", Value::from("2.0")),
+            ("id", sub.id),
+            (
+                "error",
+                runtime_object([
+                    ("code", Value::from(error.code)),
+                    ("message", Value::String(error.message)),
+                ]),
+            ),
+        ]),
+    })
+}
+
+async fn request_stateless_capable(
+    inner: &Arc<ClientInner>,
+    method: &str,
+    params: Option<Value>,
+    opts: RequestOptions,
+    extra_headers: Option<HashMap<String, String>>,
+) -> Result<Value, TransportSendError> {
+    if !inner.is_stateless() {
+        return request_classified_with_headers(inner, method, params, opts, extra_headers).await;
+    }
+
+    let mut current_params = params;
+    let mut current_headers = extra_headers;
+    for round in 0..=MAX_STATELESS_ELICITATION_ROUNDS {
+        let raw = request_classified_with_headers(
+            inner,
+            method,
+            current_params.take(),
+            opts.clone(),
+            current_headers.take(),
+        )
+        .await?;
+        match parse_stateless_outcome(method, raw).map_err(TransportSendError::from)? {
+            StatelessOutcome::Completed(value) => return Ok(value),
+            StatelessOutcome::InputRequired {
+                elicitation_id,
+                requests,
+            } => {
+                if round == MAX_STATELESS_ELICITATION_ROUNDS {
+                    return Err(McpError::new(
+                        "MCP stateless input_required exceeded maximum continuation rounds (16)",
+                    )
+                    .into());
+                }
+                let mut responses = Vec::with_capacity(requests.len());
+                for sub in requests {
+                    let reply =
+                        dispatch_stateless_subrequest(inner, sub, opts.signal.clone()).await?;
+                    responses.push(reply);
+                }
+                current_params = Some(runtime_object([
+                    ("elicitationId", Value::String(elicitation_id)),
+                    ("responses", Value::Array(responses)),
+                ]));
+                current_headers = None;
+            }
+        }
+    }
+    Err(McpError::new("MCP stateless input_required loop terminated unexpectedly").into())
+}
+
 /// Issue a JSON-RPC request and await its response, honoring the timeout (reset
 /// on progress up to a total ceiling) and the abort signal.
 async fn request(
@@ -1617,13 +2066,55 @@ async fn request_classified(
     params: Option<Value>,
     opts: RequestOptions,
 ) -> Result<Value, TransportSendError> {
+    request_classified_with_headers(inner, method, params, opts, None).await
+}
+
+async fn request_classified_with_headers(
+    inner: &Arc<ClientInner>,
+    method: &str,
+    params: Option<Value>,
+    opts: RequestOptions,
+    extra_headers: Option<HashMap<String, String>>,
+) -> Result<Value, TransportSendError> {
     let id = inner.next_id.fetch_add(1, Ordering::SeqCst);
     let (tx, rx) = oneshot::channel();
+
+    let transport = inner.transport.lock().unwrap().clone();
+    let Some(transport) = transport else {
+        return Err(TransportSendError {
+            error: McpError::new("not connected to a transport"),
+            recoverable_session_loss: true,
+        });
+    };
 
     // Attach the progress token to params when a progress callback is present.
     let mut params = params;
     if opts.on_progress.is_some() {
         params = Some(attach_progress_token(params.take(), id));
+    }
+
+    let stateless = inner.is_stateless();
+    let mut outbound_headers = extra_headers;
+    if stateless {
+        if transport.is_http_transport() {
+            let mut std_headers =
+                standard_request_headers(method, params.as_ref().and_then(Value::as_object));
+            if let Some(extra) = outbound_headers.take() {
+                for (k, v) in extra {
+                    std_headers.insert(k, v);
+                }
+            }
+            outbound_headers = Some(std_headers);
+        } else {
+            outbound_headers = None;
+        }
+        let log_level = inner.stateless_log_level.lock().unwrap().clone();
+        params = Some(with_stateless_meta(
+            params.take(),
+            &ClientInner::client_info_json(),
+            &inner.client_capabilities_json(),
+            log_level.as_deref(),
+        ));
     }
 
     // Wrap the progress callback so a report also refreshes the deadline.
@@ -1667,19 +2158,10 @@ async fn request_classified(
     if let Some(p) = params {
         msg.insert("params", p);
     }
-    let transport = inner.transport.lock().unwrap().clone();
-    let transport = match transport {
-        Some(t) => t,
-        None => {
-            inner.pending.lock().unwrap().remove(&id);
-            inner.progress.lock().unwrap().remove(&id);
-            return Err(TransportSendError {
-                error: McpError::new("not connected to a transport"),
-                recoverable_session_loss: true,
-            });
-        }
-    };
-    if let Err(e) = transport.send_classified(Value::Object(msg)).await {
+    if let Err(e) = transport
+        .send_classified_with_headers(Value::Object(msg), outbound_headers.as_ref())
+        .await
+    {
         inner.pending.lock().unwrap().remove(&id);
         inner.progress.lock().unwrap().remove(&id);
         return Err(e);
@@ -1783,8 +2265,17 @@ async fn notify(
     }
 }
 
-/// Best-effort `notifications/cancelled` for a request we gave up on.
+/// Best-effort `notifications/cancelled` for a request we gave up on (or abort
+/// the in-flight streaming HTTP response directly in stateless `2026-07-28` mode).
 async fn send_cancelled(inner: &Arc<ClientInner>, id: i64, reason: &str) {
+    let transport = inner.transport.lock().unwrap().clone();
+    let Some(t) = transport else {
+        return;
+    };
+    if inner.is_stateless() {
+        t.cancel_request(id);
+        return;
+    }
     let msg = runtime_object([
         ("jsonrpc", Value::from("2.0")),
         ("method", Value::from("notifications/cancelled")),
@@ -1796,10 +2287,7 @@ async fn send_cancelled(inner: &Arc<ClientInner>, id: i64, reason: &str) {
             ]),
         ),
     ]);
-    let transport = inner.transport.lock().unwrap().clone();
-    if let Some(t) = transport {
-        let _ = t.send(msg).await;
-    }
+    let _ = t.send(msg).await;
 }
 
 /// Current wall-clock time in milliseconds since the Unix epoch.
@@ -2264,21 +2752,23 @@ async fn connect_mcp_server_inner(
         }
     }));
 
+    let configured_protocol = config.options().protocol.unwrap_or(McpProtocolMode::Auto);
     let mut transport = match create_transport(config, &base_opts).await {
         Ok(t) => t,
         Err(err) => return degraded_client_for(&name, &err, auth_status),
     };
-    let mut client = Client::new_for_server(
+    let mut client = Client::new_for_server_with_protocol(
         opts.cwd.clone(),
         name.clone(),
         opts.mcp_elicitation_router.clone(),
+        configured_protocol,
     );
     let mut lease = Arc::new(ClientLease {
         client: client.clone(),
     });
 
     let mut connected = false;
-    match client
+    let mut initial_connect = client
         .connect(
             transport.clone(),
             RequestOptions {
@@ -2287,8 +2777,43 @@ async fn connect_mcp_server_inner(
                 ..Default::default()
             },
         )
-        .await
-    {
+        .await;
+    if let Err(ref err) = initial_connect {
+        if matches!(config, McpServerConfig::Stdio { .. })
+            && configured_protocol == McpProtocolMode::Auto
+            && !err.aborted
+            && (is_stateless_handshake_error_code(err.code)
+                || client.saw_stateless_handshake_rejection())
+        {
+            safe_close(&transport).await;
+            if let Ok(fresh_transport) = create_transport(config, &base_opts).await {
+                let fresh_client = Client::new_for_server_with_protocol(
+                    opts.cwd.clone(),
+                    name.clone(),
+                    opts.mcp_elicitation_router.clone(),
+                    McpProtocolMode::Stateless20260728,
+                );
+                let fresh_lease = Arc::new(ClientLease {
+                    client: fresh_client.clone(),
+                });
+                let retry_res = fresh_client
+                    .connect(
+                        fresh_transport.clone(),
+                        RequestOptions {
+                            timeout_ms: connect_timeout_ms,
+                            signal: signal.clone(),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                transport = fresh_transport;
+                client = fresh_client;
+                lease = fresh_lease;
+                initial_connect = retry_res;
+            }
+        }
+    }
+    match initial_connect {
         Ok(()) => {}
         Err(err) => {
             // A 401/403 means "needs auth", not "failed".
@@ -2795,10 +3320,11 @@ async fn complete_interactive_auth(
     safe_close(failed_transport).await;
     exchanged.ok()?;
     let transport = create_transport(config, connect_opts).await.ok()?;
-    let client = Client::new_for_server(
+    let client = Client::new_for_server_with_protocol(
         connect_opts.cwd.clone(),
         config_name(config).to_string(),
         connect_opts.mcp_elicitation_router.clone(),
+        config.options().protocol.unwrap_or(McpProtocolMode::Auto),
     );
     let lease = Arc::new(ClientLease {
         client: client.clone(),

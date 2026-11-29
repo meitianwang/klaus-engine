@@ -518,6 +518,7 @@ fn server_init(args: &McpAddArgs) -> CliResult<ProtocolMcpServerInit> {
                         .collect()
                 }),
                 env: env(&args.env)?,
+                protocol: None,
                 always_load,
                 disabled_tools,
             })
@@ -546,6 +547,7 @@ fn server_init(args: &McpAddArgs) -> CliResult<ProtocolMcpServerInit> {
                     url,
                     headers,
                     oauth,
+                    protocol: None,
                     always_load,
                     disabled_tools,
                 }),
@@ -554,6 +556,7 @@ fn server_init(args: &McpAddArgs) -> CliResult<ProtocolMcpServerInit> {
                     url,
                     headers,
                     oauth,
+                    protocol: None,
                     always_load,
                     disabled_tools,
                 }),

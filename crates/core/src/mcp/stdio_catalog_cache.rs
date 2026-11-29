@@ -245,7 +245,7 @@ pub fn stdio_catalog_fingerprint(
         command,
         args,
         env,
-        ..
+        options,
     } = config
     else {
         return None;
@@ -255,6 +255,9 @@ pub fn stdio_catalog_fingerprint(
     let mut hasher = Sha256::new();
     hasher.update(b"klaus-mcp-stdio-catalog-v1\0");
     hasher.update(crate::mcp::client::PROTOCOL_VERSION.as_bytes());
+    if options.protocol == Some(crate::mcp::types::McpProtocolMode::Stateless20260728) {
+        hasher.update(b"\0protocol:2026-07-28");
+    }
     hasher.update(b"\0name:");
     hasher.update(name.as_bytes());
     hasher.update(b"\0cmd:");
