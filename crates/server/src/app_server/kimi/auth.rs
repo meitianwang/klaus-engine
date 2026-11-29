@@ -258,7 +258,7 @@ pub async fn access_token() -> Result<String, super::catalog::KimiError> {
 }
 
 fn client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    klaus_agent_core::provider::proxy_routing::client_builder_for_source("kimi")
         .timeout(std::time::Duration::from_millis(HTTP_TIMEOUT_MS))
         .user_agent(user_agent())
         .build()

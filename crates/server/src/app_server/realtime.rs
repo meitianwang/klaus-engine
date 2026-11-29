@@ -574,8 +574,19 @@ async fn provider(
         extra_headers: Vec::new(),
     })
 }
-fn http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+fn http_client(source: &Provider) -> Result<reqwest::Client, String> {
+    let builder = if source.source_id.is_empty() || source.source_id == "custom" {
+        let use_proxy =
+            klaus_agent_core::provider::proxy_routing::default_use_proxy_for_custom_endpoint(Some(
+                source.base_url.as_str(),
+            ));
+        klaus_agent_core::provider::proxy_routing::client_builder_for_route(
+            &klaus_agent_core::provider::proxy_routing::TransportRoute::explicit(use_proxy),
+        )
+    } else {
+        klaus_agent_core::provider::proxy_routing::client_builder_for_source(&source.source_id)
+    };
+    builder
         .timeout(CONNECT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -641,7 +652,7 @@ async fn negotiate(
             .append_pair("intent", "quicksilver")
             .append_pair("architecture", "avas");
     }
-    let mut request = http_client()?.post(url).bearer_auth(&source.api_key);
+    let mut request = http_client(source)?.post(url).bearer_auth(&source.api_key);
     request = request.header("x-session-id", &params.session_id);
     if source.protocol != Protocol::Public {
         request = request.header(
@@ -1203,7 +1214,7 @@ async fn hangup(source: &Provider, call_id: &str) -> Result<(), String> {
     if source.protocol != Protocol::Public {
         return Ok(());
     }
-    let response = http_client()?
+    let response = http_client(source)?
         .post(
             source
                 .base_url

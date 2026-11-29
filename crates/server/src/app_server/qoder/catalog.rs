@@ -510,7 +510,7 @@ fn write_owned_catalog(models: &[Value], fingerprint: &str) {
 async fn fetch_live_models() -> Result<Vec<Value>, QoderError> {
     let signed: SignedRequest =
         with_context(|context, _| Ok(context.sign_get(&api_base(), MODEL_LIST_PATH)))?;
-    let client = reqwest::Client::builder()
+    let client = klaus_agent_core::provider::proxy_routing::client_builder_for_source("qoder")
         // Without a deadline a slow catalog endpoint pins every caller (the
         // model pill would sit on "no models" for the whole hang).
         .timeout(std::time::Duration::from_millis(CATALOG_FETCH_TIMEOUT_MS))
@@ -764,7 +764,7 @@ pub(crate) async fn generate_image(
     // signature proves the encoded bytes — so encode first, then sign.
     let wire_body = super::sign::encode_body(&body);
     let signed = sign_image_gen_request(&wire_body)?;
-    let client = reqwest::Client::builder()
+    let client = klaus_agent_core::provider::proxy_routing::client_builder_for_source("qoder")
         .timeout(std::time::Duration::from_secs(300))
         .build()
         .map_err(|e| QoderError::msg(e.to_string()))?;

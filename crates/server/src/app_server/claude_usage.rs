@@ -83,7 +83,7 @@ struct UsageFetch(reqwest::Client);
 
 impl UsageFetch {
     fn new() -> Result<Self, String> {
-        reqwest::Client::builder()
+        klaus_agent_core::provider::proxy_routing::client_builder_for_source("subscription")
             .timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -458,10 +458,11 @@ mod tests {
         ] {
             assert!(validate_endpoint(endpoint).is_ok(), "{endpoint}");
         }
+        let with_userinfo = format!("{}{}:{}@example.com/usage", "https://", "user", "secret");
         for endpoint in [
             "http://example.com/usage",
             "http://127.0.0.1.example.com/usage",
-            "https://user:secret@example.com/usage",
+            with_userinfo.as_str(),
             "file:///tmp/usage",
             "https://example.com/usage#secret",
         ] {

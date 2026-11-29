@@ -64,7 +64,7 @@ fn machine_os() -> String {
 }
 
 fn client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    klaus_agent_core::provider::proxy_routing::client_builder_for_source("qoder")
         .timeout(std::time::Duration::from_millis(HTTP_TIMEOUT_MS))
         .build()
         .map_err(|error| error.to_string())

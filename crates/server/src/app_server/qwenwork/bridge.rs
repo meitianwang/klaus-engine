@@ -80,18 +80,18 @@ pub(crate) fn forget_session() {
 }
 
 fn http_client() -> reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
+    static CLIENT: OnceLock<std::sync::Mutex<Option<(u64, reqwest::Client)>>> = OnceLock::new();
+    klaus_agent_core::provider::proxy_routing::cached_client_for_source(
+        CLIENT.get_or_init(|| std::sync::Mutex::new(None)),
+        "qwenwork",
+        |builder| {
+            builder
                 .redirect(reqwest::redirect::Policy::none())
                 .pool_max_idle_per_host(8)
                 .pool_idle_timeout(Duration::from_secs(30))
                 .connect_timeout(Duration::from_secs(20))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
-        })
-        .clone()
+        },
+    )
 }
 
 fn now_ms() -> i64 {

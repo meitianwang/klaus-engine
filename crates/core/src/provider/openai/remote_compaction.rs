@@ -435,7 +435,9 @@ impl OpenAIProvider {
                 return Err(aborted_error());
             }
             let response = establish_stream(
-                self.client.clone(),
+                self.explicit_client
+                    .clone()
+                    .unwrap_or_else(|| self.transport_route.http_client()),
                 url.clone(),
                 body.clone(),
                 auth.clone(),

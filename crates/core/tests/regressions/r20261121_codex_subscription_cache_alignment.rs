@@ -189,6 +189,7 @@ fn build_codex_provider(base_url: &str, force_ws: Option<bool>) -> Arc<dyn Model
         reasoning_dialect: None,
         fast_mode: false,
         bridge_fast_mode: None,
+        ..Default::default()
     })
     .with_responses_websocket(force_ws);
     Arc::new(provider)
@@ -1199,6 +1200,7 @@ async fn codex_gpt6_websocket_incremental_continuation_survives_default_and_swit
             reasoning_dialect: None,
             fast_mode: false,
             bridge_fast_mode: None,
+            ..Default::default()
         })
         .with_responses_websocket(Some(true)),
     );

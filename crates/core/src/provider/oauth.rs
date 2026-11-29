@@ -325,14 +325,18 @@ pub trait HttpFetch: Send + Sync {
 
 /// The production transport over `reqwest`.
 pub struct ReqwestFetch {
-    client: reqwest::Client,
+    route: crate::provider::proxy_routing::TransportRoute,
 }
 
 impl ReqwestFetch {
     pub fn new() -> Self {
         Self {
-            client: crate::provider::shared_http_client(),
+            route: crate::provider::proxy_routing::TransportRoute::Auto,
         }
+    }
+
+    pub fn for_route(route: crate::provider::proxy_routing::TransportRoute) -> Self {
+        Self { route }
     }
 }
 
@@ -347,7 +351,8 @@ impl HttpFetch for ReqwestFetch {
     async fn fetch(&self, url: &str, req: HttpRequest) -> Result<HttpResponse, ProviderError> {
         let method = reqwest::Method::from_bytes(req.method.as_bytes())
             .map_err(|e| network_error(e.to_string()))?;
-        let mut builder = self.client.request(method, url);
+        let client = self.route.http_client();
+        let mut builder = client.request(method, url);
         for (key, value) in &req.headers {
             builder = builder.header(key, value);
         }

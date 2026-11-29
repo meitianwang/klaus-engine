@@ -77,7 +77,7 @@ impl GatewayError {
 }
 
 pub(super) fn http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    klaus_agent_core::provider::proxy_routing::client_builder_for_source("ark")
         .timeout(std::time::Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(super::auth::user_agent())

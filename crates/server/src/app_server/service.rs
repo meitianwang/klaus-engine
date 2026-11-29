@@ -563,6 +563,8 @@ pub(super) struct AppServerState {
     config_lock: tokio::sync::Mutex<()>,
     /// Serializes hooks-file writes, which are whole-file replacements.
     hooks_lock: tokio::sync::Mutex<()>,
+    /// Live runtime hints pushed by the host for per-source network proxy routing.
+    network_proxy_runtime: Mutex<NetworkProxyRuntimeHint>,
     /// Ceiling for the inner init_session ACK wait inside `session/start`.
     startup_init_ack_budget: std::time::Duration,
 }
@@ -837,6 +839,7 @@ async fn run_app_server_inner<I, O>(
         config_path,
         config_lock: tokio::sync::Mutex::new(()),
         hooks_lock: tokio::sync::Mutex::new(()),
+        network_proxy_runtime: Mutex::new(NetworkProxyRuntimeHint::default()),
         startup_init_ack_budget: opts
             .startup_init_ack_budget
             .unwrap_or_else(|| std::time::Duration::from_secs(STARTUP_INIT_ACK_BUDGET_SECS)),
@@ -844,6 +847,7 @@ async fn run_app_server_inner<I, O>(
     });
 
     on_state(state.clone());
+    let _ = refresh_network_proxy_state(&state, false).await;
     state.maintenance.start(state.config_path.clone());
     let queue_watcher = queue::watch(&state);
     let catalog_watcher = watch_model_catalogs(&state);
@@ -3693,6 +3697,26 @@ async fn handle_request(state: Arc<AppServerState>, id: Value, method: String, p
                 }
             });
         }
+        "engine/configureNetworkProxy" => {
+            let params = match params.deserialize::<wire::EngineConfigureNetworkProxyParams>() {
+                Ok(params) => params,
+                Err(error) => return send_invalid_params(&state, &id, &error).await,
+            };
+            tokio::spawn(async move {
+                match apply_network_proxy_rpc(&state, params).await {
+                    Ok(result) => {
+                        state
+                            .send(wire::response(&id, serde_json::to_value(result).unwrap()))
+                            .await
+                    }
+                    Err(error) => {
+                        state
+                            .send(wire::error_response(&id, wire::ENGINE_ERROR, &error))
+                            .await
+                    }
+                }
+            });
+        }
         "engine/windowsSandboxReadiness" => {
             if let Err(error) = params.deserialize::<Option<wire::WindowsSandboxReadinessParams>>()
             {
@@ -4669,6 +4693,9 @@ async fn write_config(
         Ok(document) => document,
         Err(error) => return send_config_error(&state, &id, &error).await,
     };
+    if target == state.config_path {
+        let _ = refresh_network_proxy_from_document(&state, &document, false).await;
+    }
     match config_result(&state, &target, None, document).await {
         Ok(result) => state.send(wire::response(&id, result)).await,
         Err(error) => send_config_error(&state, &id, &error).await,
@@ -5286,6 +5313,17 @@ async fn resolve_main_model_provider(
                 .or_insert_with(|| serde_json::json!(window));
         }
     }
+    if let Some(use_proxy) = entry.get("useProxy").and_then(Value::as_bool) {
+        if let Some(config) = object
+            .entry("config")
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+        {
+            config
+                .entry("useProxy")
+                .or_insert_with(|| Value::Bool(use_proxy));
+        }
+    }
     Ok(())
 }
 
@@ -5329,44 +5367,56 @@ async fn byo_model_tiers(
         .await
         .ok()
         .flatten();
-    let wire_identity = |entry: &Value| {
-        let kind = match entry
-            .get("provider")
-            .and_then(Value::as_str)
-            .unwrap_or("anthropic")
-        {
-            "openai" => "openai",
-            "gemini" => "gemini",
-            _ => "anthropic",
-        };
-        let root = entry
-            .get("baseUrl")
-            .and_then(Value::as_str)
-            .filter(|url| !url.is_empty())
-            .map(|url| {
-                let root = provider_base_root(kind, url);
-                reqwest::Url::parse(&root)
-                    .map(|url| url.to_string().trim_end_matches('/').to_string())
-                    .unwrap_or(root)
-            });
-        let api = if kind == "openai" {
-            entry
-                .get("openaiApi")
+    let wire_identity =
+        |entry: &Value| {
+            let kind = match entry
+                .get("provider")
                 .and_then(Value::as_str)
-                .filter(|api| !api.is_empty())
-                .unwrap_or("chat")
-        } else {
-            ""
+                .unwrap_or("anthropic")
+            {
+                "openai" => "openai",
+                "gemini" => "gemini",
+                _ => "anthropic",
+            };
+            let root = entry
+                .get("baseUrl")
+                .and_then(Value::as_str)
+                .filter(|url| !url.is_empty())
+                .map(|url| {
+                    let root = provider_base_root(kind, url);
+                    reqwest::Url::parse(&root)
+                        .map(|url| url.to_string().trim_end_matches('/').to_string())
+                        .unwrap_or(root)
+                });
+            let api = if kind == "openai" {
+                entry
+                    .get("openaiApi")
+                    .and_then(Value::as_str)
+                    .filter(|api| !api.is_empty())
+                    .unwrap_or("chat")
+            } else {
+                ""
+            };
+            let auth = if kind == "anthropic"
+                && entry.get("authScheme").and_then(Value::as_str) == Some("bearer")
+            {
+                "bearer"
+            } else {
+                "native"
+            };
+            let use_proxy = entry.get("useProxy").and_then(Value::as_bool).unwrap_or_else(|| {
+            klaus_agent_core::provider::proxy_routing::default_use_proxy_for_custom_endpoint(
+                root.as_deref(),
+            )
+        });
+            (
+                kind.to_string(),
+                root,
+                api.to_string(),
+                auth.to_string(),
+                use_proxy,
+            )
         };
-        let auth = if kind == "anthropic"
-            && entry.get("authScheme").and_then(Value::as_str) == Some("bearer")
-        {
-            "bearer"
-        } else {
-            "native"
-        };
-        (kind.to_string(), root, api.to_string(), auth.to_string())
-    };
     let main_wire = wire_identity(main_entry);
     let same_wire = |entry: &Value| wire_identity(entry) == main_wire;
     let mut tiers = serde_json::Map::new();
@@ -7303,6 +7353,198 @@ async fn dispatch_zhipu(state: Arc<AppServerState>, id: Value, method: &str, par
             }
         }
     });
+}
+
+const NETWORK_PROXY_PASSWORD_CREDENTIAL_KEY: &str = "network-proxy:password";
+
+#[derive(Clone, Debug, Default)]
+struct NetworkProxyRuntimeHint {
+    host_configured: bool,
+    system_proxy_known: bool,
+    system_proxy_url: Option<String>,
+    system_bypass: Vec<String>,
+    international_sources: Option<Vec<String>>,
+}
+
+fn detect_international_sources_from_stores(
+    config_path: &Path,
+) -> std::collections::HashSet<String> {
+    let root = super::model_sources::config_root_of(config_path);
+    super::workbuddy::set_config_root(&root);
+    super::kimi::set_config_root(&root);
+    super::bailian::set_config_root(&root);
+    super::minimax::set_config_root(&root);
+    super::zhipu::set_config_root(&root);
+
+    let mut intl = std::collections::HashSet::new();
+    let is_intl_region = |status: &Value| {
+        status.get("loggedIn").and_then(Value::as_bool) == Some(true)
+            && status
+                .get("region")
+                .and_then(Value::as_str)
+                .is_some_and(|r| {
+                    matches!(
+                        r.trim().to_ascii_lowercase().as_str(),
+                        "international" | "intl" | "global" | "overseas"
+                    )
+                })
+    };
+    if is_intl_region(&super::workbuddy::auth::status()) {
+        intl.insert("workbuddy".to_string());
+    }
+    if is_intl_region(&super::bailian::status()) {
+        intl.insert("bailian".to_string());
+    }
+    if is_intl_region(&super::minimax::status()) {
+        intl.insert("minimax".to_string());
+    }
+    if is_intl_region(&super::zhipu::status()) {
+        intl.insert("zhipu".to_string());
+    }
+    let kimi_status = super::kimi::status();
+    if kimi_status.get("loggedIn").and_then(Value::as_bool) == Some(true)
+        && super::kimi::auth::api_base()
+            .to_ascii_lowercase()
+            .contains("kimi.ai")
+    {
+        intl.insert("kimi".to_string());
+    }
+    intl
+}
+
+async fn apply_network_proxy_rpc(
+    state: &AppServerState,
+    params: wire::EngineConfigureNetworkProxyParams,
+) -> Result<wire::EngineConfigureNetworkProxyResult, String> {
+    if let Some(password_edit) = params.password {
+        let store = state.credential_store.as_ref().ok_or_else(|| {
+            "cannot store network proxy password without an endpoint credential store".to_string()
+        })?;
+        if password_edit.is_empty() {
+            store
+                .delete(NETWORK_PROXY_PASSWORD_CREDENTIAL_KEY)
+                .await
+                .map_err(|err| format!("failed to clear network proxy password: {err}"))?;
+        } else {
+            store
+                .set(NETWORK_PROXY_PASSWORD_CREDENTIAL_KEY, &password_edit)
+                .await
+                .map_err(|err| format!("failed to store network proxy password: {err}"))?;
+        }
+    }
+    {
+        let mut guard = state
+            .network_proxy_runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.host_configured = true;
+        if let Some(sys_url) = params.system_proxy_url {
+            guard.system_proxy_known = true;
+            guard.system_proxy_url = sys_url
+                .map(|u| u.trim().to_string())
+                .filter(|u| !u.is_empty());
+        }
+        if let Some(sys_bypass) = params.system_bypass {
+            guard.system_bypass = sys_bypass;
+        }
+        if let Some(intl) = params.international_sources {
+            guard.international_sources = Some(intl);
+        }
+    }
+    refresh_network_proxy_state(state, true).await
+}
+
+async fn refresh_network_proxy_state(
+    state: &AppServerState,
+    force_configured: bool,
+) -> Result<wire::EngineConfigureNetworkProxyResult, String> {
+    let Ok(document) = config_store::load(&state.config_path).await else {
+        let has_password = read_network_proxy_password(state).await.is_some();
+        return Ok(wire::EngineConfigureNetworkProxyResult {
+            generation: klaus_agent_core::provider::proxy_routing::generation(),
+            has_password,
+        });
+    };
+    refresh_network_proxy_from_document(state, &document, force_configured).await
+}
+
+async fn read_network_proxy_password(state: &AppServerState) -> Option<String> {
+    let store = state.credential_store.as_ref()?;
+    store
+        .get(NETWORK_PROXY_PASSWORD_CREDENTIAL_KEY)
+        .await
+        .ok()
+        .flatten()
+        .filter(|v| !v.is_empty())
+}
+
+async fn refresh_network_proxy_from_document(
+    state: &AppServerState,
+    document: &config_store::ConfigDocument,
+    force_configured: bool,
+) -> Result<wire::EngineConfigureNetworkProxyResult, String> {
+    use klaus_agent_core::provider::proxy_routing::{
+        configure_network_proxy, detect_os_system_proxy, generation, NetworkProxyMode,
+        NetworkProxySettings,
+    };
+
+    let desktop_section = document.product_section("desktop");
+    let raw_proxy = desktop_section
+        .get("networkProxy")
+        .filter(|v| v.is_object());
+    let hint = state
+        .network_proxy_runtime
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let stored_password = read_network_proxy_password(state).await;
+    let has_password = stored_password.is_some();
+
+    if raw_proxy.is_none() && !hint.host_configured && !force_configured {
+        return Ok(wire::EngineConfigureNetworkProxyResult {
+            generation: generation(),
+            has_password,
+        });
+    }
+
+    let mut settings = match raw_proxy {
+        Some(val) => NetworkProxySettings::from_config_json(val),
+        None => NetworkProxySettings {
+            configured: true,
+            ..Default::default()
+        },
+    };
+    if settings.auth_enabled {
+        settings.password = stored_password;
+    }
+
+    let mut intl = detect_international_sources_from_stores(&state.config_path);
+    if let Some(host_intl) = hint.international_sources {
+        for item in host_intl {
+            let trimmed = item.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                intl.insert(trimmed);
+            }
+        }
+    }
+    settings.international_sources = intl;
+
+    if settings.mode == NetworkProxyMode::System {
+        if hint.system_proxy_known {
+            settings.system_proxy_url = hint.system_proxy_url;
+            settings.system_bypass = hint.system_bypass;
+        } else {
+            let (os_url, os_bypass) = detect_os_system_proxy();
+            settings.system_proxy_url = os_url;
+            settings.system_bypass = os_bypass;
+        }
+    }
+
+    let gen = configure_network_proxy(settings);
+    Ok(wire::EngineConfigureNetworkProxyResult {
+        generation: gen,
+        has_password,
+    })
 }
 
 /// The login flow reports failure as a JSON value; this is the message inside it.

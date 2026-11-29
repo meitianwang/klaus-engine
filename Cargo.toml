@@ -88,7 +88,7 @@ jsonwebtoken = { version = "=9.3.1", default-features = false }
 # and identical on a host that is NOT intercepted, so the swap costs nothing
 # where interception is absent. A feature swap rather than a call-site change on
 # purpose: no reqwest caller should have to know where roots come from.
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "socks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order", "raw_value"] }
 indexmap = "2.14.0"

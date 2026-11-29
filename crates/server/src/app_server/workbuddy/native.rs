@@ -211,12 +211,13 @@ impl NativeSession {
         {
             return Err("workbuddy_origin_invalid".into());
         }
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(120))
-            .build()
-            .map_err(|_| "workbuddy_network_error")?;
+        let client =
+            klaus_agent_core::provider::proxy_routing::client_builder_for_source("workbuddy")
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(15))
+                .timeout(Duration::from_secs(120))
+                .build()
+                .map_err(|_| "workbuddy_network_error")?;
         let identity = Identity::from_credential(&credential, base.clone())?;
         identity.check()?;
         Ok(Self {

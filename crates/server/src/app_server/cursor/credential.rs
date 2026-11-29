@@ -378,7 +378,7 @@ pub(super) fn check_generation(generation: u64) -> Result<(), String> {
 }
 
 pub(super) fn client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    klaus_agent_core::provider::proxy_routing::client_builder_for_source("cursor")
         .no_gzip()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15))
@@ -389,7 +389,7 @@ pub(super) fn client() -> Result<reqwest::Client, String> {
 }
 
 pub(super) fn inference_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    klaus_agent_core::provider::proxy_routing::client_builder_for_source("cursor")
         .no_gzip()
         .redirect(reqwest::redirect::Policy::none())
         .http2_prior_knowledge()

@@ -359,19 +359,21 @@ pub(super) fn http_client() -> Result<reqwest::Client, String> {
     // timeout is set here: control-plane RPCs cap each request themselves, and
     // inference streams stay open so the engine-level idle/total stream budgets
     // govern them instead of an adapter-side deadline cutting them short.
-    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+    static CLIENT: std::sync::OnceLock<std::sync::Mutex<Option<(u64, reqwest::Client)>>> =
         std::sync::OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(15))
-                .pool_idle_timeout(std::time::Duration::from_secs(30))
-                .redirect(reqwest::redirect::Policy::none())
-                .user_agent(client_identity())
-                .build()
-                .map_err(|_| "antigravity_transport_unavailable".into())
-        })
-        .clone()
+    Ok(
+        klaus_agent_core::provider::proxy_routing::cached_client_for_source(
+            CLIENT.get_or_init(|| std::sync::Mutex::new(None)),
+            "antigravity",
+            |builder| {
+                builder
+                    .connect_timeout(std::time::Duration::from_secs(15))
+                    .pool_idle_timeout(std::time::Duration::from_secs(30))
+                    .redirect(reqwest::redirect::Policy::none())
+                    .user_agent(client_identity())
+            },
+        ),
+    )
 }
 
 pub(super) fn api_base() -> Result<String, String> {

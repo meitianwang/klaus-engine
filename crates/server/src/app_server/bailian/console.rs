@@ -575,7 +575,7 @@ async fn gateway_call(api: &str, data: Map<String, Value>) -> Result<Value, Gate
         "{gateway}?action={action}&product=sfm_bailian&api={}",
         urlencoded(api)
     );
-    let client = reqwest::Client::builder()
+    let client = klaus_agent_core::provider::proxy_routing::client_builder_for_source("bailian")
         .timeout(Duration::from_millis(HTTP_TIMEOUT_MS))
         .user_agent(super::auth::user_agent())
         .build()

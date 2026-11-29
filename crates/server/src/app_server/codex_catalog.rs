@@ -838,7 +838,7 @@ pub fn invalidate() {
 async fn fetch(token: &Token, client_version: &str, endpoint: &str) -> Result<Vec<Value>, String> {
     let separator = if endpoint.contains('?') { '&' } else { '?' };
     let url = format!("{endpoint}{separator}client_version={client_version}");
-    let response = reqwest::Client::builder()
+    let response = klaus_agent_core::provider::proxy_routing::client_builder_for_source("codex")
         .timeout(std::time::Duration::from_millis(FETCH_TIMEOUT_MS))
         .connect_timeout(std::time::Duration::from_millis(CONNECT_TIMEOUT_MS))
         .build()
@@ -1250,21 +1250,22 @@ pub(super) async fn token_for_credential(
         .get("refreshToken")
         .and_then(Value::as_str)
         .filter(|token| !token.is_empty())?;
-    let mut response = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_millis(FETCH_TIMEOUT_MS))
-        .build()
-        .ok()?
-        .post(format!("{}/oauth/token", model_sources::codex_auth_base()))
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(format!(
-            "grant_type=refresh_token&refresh_token={}&client_id={}&scope=openid+profile+email",
-            form_encode(refresh_token),
-            model_sources::codex_client_id()
-        ))
-        .send()
-        .await
-        .ok()?;
+    let mut response =
+        klaus_agent_core::provider::proxy_routing::client_builder_for_source("codex")
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_millis(FETCH_TIMEOUT_MS))
+            .build()
+            .ok()?
+            .post(format!("{}/oauth/token", model_sources::codex_auth_base()))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!(
+                "grant_type=refresh_token&refresh_token={}&client_id={}&scope=openid+profile+email",
+                form_encode(refresh_token),
+                model_sources::codex_client_id()
+            ))
+            .send()
+            .await
+            .ok()?;
     if !response.status().is_success() {
         return None;
     }

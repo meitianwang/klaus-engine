@@ -261,7 +261,7 @@ pub(crate) fn checked_base(value: &str) -> Result<String, String> {
     ))
 }
 fn client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    klaus_agent_core::provider::proxy_routing::client_builder_for_source("qwenwork")
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15))
         .build()
@@ -646,7 +646,7 @@ async fn download_client(url: &reqwest::Url) -> Result<reqwest::Client, String> 
     {
         return Err("qwenwork_media_url_invalid".into());
     }
-    reqwest::Client::builder()
+    klaus_agent_core::provider::proxy_routing::client_builder_for_source("qwenwork")
         .redirect(reqwest::redirect::Policy::none())
         .resolve_to_addrs(host, &addresses)
         .connect_timeout(Duration::from_secs(15))

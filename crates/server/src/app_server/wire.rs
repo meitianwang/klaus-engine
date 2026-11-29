@@ -2273,6 +2273,30 @@ pub enum WindowsSandboxReadiness {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EngineConfigureNetworkProxyParams {
+    /// OS proxy URL observed by the host when mode is `system` (`Some(None)` clears it; `None` keeps previous).
+    #[serde(default)]
+    pub system_proxy_url: Option<Option<String>>,
+    /// OS proxy bypass entries observed by the host.
+    #[serde(default)]
+    pub system_bypass: Option<Vec<String>>,
+    /// Dual-site model sources whose active stored credential targets an international endpoint.
+    #[serde(default)]
+    pub international_sources: Option<Vec<String>>,
+    /// Optional update to the encrypted proxy password (`Some("")` deletes it; `None` leaves stored secret untouched).
+    #[serde(default)]
+    pub password: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineConfigureNetworkProxyResult {
+    pub generation: u64,
+    pub has_password: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WindowsSandboxReadinessParams {}
 

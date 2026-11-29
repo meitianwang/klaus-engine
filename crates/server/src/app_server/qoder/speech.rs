@@ -491,7 +491,7 @@ fn source_origin(source: Source, text: &str) -> bool {
 }
 
 pub(crate) async fn audio_origin() -> Result<String, String> {
-    let client = reqwest::Client::builder()
+    let client = klaus_agent_core::provider::proxy_routing::client_builder_for_source("qoder")
         .timeout(Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
         .build()

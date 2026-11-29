@@ -129,7 +129,7 @@ fn local_provider(opts: AnthropicProviderOptions) -> AnthropicProvider {
         provider.media_budget_for(&MAIN.into()).max_base64_bytes,
         OTHER_MEDIA_BASE64_BYTES
     );
-    provider.client = reqwest::Client::builder().no_proxy().build().unwrap();
+    provider.transport_route = crate::provider::proxy_routing::TransportRoute::explicit(false);
     provider
 }
 
@@ -157,7 +157,7 @@ fn official_provider_routed_locally(base: &str) -> AnthropicProvider {
     // endpoint predicate's input, admission limits, auth, or beta behavior.
     provider.messages_url = format!("{base}/v1/messages");
     provider.count_tokens_url = format!("{base}/v1/messages/count_tokens");
-    provider.client = reqwest::Client::builder().no_proxy().build().unwrap();
+    provider.transport_route = crate::provider::proxy_routing::TransportRoute::explicit(false);
     provider
 }
 

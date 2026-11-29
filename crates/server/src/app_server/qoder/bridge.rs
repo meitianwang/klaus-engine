@@ -82,21 +82,21 @@ fn state() -> &'static Mutex<BridgeState> {
 }
 
 fn http_client() -> reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                // The upstream leg is bounded on purpose. One turn is one
-                // request, and reqwest's default keeps EVERY idle connection per
-                // host: in the measured EMFILE incident this pool alone held 29
-                // sockets to the Qoder gateway long after the turns that opened
-                // them had finished.
+    static CLIENT: OnceLock<Mutex<Option<(u64, reqwest::Client)>>> = OnceLock::new();
+    klaus_agent_core::provider::proxy_routing::cached_client_for_source(
+        CLIENT.get_or_init(|| Mutex::new(None)),
+        "qoder",
+        |builder| {
+            // The upstream leg is bounded on purpose. One turn is one
+            // request, and reqwest's default keeps EVERY idle connection per
+            // host: in the measured EMFILE incident this pool alone held 29
+            // sockets to the Qoder gateway long after the turns that opened
+            // them had finished.
+            builder
                 .pool_max_idle_per_host(8)
                 .pool_idle_timeout(Duration::from_secs(30))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
-        })
-        .clone()
+        },
+    )
 }
 
 /// ensureStarted mirror: start the loopback server once and return its base URL

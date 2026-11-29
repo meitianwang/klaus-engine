@@ -218,6 +218,7 @@ const COVERAGE: &[(&str, Reach)] = &[
     ),
     ("EngineWindowsSandboxReadiness", Reach::Withheld("native Windows preparation is managed by the desktop settings surface")),
     ("EngineStartWindowsSandboxSetup", Reach::Withheld("native Windows preparation is managed by the desktop settings surface")),
+    ("EngineConfigureNetworkProxy", Reach::Withheld("live host OS proxy hints and secret updates are pushed by the desktop host; CLI reads [desktop.networkProxy] from config.toml directly")),
     ("ConfigRead", Reach::Called),
     ("ConfigValueWrite", Reach::Called),
     ("ConfigBatchWrite", Reach::Called),

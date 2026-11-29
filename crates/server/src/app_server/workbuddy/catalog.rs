@@ -85,7 +85,7 @@ pub(crate) fn user_agent() -> String {
 }
 
 fn http_client() -> Result<reqwest::Client, WorkBuddyError> {
-    reqwest::Client::builder()
+    klaus_agent_core::provider::proxy_routing::client_builder_for_source("workbuddy")
         .timeout(std::time::Duration::from_millis(FETCH_TIMEOUT_MS))
         .build()
         .map_err(|error| WorkBuddyError::msg(error.to_string()))

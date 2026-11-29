@@ -474,6 +474,8 @@ pub struct OpenAIProviderOptions {
     /// Explicit per-request intent for an authenticated local subscription bridge.
     /// None never sends a bridge-only parameter to an external Chat endpoint.
     pub bridge_fast_mode: Option<bool>,
+    /// Source-scoped or explicit network proxy policy for this provider.
+    pub transport_route: crate::provider::proxy_routing::TransportRoute,
 }
 
 /// How this endpoint spells the reasoning knob on the wire. This is a provider
@@ -6402,7 +6404,8 @@ fn apply_review_effort_body(
 
 struct OpenAiManagedReviewCloudAuthSource {
     auth: Arc<dyn AuthSource>,
-    client: reqwest::Client,
+    explicit_client: Option<reqwest::Client>,
+    transport_route: crate::provider::proxy_routing::TransportRoute,
     backend_base_url: String,
 }
 
@@ -6435,7 +6438,10 @@ impl crate::engine::approval_requirements_cloud::ManagedReviewCloudAuthSource
                 owner_generation: identity.owner_generation,
             },
             headers: credentials.headers,
-            client: self.client.clone(),
+            client: self
+                .explicit_client
+                .clone()
+                .unwrap_or_else(|| self.transport_route.http_client()),
         }))
     }
 
@@ -6750,8 +6756,8 @@ pub struct OpenAIProvider {
     instruction_roles: InstructionRoleCache,
     native_tool_support: super::native_tools::NativeToolSupport,
     info: ProviderInfo,
-    client: reqwest::Client,
-    ws_client: reqwest::Client,
+    explicit_client: Option<reqwest::Client>,
+    transport_route: crate::provider::proxy_routing::TransportRoute,
     classifier_http_client_factory:
         Option<crate::provider::approval_classifier_transport::ClassifierHttpClientFactory>,
     classifier_requires_client_factory: bool,
@@ -6789,10 +6795,8 @@ impl OpenAIProvider {
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
         let classifier_requires_client_factory =
             opts.http_client.is_some() && opts.classifier_http_client_factory.is_none();
-        let client = opts
-            .http_client
-            .unwrap_or_else(crate::provider::shared_http_client);
-        let ws_client = crate::provider::shared_http1_client();
+        let explicit_client = opts.http_client;
+        let transport_route = opts.transport_route;
         let api_key = opts.api_key.clone();
         let api = opts.api.unwrap_or_default();
         let retry = opts.retry.unwrap_or_default();
@@ -6810,8 +6814,8 @@ impl OpenAIProvider {
             instruction_roles: Arc::new(Mutex::new(HashMap::new())),
             native_tool_support: Default::default(),
             info,
-            client,
-            ws_client,
+            explicit_client,
+            transport_route,
             classifier_http_client_factory: opts.classifier_http_client_factory,
             classifier_requires_client_factory,
             api,
@@ -6983,7 +6987,10 @@ impl OpenAIProvider {
     /// Chat Completions path (default).
     fn stream_chat(&self, req: ModelRequest, signal: AbortSignal) -> ModelStream {
         let instruction_roles = self.instruction_roles.clone();
-        let client = self.client.clone();
+        let client = self
+            .explicit_client
+            .clone()
+            .unwrap_or_else(|| self.transport_route.http_client());
         let url = self.endpoint("/chat/completions");
         let bridge_fast_mode = self.bridge_fast_mode;
         let auth = self.auth_source.clone();
@@ -7224,8 +7231,11 @@ impl OpenAIProvider {
     fn stream_responses(&self, req: ModelRequest, signal: AbortSignal) -> ModelStream {
         let native_tool_support = self.native_tool_support.clone();
         let instruction_roles = self.instruction_roles.clone();
-        let client = self.client.clone();
-        let ws_client = self.ws_client.clone();
+        let client = self
+            .explicit_client
+            .clone()
+            .unwrap_or_else(|| self.transport_route.http_client());
+        let ws_client = self.transport_route.http1_client();
         let url = self.endpoint("/responses");
         let auth = self.auth_source.clone();
         let native_scope = self.native_replay_scope(&req);
@@ -7748,7 +7758,8 @@ impl ModelProvider for OpenAIProvider {
         }
         Some(Arc::new(OpenAiManagedReviewCloudAuthSource {
             auth: self.auth_source.as_ref()?.clone(),
-            client: self.client.clone(),
+            explicit_client: self.explicit_client.clone(),
+            transport_route: self.transport_route.clone(),
             backend_base_url: self.request_base_url.clone(),
         }))
     }
@@ -7999,7 +8010,10 @@ impl ModelProvider for OpenAIProvider {
     fn prewarm_transport(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<PrewarmOutcome>> + Send>> {
-        let client = self.client.clone();
+        let client = self
+            .explicit_client
+            .clone()
+            .unwrap_or_else(|| self.transport_route.http_client());
         let endpoint = endpoint_origin(&self.request_base_url);
         Box::pin(async move { vec![probe(&client, &endpoint).await] })
     }

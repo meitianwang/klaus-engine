@@ -74,37 +74,37 @@ pub(super) fn cloud_base() -> String {
     endpoint("KLAUS_TRAE_CLOUD_URL", "https://trae-api-cn.mchost.guru")
 }
 pub(super) fn client() -> reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
+    static CLIENT: OnceLock<std::sync::Mutex<Option<(u64, reqwest::Client)>>> = OnceLock::new();
+    klaus_agent_core::provider::proxy_routing::cached_client_for_source(
+        CLIENT.get_or_init(|| std::sync::Mutex::new(None)),
+        "trae",
+        |builder| {
+            builder
                 .connect_timeout(Duration::from_secs(15))
                 .timeout(Duration::from_secs(90))
                 .pool_max_idle_per_host(4)
                 .pool_idle_timeout(Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap_or_default()
-        })
-        .clone()
+        },
+    )
 }
 
 /// Client for inference streams. It carries no total request timeout: the
 /// engine-level idle/total stream budgets govern a long-running response, and
 /// an adapter-side deadline must not cut the stream short before them.
 pub(super) fn stream_client() -> reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
+    static CLIENT: OnceLock<std::sync::Mutex<Option<(u64, reqwest::Client)>>> = OnceLock::new();
+    klaus_agent_core::provider::proxy_routing::cached_client_for_source(
+        CLIENT.get_or_init(|| std::sync::Mutex::new(None)),
+        "trae",
+        |builder| {
+            builder
                 .connect_timeout(Duration::from_secs(15))
                 .pool_max_idle_per_host(4)
                 .pool_idle_timeout(Duration::from_secs(30))
                 .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap_or_default()
-        })
-        .clone()
+        },
+    )
 }
 
 pub(super) fn cloud_headers(

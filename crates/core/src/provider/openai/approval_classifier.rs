@@ -497,9 +497,11 @@ fn default_client(
     restricted: bool,
     tls_config: Arc<rustls::ClientConfig>,
 ) -> Result<reqwest::Client, ProviderError> {
-    let mut builder = reqwest::Client::builder()
-        .http1_only()
-        .use_preconfigured_tls(tls_config.as_ref().clone());
+    let mut builder = crate::provider::proxy_routing::client_builder_for_route(
+        &crate::provider::proxy_routing::TransportRoute::for_source("codex"),
+    )
+    .http1_only()
+    .use_preconfigured_tls(tls_config.as_ref().clone());
     if restricted {
         builder = builder.redirect(reqwest::redirect::Policy::none());
     }

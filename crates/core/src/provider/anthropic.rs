@@ -335,6 +335,8 @@ pub struct AnthropicProviderOptions {
     pub max_media_blocks: Option<usize>,
     /// Exact-model media-count declarations, independent from token windows.
     pub max_media_blocks_by_model: Option<HashMap<String, usize>>,
+    /// Source-scoped or explicit network proxy policy for this provider.
+    pub transport_route: crate::provider::proxy_routing::TransportRoute,
 }
 
 /// AWS Bedrock routing for Claude models. Credentials are resolved per request
@@ -491,7 +493,7 @@ enum AnthropicFeatureFlag {
 #[derive(Clone)]
 pub struct AnthropicProvider {
     info: ProviderInfo,
-    client: reqwest::Client,
+    transport_route: crate::provider::proxy_routing::TransportRoute,
     api_key: Option<String>,
     auth_source: Option<Arc<dyn AuthSource>>,
     api_key_scheme: ApiKeyScheme,
@@ -583,7 +585,7 @@ impl AnthropicProvider {
         };
         AnthropicProvider {
             info,
-            client: crate::provider::shared_http_client(),
+            transport_route: opts.transport_route,
             api_key: opts.api_key,
             auth_source: opts.auth_source,
             api_key_scheme: opts.api_key_scheme,
@@ -993,7 +995,8 @@ impl AnthropicProvider {
             body.insert("tool_choice", tc.clone());
         }
         let mut rb = self
-            .client
+            .transport_route
+            .http_client()
             .post(&self.count_tokens_url)
             .header("anthropic-version", ANTHROPIC_VERSION);
         for (k, v) in &self.resolved_custom_headers() {
@@ -1237,7 +1240,7 @@ impl ModelProvider for AnthropicProvider {
     fn prewarm_transport(
         &self,
     ) -> Pin<Box<dyn std::future::Future<Output = Vec<PrewarmOutcome>> + Send>> {
-        let client = self.client.clone();
+        let client = self.transport_route.http_client();
         let endpoint = self.prewarm_endpoint();
         Box::pin(async move { vec![probe(&client, &endpoint).await] })
     }
@@ -1275,7 +1278,7 @@ impl ModelProvider for AnthropicProvider {
                 ModelStreamEvent::Error { error }
             }));
         }
-        let client = self.client.clone();
+        let client = self.transport_route.http_client();
         let api_key = self.api_key.clone();
         let auth_source = self.auth_source.clone();
         if let Some(auth) = &auth_source {

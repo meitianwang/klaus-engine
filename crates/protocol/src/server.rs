@@ -13477,13 +13477,15 @@ async fn provider_from_init(
                         }
                     })
                     .unwrap_or_default();
-            let auth = resolve_provider_auth(
+            let transport_route = transport_route_from_init(init, base_url.as_deref())?;
+            let auth = resolve_provider_auth_with_route(
                 "anthropic",
                 "ANTHROPIC_API_KEY",
                 &init.auth,
                 base_url.clone(),
                 beta_header.map(|beta| HashMap::from([("anthropic-beta".to_string(), beta)])),
                 credential_store.clone(),
+                transport_route.clone(),
             )
             .await?;
             let (api_key, auth_source) = auth_parts(auth);
@@ -13510,6 +13512,7 @@ async fn provider_from_init(
                     capabilities: Some(model_capabilities_from_init(init.capabilities.as_ref())),
                     capabilities_by_model: capabilities_by_model_from_init(init),
                     retry: Some(retry_options_from_init(init)),
+                    transport_route,
                     ..Default::default()
                 },
             ))))
@@ -13537,13 +13540,15 @@ async fn provider_from_init(
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(false),
             );
-            let auth = resolve_provider_auth(
+            let transport_route = transport_route_from_init(init, base_url.as_deref())?;
+            let auth = resolve_provider_auth_with_route(
                 "openai",
                 "OPENAI_API_KEY",
                 &init.auth,
                 base_url.clone(),
                 None,
                 credential_store.clone(),
+                transport_route.clone(),
             )
             .await?;
             let (api_key, auth_source) = auth_parts(auth);
@@ -13575,6 +13580,7 @@ async fn provider_from_init(
                         .get("fastMode")
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(false),
+                transport_route,
                 ..Default::default()
             }))))
         }
@@ -13586,13 +13592,15 @@ async fn provider_from_init(
             let model = optional_scalar_runtime_string(model.clone(), "gemini model")?;
             let base_url = optional_scalar_runtime_string(base_url.clone(), "gemini base URL")?
                 .or_else(|| env_nonempty("GEMINI_BASE_URL"));
-            let auth = resolve_provider_auth(
+            let transport_route = transport_route_from_init(init, base_url.as_deref())?;
+            let auth = resolve_provider_auth_with_route(
                 "gemini",
                 "GEMINI_API_KEY",
                 &init.auth,
                 base_url.clone(),
                 None,
                 credential_store,
+                transport_route.clone(),
             )
             .await?;
             let (api_key, auth_source) = auth_parts(auth);
@@ -13626,12 +13634,35 @@ async fn provider_from_init(
                     init.capabilities.as_ref(),
                 )),
                 retry: Some(retry_options_from_init(init)),
+                transport_route,
                 ..Default::default()
             }))))
         }
     }
 }
 
+fn transport_route_from_init(
+    init: &ProtocolSessionInit,
+    base_url: Option<&str>,
+) -> Result<klaus_agent_core::provider::proxy_routing::TransportRoute, String> {
+    use klaus_agent_core::provider::proxy_routing::{
+        default_use_proxy_for_custom_endpoint, TransportRoute,
+    };
+    if let Some((source, _)) = model_source_from_init(init)? {
+        if source != "custom" {
+            return Ok(TransportRoute::for_source(source));
+        }
+    }
+    let config = inference_config_value(init)?;
+    if let Some(use_proxy) = config.get("useProxy").and_then(serde_json::Value::as_bool) {
+        return Ok(TransportRoute::explicit(use_proxy));
+    }
+    Ok(TransportRoute::explicit(
+        default_use_proxy_for_custom_endpoint(base_url),
+    ))
+}
+
+#[cfg(test)]
 async fn resolve_provider_auth(
     provider_id: &str,
     env_key: &str,
@@ -13639,6 +13670,27 @@ async fn resolve_provider_auth(
     provider_base_url: Option<String>,
     extra_headers: Option<HashMap<String, String>>,
     credential_store: Option<Arc<dyn CredentialStore>>,
+) -> Result<ResolvedProviderAuth, String> {
+    resolve_provider_auth_with_route(
+        provider_id,
+        env_key,
+        auth,
+        provider_base_url,
+        extra_headers,
+        credential_store,
+        klaus_agent_core::provider::proxy_routing::TransportRoute::Auto,
+    )
+    .await
+}
+
+async fn resolve_provider_auth_with_route(
+    provider_id: &str,
+    env_key: &str,
+    auth: &Option<ProviderAuthInit>,
+    provider_base_url: Option<String>,
+    extra_headers: Option<HashMap<String, String>>,
+    credential_store: Option<Arc<dyn CredentialStore>>,
+    transport_route: klaus_agent_core::provider::proxy_routing::TransportRoute,
 ) -> Result<ResolvedProviderAuth, String> {
     if let Some(headers) = &extra_headers {
         validate_provider_extra_headers(headers)?;
@@ -13805,6 +13857,9 @@ async fn resolve_provider_auth(
                 prepared_credential,
                 base_url: base_url.or(provider_base_url),
                 extra_headers: Some(headers),
+                fetch: Some(Arc::new(
+                    klaus_agent_core::provider::oauth::ReqwestFetch::for_route(transport_route),
+                )),
                 refresh_lock_key: credential_id.map(|id| format!("provider-{provider_id}-{id}")),
                 ..Default::default()
             });
@@ -13852,6 +13907,9 @@ async fn resolve_provider_auth(
                     prepared_credential: Some(prepared_credential),
                     base_url: base_url.or(provider_base_url),
                     extra_headers: Some(headers),
+                    fetch: Some(Arc::new(
+                        klaus_agent_core::provider::oauth::ReqwestFetch::for_route(transport_route),
+                    )),
                     refresh_lock_key: Some(format!("provider-{provider_id}-{credential_id}")),
                     ..Default::default()
                 },

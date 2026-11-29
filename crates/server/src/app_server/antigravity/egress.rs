@@ -17,6 +17,7 @@ pub(super) struct Endpoint {
 
 struct Egress {
     endpoint: Endpoint,
+    proxy_env: Option<(String, String)>,
     // The relay exits when its stdin closes; keeping the child handle keeps
     // that pipe open, and `try_wait` detects unexpected child termination so a
     // fresh relay can be spawned on demand.
@@ -87,16 +88,37 @@ pub(super) fn pool_tag(key: &str) -> String {
     format!("p-{hash:016x}")
 }
 
-fn spawn_relay() -> Option<Egress> {
+fn spawn_relay(proxy_env: Option<(String, String)>) -> Option<Egress> {
     let binary = relay_binary()?;
     let token = local_token();
-    let mut child = std::process::Command::new(&binary)
-        .env("KLAUS_EGRESS_TOKEN", &token)
+    let mut cmd = std::process::Command::new(&binary);
+    cmd.env("KLAUS_EGRESS_TOKEN", &token)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(std::process::Stdio::null());
+    for var in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ] {
+        cmd.env_remove(var);
+    }
+    if let Some((ref proxy_url, ref no_proxy)) = proxy_env {
+        cmd.env("HTTP_PROXY", proxy_url)
+            .env("http_proxy", proxy_url)
+            .env("HTTPS_PROXY", proxy_url)
+            .env("https_proxy", proxy_url)
+            .env("ALL_PROXY", proxy_url)
+            .env("all_proxy", proxy_url)
+            .env("NO_PROXY", no_proxy)
+            .env("no_proxy", no_proxy);
+    }
+    let mut child = cmd.spawn().ok()?;
     let stdout = child.stdout.take()?;
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -120,6 +142,7 @@ fn spawn_relay() -> Option<Egress> {
     };
     Some(Egress {
         endpoint: Endpoint { port, token },
+        proxy_env,
         child,
     })
 }
@@ -132,16 +155,22 @@ fn state_slot() -> &'static Mutex<Option<Egress>> {
 /// Return a live relay endpoint, spawning or respawning the child process when
 /// none is running or the previous child has exited.
 pub(super) fn ensure_endpoint() -> Option<Endpoint> {
+    let desired_proxy =
+        klaus_agent_core::provider::proxy_routing::proxy_env_for_source("antigravity");
     let mut guard = state_slot().lock().unwrap_or_else(|p| p.into_inner());
     if let Some(existing) = guard.as_mut() {
-        match existing.child.try_wait() {
-            Ok(None) => return Some(existing.endpoint.clone()),
-            Ok(Some(_)) | Err(_) => {
-                *guard = None;
+        if existing.proxy_env != desired_proxy {
+            *guard = None;
+        } else {
+            match existing.child.try_wait() {
+                Ok(None) => return Some(existing.endpoint.clone()),
+                Ok(Some(_)) | Err(_) => {
+                    *guard = None;
+                }
             }
         }
     }
-    let spawned = spawn_relay()?;
+    let spawned = spawn_relay(desired_proxy)?;
     let endpoint = spawned.endpoint.clone();
     *guard = Some(spawned);
     Some(endpoint)

@@ -130,6 +130,7 @@ typed_results! {
     wire::ConfigResult,
     wire::WindowsSandboxReadinessResult,
     wire::WindowsSandboxSetupStartResult,
+    wire::EngineConfigureNetworkProxyResult,
     wire::HooksResult,
     wire::ModelCredentialResult,
     wire::ModelCredentialReadResult,
@@ -317,6 +318,7 @@ facade_methods! {
     /// sets of bytes.
     EngineWindowsSandboxReadiness => "engine/windowsSandboxReadiness" (Option<wire::WindowsSandboxReadinessParams>) -> wire::WindowsSandboxReadinessResult;
     EngineStartWindowsSandboxSetup => "engine/startWindowsSandboxSetup" (wire::WindowsSandboxSetupStartParams) -> wire::WindowsSandboxSetupStartResult;
+    EngineConfigureNetworkProxy => "engine/configureNetworkProxy" (wire::EngineConfigureNetworkProxyParams) -> wire::EngineConfigureNetworkProxyResult;
 
     ConfigRead => "config/read" (wire::ConfigReadParams) -> wire::ConfigResult;
     ConfigValueWrite => "config/value/write" (wire::ConfigValueWriteParams) -> wire::ConfigResult;

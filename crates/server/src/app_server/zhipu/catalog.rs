@@ -189,7 +189,7 @@ fn now_ms() -> i64 {
 }
 
 fn http_client() -> Result<reqwest::Client, ZhipuError> {
-    reqwest::Client::builder()
+    klaus_agent_core::provider::proxy_routing::client_builder_for_source("zhipu")
         .timeout(std::time::Duration::from_millis(FETCH_TIMEOUT_MS))
         .user_agent(super::auth::user_agent())
         .build()

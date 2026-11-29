@@ -575,10 +575,16 @@ impl Tool for BashTool {
         };
         // Captured interactive login-shell env (shell snapshot), if opted in — gives
         // the command the user's rc-sourced PATH/exports a bare `bash -c` would miss.
-        let shell_env = match &ctx.shell_env {
+        let mut shell_env = match &ctx.shell_env {
             Some(f) => f().await,
             None => None,
         };
+        if let Some(proxy_pairs) = crate::provider::proxy_routing::terminal_proxy_env() {
+            let env_map = shell_env.get_or_insert_with(RuntimeEnv::new);
+            for (key, val) in proxy_pairs {
+                env_map.insert(RuntimeString::from(key), RuntimeString::from(val));
+            }
+        }
         // Apply the captured filesystem policy to execution as well as admission.
         let explicitly_escalated = request_shell_escalation(&input, ctx).await?;
         let unconfined_writes = explicitly_escalated || writes_are_unconfined(ctx.sandbox_mode);

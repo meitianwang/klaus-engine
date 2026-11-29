@@ -45,7 +45,7 @@ async fn search(
     if signal.is_cancelled() {
         return Err(fail("The search was cancelled."));
     }
-    let client = reqwest::Client::builder()
+    let client = klaus_agent_core::provider::proxy_routing::client_builder_for_source("minimax")
         .timeout(HTTP_TIMEOUT)
         .build()
         .map_err(|error| fail(error.to_string()))?;

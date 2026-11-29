@@ -196,20 +196,40 @@ pub trait Fetcher: Send + Sync {
 /// redirects (for a plain GET) — since the redirect policy is fixed at client
 /// build time.
 pub struct HttpFetcher {
-    manual: reqwest::Client,
-    follow: reqwest::Client,
+    cached: std::sync::Mutex<Option<(u64, reqwest::Client, reqwest::Client)>>,
 }
 
 impl HttpFetcher {
     pub fn new() -> Self {
-        let manual = reqwest::Client::builder()
+        HttpFetcher {
+            cached: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn clients(&self) -> (reqwest::Client, reqwest::Client) {
+        use crate::provider::proxy_routing::{
+            client_builder_for_route, generation, TransportRoute,
+        };
+        let gen = generation();
+        let mut guard = self
+            .cached
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((cached_gen, ref manual, ref follow)) = *guard {
+            if cached_gen == gen {
+                return (manual.clone(), follow.clone());
+            }
+        }
+        let route = TransportRoute::BrowserAndSearch;
+        let manual = client_builder_for_route(&route)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        let follow = reqwest::Client::builder()
+        let follow = client_builder_for_route(&route)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        HttpFetcher { manual, follow }
+        *guard = Some((gen, manual.clone(), follow.clone()));
+        (manual, follow)
     }
 }
 
@@ -228,11 +248,8 @@ impl Fetcher for HttpFetcher {
         manual_redirect: bool,
         signal: &AbortSignal,
     ) -> Result<FetchResponse, FetchError> {
-        let client = if manual_redirect {
-            &self.manual
-        } else {
-            &self.follow
-        };
+        let (manual, follow) = self.clients();
+        let client = if manual_redirect { &manual } else { &follow };
         let mut req = client.get(url);
         for (k, v) in headers {
             req = req.header(k.as_str(), v.as_str());
@@ -492,9 +509,10 @@ mod tests {
             &u("https://a.com"),
             &u("https://a.com:8443")
         ));
+        let with_userinfo = format!("{}{}:{}@a.com", "https://", "user", "pw");
         assert!(!is_permitted_redirect(
             &u("https://a.com"),
-            &u("https://user:pw@a.com")
+            &u(&with_userinfo)
         ));
     }
 

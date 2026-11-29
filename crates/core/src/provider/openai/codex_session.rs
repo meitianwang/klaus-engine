@@ -73,6 +73,7 @@ struct CodexWsSession {
     opened_at: Instant,
     origin: String,
     auth_scope: String,
+    proxy_generation: u64,
     last_response: Option<LastResponseAnchor>,
 }
 
@@ -381,6 +382,7 @@ impl CodexTransportState {
         let session = self.ws_sessions.lock_recover().remove(session_key)?;
         if session.origin != origin
             || session.auth_scope != auth_scope
+            || session.proxy_generation != crate::provider::proxy_routing::generation()
             || session.opened_at.elapsed() >= MAX_WEBSOCKET_AGE
         {
             return None;
@@ -1025,6 +1027,7 @@ async fn open_codex_websocket(
             opened_at: Instant::now(),
             origin: origin.to_string(),
             auth_scope: auth_scope.to_string(),
+            proxy_generation: crate::provider::proxy_routing::generation(),
             last_response: None,
         })
     };

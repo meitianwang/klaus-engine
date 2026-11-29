@@ -89,7 +89,7 @@ fn now_ms() -> i64 {
 }
 
 fn http_client() -> Result<reqwest::Client, KimiError> {
-    reqwest::Client::builder()
+    klaus_agent_core::provider::proxy_routing::client_builder_for_source("kimi")
         .timeout(std::time::Duration::from_millis(FETCH_TIMEOUT_MS))
         .user_agent(user_agent())
         .build()

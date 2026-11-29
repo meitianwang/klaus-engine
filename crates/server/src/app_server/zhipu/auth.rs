@@ -209,7 +209,7 @@ pub(crate) fn search_mcp_url() -> String {
 }
 
 fn client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+    klaus_agent_core::provider::proxy_routing::client_builder_for_source("zhipu")
         .timeout(std::time::Duration::from_millis(HTTP_TIMEOUT_MS))
         .user_agent(user_agent())
         .build()

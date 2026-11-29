@@ -225,7 +225,7 @@ async fn fetch_live_models() -> Result<Vec<Value>, QwenWorkError> {
     let mut auth_header = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
         .map_err(|_| QwenWorkError::msg("QwenWork credential token is invalid"))?;
     auth_header.set_sensitive(true);
-    let client = reqwest::Client::builder()
+    let client = klaus_agent_core::provider::proxy_routing::client_builder_for_source("qwenwork")
         .timeout(std::time::Duration::from_millis(FETCH_TIMEOUT_MS))
         .build()
         .map_err(|error| QwenWorkError::msg(error.to_string()))?;

@@ -294,6 +294,8 @@ pub struct GeminiProviderOptions {
     /// Revalidate credential ownership before publishing each mapped event.
     pub stream_admission: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub adapter_policy: GeminiAdapterPolicy,
+    /// Source-scoped or explicit network proxy policy for this provider.
+    pub transport_route: crate::provider::proxy_routing::TransportRoute,
 }
 
 /// Provider adapter for Google Gemini.
@@ -304,8 +306,8 @@ pub struct GeminiProvider {
     retry: RetryOptions,
     auth_source: Option<Arc<dyn AuthSource>>,
     code_assist: Option<CodeAssistConfig>,
-    /// HTTP client for the Code Assist transport (the SDK path uses `client`).
-    http: reqwest::Client,
+    /// Route policy for HTTP requests on the Code Assist transport.
+    transport_route: crate::provider::proxy_routing::TransportRoute,
     /// Transport-level request interception, when configured.
     interceptor: Option<SharedRequestInterceptor>,
     /// Client-declared model capabilities; the single source of capability truth.
@@ -342,7 +344,12 @@ impl GeminiProvider {
                         String::new()
                     }
                 });
-                Arc::new(RealGeminiClient::new(key, client_base, opts.vertex.clone()))
+                Arc::new(RealGeminiClient::new(
+                    key,
+                    client_base,
+                    opts.vertex.clone(),
+                    opts.transport_route.clone(),
+                ))
             }
         };
 
@@ -370,7 +377,7 @@ impl GeminiProvider {
             retry: opts.retry.unwrap_or_default(),
             auth_source: opts.auth_source,
             code_assist,
-            http: crate::provider::shared_http_client(),
+            transport_route: opts.transport_route,
             interceptor: opts.interceptor,
             capabilities: opts.capabilities.unwrap_or_default(),
             capabilities_by_model: opts.capabilities_by_model.unwrap_or_default(),
@@ -521,7 +528,7 @@ impl ModelProvider for GeminiProvider {
         let Some(code_assist) = &self.code_assist else {
             return Box::pin(async { Vec::new() });
         };
-        let client = self.http.clone();
+        let client = self.transport_route.http_client();
         let endpoint = crate::provider::prewarm::endpoint_origin(&code_assist.endpoint);
         Box::pin(async move { vec![crate::provider::prewarm::probe(&client, &endpoint).await] })
     }
@@ -559,7 +566,7 @@ impl ModelProvider for GeminiProvider {
             }));
         }
         let client = self.client.clone();
-        let http = self.http.clone();
+        let http = self.transport_route.http_client();
         let retry = self.retry.clone();
         let auth_source = self.auth_source.clone();
         let code_assist = self.code_assist.clone();
@@ -725,16 +732,21 @@ struct RealGeminiClient {
     api_key: String,
     base_url: Option<String>,
     vertex: Option<VertexConfig>,
-    http: reqwest::Client,
+    transport_route: crate::provider::proxy_routing::TransportRoute,
 }
 
 impl RealGeminiClient {
-    fn new(api_key: String, base_url: Option<String>, vertex: Option<VertexConfig>) -> Self {
+    fn new(
+        api_key: String,
+        base_url: Option<String>,
+        vertex: Option<VertexConfig>,
+        transport_route: crate::provider::proxy_routing::TransportRoute,
+    ) -> Self {
         RealGeminiClient {
             api_key,
             base_url,
             vertex,
-            http: crate::provider::shared_http_client(),
+            transport_route,
         }
     }
 
@@ -773,8 +785,8 @@ impl GeminiClient for RealGeminiClient {
     ) -> Result<GeminiChunkStream, GeminiApiError> {
         let url = self.endpoint_url(&params.model);
         let body = to_generate_content_wire(&params);
-        let mut rb = self
-            .http
+        let http = self.transport_route.http_client();
+        let mut rb = http
             .post(&url)
             .header("Content-Type", "application/json")
             .body(body);

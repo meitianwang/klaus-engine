@@ -758,7 +758,7 @@ async fn codex_request(
     body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.{extension}\"\r\nContent-Type: {kind}\r\n\r\n").as_bytes());
     body.extend_from_slice(&audio);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    let client = reqwest::Client::builder()
+    let client = klaus_agent_core::provider::proxy_routing::client_builder_for_source("codex")
         .redirect(reqwest::redirect::Policy::none())
         .timeout(BUDGET)
         .build()
@@ -872,7 +872,7 @@ async fn bailian_request(
         },
         "parameters": parameters,
     });
-    let client = reqwest::Client::builder()
+    let client = klaus_agent_core::provider::proxy_routing::client_builder_for_source("bailian")
         .redirect(reqwest::redirect::Policy::none())
         .timeout(BUDGET)
         .user_agent(super::bailian::auth::user_agent())
