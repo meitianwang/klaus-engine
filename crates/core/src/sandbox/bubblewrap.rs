@@ -33,6 +33,32 @@ fn push(arguments: &mut Vec<RuntimeString>, operation: &str, path: &Path) {
     arguments.extend([RuntimeString::from(operation), runtime(path), runtime(path)]);
 }
 
+fn remap_writable_alias(path: &Path, aliases: &[(PathBuf, PathBuf)]) -> PathBuf {
+    aliases
+        .iter()
+        .filter(|(raw, canonical)| raw != canonical && path.starts_with(raw))
+        .max_by_key(|(raw, _)| raw.components().count())
+        .and_then(|(raw, canonical)| path.strip_prefix(raw).ok().map(|rel| canonical.join(rel)))
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
+fn canonicalize_existing_or_parent(path: &Path) -> Result<Option<PathBuf>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    std::fs::canonicalize(path)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MountStepKind {
+    ReadableBind,
+    WritableBind,
+    ReadOnlyBind,
+    DenyDir,
+}
+
 /// Produce a mount policy before the helper installs any namespace or filter.
 /// Missing protected paths are supervised by the outer helper; existing paths
 /// become read-only mounts after every writable grant has been applied.
@@ -81,10 +107,22 @@ pub fn build_bwrap_plan(
     if !policy.network_allowed {
         arguments.push(RuntimeString::from("--unshare-net"));
     }
-    if has_full_disk_read_access(policy) {
-        push(&mut arguments, "--ro-bind", Path::new("/"));
-    } else {
-        arguments.extend([RuntimeString::from("--tmpfs"), RuntimeString::from("/")]);
+
+    let mut writable_aliases = Vec::new();
+    let mut roots = Vec::new();
+    for root in compute_writable_roots(policy, &request.cwd, "linux", environment) {
+        let raw_path = native(&root)?;
+        if let Some(canonical) = canonicalize_existing_or_parent(&raw_path)? {
+            writable_aliases.push((raw_path, canonical.clone()));
+            if !roots.contains(&canonical) {
+                roots.push(canonical);
+            }
+        }
+    }
+    roots.sort_by_key(|path| path.components().count());
+
+    let mut readable_mounts = Vec::new();
+    if !has_full_disk_read_access(policy) {
         let mut readable = compute_readable_roots(policy);
         if policy.include_platform_defaults == Some(true) {
             readable.extend(
@@ -104,37 +142,49 @@ pub fn build_bwrap_plan(
         }
         for root in readable {
             let root = native(&root)?;
-            if root.exists() {
-                let canonical = std::fs::canonicalize(root).map_err(|error| error.to_string())?;
-                push(&mut arguments, "--ro-bind", &canonical);
+            if !root.exists() {
+                continue;
+            }
+            // Keep standalone readable roots at their logical path so usrmerge
+            // links (`/bin`, `/lib`, `/lib64`) and symlinked read grants exist
+            // at the exact path expected inside `--tmpfs /`; the outer helper
+            // opens the source with `O_PATH` and verifies the bound inode.
+            // Readable roots under a writable root align with the canonical
+            // writable mount below.
+            let mount_root = if writable_aliases
+                .iter()
+                .any(|(raw, canonical)| root.starts_with(raw) || root.starts_with(canonical))
+            {
+                std::fs::canonicalize(&root).map_err(|error| error.to_string())?
+            } else {
+                root
+            };
+            if !readable_mounts.contains(&mount_root) {
+                readable_mounts.push(mount_root);
             }
         }
+        readable_mounts.sort_by_key(|path| path.components().count());
     }
-    arguments.extend(
-        ["--dev", "/dev", "--proc", "/proc"]
-            .into_iter()
-            .map(RuntimeString::from),
-    );
 
-    let mut roots = Vec::new();
-    for root in compute_writable_roots(policy, &request.cwd, "linux", environment) {
-        let path = native(&root)?;
-        if path.exists() {
-            let canonical = std::fs::canonicalize(path).map_err(|error| error.to_string())?;
-            if !roots.contains(&canonical) {
-                roots.push(canonical);
-            }
-        }
+    let restricted_reads = !has_full_disk_read_access(policy)
+        && !readable_mounts.iter().any(|path| path == Path::new("/"));
+    let mut synthetic_roots = Vec::new();
+    if !restricted_reads {
+        push(&mut arguments, "--ro-bind", Path::new("/"));
+    } else {
+        arguments.extend([RuntimeString::from("--tmpfs"), RuntimeString::from("/")]);
+        synthetic_roots.extend([PathBuf::from("/dev"), PathBuf::from("/")]);
     }
-    roots.sort_by_key(|path| path.components().count());
-    for root in &roots {
-        push(&mut arguments, "--bind", root);
-    }
-    let explicit_read_only_paths = compute_read_only_subpaths(policy);
-    let mut protected: Vec<PathBuf> = explicit_read_only_paths
+    arguments.extend([RuntimeString::from("--dev"), RuntimeString::from("/dev")]);
+
+    let explicit_read_only_paths: Vec<PathBuf> = compute_read_only_subpaths(policy)
         .iter()
         .map(native)
-        .collect::<Result<_, _>>()?;
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .map(|path| remap_writable_alias(&path, &writable_aliases))
+        .collect();
+    let mut protected = explicit_read_only_paths.clone();
     let names = protected_metadata_names(policy);
     for root in &roots {
         for name in &names {
@@ -146,6 +196,7 @@ pub fn build_bwrap_plan(
         }
     }
     let mut seen = HashSet::new();
+    let mut existing_read_only = Vec::new();
     let mut missing_protected_paths = Vec::new();
     let mut synthetic_protected_paths = Vec::new();
     for path in protected {
@@ -176,7 +227,9 @@ pub fn build_bwrap_plan(
                     path.display()
                 ));
             }
-            push(&mut arguments, "--ro-bind", &canonical);
+            if !existing_read_only.contains(&canonical) {
+                existing_read_only.push(canonical);
+            }
         } else {
             let mut missing = path.as_path();
             while let Some(parent) = missing.parent() {
@@ -185,10 +238,12 @@ pub fn build_bwrap_plan(
                 }
                 missing = parent;
             }
-            let missing = runtime(missing);
-            let targets = if explicit_read_only_paths.iter().any(|path| {
-                native(path).is_ok_and(|path| path.starts_with(native(&missing).unwrap()))
-            }) {
+            let missing_native = missing.to_path_buf();
+            let missing = runtime(&missing_native);
+            let targets = if explicit_read_only_paths
+                .iter()
+                .any(|explicit| explicit.starts_with(&missing_native))
+            {
                 &mut synthetic_protected_paths
             } else {
                 &mut missing_protected_paths
@@ -198,26 +253,192 @@ pub fn build_bwrap_plan(
             }
         }
     }
-    let mut denied_read_files = Vec::new();
+
+    let mut existing_denied_dirs = Vec::new();
+    let mut raw_denied_files = Vec::new();
     for path in compute_read_denies(policy, environment) {
-        let path = native(&path)?;
-        if !path.exists() {
-            continue;
-        }
-        let path = std::fs::canonicalize(path).map_err(|error| error.to_string())?;
-        if path.is_dir() {
-            arguments.extend([
-                RuntimeString::from("--perms"),
-                RuntimeString::from("000"),
-                RuntimeString::from("--tmpfs"),
-                runtime(&path),
-                RuntimeString::from("--remount-ro"),
-                runtime(&path),
-            ]);
-        } else {
-            denied_read_files.push(runtime(&path));
+        let raw_path = native(&path)?;
+        let remapped = remap_writable_alias(&raw_path, &writable_aliases);
+        for candidate in [raw_path, remapped] {
+            let Some(canonical) = canonicalize_existing_or_parent(&candidate)? else {
+                continue;
+            };
+            if canonical.is_dir() {
+                if !existing_denied_dirs.contains(&canonical) {
+                    existing_denied_dirs.push(canonical);
+                }
+            } else if !raw_denied_files.contains(&canonical) {
+                raw_denied_files.push(canonical);
+            }
         }
     }
+
+    let mut granted_mounts = roots.clone();
+    if restricted_reads {
+        for mount in &readable_mounts {
+            if !granted_mounts.contains(mount) {
+                granted_mounts.push(mount.clone());
+            }
+        }
+    }
+
+    let is_hidden_by_sealed_deny = |target: &Path| -> bool {
+        existing_denied_dirs.iter().any(|denied| {
+            target != denied
+                && target.starts_with(denied)
+                && !granted_mounts.iter().any(|grant| {
+                    grant != denied && grant.starts_with(denied) && target.starts_with(grant)
+                })
+        })
+    };
+
+    let denied_read_files: Vec<RuntimeString> = raw_denied_files
+        .into_iter()
+        .filter(|file| !is_hidden_by_sealed_deny(file))
+        .map(|file| runtime(&file))
+        .collect();
+
+    let mut steps: Vec<(PathBuf, MountStepKind)> = Vec::new();
+    if restricted_reads {
+        for mount in &readable_mounts {
+            steps.push((mount.clone(), MountStepKind::ReadableBind));
+        }
+    }
+    for root in &roots {
+        steps.push((root.clone(), MountStepKind::WritableBind));
+    }
+    for ro in &existing_read_only {
+        if !existing_denied_dirs.contains(ro) && !is_hidden_by_sealed_deny(ro) {
+            steps.push((ro.clone(), MountStepKind::ReadOnlyBind));
+        }
+    }
+    for denied in &existing_denied_dirs {
+        if !is_hidden_by_sealed_deny(denied) {
+            steps.push((denied.clone(), MountStepKind::DenyDir));
+        }
+    }
+    steps.sort_by(|(left_path, left_kind), (right_path, right_kind)| {
+        left_path
+            .components()
+            .count()
+            .cmp(&right_path.components().count())
+            .then_with(|| left_kind.cmp(right_kind))
+    });
+
+    let mut active_traversable_masks: Vec<PathBuf> = Vec::new();
+    let mut traversable_chmod_targets: Vec<PathBuf> = Vec::new();
+    let ensure_traversable_parents = |arguments: &mut Vec<RuntimeString>,
+                                      chmod_targets: &mut Vec<PathBuf>,
+                                      active_masks: &[PathBuf],
+                                      target: &Path| {
+        if let Some(mask) = active_masks
+            .iter()
+            .filter(|mask| target != *mask && target.starts_with(mask))
+            .max_by_key(|mask| mask.components().count())
+        {
+            let mut intermediates: Vec<PathBuf> = target
+                .ancestors()
+                .skip(1)
+                .take_while(|ancestor| *ancestor != mask.as_path())
+                .map(Path::to_path_buf)
+                .collect();
+            intermediates.reverse();
+            for dir in intermediates {
+                arguments.extend([
+                    RuntimeString::from("--perms"),
+                    RuntimeString::from("0311"),
+                    RuntimeString::from("--dir"),
+                    runtime(&dir),
+                ]);
+                if !chmod_targets.contains(&dir) {
+                    chmod_targets.push(dir);
+                }
+            }
+        }
+    };
+
+    for (path, kind) in steps {
+        match kind {
+            MountStepKind::ReadableBind => {
+                ensure_traversable_parents(
+                    &mut arguments,
+                    &mut traversable_chmod_targets,
+                    &active_traversable_masks,
+                    &path,
+                );
+                synthetic_roots.retain(|root| !root.starts_with(&path));
+                push(&mut arguments, "--ro-bind", &path);
+            }
+            MountStepKind::WritableBind => {
+                ensure_traversable_parents(
+                    &mut arguments,
+                    &mut traversable_chmod_targets,
+                    &active_traversable_masks,
+                    &path,
+                );
+                synthetic_roots.retain(|root| !root.starts_with(&path));
+                push(&mut arguments, "--bind", &path);
+                if path == Path::new("/") {
+                    arguments.extend([RuntimeString::from("--dev"), RuntimeString::from("/dev")]);
+                }
+            }
+            MountStepKind::ReadOnlyBind => {
+                ensure_traversable_parents(
+                    &mut arguments,
+                    &mut traversable_chmod_targets,
+                    &active_traversable_masks,
+                    &path,
+                );
+                synthetic_roots.retain(|root| !root.starts_with(&path));
+                push(&mut arguments, "--ro-bind", &path);
+            }
+            MountStepKind::DenyDir => {
+                let has_narrower_grant = granted_mounts
+                    .iter()
+                    .any(|grant| grant != &path && grant.starts_with(&path));
+                if has_narrower_grant {
+                    ensure_traversable_parents(
+                        &mut arguments,
+                        &mut traversable_chmod_targets,
+                        &active_traversable_masks,
+                        &path,
+                    );
+                    arguments.extend([
+                        RuntimeString::from("--perms"),
+                        RuntimeString::from("0311"),
+                        RuntimeString::from("--tmpfs"),
+                        runtime(&path),
+                    ]);
+                    if !active_traversable_masks.contains(&path) {
+                        active_traversable_masks.push(path.clone());
+                    }
+                    if !traversable_chmod_targets.contains(&path) {
+                        traversable_chmod_targets.push(path.clone());
+                    }
+                    if !synthetic_roots.contains(&path) {
+                        synthetic_roots.push(path);
+                    }
+                } else {
+                    ensure_traversable_parents(
+                        &mut arguments,
+                        &mut traversable_chmod_targets,
+                        &active_traversable_masks,
+                        &path,
+                    );
+                    synthetic_roots.retain(|root| !root.starts_with(&path));
+                    arguments.extend([
+                        RuntimeString::from("--perms"),
+                        RuntimeString::from("000"),
+                        RuntimeString::from("--tmpfs"),
+                        runtime(&path),
+                        RuntimeString::from("--remount-ro"),
+                        runtime(&path),
+                    ]);
+                }
+            }
+        }
+    }
+
     #[cfg(target_os = "linux")]
     {
         let alias = Path::new("/mnt/wslg/distro");
@@ -235,16 +456,38 @@ pub fn build_bwrap_plan(
                 super::linux::wslg::ensure_supported_path(root)?;
             }
             arguments.extend([RuntimeString::from("--tmpfs"), runtime(alias)]);
+            if restricted_reads && !synthetic_roots.iter().any(|root| root == alias) {
+                synthetic_roots.push(alias.to_path_buf());
+            }
         }
         let interop = Path::new("/run/WSL");
         if interop.is_dir() {
             arguments.extend([RuntimeString::from("--tmpfs"), runtime(interop)]);
+            if restricted_reads && !synthetic_roots.iter().any(|root| root == interop) {
+                synthetic_roots.push(interop.to_path_buf());
+            }
         }
     }
-    arguments.extend([
-        RuntimeString::from("--chdir"),
-        request.cwd.as_runtime_string().clone(),
-    ]);
+
+    arguments.extend([RuntimeString::from("--proc"), RuntimeString::from("/proc")]);
+
+    traversable_chmod_targets.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+    for path in &traversable_chmod_targets {
+        arguments.extend([
+            RuntimeString::from("--chmod"),
+            RuntimeString::from("0111"),
+            runtime(path),
+        ]);
+    }
+
+    synthetic_roots.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+    for path in &synthetic_roots {
+        arguments.extend([RuntimeString::from("--remount-ro"), runtime(path)]);
+    }
+
+    let cwd_native = native(request.cwd.as_runtime_string())?;
+    let effective_cwd = remap_writable_alias(&cwd_native, &writable_aliases);
+    arguments.extend([RuntimeString::from("--chdir"), runtime(&effective_cwd)]);
     Ok(BwrapPlan {
         arguments,
         missing_protected_paths,
@@ -302,5 +545,278 @@ mod tests {
             .arguments
             .windows(3)
             .any(|part| part[0] == "--ro-bind" && part[1] == "/" && part[2] == "/"));
+    }
+
+    #[test]
+    fn restricted_reads_seal_synthetic_root_and_dev_after_mounts() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let source = temp.path().join("sources");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&source).unwrap();
+        let approved = source.join("approved.txt");
+        std::fs::write(&approved, "ok").unwrap();
+
+        let workspace_canonical = std::fs::canonicalize(&workspace).unwrap();
+        let approved_canonical = std::fs::canonicalize(&approved).unwrap();
+
+        let request = ExecRequest {
+            argv: vec!["true".into()],
+            cwd: runtime(&workspace_canonical).into(),
+            env: None,
+            timeout_ms: None,
+        };
+        let policy = SandboxPolicy {
+            readable_roots: Some(vec![
+                runtime(&workspace_canonical),
+                runtime(&approved_canonical),
+            ]),
+            writable_roots: vec![runtime(&workspace_canonical)],
+            exclude_tmpdir_env_var: Some(true),
+            exclude_slash_tmp: Some(true),
+            include_platform_defaults: Some(true),
+            ..Default::default()
+        };
+        let plan = build_bwrap_plan(&request, &policy, &RuntimeEnv::new()).unwrap();
+        let owned_args: Vec<String> = plan
+            .arguments
+            .iter()
+            .map(|s| s.try_to_utf8().unwrap())
+            .collect();
+        let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+
+        assert!(args.windows(2).any(|w| w == ["--tmpfs", "/"]));
+        assert!(args.windows(2).any(|w| w == ["--dev", "/dev"]));
+        let proc_idx = args
+            .windows(2)
+            .position(|w| w == ["--proc", "/proc"])
+            .expect("--proc /proc present");
+        let dev_seal_idx = args
+            .windows(2)
+            .position(|w| w == ["--remount-ro", "/dev"])
+            .expect("--remount-ro /dev present");
+        let root_seal_idx = args
+            .windows(2)
+            .position(|w| w == ["--remount-ro", "/"])
+            .expect("--remount-ro / present");
+        let chdir_idx = args
+            .iter()
+            .position(|arg| *arg == "--chdir")
+            .expect("--chdir present");
+
+        assert!(proc_idx < dev_seal_idx);
+        assert!(dev_seal_idx < root_seal_idx);
+        assert!(root_seal_idx < chdir_idx);
+    }
+
+    #[test]
+    fn explicit_root_readable_grant_skips_synthetic_root_sealing() {
+        let request = ExecRequest {
+            argv: vec!["true".into()],
+            cwd: "/tmp".into(),
+            env: None,
+            timeout_ms: None,
+        };
+        let mut policy = SandboxPolicy {
+            readable_roots: Some(vec!["/".into()]),
+            ..Default::default()
+        };
+        policy.enforce_filesystem_read_only();
+        let plan = build_bwrap_plan(&request, &policy, &RuntimeEnv::new()).unwrap();
+        let owned_args: Vec<String> = plan
+            .arguments
+            .iter()
+            .map(|s| s.try_to_utf8().unwrap())
+            .collect();
+        let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+        assert!(args.windows(3).any(|w| w == ["--ro-bind", "/", "/"]));
+        assert!(!args.windows(2).any(|w| w == ["--remount-ro", "/"]));
+        assert!(!args.windows(2).any(|w| w == ["--remount-ro", "/dev"]));
+    }
+
+    #[test]
+    fn narrower_writable_child_reopens_denied_parent_and_seals_mask_traversable() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let blocked = workspace.join("blocked");
+        let mid = blocked.join("nested");
+        let allowed = mid.join("allowed");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::write(blocked.join("secret.txt"), "secret").unwrap();
+
+        let workspace_canonical = std::fs::canonicalize(&workspace).unwrap();
+        let blocked_canonical = std::fs::canonicalize(&blocked).unwrap();
+        let mid_canonical = std::fs::canonicalize(&mid).unwrap();
+        let allowed_canonical = std::fs::canonicalize(&allowed).unwrap();
+
+        let request = ExecRequest {
+            argv: vec!["true".into()],
+            cwd: runtime(&workspace_canonical).into(),
+            env: None,
+            timeout_ms: None,
+        };
+        let policy = SandboxPolicy {
+            writable_roots: vec![runtime(&workspace_canonical), runtime(&allowed_canonical)],
+            deny_read_subpaths: Some(vec![runtime(&blocked_canonical)]),
+            exclude_tmpdir_env_var: Some(true),
+            exclude_slash_tmp: Some(true),
+            ..Default::default()
+        };
+        let plan = build_bwrap_plan(&request, &policy, &RuntimeEnv::new()).unwrap();
+        let owned_args: Vec<String> = plan
+            .arguments
+            .iter()
+            .map(|s| s.try_to_utf8().unwrap())
+            .collect();
+        let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+
+        let blocked_str = runtime(&blocked_canonical).try_to_utf8().unwrap();
+        let mid_str = runtime(&mid_canonical).try_to_utf8().unwrap();
+        let allowed_str = runtime(&allowed_canonical).try_to_utf8().unwrap();
+
+        let mask_idx = args
+            .windows(4)
+            .position(|w| w == ["--perms", "0311", "--tmpfs", blocked_str.as_str()])
+            .expect("traversable tmpfs mask emitted before child mount");
+        let mid_dir_idx = args
+            .windows(4)
+            .position(|w| w == ["--perms", "0311", "--dir", mid_str.as_str()])
+            .expect("intermediate dir created before child mount");
+        let allowed_bind_idx = args
+            .windows(3)
+            .position(|w| w == ["--bind", allowed_str.as_str(), allowed_str.as_str()])
+            .expect("child writable bind emitted");
+        let mid_chmod_idx = args
+            .windows(3)
+            .position(|w| w == ["--chmod", "0111", mid_str.as_str()])
+            .expect("intermediate dir stripped of write bit");
+        let blocked_chmod_idx = args
+            .windows(3)
+            .position(|w| w == ["--chmod", "0111", blocked_str.as_str()])
+            .expect("mask dir stripped of write bit");
+        let blocked_seal_idx = args
+            .windows(2)
+            .position(|w| w == ["--remount-ro", blocked_str.as_str()])
+            .expect("mask tmpfs sealed read-only");
+
+        assert!(mask_idx < mid_dir_idx);
+        assert!(mid_dir_idx < allowed_bind_idx);
+        assert!(allowed_bind_idx < mid_chmod_idx);
+        assert!(mid_chmod_idx < blocked_chmod_idx);
+        assert!(blocked_chmod_idx < blocked_seal_idx);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_writable_root_remaps_read_only_and_deny_subpaths() {
+        let temp = tempfile::tempdir().unwrap();
+        let real_root = temp.path().join("real");
+        let locked_link_target = temp.path().join("outside-target");
+        std::fs::create_dir_all(&real_root).unwrap();
+        std::fs::write(&locked_link_target, "outside").unwrap();
+        let alias_root = temp.path().join("alias");
+        std::os::unix::fs::symlink(&real_root, &alias_root).unwrap();
+        std::os::unix::fs::symlink(&locked_link_target, real_root.join("escape-link")).unwrap();
+
+        let request = ExecRequest {
+            argv: vec!["true".into()],
+            cwd: runtime(&alias_root).into(),
+            env: None,
+            timeout_ms: None,
+        };
+        let policy = SandboxPolicy {
+            writable_roots: vec![runtime(&alias_root)],
+            read_only_subpaths: Some(vec![runtime(&alias_root.join("escape-link"))]),
+            exclude_tmpdir_env_var: Some(true),
+            exclude_slash_tmp: Some(true),
+            ..Default::default()
+        };
+        let err = build_bwrap_plan(&request, &policy, &RuntimeEnv::new())
+            .err()
+            .expect("mutable symlink under symlinked writable root must be rejected");
+        assert!(err.contains("symlink"), "unexpected error: {err}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_live_restricted_reads_seal_synthetic_mounts_and_preserve_carveouts() {
+        use crate::types::sandbox::SandboxBackend;
+        use std::process::Command;
+
+        let sandbox = crate::sandbox::LinuxSandbox::new();
+        if !sandbox.is_available() {
+            // In unit test binaries without the adjacent helper built yet, locate target/<profile>/klaus-sandbox-linux if present.
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let blocked = workspace.join("blocked");
+        let reopened = blocked.join("allowed");
+        let sources = temp.path().join("sources");
+        std::fs::create_dir_all(&reopened).unwrap();
+        std::fs::create_dir_all(&sources).unwrap();
+        std::fs::write(blocked.join("secret.txt"), "top-secret").unwrap();
+        let approved = sources.join("approved.txt");
+        std::fs::write(&approved, "approved-payload").unwrap();
+
+        let script = r#"
+            set -eu
+            test "$(cat "$1")" = "approved-payload"
+            printf ok > /dev/null
+            if mv "$2" "$2.renamed" 2>/dev/null; then exit 21; fi
+            if mkdir /dev/ungranted 2>/dev/null; then exit 22; fi
+            if mkdir /ungranted-root-dir 2>/dev/null; then exit 23; fi
+            if ls "$3" >/dev/null 2>&1; then exit 24; fi
+            if cat "$3/secret.txt" >/dev/null 2>&1; then exit 25; fi
+            printf carved > "$4/out.txt"
+        "#;
+        let request = ExecRequest {
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                script.into(),
+                "probe".into(),
+                runtime(&approved),
+                runtime(&sources),
+                runtime(&blocked),
+                runtime(&reopened),
+            ],
+            cwd: runtime(&workspace).into(),
+            env: None,
+            timeout_ms: None,
+        };
+        let policy = SandboxPolicy {
+            readable_roots: Some(vec![runtime(&workspace), runtime(&approved)]),
+            writable_roots: vec![runtime(&workspace), runtime(&reopened)],
+            deny_read_subpaths: Some(vec![runtime(&blocked)]),
+            exclude_tmpdir_env_var: Some(true),
+            exclude_slash_tmp: Some(true),
+            include_platform_defaults: Some(true),
+            ..Default::default()
+        };
+        let spec = sandbox.transform(&request, &policy);
+        let file = spec.file.try_to_utf8().unwrap();
+        let spec_args: Vec<String> = spec.args.iter().map(|s| s.try_to_utf8().unwrap()).collect();
+        let cwd = spec.cwd.as_runtime_string().try_to_utf8().unwrap();
+        let output = Command::new(&file)
+            .args(&spec_args)
+            .current_dir(&cwd)
+            .output()
+            .unwrap();
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("namespace")
+                    || stderr.contains("unshare")
+                    || stderr.contains("Operation not permitted"),
+                "live Linux sandbox failed unexpectedly (status {:?}): {stderr}",
+                output.status.code()
+            );
+            return;
+        }
+        assert_eq!(
+            std::fs::read_to_string(reopened.join("out.txt")).unwrap(),
+            "carved"
+        );
     }
 }

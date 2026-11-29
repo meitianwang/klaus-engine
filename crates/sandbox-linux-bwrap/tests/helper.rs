@@ -98,3 +98,112 @@ fn published_helper_confines_workspace_or_reports_namespace_setup_failure() {
         eprintln!("The namespace setup was unavailable and failed closed: {error}");
     }
 }
+
+#[test]
+fn published_helper_seals_synthetic_root_and_dev_while_keeping_approved_mounts_and_carveouts() {
+    let fixture = Fixture::new();
+    let workspace = fixture.0.join("workspace");
+    let blocked = workspace.join("blocked");
+    let reopened = blocked.join("nested").join("allowed");
+    let sources = fixture.0.join("sources");
+    let real_file = fixture.0.join("outside").join("target.txt");
+    fs::create_dir_all(&reopened).unwrap();
+    fs::create_dir_all(&sources).unwrap();
+    fs::create_dir_all(real_file.parent().unwrap()).unwrap();
+    fs::write(blocked.join("secret.txt"), b"secret").unwrap();
+    fs::write(&real_file, b"approved-via-symlink").unwrap();
+    let approved_link = sources.join("approved.txt");
+    std::os::unix::fs::symlink(&real_file, &approved_link).unwrap();
+
+    let helper = env!("CARGO_BIN_EXE_klaus-sandbox-linux");
+    let mut cmd = Command::new(helper);
+    cmd.args(["--klaus-bubblewrap", "--protect-missing"])
+        .arg(workspace.join(".git"))
+        .args([
+            "--",
+            "--die-with-parent",
+            "--new-session",
+            "--unshare-user",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--cap-drop",
+            "ALL",
+            "--unshare-net",
+            "--tmpfs",
+            "/",
+            "--dev",
+            "/dev",
+        ]);
+    for sys_dir in ["/bin", "/sbin", "/usr", "/etc", "/lib", "/lib64"] {
+        let p = std::path::Path::new(sys_dir);
+        if p.exists() {
+            cmd.arg("--ro-bind").arg(p).arg(p);
+        }
+    }
+    cmd.arg("--bind")
+        .arg(&workspace)
+        .arg(&workspace)
+        .arg("--ro-bind")
+        .arg(&approved_link)
+        .arg(&approved_link)
+        .args(["--perms", "0311", "--tmpfs"])
+        .arg(&blocked)
+        .args(["--perms", "0311", "--dir"])
+        .arg(blocked.join("nested"))
+        .arg("--bind")
+        .arg(&reopened)
+        .arg(&reopened)
+        .args(["--proc", "/proc", "--chmod", "0111"])
+        .arg(blocked.join("nested"))
+        .args(["--chmod", "0111"])
+        .arg(&blocked)
+        .arg("--remount-ro")
+        .arg(&blocked)
+        .args(["--remount-ro", "/dev", "--remount-ro", "/", "--chdir"])
+        .arg(&workspace)
+        .args([
+            "--",
+            helper,
+            "--klaus-linux-sandbox",
+            "--network-restricted",
+            "--",
+            "/bin/sh",
+            "-c",
+            concat!(
+                "set -eu; ",
+                "test \"$(cat \"$1\")\" = 'approved-via-symlink'; ",
+                "if test -e \"$6\"; then exit 30; fi; ",
+                "printf ok > /dev/null; ",
+                "if mv \"$2\" \"$2.moved\" 2>/dev/null; then exit 31; fi; ",
+                "if mkdir /dev/ungranted 2>/dev/null; then exit 32; fi; ",
+                "if mkdir /root-ungranted 2>/dev/null; then exit 33; fi; ",
+                "if ls \"$4\" >/dev/null 2>&1; then exit 35; fi; ",
+                "if cat \"$4/secret.txt\" >/dev/null 2>&1; then exit 36; fi; ",
+                "if touch \"$4/nested/probe\" 2>/dev/null; then exit 37; fi; ",
+                "printf carved > \"$5/carved.txt\""
+            ),
+            "probe",
+        ])
+        .arg(&approved_link)
+        .arg(&sources)
+        .arg(&workspace)
+        .arg(&blocked)
+        .arg(&reopened)
+        .arg(&real_file)
+        .stderr(Stdio::from(File::create(fixture.0.join("stderr")).unwrap()));
+
+    let status = cmd.status().unwrap();
+    if status.success() {
+        assert_eq!(fs::read(reopened.join("carved.txt")).unwrap(), b"carved");
+    } else {
+        let error = fixture.error_text();
+        assert!(
+            error.contains("namespace")
+                || error.contains("unshare")
+                || error.contains("Operation not permitted"),
+            "unexpected helper failure (code {:?}): {error}",
+            status.code()
+        );
+    }
+}

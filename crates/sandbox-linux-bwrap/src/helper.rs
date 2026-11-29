@@ -105,9 +105,44 @@ mod imp {
             .map(|position| index + position)
             .ok_or("namespace target separator missing")?;
         let mut mounts = arguments[index..separator].to_vec();
+        let mut final_seals = Vec::new();
+        while mounts.len() >= 2 {
+            let len = mounts.len();
+            if mounts[len - 2] == "--chdir" || mounts[len - 2] == "--remount-ro" {
+                // Keep immediate `--perms ... --tmpfs X --remount-ro X` masks in place;
+                // only peel the trailing post-mount sealing sequence and `--chdir`.
+                if mounts[len - 2] == "--remount-ro"
+                    && len >= 4
+                    && mounts[len - 4] == "--tmpfs"
+                    && mounts[len - 3] == mounts[len - 1]
+                {
+                    break;
+                }
+                let pair: Vec<OsString> = mounts.drain(len - 2..).collect();
+                final_seals.splice(0..0, pair);
+            } else if len >= 3 && mounts[len - 3] == "--chmod" {
+                let triple: Vec<OsString> = mounts.drain(len - 3..).collect();
+                final_seals.splice(0..0, triple);
+            } else {
+                break;
+            }
+        }
         if !super::supervision::proc_mount_supported() {
             if let Some(position) = mounts.iter().position(|argument| argument == "--proc") {
                 mounts.drain(position..position + 2);
+                let masks_wsl = mounts.windows(2).any(|pair| {
+                    pair[0] == "--tmpfs" && (pair[1] == "/mnt/wslg/distro" || pair[1] == "/run/WSL")
+                });
+                if masks_wsl {
+                    mounts.extend([
+                        OsString::from("--perms"),
+                        OsString::from("555"),
+                        OsString::from("--tmpfs"),
+                        OsString::from("/proc"),
+                        OsString::from("--remount-ro"),
+                        OsString::from("/proc"),
+                    ]);
+                }
             }
         }
 
@@ -182,6 +217,27 @@ mod imp {
             .iter()
             .position(|argument| argument == "--")
             .ok_or("inner command separator missing")?;
+        let uses_synthetic_root = mounts
+            .windows(2)
+            .any(|pair| pair[0] == "--tmpfs" && pair[1] == "/");
+        if uses_synthetic_root && target.get(1).is_some_and(|arg| arg == super::HELPER) {
+            let helper_source = target.first().ok_or("inner helper executable missing")?;
+            let staged_helper = "/.klaus-sandbox-linux";
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_PATH)
+                .open(helper_source)
+                .map_err(|error| error.to_string())?;
+            let descriptor = file.as_raw_fd();
+            verify_mounts.push(format!("{descriptor}:{staged_helper}"));
+            mounts.extend([
+                OsString::from("--ro-bind"),
+                OsString::from(format!("/proc/self/fd/{descriptor}")),
+                OsString::from(staged_helper),
+            ]);
+            preserved_files.push(file);
+            target[0] = OsString::from(staged_helper);
+        }
         let mut options = Vec::new();
         for verification in verify_mounts {
             options.extend([
@@ -212,6 +268,7 @@ mod imp {
                 registry.into_os_string(),
             ]);
         }
+        mounts.extend(final_seals);
         let mut args = vec![OsString::from("klaus-bwrap")];
         args.extend(mounts);
         args.push(OsString::from("--"));

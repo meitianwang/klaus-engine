@@ -24,12 +24,11 @@ use super::unix::{UnixEnvironmentImage, UnixExecImage};
 #[cfg(target_os = "macos")]
 use super::unix_spawn::{
     PreparedExtraStdio, PreparedStdio, Rust193DirectPipeShadowPlan,
-    Rust193ForkFallbackShadowSpawner, UnregisteredUnixSpawnedProcess, MAX_UNIX_STDIO,
-    SHADOW_FORK_DESCRIPTOR_LOCK,
+    Rust193ForkFallbackShadowSpawner, UnregisteredUnixSpawnedProcess, SHADOW_FORK_DESCRIPTOR_LOCK,
 };
 use super::unix_spawn::{
     UnixExtraPipeDirection, UnixShadowSpawnError, UnixShadowSpawnRoute, UnixStdioDisposition,
-    UnixStdioPlan,
+    UnixStdioPlan, MAX_UNIX_STDIO,
 };
 use super::{ProcessImageDialect, ProcessTopology};
 
