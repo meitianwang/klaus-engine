@@ -1264,6 +1264,9 @@ pub struct EngineConfig {
     /// Non-secret host selection provenance.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_source: Option<crate::types::events::InferenceSource>,
+    /// Explicit per-endpoint proxy override supplied by custom model entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_proxy: Option<bool>,
     /// Cap on one response's output tokens. `None` — the default — means "as much
     /// as the model accepts": the session resolves it from the model's own declared
     /// ceiling at turn assembly. A fixed small default was worse than it looks: the
@@ -1708,6 +1711,7 @@ impl Default for EngineConfig {
             model_display_name: None,
             model_tiers: ModelTiers::default(),
             model_source: None,
+            use_proxy: None,
             max_output_tokens: None,
             model_max_output_tokens: None,
             model_context_window: None,

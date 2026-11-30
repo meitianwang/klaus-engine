@@ -111,6 +111,7 @@ struct Provider {
     model: Option<String>,
     protocol: Protocol,
     source_id: String,
+    transport_route: klaus_agent_core::provider::proxy_routing::TransportRoute,
     account_id: Option<String>,
     voice: Option<String>,
     transcription_model: Option<String>,
@@ -368,6 +369,10 @@ async fn provider(
                     api_key: token.access_token,
                     account_id: Some(token.account_id),
                     source_id: "subscription:codex".into(),
+                    transport_route:
+                        klaus_agent_core::provider::proxy_routing::TransportRoute::for_source(
+                            "codex",
+                        ),
                     protocol: Protocol::Frameless,
                     model: Some("gpt-live-1.1-codex".into()),
                     voice: Some("cove".into()),
@@ -386,6 +391,10 @@ async fn provider(
                     api_key,
                     account_id: None,
                     source_id: "subscription:zhipu".into(),
+                    transport_route:
+                        klaus_agent_core::provider::proxy_routing::TransportRoute::for_source(
+                            "zhipu",
+                        ),
                     protocol: Protocol::Glm,
                     model: Some("glm-realtime-air".into()),
                     voice: None,
@@ -477,6 +486,10 @@ async fn provider(
                     api_key,
                     account_id: None,
                     source_id: "subscription:qoder".into(),
+                    transport_route:
+                        klaus_agent_core::provider::proxy_routing::TransportRoute::for_source(
+                            "qoder",
+                        ),
                     protocol: Protocol::Qoder,
                     credential_identity,
                     model: None,
@@ -553,6 +566,11 @@ async fn provider(
         .map_err(|_| "The realtime source credentials could not be read")?
         .filter(|key| !key.trim().is_empty())
         .ok_or("The selected realtime source has no stored API credential")?;
+    let explicit_use_proxy = entry["useProxy"].as_bool().unwrap_or_else(|| {
+        klaus_agent_core::provider::proxy_routing::default_use_proxy_for_custom_endpoint(Some(
+            base_url.as_str(),
+        ))
+    });
     Ok(Provider {
         credential_identity: credential_identity(&[&api_key]),
         sideband_base_url: base_url.clone(),
@@ -561,6 +579,9 @@ async fn provider(
         model: Some(model.into()),
         protocol,
         source_id: id.into(),
+        transport_route: klaus_agent_core::provider::proxy_routing::TransportRoute::explicit(
+            explicit_use_proxy,
+        ),
         account_id: None,
         voice: realtime["voice"]
             .as_str()
@@ -575,18 +596,7 @@ async fn provider(
     })
 }
 fn http_client(source: &Provider) -> Result<reqwest::Client, String> {
-    let builder = if source.source_id.is_empty() || source.source_id == "custom" {
-        let use_proxy =
-            klaus_agent_core::provider::proxy_routing::default_use_proxy_for_custom_endpoint(Some(
-                source.base_url.as_str(),
-            ));
-        klaus_agent_core::provider::proxy_routing::client_builder_for_route(
-            &klaus_agent_core::provider::proxy_routing::TransportRoute::explicit(use_proxy),
-        )
-    } else {
-        klaus_agent_core::provider::proxy_routing::client_builder_for_source(&source.source_id)
-    };
-    builder
+    klaus_agent_core::provider::proxy_routing::client_builder_for_route(&source.transport_route)
         .timeout(CONNECT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -1778,6 +1788,181 @@ where
     }
     Ok(())
 }
+enum SidebandWs {
+    Direct(
+        Box<
+            tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+        >,
+    ),
+    Proxied(Box<tokio_tungstenite::WebSocketStream<reqwest::Upgraded>>),
+}
+
+impl SidebandWs {
+    async fn close(
+        &mut self,
+        msg: Option<tokio_tungstenite::tungstenite::protocol::CloseFrame<'_>>,
+    ) -> Result<(), tokio_tungstenite::tungstenite::Error> {
+        match self {
+            Self::Direct(ws) => (**ws).close(msg).await,
+            Self::Proxied(ws) => (**ws).close(msg).await,
+        }
+    }
+}
+
+impl futures::Stream for SidebandWs {
+    type Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        match &mut *self {
+            Self::Direct(ws) => std::pin::Pin::new(ws).poll_next(cx),
+            Self::Proxied(ws) => std::pin::Pin::new(ws).poll_next(cx),
+        }
+    }
+}
+
+impl futures::Sink<WsMessage> for SidebandWs {
+    type Error = tokio_tungstenite::tungstenite::Error;
+
+    fn poll_ready(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        match &mut *self {
+            Self::Direct(ws) => std::pin::Pin::new(ws).poll_ready(cx),
+            Self::Proxied(ws) => std::pin::Pin::new(ws).poll_ready(cx),
+        }
+    }
+
+    fn start_send(mut self: std::pin::Pin<&mut Self>, item: WsMessage) -> Result<(), Self::Error> {
+        match &mut *self {
+            Self::Direct(ws) => std::pin::Pin::new(ws).start_send(item),
+            Self::Proxied(ws) => std::pin::Pin::new(ws).start_send(item),
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        match &mut *self {
+            Self::Direct(ws) => std::pin::Pin::new(ws).poll_flush(cx),
+            Self::Proxied(ws) => std::pin::Pin::new(ws).poll_flush(cx),
+        }
+    }
+
+    fn poll_close(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        match &mut *self {
+            Self::Direct(ws) => std::pin::Pin::new(ws).poll_close(cx),
+            Self::Proxied(ws) => std::pin::Pin::new(ws).poll_close(cx),
+        }
+    }
+}
+
+async fn connect_sideband_websocket(
+    source: &Provider,
+    request: tokio_tungstenite::tungstenite::handshake::client::Request,
+) -> Result<SidebandWs, tokio_tungstenite::tungstenite::Error> {
+    let uri_text = request.uri().to_string();
+    let http_url = if let Some(rest) = uri_text.strip_prefix("wss://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = uri_text.strip_prefix("ws://") {
+        format!("http://{rest}")
+    } else {
+        uri_text.clone()
+    };
+    let should_use_proxy = reqwest::Url::parse(&http_url)
+        .ok()
+        .and_then(|parsed| {
+            klaus_agent_core::provider::proxy_routing::resolve_proxy_for_url(
+                &source.transport_route,
+                &parsed,
+            )
+        })
+        .is_some();
+
+    if !should_use_proxy {
+        let (ws, _) = tokio_tungstenite::connect_async(request).await?;
+        return Ok(SidebandWs::Direct(Box::new(ws)));
+    }
+
+    let challenge = tokio_tungstenite::tungstenite::handshake::client::generate_key();
+    let mut header_map = reqwest::header::HeaderMap::new();
+    for (name, val) in request.headers() {
+        if let (Ok(hn), Ok(hv)) = (
+            reqwest::header::HeaderName::from_bytes(name.as_str().as_bytes()),
+            reqwest::header::HeaderValue::from_bytes(val.as_bytes()),
+        ) {
+            header_map.insert(hn, hv);
+        }
+    }
+    header_map.insert(
+        reqwest::header::CONNECTION,
+        reqwest::header::HeaderValue::from_static("Upgrade"),
+    );
+    header_map.insert(
+        reqwest::header::UPGRADE,
+        reqwest::header::HeaderValue::from_static("websocket"),
+    );
+    header_map.insert(
+        "sec-websocket-version",
+        reqwest::header::HeaderValue::from_static("13"),
+    );
+    if let Ok(hv) = reqwest::header::HeaderValue::from_str(&challenge) {
+        header_map.insert("sec-websocket-key", hv);
+    }
+
+    let client = source.transport_route.http1_client();
+    let response = client
+        .get(&http_url)
+        .version(reqwest::Version::HTTP_11)
+        .headers(header_map)
+        .send()
+        .await
+        .map_err(|err| {
+            tokio_tungstenite::tungstenite::Error::Io(std::io::Error::other(err.to_string()))
+        })?;
+    let status = response.status();
+    if status != reqwest::StatusCode::SWITCHING_PROTOCOLS {
+        let body = response.bytes().await.ok().map(|b| b.to_vec());
+        let http_resp = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(status.as_u16())
+            .body(body)
+            .unwrap_or_else(|_| tokio_tungstenite::tungstenite::http::Response::new(None));
+        return Err(tokio_tungstenite::tungstenite::Error::Http(http_resp));
+    }
+    let expected_accept =
+        tokio_tungstenite::tungstenite::handshake::derive_accept_key(challenge.as_bytes());
+    let valid_accept = response
+        .headers()
+        .get("sec-websocket-accept")
+        .and_then(|v| v.to_str().ok())
+        == Some(expected_accept.as_str());
+    if !valid_accept {
+        return Err(tokio_tungstenite::tungstenite::Error::Protocol(
+            tokio_tungstenite::tungstenite::error::ProtocolError::SecWebSocketAcceptKeyMismatch,
+        ));
+    }
+    let upgraded = response.upgrade().await.map_err(|err| {
+        tokio_tungstenite::tungstenite::Error::Io(std::io::Error::other(err.to_string()))
+    })?;
+    Ok(SidebandWs::Proxied(Box::new(
+        tokio_tungstenite::WebSocketStream::from_raw_socket(
+            upgraded,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await,
+    )))
+}
+
 fn sideband_request(
     source: &Provider,
     params: &wire::RealtimeStartParams,
@@ -1916,7 +2101,7 @@ async fn run(
         let delays = [100, 300, 800];
         let mut attempt = 0;
         loop {
-            let result = tokio_tungstenite::connect_async(request.clone()).await;
+            let result = connect_sideband_websocket(&source, request.clone()).await;
             let activating = matches!(&result,Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status().as_u16()==404);
             if activating && attempt < delays.len() {
                 tokio::time::sleep(Duration::from_millis(delays[attempt])).await;
@@ -1930,7 +2115,7 @@ async fn run(
         value = tokio::time::timeout(CONNECT_TIMEOUT, connect) => value.map_err(|_| "The realtime sideband connection timed out".to_string()).and_then(|value| value.map_err(|error| qoder_connect_message(&source, &error).unwrap_or_else(|| format!("The realtime sideband connection failed: {error}")))),
         _ = cancellation.changed() => Err("Realtime startup was cancelled".into()),
     };
-    let (mut socket, _) = match socket {
+    let mut socket = match socket {
         Ok(socket) => socket,
         Err(error) => {
             if hangup(&source, &call.call_id).await.is_ok() {
@@ -2228,6 +2413,9 @@ mod wire_contract_tests {
             ]),
             account_id: Some("synthetic-account".into()),
             source_id: "subscription:codex".into(),
+            transport_route: klaus_agent_core::provider::proxy_routing::TransportRoute::for_source(
+                "codex",
+            ),
             protocol,
             model: Some("voice-model".into()),
             voice: Some("cove".into()),
@@ -2272,5 +2460,38 @@ mod wire_contract_tests {
             "ws://127.0.0.1:12345/backend-api/codex/live/rtc_one"
         );
         assert!(request.headers().get("ChatGPT-Account-Id").is_none());
+    }
+
+    #[test]
+    fn configure_network_proxy_params_distinguish_null_from_omitted_and_reject_unknown_fields() {
+        let omitted: wire::EngineConfigureNetworkProxyParams =
+            serde_json::from_value(json!({})).unwrap();
+        assert_eq!(omitted.system_proxy_url, None);
+
+        let cleared: wire::EngineConfigureNetworkProxyParams =
+            serde_json::from_value(json!({ "systemProxyUrl": null, "password": "" })).unwrap();
+        assert_eq!(cleared.system_proxy_url, Some(None));
+        assert_eq!(cleared.password.as_deref(), Some(""));
+
+        let populated: wire::EngineConfigureNetworkProxyParams = serde_json::from_value(json!({
+            "systemProxyUrl": "http://127.0.0.1:7890",
+            "systemBypass": ["localhost", "*.internal.invalid"],
+            "internationalSources": ["bailian"],
+            "password": "synthetic-secret"
+        }))
+        .unwrap();
+        assert_eq!(
+            populated.system_proxy_url,
+            Some(Some("http://127.0.0.1:7890".to_string()))
+        );
+        assert_eq!(
+            populated.international_sources,
+            Some(vec!["bailian".to_string()])
+        );
+
+        let unknown_rejected = serde_json::from_value::<wire::EngineConfigureNetworkProxyParams>(
+            json!({ "settings": {} }),
+        );
+        assert!(unknown_rejected.is_err());
     }
 }

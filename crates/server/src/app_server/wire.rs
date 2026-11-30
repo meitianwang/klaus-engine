@@ -2272,11 +2272,20 @@ pub enum WindowsSandboxReadiness {
     UpdateRequired,
 }
 
+fn deserialize_optional_nullable_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EngineConfigureNetworkProxyParams {
     /// OS proxy URL observed by the host when mode is `system` (`Some(None)` clears it; `None` keeps previous).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_string")]
     pub system_proxy_url: Option<Option<String>>,
     /// OS proxy bypass entries observed by the host.
     #[serde(default)]

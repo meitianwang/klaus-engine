@@ -230,3 +230,88 @@ async fn split_pool_routes_proxied_source_via_proxy_and_keeps_domestic_source_di
     let _ = origin_task.await;
     configure_network_proxy(prev);
 }
+
+#[tokio::test]
+async fn socks5_pool_authenticates_and_resolves_remote_dns_without_local_leak() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let prev = current_network_proxy();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socks_port = listener.local_addr().unwrap().port();
+
+    let socks_task = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut greeting = [0u8; 4];
+        let n = sock.read(&mut greeting).await.unwrap();
+        assert!(n >= 3);
+        assert_eq!(greeting[0], 0x05);
+        assert!(
+            greeting[2..n].contains(&0x02),
+            "client must offer RFC1929 auth"
+        );
+        sock.write_all(&[0x05, 0x02]).await.unwrap();
+
+        let mut auth_hdr = [0u8; 2];
+        sock.read_exact(&mut auth_hdr).await.unwrap();
+        assert_eq!(auth_hdr[0], 0x01);
+        let ulen = auth_hdr[1] as usize;
+        let mut user = vec![0u8; ulen];
+        sock.read_exact(&mut user).await.unwrap();
+        let mut plen_buf = [0u8; 1];
+        sock.read_exact(&mut plen_buf).await.unwrap();
+        let mut pass = vec![0u8; plen_buf[0] as usize];
+        sock.read_exact(&mut pass).await.unwrap();
+        assert_eq!(user, b"socks-unit");
+        assert_eq!(pass, b"synthetic-socks-pass");
+        sock.write_all(&[0x01, 0x00]).await.unwrap();
+
+        let mut req_hdr = [0u8; 5];
+        sock.read_exact(&mut req_hdr).await.unwrap();
+        assert_eq!(req_hdr[0], 0x05);
+        assert_eq!(req_hdr[1], 0x01);
+        assert_eq!(req_hdr[3], 0x03, "socks5h must send ATYP=0x03 domain");
+        let dlen = req_hdr[4] as usize;
+        let mut domain = vec![0u8; dlen];
+        sock.read_exact(&mut domain).await.unwrap();
+        assert_eq!(domain, b"remote-only.example.invalid");
+        let mut port_buf = [0u8; 2];
+        sock.read_exact(&mut port_buf).await.unwrap();
+        assert_eq!(u16::from_be_bytes(port_buf), 80);
+
+        sock.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+            .await
+            .unwrap();
+        let mut http_req = vec![0u8; 512];
+        let _ = sock.read(&mut http_req).await.unwrap();
+        sock.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: close\r\n\r\nvia-socks5",
+        )
+        .await
+        .unwrap();
+    });
+
+    let mut settings = NetworkProxySettings::from_config_json(&json!({
+        "mode": "manual",
+        "protocol": "socks5",
+        "host": "127.0.0.1",
+        "port": socks_port,
+        "authEnabled": true,
+        "username": "socks-unit"
+    }));
+    settings.password = Some("synthetic-socks-pass".to_string());
+    configure_network_proxy(settings);
+
+    let client = http_client_for_source("subscription");
+    let body = client
+        .get("http://remote-only.example.invalid/v1/messages")
+        .send()
+        .await
+        .expect("reqwest socks feature must establish authenticated socks5h tunnel")
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(body, "via-socks5");
+
+    socks_task.await.unwrap();
+    configure_network_proxy(prev);
+}

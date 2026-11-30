@@ -69,7 +69,7 @@ tracing = "0.1"
 # `rustls-tls-native-roots` for the reason spelled out on the workspace reqwest
 # entry: baked webpki roots cannot see an inspecting proxy's root, so the model
 # provider leg fails at certificate validation.
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-native-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-native-roots", "socks"] }
 base64 = "0.22"
 # Prompt-image decode/encode and indexed PNG quantization.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }

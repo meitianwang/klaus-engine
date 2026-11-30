@@ -55,7 +55,7 @@ rustls-native-certs = "0.8"
 # provider leg fails at certificate validation.
 # `gzip` so outgoing requests advertise the same Accept-Encoding the hub
 # protocol's Go transport always sends; responses decode transparently.
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "http2", "gzip", "rustls-tls-native-roots"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "http2", "gzip", "rustls-tls-native-roots", "socks"] }
 sha2 = "0.10"
 hmac = "0.12"
 url = "2"

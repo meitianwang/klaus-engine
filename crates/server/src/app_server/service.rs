@@ -4882,7 +4882,7 @@ const INIT_RESOLVER_FIELDS: &[&str] = &[
     "capabilitiesByModel",
     "pricing",
 ];
-const INIT_RESOLVER_CONFIG_FIELDS: &[&str] = &["model", "modelTiers", "contextWindow"];
+const INIT_RESOLVER_CONFIG_FIELDS: &[&str] = &["model", "modelTiers", "contextWindow", "useProxy"];
 
 async fn resolve_raw_model_provider(
     state: &AppServerState,
@@ -7364,6 +7364,7 @@ struct NetworkProxyRuntimeHint {
     system_proxy_url: Option<String>,
     system_bypass: Vec<String>,
     international_sources: Option<Vec<String>>,
+    runtime_password: Option<String>,
 }
 
 fn detect_international_sources_from_stores(
@@ -7416,20 +7417,23 @@ async fn apply_network_proxy_rpc(
     state: &AppServerState,
     params: wire::EngineConfigureNetworkProxyParams,
 ) -> Result<wire::EngineConfigureNetworkProxyResult, String> {
-    if let Some(password_edit) = params.password {
-        let store = state.credential_store.as_ref().ok_or_else(|| {
-            "cannot store network proxy password without an endpoint credential store".to_string()
-        })?;
-        if password_edit.is_empty() {
-            store
-                .delete(NETWORK_PROXY_PASSWORD_CREDENTIAL_KEY)
-                .await
-                .map_err(|err| format!("failed to clear network proxy password: {err}"))?;
-        } else {
-            store
-                .set(NETWORK_PROXY_PASSWORD_CREDENTIAL_KEY, &password_edit)
-                .await
-                .map_err(|err| format!("failed to store network proxy password: {err}"))?;
+    if let Some(ref password_edit) = params.password {
+        if let Some(store) = state.credential_store.as_ref() {
+            if password_edit.is_empty() {
+                let _ = store.delete(NETWORK_PROXY_PASSWORD_CREDENTIAL_KEY).await;
+            } else {
+                let existing = store
+                    .get(NETWORK_PROXY_PASSWORD_CREDENTIAL_KEY)
+                    .await
+                    .ok()
+                    .flatten();
+                if existing.as_deref() != Some(password_edit.as_str()) {
+                    store
+                        .set(NETWORK_PROXY_PASSWORD_CREDENTIAL_KEY, password_edit)
+                        .await
+                        .map_err(|err| format!("failed to store network proxy password: {err}"))?;
+                }
+            }
         }
     }
     {
@@ -7438,6 +7442,13 @@ async fn apply_network_proxy_rpc(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.host_configured = true;
+        if let Some(password_edit) = params.password {
+            guard.runtime_password = if password_edit.is_empty() {
+                None
+            } else {
+                Some(password_edit)
+            };
+        }
         if let Some(sys_url) = params.system_proxy_url {
             guard.system_proxy_known = true;
             guard.system_proxy_url = sys_url
@@ -7498,7 +7509,11 @@ async fn refresh_network_proxy_from_document(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     let stored_password = read_network_proxy_password(state).await;
-    let has_password = stored_password.is_some();
+    let effective_password = hint
+        .runtime_password
+        .or(stored_password)
+        .filter(|v| !v.is_empty());
+    let has_password = effective_password.is_some();
 
     if raw_proxy.is_none() && !hint.host_configured && !force_configured {
         return Ok(wire::EngineConfigureNetworkProxyResult {
@@ -7515,7 +7530,7 @@ async fn refresh_network_proxy_from_document(
         },
     };
     if settings.auth_enabled {
-        settings.password = stored_password;
+        settings.password = effective_password;
     }
 
     let mut intl = detect_international_sources_from_stores(&state.config_path);

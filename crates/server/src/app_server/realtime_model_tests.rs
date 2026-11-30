@@ -13,6 +13,9 @@ fn source() -> Provider {
         model: None,
         protocol: Protocol::Qoder,
         source_id: "subscription:qoder".into(),
+        transport_route: klaus_agent_core::provider::proxy_routing::TransportRoute::for_source(
+            "qoder",
+        ),
         account_id: None,
         voice: Some("longanqian".into()),
         transcription_model: None,
