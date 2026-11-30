@@ -34,7 +34,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 schemars = "0.8"
 thiserror = { workspace = true }
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "macros", "time", "net", "io-util", "io-std", "fs"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "macros", "time", "net", "io-util", "io-std", "fs", "process"] }
 async-trait = "0.1"
 async-stream = "0.3"
 futures = "0.3"

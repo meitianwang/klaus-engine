@@ -771,6 +771,75 @@ const COVERAGE: &[(&str, Reach)] = &[
     ("SessionUpdateTitle", Reach::Called),
     ("SessionRenameThread", Reach::Called),
     ("SessionUpdateThreadHostMetadata", Reach::Called),
+    // ---- Endpoint workspace filesystem, exec, search, and process surface ---
+    (
+        "FsReadDirectory",
+        Reach::Withheld("remote and desktop workspace panels read remote directories through the facade; the CLI runs directly on its local working tree"),
+    ),
+    (
+        "FsGetMetadata",
+        Reach::Withheld("remote and desktop workspace panels stat paths through the facade; the CLI inspects local files directly"),
+    ),
+    (
+        "FsReadFile",
+        Reach::Withheld("remote and desktop workspace panels read files through the facade; the CLI reads local files directly"),
+    ),
+    (
+        "FsWriteFile",
+        Reach::Withheld("remote and desktop workspace editors write files through the facade; the CLI edits local files directly"),
+    ),
+    (
+        "FsCreateDirectory",
+        Reach::Withheld("remote and desktop workspace operations create directories through the facade; the CLI operates locally"),
+    ),
+    (
+        "FsRemove",
+        Reach::Withheld("remote and desktop workspace operations remove entries through the facade; the CLI operates locally"),
+    ),
+    (
+        "FsRename",
+        Reach::Withheld("remote and desktop workspace operations rename entries through the facade; the CLI operates locally"),
+    ),
+    (
+        "CommandExec",
+        Reach::Withheld("remote and desktop git/diff inspection runs bounded commands through the facade; the CLI runs local subprocesses directly"),
+    ),
+    (
+        "WorkspaceFileSearch",
+        Reach::Withheld("remote and desktop file pickers rank workspace files through the facade; the CLI uses in-process file indexing"),
+    ),
+    (
+        "WorkspaceFileSearchSessionStart",
+        Reach::Withheld("interactive desktop typeahead pins a search snapshot across keystrokes; the CLI has no GUI picker"),
+    ),
+    (
+        "WorkspaceFileSearchSessionQuery",
+        Reach::Withheld("interactive desktop typeahead queries its held search snapshot; the CLI has no GUI picker"),
+    ),
+    (
+        "WorkspaceFileSearchSessionStop",
+        Reach::Withheld("interactive desktop typeahead releases its held search snapshot; the CLI has no GUI picker"),
+    ),
+    (
+        "ProcessSpawn",
+        Reach::Withheld("the desktop terminal panel spawns interactive shell sessions through the facade; the CLI already runs inside the user's terminal"),
+    ),
+    (
+        "ProcessWriteStdin",
+        Reach::Withheld("the desktop terminal panel forwards stdin to spawned shell sessions; the CLI has no embedded terminal panel"),
+    ),
+    (
+        "ProcessResizePty",
+        Reach::Withheld("the desktop terminal panel resizes spawned PTY sessions; the CLI has no embedded terminal panel"),
+    ),
+    (
+        "ProcessKill",
+        Reach::Withheld("the desktop terminal panel terminates spawned shell sessions; the CLI has no embedded terminal panel"),
+    ),
+    (
+        "ProcessReleaseOwner",
+        Reach::Withheld("remote desktop peer leases release owned PTYs and search snapshots on disconnect; the CLI holds no remote peer leases"),
+    ),
 ];
 
 /// The table accounts for the engine's whole request surface, and nothing else.

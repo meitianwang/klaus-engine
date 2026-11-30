@@ -143,6 +143,16 @@ typed_results! {
     wire::RealtimeCapabilitiesResult,
     wire::RealtimeStartResult,
     wire::SessionPredictionContextResult,
+    wire::FsReadDirectoryResult,
+    wire::FsGetMetadataResult,
+    wire::FsReadFileResult,
+    wire::FsWriteFileResult,
+    wire::FsMutationResult,
+    wire::CommandExecResult,
+    wire::WorkspaceFileSearchResult,
+    wire::WorkspaceFileSearchSessionStartResult,
+    wire::ProcessSpawnResult,
+    wire::ProcessReleaseOwnerResult,
 }
 
 /// One row of the table, reachable at runtime.
@@ -770,6 +780,26 @@ facade_methods! {
     SessionUpdateTitle => "session/updateTitle" (wire::SessionUpdateTitleParams) -> wire::SubmissionAck;
     SessionRenameThread => "session/renameThread" (wire::SessionRenameThreadParams) -> wire::SubmissionAck;
     SessionUpdateThreadHostMetadata => "session/updateThreadHostMetadata" (wire::SessionUpdateThreadHostMetadataParams) -> wire::SubmissionAck;
+
+    /// Endpoint-owned workspace filesystem, bounded command execution, fuzzy file
+    /// search, and interactive process/PTY surface for local and remote hosts.
+    FsReadDirectory => "fs/readDirectory" (wire::FsReadDirectoryParams) -> wire::FsReadDirectoryResult;
+    FsGetMetadata => "fs/getMetadata" (wire::FsGetMetadataParams) -> wire::FsGetMetadataResult;
+    FsReadFile => "fs/readFile" (wire::FsReadFileParams) -> wire::FsReadFileResult;
+    FsWriteFile => "fs/writeFile" (wire::FsWriteFileParams) -> wire::FsWriteFileResult;
+    FsCreateDirectory => "fs/createDirectory" (wire::FsCreateDirectoryParams) -> wire::FsMutationResult;
+    FsRemove => "fs/remove" (wire::FsRemoveParams) -> wire::FsMutationResult;
+    FsRename => "fs/rename" (wire::FsRenameParams) -> wire::FsMutationResult;
+    CommandExec => "command/exec" (wire::CommandExecParams) -> wire::CommandExecResult;
+    WorkspaceFileSearch => "workspace/fileSearch" (wire::WorkspaceFileSearchParams) -> wire::WorkspaceFileSearchResult;
+    WorkspaceFileSearchSessionStart => "workspace/fileSearchSessionStart" (wire::WorkspaceFileSearchSessionStartParams) -> wire::WorkspaceFileSearchSessionStartResult;
+    WorkspaceFileSearchSessionQuery => "workspace/fileSearchSessionQuery" (wire::WorkspaceFileSearchSessionQueryParams) -> wire::WorkspaceFileSearchResult;
+    WorkspaceFileSearchSessionStop => "workspace/fileSearchSessionStop" (wire::WorkspaceFileSearchSessionStopParams) -> wire::FsMutationResult;
+    ProcessSpawn => "process/spawn" (wire::ProcessSpawnParams) -> wire::ProcessSpawnResult;
+    ProcessWriteStdin => "process/writeStdin" (wire::ProcessWriteStdinParams) -> wire::FsMutationResult;
+    ProcessResizePty => "process/resizePty" (wire::ProcessResizePtyParams) -> wire::FsMutationResult;
+    ProcessKill => "process/kill" (wire::ProcessKillParams) -> wire::FsMutationResult;
+    ProcessReleaseOwner => "process/releaseOwner" (wire::ProcessReleaseOwnerParams) -> wire::ProcessReleaseOwnerResult;
 }
 
 /// The `requests` section of the schema bundle, derived from the table.

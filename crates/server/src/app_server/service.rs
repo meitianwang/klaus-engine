@@ -65,6 +65,8 @@ mod realtime;
 mod session_unload;
 #[path = "text_completion.rs"]
 mod text_completion;
+#[path = "workspace_runtime.rs"]
+mod workspace_runtime;
 use exact_payload::{field as exact_field, text as exact_text, Payload};
 use goal_objective::handle_read_goal_objective;
 use goals::handle_goal_request;
@@ -492,6 +494,7 @@ pub(super) struct AppServerState {
     initialized: AtomicBool,
     realtime: realtime::RealtimeSessions,
     dictation: dictation::DictationSessions,
+    workspace_runtime: workspace_runtime::WorkspaceRuntime,
     sessions: Mutex<HashMap<String, Arc<SessionHandle>>>,
     thread_tail_cache: Mutex<ThreadTailCache>,
     queue_revisions: Mutex<HashMap<String, u64>>,
@@ -801,6 +804,7 @@ async fn run_app_server_inner<I, O>(
         initialized: AtomicBool::new(false),
         realtime: realtime::RealtimeSessions::default(),
         dictation: dictation::DictationSessions::default(),
+        workspace_runtime: workspace_runtime::WorkspaceRuntime::default(),
         sessions: Mutex::new(HashMap::new()),
         thread_tail_cache: Mutex::new(ThreadTailCache::default()),
         queue_revisions: Mutex::new(HashMap::new()),
@@ -970,6 +974,7 @@ async fn run_app_server_inner<I, O>(
         state.maintenance.shutdown().await;
         realtime::stop_all(&state).await;
         dictation::stop_all(&state).await;
+        workspace_runtime::stop_all(&state).await;
         let handles: Vec<Arc<SessionHandle>> = state
             .sessions
             .lock()
@@ -4384,6 +4389,26 @@ async fn handle_request(state: Arc<AppServerState>, id: Value, method: String, p
         "session/realtimeHandoff" => {
             let params = scalar_params!();
             realtime::dispatch(state.clone(), id, method, params).await
+        }
+        "fs/readDirectory"
+        | "fs/getMetadata"
+        | "fs/readFile"
+        | "fs/writeFile"
+        | "fs/createDirectory"
+        | "fs/remove"
+        | "fs/rename"
+        | "command/exec"
+        | "workspace/fileSearch"
+        | "workspace/fileSearchSessionStart"
+        | "workspace/fileSearchSessionQuery"
+        | "workspace/fileSearchSessionStop"
+        | "process/spawn"
+        | "process/writeStdin"
+        | "process/resizePty"
+        | "process/kill"
+        | "process/releaseOwner" => {
+            let params = scalar_params!();
+            workspace_runtime::dispatch(state.clone(), id, method, params).await
         }
         "session/close" => {
             let params = match params.deserialize::<wire::SessionCloseParams>() {

@@ -7,6 +7,9 @@ mod kiro_source;
 #[path = "text_completion_facade_tests.rs"]
 mod text_completion;
 
+#[path = "workspace_runtime_facade_tests.rs"]
+mod workspace_runtime_facade_tests;
+
 #[path = "output_control_tests.rs"]
 mod output_control_tests;
 
