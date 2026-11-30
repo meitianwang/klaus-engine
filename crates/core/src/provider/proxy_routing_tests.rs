@@ -315,3 +315,39 @@ async fn socks5_pool_authenticates_and_resolves_remote_dns_without_local_leak() 
     socks_task.await.unwrap();
     configure_network_proxy(prev);
 }
+
+#[tokio::test]
+async fn loopback_liveness_probe_and_expanded_domestic_domains_protect_existing_setups() {
+    let open_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let open_port = open_listener.local_addr().unwrap().port();
+    assert!(
+        is_loopback_proxy_reachable(&format!("http://127.0.0.1:{open_port}")),
+        "listening loopback proxy port must report reachable"
+    );
+
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_port = closed_listener.local_addr().unwrap().port();
+    drop(closed_listener);
+    assert!(
+        !is_loopback_proxy_reachable(&format!("http://127.0.0.1:{closed_port}")),
+        "closed zombie loopback proxy port must report unreachable"
+    );
+    assert!(
+        is_loopback_proxy_reachable("http://proxy.corp.example.invalid:8080"),
+        "non-loopback proxy host must not be probed locally"
+    );
+
+    for domestic_url in [
+        "https://api.siliconflow.com/v1",
+        "https://api.stepfun.com/v1",
+        "https://api.baichuan-ai.com/v1",
+        "https://api.lingyiwanwu.com/v1",
+        "https://cloud.infini-ai.com/maas/v1",
+        "https://api.hunyuan.cloud.tencent.com/v1",
+    ] {
+        assert!(
+            !default_use_proxy_for_custom_endpoint(Some(domestic_url)),
+            "expected {domestic_url} to default to direct"
+        );
+    }
+}

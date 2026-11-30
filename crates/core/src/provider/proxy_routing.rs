@@ -315,14 +315,27 @@ fn is_domestic_api_host(host: &str) -> bool {
         "minimaxi.com",
         "volces.com",
         "volcengine.com",
+        "hunyuan.cloud.tencent.com",
         "myqcloud.com",
         "tencentcloudapi.com",
+        "tencent.com",
         "baidubce.com",
+        "baidu.com",
         "qoder.com",
         "moonshot.cn",
         "bigmodel.cn",
+        "zhipuai.cn",
         "siliconflow.cn",
+        "siliconflow.com",
+        "stepfun.com",
+        "baichuan-ai.com",
+        "lingyiwanwu.com",
+        "infini-ai.com",
+        "sensenova.cn",
+        "modelscope.cn",
+        "gitee.com",
         "xfyun.cn",
+        "xf-yun.com",
     ];
     DOMESTIC_SUFFIXES
         .iter()
@@ -618,32 +631,65 @@ fn ambient_env_no_proxy() -> Option<String> {
     None
 }
 
+pub fn is_loopback_proxy_reachable(raw_proxy_url: &str) -> bool {
+    let Some(parsed) = normalize_reqwest_proxy_url(raw_proxy_url, None, None) else {
+        return false;
+    };
+    let Some(raw_host) = parsed.host_str() else {
+        return false;
+    };
+    let clean_host = raw_host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if clean_host != "127.0.0.1" && clean_host != "localhost" && clean_host != "::1" {
+        return true;
+    }
+    let Some(port) = parsed.port_or_known_default() else {
+        return false;
+    };
+    let timeout = std::time::Duration::from_millis(200);
+    let v4 = std::net::SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let v6 = std::net::SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+    match clean_host.as_str() {
+        "127.0.0.1" => std::net::TcpStream::connect_timeout(&v4, timeout).is_ok(),
+        "::1" => std::net::TcpStream::connect_timeout(&v6, timeout).is_ok(),
+        _ => {
+            std::net::TcpStream::connect_timeout(&v4, timeout).is_ok()
+                || std::net::TcpStream::connect_timeout(&v6, timeout).is_ok()
+        }
+    }
+}
+
 /// Detect the operating system proxy when running without a host-supplied
 /// `system_proxy_url` (for example in standalone CLI sessions).
 pub fn detect_os_system_proxy() -> (Option<String>, Vec<String>) {
+    let mut merged_bypass: Vec<String> = Vec::new();
+    let mut os_proxy: Option<String> = None;
+
     #[cfg(target_os = "macos")]
-    {
-        if let Some(found) = detect_macos_scutil_proxy() {
-            return found;
-        }
+    if let Some((proxy, bypass)) = detect_macos_scutil_proxy() {
+        merged_bypass.extend(bypass);
+        os_proxy = proxy;
     }
+
     #[cfg(target_os = "windows")]
-    {
-        if let Some(found) = detect_windows_registry_proxy() {
-            return found;
+    if let Some((proxy, bypass)) = detect_windows_registry_proxy() {
+        merged_bypass.extend(bypass);
+        os_proxy = proxy;
+    }
+
+    if let Some(proxy) = os_proxy.filter(|u| is_loopback_proxy_reachable(u)) {
+        return (Some(proxy), merged_bypass);
+    }
+
+    let env_proxy = ambient_env_proxy_url().filter(|u| is_loopback_proxy_reachable(u));
+    if let Some(raw_np) = ambient_env_no_proxy() {
+        for part in raw_np.split([',', ';']) {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !merged_bypass.iter().any(|b| b == trimmed) {
+                merged_bypass.push(trimmed.to_string());
+            }
         }
     }
-    let env_proxy = ambient_env_proxy_url();
-    let env_bypass = ambient_env_no_proxy()
-        .map(|s| {
-            s.split([',', ';'])
-                .map(str::trim)
-                .filter(|e| !e.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    (env_proxy, env_bypass)
+    (env_proxy, merged_bypass)
 }
 
 #[cfg(target_os = "macos")]
