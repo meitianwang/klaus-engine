@@ -1343,7 +1343,24 @@ impl Client {
                 title: info.get("title").and_then(Value::as_str).cloned(),
             });
         }
-        if let Err(error) = notify(&self.inner, "notifications/initialized", None).await {
+        let initialized = tokio::select! {
+            biased;
+            _ = async {
+                match opts.signal.as_ref() {
+                    Some(signal) => signal.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => Err(McpError::aborted()),
+            _ = async {
+                if opts.timeout_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(opts.timeout_ms)).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => Err(McpError::with_code("Initialized notification timed out", -32001)),
+            result = notify(&self.inner, "notifications/initialized", None) => result,
+        };
+        if let Err(error) = initialized {
             safe_close_client(self).await;
             return Err(error);
         }
@@ -1523,24 +1540,12 @@ impl Client {
         Ok(normalize_call_result(&raw))
     }
 
-    async fn list_resources(&self, timeout_ms: u64) -> Result<Value, McpError> {
-        request(
-            &self.inner,
-            "resources/list",
-            None,
-            timeout_opts(timeout_ms),
-        )
-        .await
+    async fn list_resources(&self, opts: RequestOptions) -> Result<Value, McpError> {
+        request(&self.inner, "resources/list", None, opts).await
     }
 
-    async fn list_resource_templates(&self, timeout_ms: u64) -> Result<Value, McpError> {
-        request(
-            &self.inner,
-            "resources/templates/list",
-            None,
-            timeout_opts(timeout_ms),
-        )
-        .await
+    async fn list_resource_templates(&self, opts: RequestOptions) -> Result<Value, McpError> {
+        request(&self.inner, "resources/templates/list", None, opts).await
     }
 
     async fn read_resource(&self, uri: &RuntimeString, timeout_ms: u64) -> Result<Value, McpError> {
@@ -1569,8 +1574,8 @@ impl Client {
         .await
     }
 
-    async fn list_prompts(&self, timeout_ms: u64) -> Result<Value, McpError> {
-        request(&self.inner, "prompts/list", None, timeout_opts(timeout_ms)).await
+    async fn list_prompts(&self, opts: RequestOptions) -> Result<Value, McpError> {
+        request(&self.inner, "prompts/list", None, opts).await
     }
 
     async fn get_prompt(
@@ -2158,22 +2163,13 @@ async fn request_classified_with_headers(
     if let Some(p) = params {
         msg.insert("params", p);
     }
-    if let Err(e) = transport
-        .send_classified_with_headers(Value::Object(msg), outbound_headers.as_ref())
-        .await
-    {
-        inner.pending.lock().unwrap().remove(&id);
-        inner.progress.lock().unwrap().remove(&id);
-        return Err(e);
-    }
-
-    // Await the response, honoring the active-time deadline + abort. While an
-    // elicitation pause is active the deadline does not advance; when the pause
-    // ends, the anchor and the deadline both shift by the paused duration so
-    // the remaining budget is exactly what it was when the pause began.
-    // While this connection's session is waiting for an elicitation answer the
-    // budget stops advancing: it measures active server time, not wall-clock
-    // time spent waiting for a human (Codex `active_time_timeout` semantics).
+    // Drive both the outbound transport send and the inbound response wait
+    // under the same active-time deadline and abort signal so a stalled HTTP/SSE
+    // POST or response-body read cannot outlive the request budget or block Stop.
+    let send_fut =
+        transport.send_classified_with_headers(Value::Object(msg), outbound_headers.as_ref());
+    tokio::pin!(send_fut);
+    let mut send_done = false;
     let mut pause = inner.elicitation_pause.clone();
     tokio::pin!(rx);
     loop {
@@ -2190,7 +2186,9 @@ async fn request_classified_with_headers(
         if !paused && now >= effective {
             inner.pending.lock().unwrap().remove(&id);
             inner.progress.lock().unwrap().remove(&id);
-            send_cancelled(inner, id, "timeout").await;
+            if send_done {
+                send_cancelled(inner, id, "timeout").await;
+            }
             return Err(McpError::with_code("Request timed out", -32001).into());
         }
         // While paused the stale deadline must not spin: the timer arm is
@@ -2204,7 +2202,15 @@ async fn request_classified_with_headers(
         };
         let signal = opts.signal.clone();
         tokio::select! {
-            res = &mut rx => {
+            send_res = &mut send_fut, if !send_done => {
+                send_done = true;
+                if let Err(e) = send_res {
+                    inner.pending.lock().unwrap().remove(&id);
+                    inner.progress.lock().unwrap().remove(&id);
+                    return Err(e);
+                }
+            }
+            res = &mut rx, if send_done => {
                 inner.progress.lock().unwrap().remove(&id);
                 return match res {
                     Ok(inner_res) => inner_res.map_err(TransportSendError::from),
@@ -2219,7 +2225,9 @@ async fn request_classified_with_headers(
             } => {
                 inner.pending.lock().unwrap().remove(&id);
                 inner.progress.lock().unwrap().remove(&id);
-                send_cancelled(inner, id, "aborted").await;
+                if send_done {
+                    send_cancelled(inner, id, "aborted").await;
+                }
                 return Err(McpError::aborted().into());
             }
             changed = async {
@@ -2287,7 +2295,7 @@ async fn send_cancelled(inner: &Arc<ClientInner>, id: i64, reason: &str) {
             ]),
         ),
     ]);
-    let _ = t.send(msg).await;
+    let _ = tokio::time::timeout(SERVER_REQUEST_CLOSE_GRACE, t.send(msg)).await;
 }
 
 /// Current wall-clock time in milliseconds since the Unix epoch.
@@ -2604,10 +2612,16 @@ async fn connect_mcp_server_inner(
     config: &McpServerConfig,
     opts: &ConnectMcpOptions,
 ) -> ManagedClient {
-    let connect_timeout_ms = opts
-        .connect_timeout_ms
+    let connect_timeout_ms = config
+        .options()
+        .startup_timeout_ms
+        .or(opts.connect_timeout_ms)
         .unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS);
-    let call_timeout_ms = opts.call_timeout_ms.unwrap_or(DEFAULT_CALL_TIMEOUT_MS);
+    let call_timeout_ms = config
+        .options()
+        .tool_timeout_ms
+        .or(opts.call_timeout_ms)
+        .unwrap_or(DEFAULT_CALL_TIMEOUT_MS);
     let signal = opts.signal.clone();
     let name = config_name(config).to_string();
 
@@ -2917,9 +2931,28 @@ async fn connect_mcp_server_inner(
         cache.clear(key).await;
     }
 
-    let resources = list_resources_safe(&client, connect_timeout_ms).await;
-    let resource_templates = list_resource_templates_safe(&client, connect_timeout_ms).await;
-    let prompts = list_prompts_safe(&client, connect_timeout_ms).await;
+    let resources = match list_resources_safe(&client, connect_timeout_ms, signal.clone()).await {
+        Ok(items) => items,
+        Err(err) => {
+            safe_close_client(&client).await;
+            return degraded_client_for(&name, &err, auth_status);
+        }
+    };
+    let resource_templates =
+        match list_resource_templates_safe(&client, connect_timeout_ms, signal.clone()).await {
+            Ok(items) => items,
+            Err(err) => {
+                safe_close_client(&client).await;
+                return degraded_client_for(&name, &err, auth_status);
+            }
+        };
+    let prompts = match list_prompts_safe(&client, connect_timeout_ms, signal.clone()).await {
+        Ok(items) => items,
+        Err(err) => {
+            safe_close_client(&client).await;
+            return degraded_client_for(&name, &err, auth_status);
+        }
+    };
     let instructions = truncate_instructions(client.instructions());
     let server_info = client.server_info();
 
@@ -3316,7 +3349,18 @@ async fn complete_interactive_auth(
         safe_close(failed_transport).await;
         return None;
     }
-    let exchanged = failed_transport.finish_auth(code).await;
+    let exchanged = tokio::select! {
+        biased;
+        _ = signal.cancelled() => Err(McpError::aborted()),
+        _ = async {
+            if timeout_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(timeout_ms)).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => Err(McpError::with_code("OAuth code exchange timed out", -32001)),
+        result = failed_transport.finish_auth(code) => result,
+    };
     safe_close(failed_transport).await;
     exchanged.ok()?;
     let transport = create_transport(config, connect_opts).await.ok()?;
@@ -3552,9 +3596,17 @@ fn truncate_instructions(raw: Option<RuntimeString>) -> Option<RuntimeString> {
 async fn list_resource_templates_safe(
     client: &Client,
     timeout: u64,
-) -> Vec<McpResourceTemplateDescriptor> {
-    match client.list_resource_templates(timeout).await {
-        Ok(r) => r
+    signal: Option<AbortSignal>,
+) -> Result<Vec<McpResourceTemplateDescriptor>, McpError> {
+    match client
+        .list_resource_templates(RequestOptions {
+            timeout_ms: timeout,
+            signal,
+            ..Default::default()
+        })
+        .await
+    {
+        Ok(r) => Ok(r
             .get("resourceTemplates")
             .and_then(Value::as_array)
             .map(|arr| {
@@ -3570,14 +3622,26 @@ async fn list_resource_templates_safe(
                     })
                     .collect()
             })
-            .unwrap_or_default(),
-        Err(_) => Vec::new(),
+            .unwrap_or_default()),
+        Err(err) if err.aborted => Err(err),
+        Err(_) => Ok(Vec::new()),
     }
 }
 
-async fn list_resources_safe(client: &Client, timeout: u64) -> Vec<McpResourceDescriptor> {
-    match client.list_resources(timeout).await {
-        Ok(r) => r
+async fn list_resources_safe(
+    client: &Client,
+    timeout: u64,
+    signal: Option<AbortSignal>,
+) -> Result<Vec<McpResourceDescriptor>, McpError> {
+    match client
+        .list_resources(RequestOptions {
+            timeout_ms: timeout,
+            signal,
+            ..Default::default()
+        })
+        .await
+    {
+        Ok(r) => Ok(r
             .get("resources")
             .and_then(Value::as_array)
             .map(|arr| {
@@ -3594,14 +3658,26 @@ async fn list_resources_safe(client: &Client, timeout: u64) -> Vec<McpResourceDe
                     })
                     .collect()
             })
-            .unwrap_or_default(),
-        Err(_) => Vec::new(),
+            .unwrap_or_default()),
+        Err(err) if err.aborted => Err(err),
+        Err(_) => Ok(Vec::new()),
     }
 }
 
-async fn list_prompts_safe(client: &Client, timeout: u64) -> Vec<McpPromptDescriptor> {
-    match client.list_prompts(timeout).await {
-        Ok(r) => r
+async fn list_prompts_safe(
+    client: &Client,
+    timeout: u64,
+    signal: Option<AbortSignal>,
+) -> Result<Vec<McpPromptDescriptor>, McpError> {
+    match client
+        .list_prompts(RequestOptions {
+            timeout_ms: timeout,
+            signal,
+            ..Default::default()
+        })
+        .await
+    {
+        Ok(r) => Ok(r
             .get("prompts")
             .and_then(Value::as_array)
             .map(|arr| {
@@ -3639,8 +3715,9 @@ async fn list_prompts_safe(client: &Client, timeout: u64) -> Vec<McpPromptDescri
                     })
                     .collect()
             })
-            .unwrap_or_default(),
-        Err(_) => Vec::new(),
+            .unwrap_or_default()),
+        Err(err) if err.aborted => Err(err),
+        Err(_) => Ok(Vec::new()),
     }
 }
 

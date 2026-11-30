@@ -598,9 +598,17 @@ impl SessionMcpRuntime {
     // they are acquired with `.await` and held across multi-step connection
     // work, which is Session-level orchestration, not a field accessor.
 
-    /// Whether the lazy connection manager has been initialized.
+    /// Whether lazy connection-manager initialization has been started.
     pub(crate) fn is_manager_initialized(&self) -> bool {
         self.manager_initialized.get().is_some()
+    }
+    /// Completion receiver for lazy connection-manager initialization, if started.
+    pub(crate) fn manager_init_receiver(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.manager_initialized.get().cloned()
+    }
+    /// Session-scoped cancellation signal fired when MCP cleanup begins.
+    pub(crate) fn shutdown_signal(&self) -> &crate::types::abort::AbortSignal {
+        &self.shutdown_signal
     }
     /// The plugin-declared server configs.
     pub(crate) fn plugin_servers(&self) -> Vec<McpServerConfig> {
@@ -1573,7 +1581,8 @@ impl Session {
                 instructions: mcp_instructions,
                 plugin_servers: RwLock::new(init.plugin_mcp_servers),
                 manual_servers: RwLock::new(Vec::new()),
-                manager_initialized: tokio::sync::OnceCell::new(),
+                manager_initialized: std::sync::OnceLock::new(),
+                shutdown_signal: crate::types::abort::AbortSignal::new(),
                 registration_revision: AtomicU64::new(0),
                 status_observer: mcp_status_observer,
                 manager: tokio::sync::Mutex::new(mcp_manager),
@@ -4593,15 +4602,27 @@ impl Session {
             );
             self.bind_native_mcp_config_origins(&mut configs).await;
             let _gate = self.mcp.gate.write().await;
-            self.ensure_mcp_manager_initialized().await;
+            if let Some(abort) = self.turn.current_abort_snapshot() {
+                if !self.wait_for_mcp_manager_for_turn(&abort).await {
+                    return Ok(changed);
+                }
+            } else {
+                self.ensure_mcp_manager_initialized().await;
+            }
             let mut manager = self.mcp.manager.lock().await;
-            manager
-                .set_connection_context(Some(self.cwd_now()), self.turn.current_abort_snapshot());
+            let step_abort = self.turn.current_abort_snapshot();
+            manager.set_connection_context(Some(self.cwd_now()), step_abort.clone());
             self.begin_mcp_registration_change();
             manager.reload(configs.clone()).await?;
             self.sync_mcp_runtime_surface(&manager);
             drop(manager);
             *self.mcp.plugin_servers.write_recover() = configs;
+            if step_abort
+                .as_ref()
+                .is_some_and(crate::types::abort::AbortSignal::is_cancelled)
+            {
+                return Ok(changed);
+            }
             let mut publication = self.plugin_publication.lock_recover();
             publication.step_mcp_applied = Some(projection.clone());
             changed = true;
@@ -4619,7 +4640,21 @@ impl Session {
         if !self.plugin_publication.lock_recover().mcp_dirty {
             return Ok(());
         }
-        let _gate = self.mcp.gate.write().await;
+        let turn_abort = self.turn.current_abort_snapshot();
+        if turn_abort
+            .as_ref()
+            .is_some_and(crate::types::abort::AbortSignal::is_cancelled)
+        {
+            return Ok(());
+        }
+        let _gate = match turn_abort.as_ref() {
+            Some(abort) => tokio::select! {
+                biased;
+                _ = abort.cancelled() => return Ok(()),
+                guard = self.mcp.gate.write() => guard,
+            },
+            None => self.mcp.gate.write().await,
+        };
         if let Some(projection) = self.plugin_projection() {
             *self.mcp.plugin_servers.write_recover() =
                 crate::engine::agent::merge_session_mcp_servers(
@@ -4627,16 +4662,34 @@ impl Session {
                     projection.plugin_mcp_servers.clone(),
                 );
         }
-        self.ensure_mcp_manager_initialized().await;
+        if let Some(abort) = turn_abort.as_ref() {
+            if !self.wait_for_mcp_manager_for_turn(abort).await {
+                return Ok(());
+            }
+        } else {
+            self.ensure_mcp_manager_initialized().await;
+        }
         let mut configs = self.mcp.plugin_servers();
         self.bind_native_mcp_config_origins(&mut configs).await;
-        let mut manager = self.mcp.manager.lock().await;
-        manager.set_connection_context(Some(self.cwd_now()), self.turn.current_abort_snapshot());
+        let mut manager = match turn_abort.as_ref() {
+            Some(abort) => tokio::select! {
+                biased;
+                _ = abort.cancelled() => return Ok(()),
+                guard = self.mcp.manager.lock() => guard,
+            },
+            None => self.mcp.manager.lock().await,
+        };
+        manager.set_connection_context(Some(self.cwd_now()), turn_abort.clone());
         self.begin_mcp_registration_change();
         manager.reload(configs.clone()).await?;
         *self.mcp.plugin_servers.write_recover() = configs;
         self.sync_mcp_runtime_surface(&manager);
-        self.plugin_publication.lock_recover().mcp_dirty = false;
+        if !turn_abort
+            .as_ref()
+            .is_some_and(crate::types::abort::AbortSignal::is_cancelled)
+        {
+            self.plugin_publication.lock_recover().mcp_dirty = false;
+        }
         Ok(())
     }
 
@@ -4645,23 +4698,128 @@ impl Session {
         self.plugin_mcp_clients_snapshot()
     }
 
-    pub(crate) async fn ensure_mcp_manager_initialized(self: &Arc<Self>) {
+    pub(crate) async fn plugin_mcp_clients_for_turn(
+        self: &Arc<Self>,
+        abort: &crate::types::abort::AbortSignal,
+    ) -> Vec<Arc<ManagedClient>> {
+        if !self.wait_for_mcp_manager_for_turn(abort).await {
+            return Vec::new();
+        }
+        if !abort.is_cancelled()
+            && self
+                .mcp
+                .runtime_clients_snapshot()
+                .iter()
+                .any(|client| client.state == crate::mcp::types::McpConnectionState::Cancelled)
+        {
+            let manager = tokio::select! {
+                biased;
+                _ = abort.cancelled() => None,
+                guard = self.mcp.manager.lock() => Some(guard),
+            };
+            if let Some(mut manager) = manager {
+                manager.set_connection_context(Some(self.cwd_now()), Some(abort.clone()));
+                if manager.reconnect_cancelled().await {
+                    self.begin_mcp_registration_change();
+                    self.sync_mcp_runtime_surface(&manager);
+                }
+            }
+        }
+        if abort.is_cancelled() {
+            Vec::new()
+        } else {
+            self.plugin_mcp_clients_snapshot()
+        }
+    }
+
+    fn start_mcp_manager_initialization(self: &Arc<Self>) -> tokio::sync::watch::Receiver<bool> {
         self.mcp
             .manager_initialized
-            .get_or_init(|| async {
-                let mut configs = self.mcp.plugin_servers();
-                self.bind_native_mcp_config_origins(&mut configs).await;
-                let mut manager = self.mcp.manager.lock().await;
-                manager.set_connection_context(
-                    Some(self.cwd_now()),
-                    self.turn.current_abort_snapshot(),
-                );
-                self.begin_mcp_registration_change();
-                manager.connect_all(configs.clone()).await;
-                *self.mcp.plugin_servers.write_recover() = configs;
-                self.sync_mcp_runtime_surface(&manager);
+            .get_or_init(|| {
+                let (tx, rx) = tokio::sync::watch::channel(false);
+                let turn_abort = self.turn.current_abort_snapshot();
+                let shutdown_signal = self.mcp.shutdown_signal().clone();
+                let init_signal = crate::types::abort::AbortSignal::new();
+                if turn_abort
+                    .as_ref()
+                    .is_some_and(crate::types::abort::AbortSignal::is_cancelled)
+                    || shutdown_signal.is_cancelled()
+                {
+                    init_signal.cancel();
+                } else {
+                    let forwarded = init_signal.clone();
+                    let mut complete = rx.clone();
+                    tokio::spawn(async move {
+                        tokio::select! {
+                            biased;
+                            _ = shutdown_signal.cancelled() => forwarded.cancel(),
+                            _ = async {
+                                match turn_abort {
+                                    Some(sig) => sig.cancelled().await,
+                                    None => std::future::pending::<()>().await,
+                                }
+                            } => forwarded.cancel(),
+                            _ = async {
+                                while !*complete.borrow_and_update() {
+                                    if complete.changed().await.is_err() {
+                                        break;
+                                    }
+                                }
+                            } => {}
+                        }
+                    });
+                }
+                let session = Arc::clone(self);
+                tokio::spawn(async move {
+                    if !session.mcp.shutdown_signal().is_cancelled() && !session.is_disposed() {
+                        let mut configs = session.mcp.plugin_servers();
+                        session.bind_native_mcp_config_origins(&mut configs).await;
+                        let mut manager = session.mcp.manager.lock().await;
+                        if !session.mcp.shutdown_signal().is_cancelled() && !session.is_disposed() {
+                            manager
+                                .set_connection_context(Some(session.cwd_now()), Some(init_signal));
+                            session.begin_mcp_registration_change();
+                            manager.connect_all(configs.clone()).await;
+                            *session.mcp.plugin_servers.write_recover() = configs;
+                            session.sync_mcp_runtime_surface(&manager);
+                        }
+                    }
+                    let _ = tx.send(true);
+                });
+                rx
             })
-            .await;
+            .clone()
+    }
+
+    pub(crate) async fn wait_for_mcp_manager_for_turn(
+        self: &Arc<Self>,
+        abort: &crate::types::abort::AbortSignal,
+    ) -> bool {
+        if abort.is_cancelled() {
+            return false;
+        }
+        let mut completion = self.start_mcp_manager_initialization();
+        while !*completion.borrow_and_update() {
+            tokio::select! {
+                biased;
+                _ = abort.cancelled() => return false,
+                changed = completion.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        !abort.is_cancelled()
+    }
+
+    pub(crate) async fn ensure_mcp_manager_initialized(self: &Arc<Self>) {
+        let mut completion = self.start_mcp_manager_initialization();
+        while !*completion.borrow_and_update() {
+            if completion.changed().await.is_err() {
+                break;
+            }
+        }
     }
 
     pub(crate) fn sync_mcp_runtime_surface(&self, manager: &McpConnectionManager) {

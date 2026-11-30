@@ -2206,10 +2206,22 @@ impl Session {
             }
             #[cfg(any(test, feature = "testing"))]
             if let Some(goal) = this2.goal_observation_runtime() { goal.testing_note_phase("mcp.readLease"); }
-            let _mcp_runtime_guard = this2.mcp.gate.read().await;
+            let _mcp_runtime_guard = if abort2.is_cancelled() {
+                None
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = abort2.cancelled() => None,
+                    guard = this2.mcp.gate.read() => Some(guard),
+                }
+            };
             #[cfg(any(test, feature = "testing"))]
             if let Some(goal) = this2.goal_observation_runtime() { goal.testing_note_phase("mcp.clients"); }
-            let plugin_mcp_clients = this2.plugin_mcp_clients().await;
+            let plugin_mcp_clients = if _mcp_runtime_guard.is_some() {
+                this2.plugin_mcp_clients_for_turn(&abort2).await
+            } else {
+                Vec::new()
+            };
             if allow_mcp_form_input {
                 this2
                     .mcp_elicitation_router

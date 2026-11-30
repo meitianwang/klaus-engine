@@ -528,7 +528,8 @@ pub(crate) struct SessionMcpRuntime {
     instructions: Vec<McpInstruction>,
     plugin_servers: RwLock<Vec<McpServerConfig>>,
     manual_servers: RwLock<Vec<McpServerConfig>>,
-    manager_initialized: tokio::sync::OnceCell<()>,
+    manager_initialized: std::sync::OnceLock<tokio::sync::watch::Receiver<bool>>,
+    shutdown_signal: crate::types::abort::AbortSignal,
     registration_revision: AtomicU64,
     /// The lifecycle-transition sink handed to the connection manager at
     /// construction and filled in later by the host, so the observer does not

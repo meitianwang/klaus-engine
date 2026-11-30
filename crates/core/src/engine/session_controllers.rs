@@ -3943,6 +3943,14 @@ impl Session {
 
         let mcp_cleanup = async {
             let result = tokio::time::timeout_at(cleanup_deadline, async {
+                self.mcp.shutdown_signal().cancel();
+                if let Some(mut rx) = self.mcp.manager_init_receiver() {
+                    while !*rx.borrow_and_update() {
+                        if rx.changed().await.is_err() {
+                            break;
+                        }
+                    }
+                }
                 let _mcp_shutdown_guard = self.mcp.gate.write().await;
                 if self.mcp.is_manager_initialized() {
                     let mut manager = self.mcp.manager.lock().await;

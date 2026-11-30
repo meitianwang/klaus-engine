@@ -36,6 +36,14 @@ use tokio::sync::mpsc;
 use tokio::sync::Mutex as AsyncMutex;
 
 const HTTP_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+const HTTP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn build_remote_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
 
 /// Grace period between the polite termination signal and the forced kill of
 /// an MCP server's process group.
@@ -1106,7 +1114,7 @@ impl SseTransport {
         SseTransport {
             url,
             headers: Mutex::new(headers),
-            client: reqwest::Client::new(),
+            client: build_remote_http_client(),
             message_url: Arc::new(AsyncMutex::new(None)),
             endpoint_ready: Arc::new(tokio::sync::Notify::new()),
             started: AtomicBool::new(false),
@@ -1125,14 +1133,17 @@ impl Transport for SseTransport {
         }
         *self.sink.lock().unwrap() = Some(sink.clone());
         let headers = self.headers.lock().unwrap().clone();
-        let resp = self
+        let req = self
             .client
             .get(&self.url)
             .header(reqwest::header::ACCEPT, "text/event-stream")
-            .headers(header_map(&headers))
-            .send()
-            .await
-            .map_err(|e| McpError::new(format!("SSE connect failed: {e}")))?;
+            .headers(header_map(&headers));
+        let resp = tokio::select! {
+            biased;
+            _ = self.closed.cancelled() => return Err(McpError::new("SSE transport closed")),
+            response = req.send() => response
+                .map_err(|e| McpError::new(format!("SSE connect failed: {e}")))?,
+        };
         if !resp.status().is_success() {
             return Err(http_error(resp.status(), "SSE connect failed"));
         }
@@ -1230,15 +1241,29 @@ impl Transport for SseTransport {
         let target = target.ok_or_else(|| McpError::new("SSE endpoint is not ready"))?;
         let headers = self.headers.lock().unwrap().clone();
         let body = runtime_json::stringify(&message).to_node_utf8();
-        let resp = self
+        let req = self
             .client
             .post(&target)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .headers(header_map(&headers))
-            .body(body)
-            .send()
-            .await
-            .map_err(|e| McpError::new(format!("SSE POST failed: {e}")))?;
+            .body(body);
+        let resp = tokio::select! {
+            biased;
+            _ = self.closed.cancelled() => {
+                return Err(TransportSendError {
+                    error: McpError::new("SSE stream is closed"),
+                    recoverable_session_loss: is_request,
+                })
+            }
+            _ = self.stream_closed.cancelled() => {
+                return Err(TransportSendError {
+                    error: McpError::new("SSE stream is closed"),
+                    recoverable_session_loss: is_request,
+                })
+            }
+            response = req.send() => response
+                .map_err(|e| McpError::new(format!("SSE POST failed: {e}")))?,
+        };
         if !resp.status().is_success() {
             let error = http_error(resp.status(), "SSE POST failed");
             if matches!(
@@ -1298,7 +1323,7 @@ impl HttpTransport {
         HttpTransport {
             url,
             headers: Mutex::new(headers),
-            client: reqwest::Client::new(),
+            client: build_remote_http_client(),
             session_id: Arc::new(Mutex::new(None)),
             stateless: AtomicBool::new(false),
             in_flight_streams: Arc::new(Mutex::new(HashMap::new())),

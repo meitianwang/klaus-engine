@@ -293,6 +293,40 @@ impl McpConnectionManager {
             .unwrap_or(McpConnectionState::Failed)
     }
 
+    /// Re-dial servers whose prior connection attempt was aborted by turn
+    /// cancellation (`McpConnectionState::Cancelled`) before settling.
+    pub async fn reconnect_cancelled(&mut self) -> bool {
+        let cancelled: Vec<McpServerConfig> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| {
+                entry.client.state == McpConnectionState::Cancelled && entry.config.is_enabled()
+            })
+            .map(|(_, entry)| entry.config.clone())
+            .collect();
+        if cancelled.is_empty() {
+            return false;
+        }
+        for config in &cancelled {
+            self.announce_state(config.name(), McpConnectionState::Connecting);
+        }
+        let opts = self.connect_opts.clone();
+        let results = futures::future::join_all(cancelled.into_iter().map(|config| {
+            let opts = opts.clone();
+            async move {
+                let client = connect_mcp_server(&config, &opts).await;
+                (config, client)
+            }
+        }))
+        .await;
+        for (config, client) in results {
+            let name = config.name().to_string();
+            self.announce(&name, &client);
+            self.set_entry(name, Entry { config, client });
+        }
+        true
+    }
+
     /// Supervision: re-dial every server not currently `ready`, retrying with
     /// exponential backoff. Returns the names that became ready.
     pub async fn reconnect_all_failed(&mut self, opts: ReconnectOptions) -> Vec<String> {

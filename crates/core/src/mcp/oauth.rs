@@ -607,10 +607,17 @@ pub struct ReqwestMcpFetch {
     client: reqwest::Client,
 }
 
+const OAUTH_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const OAUTH_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 impl ReqwestMcpFetch {
     pub fn new() -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .connect_timeout(OAUTH_CONNECT_TIMEOUT)
+                .timeout(OAUTH_REQUEST_TIMEOUT)
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new()),
         }
     }
 }
