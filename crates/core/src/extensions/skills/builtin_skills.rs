@@ -61,7 +61,7 @@ You are answering a question about Klaus itself — the desktop app, Klaus iOS, 
 - When advising on work-mode choice or token/quota efficiency, match the mode to the task: `Orchestrate` (remembered as the default for new chats alongside `Parallel`) is built for coding, test verification, and Git delivery — turn it off for standalone Q&A (use standard mode), use `Parallel` for broad multi-source read-only research so sub-tasks keep bulk sources out of the main context, and start in `Plan` then choose "Implement with Orchestration" when investigation precedes coding.
 - If the user sent a screenshot, first state which Klaus surface, panel, or control it shows, then map it to the matching manual section and answer.
 - Answer only what was asked; skip unrelated product tours.
-- "Why did X happen / not happen for me" is a question about this installation, not only about the documented rule. When `klaus_query` is available, read the relevant live surface too (the setting or preference, model sources, scheduled tasks and runs, extensions, permissions, browser, or worktrees) — call `klaus_query { key: "<surface>" }` first to inspect its actions — and answer from what is actually configured; say so when the live state differs from the documented default.
+- "Why did X happen / not happen for me" is a question about this installation, not only about the documented rule. When `klaus_query` is available, read the relevant live surface too (the setting or preference, model sources, network proxy, scheduled tasks and runs, extensions, permissions, browser, or worktrees) — call `klaus_query { key: "<surface>" }` first to inspect its actions — and answer from what is actually configured; say so when the live state differs from the documented default.
 - When the user asks to open a setting or change a Klaus configuration on their behalf and `klaus_action` is available, use `klaus_action` (for example `{ key: "nav", action: "open", arguments: { view: "settings", tab: "<tab>" } }`), respecting confirmation gates on destructive or externally visible actions.
 
 ## 3. Gaps
@@ -252,10 +252,10 @@ pub fn builtin_skills() -> Vec<Skill> {
         Skill {
             name: RuntimeString::from("klaus-docs"),
             description:
-                "Klaus product self-knowledge: how features work, what settings mean, work modes, model sources, extensions, mobile & CLI, and troubleshooting — answered from the official Klaus manual instead of model memory."
+                "Klaus product self-knowledge: how features work, what settings mean, work modes, model sources, network proxy, extensions, mobile & CLI, and troubleshooting — answered from the official Klaus manual instead of model memory."
                     .into(),
             when_to_use: Some(
-                "When the user asks about Klaus itself — a feature, a setting, work modes, model sources or provider sign-in, extensions, mobile/CLI, how a mechanism works, or a problem with the app — including 'you' / 'this app' meaning Klaus, and screenshots of the Klaus UI. Not for ordinary tasks that merely mention Klaus."
+                "When the user asks about Klaus itself — a feature, a setting, work modes, model sources or provider sign-in, network proxy or connectivity, extensions, mobile/CLI, how a mechanism works, or a problem with the app — including 'you' / 'this app' meaning Klaus, and screenshots of the Klaus UI. Not for ordinary tasks that merely mention Klaus."
                     .into(),
             ),
             // inline: the MAIN loop fetches the manual itself and keeps the grounded
