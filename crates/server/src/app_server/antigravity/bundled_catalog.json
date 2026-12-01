@@ -35,6 +35,75 @@
       ]
     }
   ],
+  "groupedModels": {
+    "gemini-4-neon": {
+      "displayName": "Gemini 4 Neon",
+      "defaultThinkingSuffix": "high",
+      "supportedThinkingLevels": [
+        { "thinkingSuffix": "low", "thinkingDisplayName": "Low" },
+        { "thinkingSuffix": "medium", "thinkingDisplayName": "Medium" },
+        { "thinkingSuffix": "high", "thinkingDisplayName": "High" },
+        { "thinkingSuffix": "xhigh", "thinkingDisplayName": "Extra High" }
+      ]
+    },
+    "gemini-4-carbon": {
+      "displayName": "Gemini 4 Carbon",
+      "defaultThinkingSuffix": "medium",
+      "supportedThinkingLevels": [
+        { "thinkingSuffix": "low", "thinkingDisplayName": "Low" },
+        { "thinkingSuffix": "medium", "thinkingDisplayName": "Medium" },
+        { "thinkingSuffix": "high", "thinkingDisplayName": "High" }
+      ]
+    },
+    "gemini-4-argon": {
+      "displayName": "Gemini 4 Argon",
+      "defaultThinkingSuffix": "medium",
+      "supportedThinkingLevels": [
+        { "thinkingSuffix": "low", "thinkingDisplayName": "Low" },
+        { "thinkingSuffix": "medium", "thinkingDisplayName": "Medium" },
+        { "thinkingSuffix": "high", "thinkingDisplayName": "High" }
+      ]
+    },
+    "gemini-4-hydrogen": {
+      "displayName": "Gemini 4 Hydrogen",
+      "defaultThinkingSuffix": "medium",
+      "supportedThinkingLevels": [
+        { "thinkingSuffix": "low", "thinkingDisplayName": "Low" },
+        { "thinkingSuffix": "medium", "thinkingDisplayName": "Medium" },
+        { "thinkingSuffix": "high", "thinkingDisplayName": "High" },
+        { "thinkingSuffix": "xhigh", "thinkingDisplayName": "Extra High" }
+      ]
+    },
+    "gemini-3.8-flash": {
+      "displayName": "Gemini 3.8 Flash",
+      "defaultThinkingSuffix": "high",
+      "supportedThinkingLevels": [
+        { "thinkingSuffix": "low", "thinkingDisplayName": "Low" },
+        { "thinkingSuffix": "medium", "thinkingDisplayName": "Medium" },
+        { "thinkingSuffix": "high", "thinkingDisplayName": "High" }
+      ]
+    },
+    "claude-opus-5-5": {
+      "displayName": "Claude Opus 5.5",
+      "defaultThinkingSuffix": "medium",
+      "supportedThinkingLevels": [
+        { "thinkingSuffix": "low", "thinkingDisplayName": "Low" },
+        { "thinkingSuffix": "medium", "thinkingDisplayName": "Medium" },
+        { "thinkingSuffix": "high", "thinkingDisplayName": "High" },
+        { "thinkingSuffix": "max", "thinkingDisplayName": "Max" }
+      ]
+    },
+    "claude-sonnet-5-5": {
+      "displayName": "Claude Sonnet 5.5",
+      "defaultThinkingSuffix": "medium",
+      "supportedThinkingLevels": [
+        { "thinkingSuffix": "low", "thinkingDisplayName": "Low" },
+        { "thinkingSuffix": "medium", "thinkingDisplayName": "Medium" },
+        { "thinkingSuffix": "high", "thinkingDisplayName": "High" },
+        { "thinkingSuffix": "max", "thinkingDisplayName": "Max" }
+      ]
+    }
+  },
   "imageGenerationModelIds": [
     "gemini-3.1-flash-image"
   ],

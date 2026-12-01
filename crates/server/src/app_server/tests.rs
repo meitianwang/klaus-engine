@@ -322,6 +322,9 @@ mod r01a16397_conversation_model_purpose;
 #[path = "../../../core/tests/regressions/r20261117_antigravity_harness_model_filter.rs"]
 mod r20261117_antigravity_harness_model_filter;
 
+#[path = "../../../core/tests/regressions/r20261201_antigravity_grouped_models.rs"]
+mod r20261201_antigravity_grouped_models;
+
 #[path = "antigravity/local_first_tests.rs"]
 mod antigravity_local_first_tests;
 

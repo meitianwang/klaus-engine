@@ -745,6 +745,9 @@ pub async fn models(warm: bool) -> Result<Value, String> {
         super::conversation_catalog::response("antigravity", catalog::selectable_models(&payload));
     reply["catalogBaseline"] =
         json!(payload.get("catalogBaseline").and_then(Value::as_bool) == Some(true));
+    if let Some(grouped) = catalog::selectable_grouped_models(&payload) {
+        reply["groupedModels"] = grouped;
+    }
     Ok(reply)
 }
 

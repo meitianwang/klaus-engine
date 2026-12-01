@@ -1,5 +1,5 @@
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 /// Keep only model-selection metadata; server agent configuration is private.
@@ -28,6 +28,12 @@ pub fn public_payload(payload: &Value) -> Value {
             ),
         );
     }
+    if let Some(grouped) = public_grouped_models(payload) {
+        out.insert("groupedModels".into(), grouped);
+    }
+    if let Some(tiered) = public_tiered_model_ids(payload) {
+        out.insert("tieredModelIds".into(), tiered);
+    }
     if let Some(deprecated) = payload.get("deprecatedModelIds").and_then(Value::as_object) {
         out.insert(
             "deprecatedModelIds".into(),
@@ -43,6 +49,145 @@ pub fn public_payload(payload: &Value) -> Value {
         );
     }
     Value::Object(out)
+}
+
+pub(super) fn public_grouped_models(payload: &Value) -> Option<Value> {
+    let grouped = payload.get("groupedModels")?.as_object()?;
+    let mut out = Map::new();
+    for (group_key, raw) in grouped {
+        let group_key = group_key.trim();
+        if group_key.is_empty() || !raw.is_object() {
+            continue;
+        }
+        let levels = raw
+            .get("supportedThinkingLevels")
+            .or_else(|| raw.get("supported_thinking_levels"))
+            .and_then(Value::as_array);
+        let mut seen = BTreeSet::new();
+        let mut normalized_levels = Vec::new();
+        for level in levels.into_iter().flatten() {
+            let Some(suffix) = first_string(level, &["thinkingSuffix", "thinking_suffix"]) else {
+                continue;
+            };
+            let suffix = suffix.trim();
+            if suffix.is_empty() || !seen.insert(suffix.to_string()) {
+                continue;
+            }
+            let mut item = Map::new();
+            item.insert("thinkingSuffix".into(), json!(suffix));
+            if let Some(display_name) =
+                first_string(level, &["thinkingDisplayName", "thinking_display_name"])
+            {
+                item.insert("thinkingDisplayName".into(), json!(display_name.trim()));
+            }
+            normalized_levels.push(Value::Object(item));
+        }
+        if normalized_levels.is_empty() {
+            continue;
+        }
+        let mut group = Map::new();
+        if let Some(display_name) = first_string(raw, &["displayName", "display_name"]) {
+            group.insert("displayName".into(), json!(display_name.trim()));
+        }
+        if let Some(default_suffix) =
+            first_string(raw, &["defaultThinkingSuffix", "default_thinking_suffix"])
+        {
+            group.insert("defaultThinkingSuffix".into(), json!(default_suffix.trim()));
+        }
+        group.insert(
+            "supportedThinkingLevels".into(),
+            Value::Array(normalized_levels),
+        );
+        out.insert(group_key.to_string(), Value::Object(group));
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+pub(super) fn selectable_grouped_models(payload: &Value) -> Option<Value> {
+    let Value::Object(mut out) = public_grouped_models(payload)? else {
+        return None;
+    };
+    if let Some(Value::Object(paid_groups)) = public_grouped_models(&paid_model_inventory()) {
+        for (key, value) in paid_groups {
+            out.entry(key).or_insert(value);
+        }
+    }
+    Some(Value::Object(out))
+}
+
+fn public_tiered_model_ids(payload: &Value) -> Option<Value> {
+    let tiered = payload.get("tieredModelIds")?.as_object()?;
+    let mut out = Map::new();
+    for (out_key, aliases) in [
+        ("flashLite", &["flashLite", "flash_lite"][..]),
+        ("flash", &["flash"][..]),
+        ("pro", &["pro"][..]),
+    ] {
+        let ids: Vec<Value> = aliases
+            .iter()
+            .filter_map(|key| tiered.get(*key).and_then(Value::as_array))
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .fold(Vec::new(), |mut acc, id| {
+                if !acc.iter().any(|existing| existing.as_str() == Some(id)) {
+                    acc.push(json!(id));
+                }
+                acc
+            });
+        if !ids.is_empty() {
+            out.insert(out_key.into(), Value::Array(ids));
+        }
+    }
+    (!out.is_empty()).then_some(Value::Object(out))
+}
+
+fn tiered_model_id_set(payload: &Value) -> BTreeSet<String> {
+    public_tiered_model_ids(payload)
+        .and_then(|value| value.as_object().cloned())
+        .into_iter()
+        .flat_map(|map| map.into_values())
+        .filter_map(|value| value.as_array().cloned())
+        .flatten()
+        .filter_map(|id| id.as_str().map(str::to_string))
+        .collect()
+}
+
+fn grouped_model_memberships(payload: &Value) -> BTreeMap<String, Value> {
+    let Some(Value::Object(groups)) = public_grouped_models(payload) else {
+        return BTreeMap::new();
+    };
+    let mut memberships = BTreeMap::new();
+    for (family_id, group) in groups {
+        let display_name = first_string(&group, &["displayName"]);
+        let default_suffix = first_string(&group, &["defaultThinkingSuffix"]);
+        for level in group
+            .get("supportedThinkingLevels")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(suffix) = first_string(level, &["thinkingSuffix"]) else {
+                continue;
+            };
+            let member_id = format!("{family_id}-{suffix}");
+            let mut info = Map::new();
+            info.insert("familyId".into(), json!(family_id));
+            info.insert("thinkingSuffix".into(), json!(suffix));
+            if let Some(name) = display_name {
+                info.insert("displayName".into(), json!(name));
+            }
+            if let Some(level_name) = first_string(level, &["thinkingDisplayName"]) {
+                info.insert("thinkingDisplayName".into(), json!(level_name));
+            }
+            if let Some(default_suffix) = default_suffix {
+                info.insert("defaultThinkingSuffix".into(), json!(default_suffix));
+            }
+            memberships.insert(member_id, Value::Object(info));
+        }
+    }
+    memberships
 }
 
 fn public_model_details(model: &Value) -> Value {
@@ -113,6 +258,8 @@ pub fn normalize_models(payload: &Value) -> Vec<Value> {
     let default_model = first_string(payload, &["defaultAgentModelId"])
         .map(super::super::conversation_catalog::canonical_antigravity_model_id);
     let catalog_order = catalog_model_order(payload);
+    let tiered_ids = tiered_model_id_set(payload);
+    let grouped_memberships = grouped_model_memberships(payload);
     let mut entries: Vec<_> = models.iter().collect();
     entries.sort_by(|left, right| {
         let rank = |id: &str| {
@@ -202,6 +349,12 @@ pub fn normalize_models(payload: &Value) -> Vec<Value> {
             }
             if in_recommended_sort(payload, id) {
                 entry["inRecommendedSort"] = json!(true);
+            }
+            if tiered_ids.contains(id) {
+                entry["inTieredModels"] = json!(true);
+            }
+            if let Some(group) = grouped_memberships.get(id) {
+                entry["modelGroup"] = group.clone();
             }
             if let Some(budget) = signed_integer(raw.get("thinkingBudget")) {
                 entry["defaultThinkingBudget"] = json!(budget);
@@ -401,12 +554,32 @@ fn variant_reasoning_rank(entry: &Value, suffix_order: i64) -> VariantRank {
     (2, suffix_order, suffix_order)
 }
 
+fn suffix_reasoning_order(suffix: &str) -> Option<i64> {
+    match suffix.trim().to_ascii_lowercase().as_str() {
+        "off" | "none" => Some(-1),
+        "extra-low" | "extra_low" | "extra low" | "minimal" => Some(0),
+        "low" => Some(1),
+        "medium" => Some(2),
+        "high" => Some(3),
+        "extra-high" | "extra_high" | "extra high" | "xhigh" => Some(4),
+        "max" => Some(5),
+        _ => None,
+    }
+}
+
+fn is_tiered_route_id(id: &str) -> bool {
+    id.ends_with("-tiered") || id.contains("-tiered-")
+}
+
 /// Map higher-reasoning sibling variants to the lowest-reasoning chat variant
 /// offered in the same model family.
 pub(super) fn minimal_reasoning_models(
     payload: &Value,
 ) -> std::collections::HashMap<String, String> {
     let entries = normalize_models(payload);
+    let curated = entries
+        .iter()
+        .any(|entry| entry.get("inRecommendedSort").and_then(Value::as_bool) == Some(true));
     let mut families: std::collections::BTreeMap<VariantFamilyKey, Vec<(String, VariantRank)>> =
         std::collections::BTreeMap::new();
     for entry in &entries {
@@ -416,7 +589,20 @@ pub(super) fn minimal_reasoning_models(
         let Some(id) = entry.get("key").and_then(Value::as_str) else {
             continue;
         };
-        let Some((family, suffix_order)) = variant_family_and_order(id) else {
+        if entry.get("inTieredModels").and_then(Value::as_bool) == Some(true)
+            || (curated
+                && entry.get("inRecommendedSort").and_then(Value::as_bool) != Some(true)
+                && is_tiered_route_id(id))
+        {
+            continue;
+        }
+        let grouped_family = entry.get("modelGroup").and_then(|group| {
+            let family = group.get("familyId")?.as_str()?;
+            let suffix = group.get("thinkingSuffix")?.as_str()?;
+            Some((family, suffix_reasoning_order(suffix).unwrap_or(3)))
+        });
+        let Some((family, suffix_order)) = grouped_family.or_else(|| variant_family_and_order(id))
+        else {
             continue;
         };
         let provider = entry
@@ -861,7 +1047,59 @@ fn paid_model_inventory() -> Value {
             );
         }
     }
-    json!({"models": models})
+    json!({
+        "groupedModels": {
+            "gemini-4-carbon": {
+                "displayName": "Gemini 4 Carbon",
+                "defaultThinkingSuffix": "medium",
+                "supportedThinkingLevels": [
+                    { "thinkingSuffix": "low", "thinkingDisplayName": "Low" },
+                    { "thinkingSuffix": "medium", "thinkingDisplayName": "Medium" },
+                    { "thinkingSuffix": "high", "thinkingDisplayName": "High" }
+                ]
+            },
+            "gemini-4-argon": {
+                "displayName": "Gemini 4 Argon",
+                "defaultThinkingSuffix": "medium",
+                "supportedThinkingLevels": [
+                    { "thinkingSuffix": "low", "thinkingDisplayName": "Low" },
+                    { "thinkingSuffix": "medium", "thinkingDisplayName": "Medium" },
+                    { "thinkingSuffix": "high", "thinkingDisplayName": "High" }
+                ]
+            },
+            "gemini-4-hydrogen": {
+                "displayName": "Gemini 4 Hydrogen",
+                "defaultThinkingSuffix": "medium",
+                "supportedThinkingLevels": [
+                    { "thinkingSuffix": "low", "thinkingDisplayName": "Low" },
+                    { "thinkingSuffix": "medium", "thinkingDisplayName": "Medium" },
+                    { "thinkingSuffix": "high", "thinkingDisplayName": "High" },
+                    { "thinkingSuffix": "xhigh", "thinkingDisplayName": "Extra High" }
+                ]
+            },
+            "claude-sonnet-5-5": {
+                "displayName": "Claude Sonnet 5.5",
+                "defaultThinkingSuffix": "medium",
+                "supportedThinkingLevels": [
+                    { "thinkingSuffix": "low", "thinkingDisplayName": "Low" },
+                    { "thinkingSuffix": "medium", "thinkingDisplayName": "Medium" },
+                    { "thinkingSuffix": "high", "thinkingDisplayName": "High" },
+                    { "thinkingSuffix": "max", "thinkingDisplayName": "Max" }
+                ]
+            },
+            "claude-opus-5-5": {
+                "displayName": "Claude Opus 5.5",
+                "defaultThinkingSuffix": "medium",
+                "supportedThinkingLevels": [
+                    { "thinkingSuffix": "low", "thinkingDisplayName": "Low" },
+                    { "thinkingSuffix": "medium", "thinkingDisplayName": "Medium" },
+                    { "thinkingSuffix": "high", "thinkingDisplayName": "High" },
+                    { "thinkingSuffix": "max", "thinkingDisplayName": "Max" }
+                ]
+            }
+        },
+        "models": models
+    })
 }
 
 fn native_service(payload: &Value, key: &str) -> Value {
@@ -2143,5 +2381,133 @@ mod tests {
             .unwrap();
         assert!(is_chat_model(carbon));
         assert_eq!(carbon["isDefault"], json!(true));
+    }
+
+    #[test]
+    fn public_payload_preserves_sanitized_grouped_and_tiered_model_declarations() {
+        let raw = json!({
+            "defaultAgentModelId": "gemini-4-hydrogen-medium",
+            "groupedModels": {
+                "gemini-4-hydrogen": {
+                    "displayName": "Gemini 4 Hydrogen",
+                    "defaultThinkingSuffix": "medium",
+                    "privateServerHint": "strip-me",
+                    "supportedThinkingLevels": [
+                        { "thinkingSuffix": "low", "thinkingDisplayName": "Low", "internalFlag": true },
+                        { "thinkingSuffix": "medium", "thinkingDisplayName": "Medium" },
+                        { "thinkingSuffix": "high", "thinkingDisplayName": "High" },
+                        { "thinkingSuffix": "xhigh", "thinkingDisplayName": "Extra High" },
+                        { "thinkingSuffix": "high", "thinkingDisplayName": "Duplicate" }
+                    ]
+                },
+                "empty-group": {
+                    "displayName": "Ignored",
+                    "supportedThinkingLevels": []
+                }
+            },
+            "tieredModelIds": {
+                "flash": ["gemini-4-hydrogen-tiered-high", "gemini-3.8-flash-tiered"],
+                "pro": ["gemini-4-hydrogen-tiered-xhigh"],
+                "privateRoute": ["strip-me"]
+            },
+            "models": {
+                "gemini-4-hydrogen-low": {
+                    "displayName": "Gemini 4 Hydrogen (Low)",
+                    "supportsThinking": true,
+                    "thinkingLevel": 1,
+                    "modelProvider": "MODEL_PROVIDER_GOOGLE"
+                },
+                "gemini-4-hydrogen-medium": {
+                    "displayName": "Gemini 4 Hydrogen (Medium)",
+                    "supportsThinking": true,
+                    "thinkingLevel": 2,
+                    "modelProvider": "MODEL_PROVIDER_GOOGLE"
+                },
+                "gemini-4-hydrogen-high": {
+                    "displayName": "Gemini 4 Hydrogen (High)",
+                    "supportsThinking": true,
+                    "thinkingLevel": 3,
+                    "modelProvider": "MODEL_PROVIDER_GOOGLE"
+                },
+                "gemini-4-hydrogen-xhigh": {
+                    "displayName": "Gemini 4 Hydrogen (XHigh)",
+                    "supportsThinking": true,
+                    "thinkingLevel": 100,
+                    "modelProvider": "MODEL_PROVIDER_GOOGLE"
+                },
+                "gemini-4-hydrogen-tiered-high": {
+                    "displayName": "Gemini 4 Hydrogen (High)",
+                    "supportsThinking": true,
+                    "thinkingLevel": 3,
+                    "modelProvider": "MODEL_PROVIDER_GOOGLE"
+                },
+                "gemini-4-hydrogen-tiered-xhigh": {
+                    "displayName": "Gemini 4 Hydrogen (XHigh)",
+                    "supportsThinking": true,
+                    "thinkingLevel": 100,
+                    "modelProvider": "MODEL_PROVIDER_GOOGLE"
+                }
+            }
+        });
+        let sanitized = public_payload(&raw);
+        assert_eq!(
+            sanitized["groupedModels"],
+            json!({
+                "gemini-4-hydrogen": {
+                    "displayName": "Gemini 4 Hydrogen",
+                    "defaultThinkingSuffix": "medium",
+                    "supportedThinkingLevels": [
+                        { "thinkingSuffix": "low", "thinkingDisplayName": "Low" },
+                        { "thinkingSuffix": "medium", "thinkingDisplayName": "Medium" },
+                        { "thinkingSuffix": "high", "thinkingDisplayName": "High" },
+                        { "thinkingSuffix": "xhigh", "thinkingDisplayName": "Extra High" }
+                    ]
+                }
+            })
+        );
+        assert_eq!(
+            sanitized["tieredModelIds"],
+            json!({
+                "flash": ["gemini-4-hydrogen-tiered-high", "gemini-3.8-flash-tiered"],
+                "pro": ["gemini-4-hydrogen-tiered-xhigh"]
+            })
+        );
+
+        let rows = normalize_models(&sanitized);
+        let high = rows
+            .iter()
+            .find(|row| row["key"] == "gemini-4-hydrogen-high")
+            .unwrap();
+        assert_eq!(
+            high["modelGroup"],
+            json!({
+                "familyId": "gemini-4-hydrogen",
+                "displayName": "Gemini 4 Hydrogen",
+                "thinkingSuffix": "high",
+                "thinkingDisplayName": "High",
+                "defaultThinkingSuffix": "medium"
+            })
+        );
+        assert!(high.get("inTieredModels").is_none());
+
+        for tiered_key in [
+            "gemini-4-hydrogen-tiered-high",
+            "gemini-4-hydrogen-tiered-xhigh",
+        ] {
+            let tiered = rows.iter().find(|row| row["key"] == tiered_key).unwrap();
+            assert_eq!(tiered["inTieredModels"], json!(true));
+            assert!(
+                tiered.get("modelGroup").is_none(),
+                "tiered route {tiered_key} must not claim groupedModels membership: {tiered}"
+            );
+        }
+
+        let minimal = minimal_reasoning_models(&sanitized);
+        assert_eq!(
+            minimal.get("gemini-4-hydrogen-xhigh").map(String::as_str),
+            Some("gemini-4-hydrogen-low")
+        );
+        assert!(!minimal.contains_key("gemini-4-hydrogen-tiered-high"));
+        assert!(!minimal.contains_key("gemini-4-hydrogen-tiered-xhigh"));
     }
 }
