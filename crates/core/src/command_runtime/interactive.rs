@@ -603,6 +603,22 @@ impl InteractiveCommandRegistry {
         process_context: RuntimeProcessContext,
         params: ExecCommandParams,
     ) -> ExecCommandResult {
+        if params
+            .signal
+            .as_ref()
+            .is_some_and(AbortSignal::is_cancelled)
+        {
+            return ExecCommandResult {
+                output: RuntimeString::from("process start aborted"),
+                exited: true,
+                exit_code: None,
+                session_id: None,
+                chunk_id: RuntimeString::default(),
+                wall_time_ms: 0,
+                original_token_count: 0,
+                output_omitted_bytes: None,
+            };
+        }
         self.install_exit_hook();
         self.prune_if_needed();
 
@@ -671,6 +687,30 @@ impl InteractiveCommandRegistry {
             #[cfg(windows)]
             conpty_normalizer: Mutex::new(WindowsTtyInputNormalizer::default()),
         });
+        struct InteractiveStartupGuard<'a> {
+            registry: &'a InteractiveCommandRegistry,
+            shared: &'a Arc<SharedState>,
+            terminator: Option<SharedTerminator>,
+        }
+        impl InteractiveStartupGuard<'_> {
+            fn disarm(&mut self) {
+                self.terminator = None;
+            }
+        }
+        impl Drop for InteractiveStartupGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(terminator) = self.terminator.take() {
+                    if !self.registry.snapshot_exited(self.shared) {
+                        signal_session(&terminator, Signal::Kill);
+                    }
+                }
+            }
+        }
+        let mut startup_guard = InteractiveStartupGuard {
+            registry: self,
+            shared: &shared,
+            terminator: Some(session.terminator.clone()),
+        };
 
         let yield_ms = clamp(params.yield_ms.unwrap_or(10_000), 250, 30_000);
         let deadline = (self.now)() + yield_ms as f64;
@@ -686,6 +726,7 @@ impl InteractiveCommandRegistry {
         let text = self.drain(&shared);
         let (exited, exit_code) = self.snapshot_exit(&shared);
         if exited {
+            startup_guard.disarm();
             // One-shot: do not store.
             return ExecCommandResult {
                 output: text,
@@ -698,6 +739,25 @@ impl InteractiveCommandRegistry {
                 output_omitted_bytes: None,
             };
         }
+        if params
+            .signal
+            .as_ref()
+            .is_some_and(AbortSignal::is_cancelled)
+        {
+            startup_guard.disarm();
+            signal_session(&session.terminator, Signal::Kill);
+            return ExecCommandResult {
+                output: text,
+                exited: true,
+                exit_code: None,
+                session_id: None,
+                chunk_id: RuntimeString::default(),
+                wall_time_ms: 0,
+                original_token_count: 0,
+                output_omitted_bytes: None,
+            };
+        }
+        startup_guard.disarm();
         self.sessions.lock_recover().push(session);
         ExecCommandResult {
             output: text,
@@ -1950,5 +2010,79 @@ mod exact_tests {
             .await;
         assert!(result.output.contains("exact-input"));
         assert!(registry.kill(&session_id));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_during_startup_window_kills_child_and_stores_no_session() {
+        let registry = InteractiveCommandRegistry::new();
+        let dir = std::env::temp_dir().join(format!(
+            "klaus-interactive-cancel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("child.pid");
+        let signal = AbortSignal::new();
+        let cancel_signal = signal.clone();
+        let cancel_pid_file = pid_file.clone();
+        let cancel_task = tokio::spawn(async move {
+            for _ in 0..200 {
+                if cancel_pid_file.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            cancel_signal.cancel();
+        });
+
+        let cmd = format!(
+            "printf '%s\\n' \"$$\" > '{}'; exec sleep 30",
+            pid_file.display()
+        );
+        let result = registry
+            .exec(
+                crate::runtime_process::test_runtime_process_context(),
+                ExecCommandParams {
+                    command: RuntimeString::from(cmd),
+                    cwd: RuntimePath::from(dir.to_string_lossy().into_owned()),
+                    sandbox: Arc::new(crate::sandbox::process::ProcessSandbox::new()),
+                    env: None,
+                    network_allowed: None,
+                    managed_network: None,
+                    writable_roots: None,
+                    unconfined_writes: false,
+                    yield_ms: Some(10_000),
+                    max_output_bytes: Some(1024),
+                    signal: Some(signal),
+                    terminal: None,
+                },
+            )
+            .await;
+        cancel_task.await.unwrap();
+
+        assert!(result.exited);
+        assert!(result.session_id.is_none());
+        assert!(registry.list().is_empty());
+
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("child wrote pid")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        let mut dead = false;
+        for _ in 0..100 {
+            let alive = unsafe { libc::kill(pid, 0) == 0 };
+            if !alive {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(dead, "cancelled interactive child pid {pid} must be killed");
     }
 }

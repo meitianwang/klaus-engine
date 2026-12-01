@@ -203,6 +203,7 @@ impl ShellSessionManager {
         let terminal = params.terminal.map(process_terminal_size);
         let window_ms = clamp_exec_yield_ms(params.yield_ms);
         let cap = params.max_output_bytes.unwrap_or(EXEC_OUTPUT_MAX_BYTES);
+        let signal = params.signal.clone();
         let process_id = match self
             .registry
             .start(
@@ -226,17 +227,18 @@ impl ShellSessionManager {
                     // registry, so start returns as soon as the child spawns.
                     yield_ms: Some(0),
                     max_output_bytes: params.max_output_bytes,
-                    signal: params.signal.clone(),
+                    signal: signal.clone(),
                 },
             )
             .await
         {
             Ok(started) => started.process_id,
             Err(error) => {
+                let aborted = signal.as_ref().is_some_and(AbortSignal::is_cancelled);
                 return ExecCommandResult {
                     output: error,
                     exited: true,
-                    exit_code: Some(1),
+                    exit_code: (!aborted).then_some(1),
                     session_id: None,
                     chunk_id: RuntimeString::default(),
                     wall_time_ms: 0,
@@ -244,6 +246,26 @@ impl ShellSessionManager {
                     output_omitted_bytes: None,
                 };
             }
+        };
+        struct SessionStartupGuard<'a> {
+            manager: &'a ShellSessionManager,
+            process_id: Option<RuntimeString>,
+        }
+        impl SessionStartupGuard<'_> {
+            fn disarm(&mut self) {
+                self.process_id = None;
+            }
+        }
+        impl Drop for SessionStartupGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(id) = self.process_id.take() {
+                    let _ = self.manager.abort_unreturned_startup(&id);
+                }
+            }
+        }
+        let mut startup_guard = SessionStartupGuard {
+            manager: self,
+            process_id: Some(process_id.clone()),
         };
         self.clear_failure_state(&process_id);
 
@@ -255,11 +277,64 @@ impl ShellSessionManager {
                 0,
                 Duration::from_millis(window_ms),
                 cap,
-                params.signal,
+                signal.clone(),
             )
             .await;
         let wall_time_ms = u64::try_from(window_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let cancelled = signal.as_ref().is_some_and(AbortSignal::is_cancelled)
+            || collected
+                .error
+                .as_ref()
+                .is_some_and(|error| error == "process read aborted");
+        if cancelled {
+            if self.abort_unreturned_startup(&process_id) {
+                startup_guard.disarm();
+                let original_token_count = approx_tokens_from_byte_count(
+                    usize::try_from(collected.total_bytes).unwrap_or(usize::MAX),
+                );
+                let output_omitted_bytes =
+                    (collected.omitted_bytes > 0).then_some(collected.omitted_bytes);
+                let output = if collected.text.is_empty() {
+                    collected
+                        .error
+                        .unwrap_or_else(|| RuntimeString::from("process read aborted"))
+                } else {
+                    collected.text
+                };
+                return ExecCommandResult {
+                    output,
+                    exited: true,
+                    exit_code: None,
+                    session_id: None,
+                    chunk_id: generate_chunk_id(),
+                    wall_time_ms,
+                    original_token_count,
+                    output_omitted_bytes,
+                };
+            }
+            let settled = self
+                .collect_window(&process_id, 0, 0, Duration::ZERO, cap, None)
+                .await;
+            self.remove_cursor(&process_id);
+            startup_guard.disarm();
+            let original_token_count = approx_tokens_from_byte_count(
+                usize::try_from(settled.total_bytes).unwrap_or(usize::MAX),
+            );
+            let output_omitted_bytes = (settled.omitted_bytes > 0).then_some(settled.omitted_bytes);
+            return ExecCommandResult {
+                output: settled.text,
+                exited: true,
+                exit_code: settled.exit_code,
+                session_id: None,
+                chunk_id: generate_chunk_id(),
+                wall_time_ms,
+                original_token_count,
+                output_omitted_bytes,
+            };
+        }
         if let Some(error) = collected.error {
+            let _ = self.abort_unreturned_startup(&process_id);
+            startup_guard.disarm();
             return ExecCommandResult {
                 output: error,
                 exited: true,
@@ -271,6 +346,7 @@ impl ShellSessionManager {
                 output_omitted_bytes: None,
             };
         }
+        startup_guard.disarm();
         let chunk_id = generate_chunk_id();
         let original_token_count = approx_tokens_from_byte_count(
             usize::try_from(collected.total_bytes).unwrap_or(usize::MAX),
@@ -647,6 +723,36 @@ impl ShellSessionManager {
         self.registry.kill_with_signal(id, signal)
     }
 
+    /// Terminates and evicts a newly spawned session that has not yet been
+    /// returned to the caller if it is still running. Returns `false` when the
+    /// session had already finished so the caller can drain its completed
+    /// output and exit status instead of overwriting them.
+    pub(crate) fn abort_unreturned_startup(&self, id: &RuntimeString) -> bool {
+        if self.registry.abort_unreturned_if_live(id) {
+            self.remove_cursor(id);
+            self.clear_failure_state(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) async fn drain_completed_startup(
+        &self,
+        id: &RuntimeString,
+        cap: usize,
+    ) -> (RuntimeString, Option<i32>, u64, Option<u64>) {
+        let settled = self
+            .collect_window(id, 0, 0, Duration::ZERO, cap, None)
+            .await;
+        self.remove_cursor(id);
+        let tokens = approx_tokens_from_byte_count(
+            usize::try_from(settled.total_bytes).unwrap_or(usize::MAX),
+        );
+        let omitted = (settled.omitted_bytes > 0).then_some(settled.omitted_bytes);
+        (settled.text, settled.exit_code, tokens, omitted)
+    }
+
     pub fn has(&self, id: &RuntimeString) -> bool {
         self.registry
             .info(id)
@@ -749,9 +855,9 @@ impl ShellSessionManager {
                 Ok(read) => read,
                 Err(error) => {
                     return CollectedWindow {
-                        text: RuntimeString::default(),
-                        total_bytes: 0,
-                        omitted_bytes: 0,
+                        text: buffer.to_text_with_omission_marker(),
+                        total_bytes: buffer.total_bytes(),
+                        omitted_bytes: buffer.omitted,
                         cursor,
                         offset,
                         exited,
@@ -1703,5 +1809,82 @@ mod exact_tests {
             .await;
         assert!(result.exited);
         assert!(result.output.contains("shell-adapter"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_during_exec_window_kills_child_and_leaves_no_live_session() {
+        let manager = ShellSessionManager::new();
+        let pid_dir = std::env::temp_dir().join(format!(
+            "klaus-shell-session-cancel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&pid_dir).unwrap();
+        let pid_file = pid_dir.join("child.pid");
+        let cmd = format!(
+            "printf 'ready\\n'; printf '%s\\n' \"$$\" > '{}'; exec sleep 30",
+            pid_file.display()
+        );
+        let signal = AbortSignal::new();
+        let cancel_signal = signal.clone();
+        let cancel_pid_file = pid_file.clone();
+        let cancel_task = tokio::spawn(async move {
+            for _ in 0..200 {
+                if cancel_pid_file.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            cancel_signal.cancel();
+        });
+
+        let result = manager
+            .exec(
+                crate::runtime_process::test_runtime_process_context(),
+                ExecCommandParams {
+                    command: RuntimeString::from(cmd),
+                    cwd: RuntimePath::from(pid_dir.to_string_lossy().into_owned()),
+                    sandbox: Arc::new(TestSandbox),
+                    env: None,
+                    network_allowed: None,
+                    managed_network: None,
+                    writable_roots: None,
+                    unconfined_writes: false,
+                    yield_ms: Some(10_000),
+                    max_output_bytes: Some(1024),
+                    signal: Some(signal),
+                    terminal: None,
+                },
+            )
+            .await;
+        cancel_task.await.unwrap();
+
+        assert!(result.exited);
+        assert!(result.session_id.is_none());
+        assert!(manager.list().is_empty());
+
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("child wrote pid")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        let mut dead = false;
+        for _ in 0..100 {
+            let alive = unsafe { libc::kill(pid, 0) == 0 };
+            if !alive {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = std::fs::remove_dir_all(&pid_dir);
+        assert!(
+            dead,
+            "cancelled shell session child pid {pid} must be killed"
+        );
     }
 }

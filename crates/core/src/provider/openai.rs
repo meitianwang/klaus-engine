@@ -4099,6 +4099,7 @@ struct ChatState {
     cumulative_finished: bool,
     reasoning_field_seen: bool,
     visible_text_started: bool,
+    substantive_visible_text_emitted: bool,
     pending_think_close: RuntimeString,
     trim_after_think_close: bool,
     /// The wire's finish marker verbatim, kept for the developer trace log.
@@ -4126,11 +4127,21 @@ impl Default for ChatState {
             cumulative_finished: false,
             reasoning_field_seen: false,
             visible_text_started: false,
+            substantive_visible_text_emitted: false,
             pending_think_close: RuntimeString::default(),
             trim_after_think_close: false,
             raw_finish_reason: None,
         }
     }
+}
+
+fn has_non_whitespace_text(text: &RuntimeString) -> bool {
+    text.as_utf16()
+        .iter()
+        .any(|&unit| match char::from_u32(u32::from(unit)) {
+            Some(ch) => !ch.is_whitespace(),
+            None => true,
+        })
 }
 
 fn invalid_cumulative_stream(reason: &'static str) -> ProviderError {
@@ -4428,6 +4439,8 @@ fn map_cumulative_chat_chunk(
                         });
                     }
                     if !visible_suffix.is_empty() {
+                        state.substantive_visible_text_emitted |=
+                            has_non_whitespace_text(&visible_suffix);
                         events.push(ModelStreamEvent::TextDelta {
                             text: visible_suffix,
                         });
@@ -4454,6 +4467,8 @@ fn map_cumulative_chat_chunk(
                         });
                     }
                     if !visible_suffix.is_empty() {
+                        state.substantive_visible_text_emitted |=
+                            has_non_whitespace_text(&visible_suffix);
                         events.push(ModelStreamEvent::TextDelta {
                             text: visible_suffix,
                         });
@@ -4628,10 +4643,70 @@ fn map_chat_stream_chunk(
     if let Some(error) = chat_stream_error(chunk) {
         return Err(error);
     }
-    match chat_chunk_shape(chunk, state) {
-        ChatChunkShape::Delta => Ok(map_chat_chunk(chunk, state)),
-        ChatChunkShape::Snapshot => map_cumulative_chat_chunk(chunk, state),
+    let events = match chat_chunk_shape(chunk, state) {
+        ChatChunkShape::Delta => map_chat_chunk(chunk, state),
+        ChatChunkShape::Snapshot => map_cumulative_chat_chunk(chunk, state)?,
+    };
+    if let Some(error) = chat_empty_malformed_stop_error(chunk, state) {
+        return Err(error);
     }
+    Ok(events)
+}
+
+/// Gateways translating upstream responses onto OpenAI Chat Completions can
+/// surface a transient upstream `MALFORMED_RESPONSE` verdict as a normal
+/// `finish_reason: "stop"` paired with `native_finish_reason:
+/// "MALFORMED_RESPONSE"` and no visible output or tool calls (sometimes after
+/// reasoning-only or whitespace-only chunks). Treat that empty terminal frame
+/// as a retryable upstream fault without disturbing responses that already
+/// produced substantive visible text or tool calls, or other `stop` variants.
+fn chat_empty_malformed_stop_error(chunk: &Value, state: &ChatState) -> Option<ProviderError> {
+    if state.substantive_visible_text_emitted
+        || !state.tool_calls.is_empty()
+        || !state.cumulative_tool_calls.is_empty()
+    {
+        return None;
+    }
+    let choice = chunk
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())?;
+    let finish_reason = choice
+        .get("finish_reason")
+        .and_then(Value::as_str)
+        .map(diagnostic_string)?;
+    if !finish_reason.trim().eq_ignore_ascii_case("stop") {
+        return None;
+    }
+    let native_raw = choice
+        .get("native_finish_reason")
+        .and_then(Value::as_str)
+        .map(diagnostic_string)?;
+    let native_trimmed = native_raw.trim();
+    let is_malformed_response = native_trimmed.eq_ignore_ascii_case("MALFORMED_RESPONSE")
+        || native_trimmed.eq_ignore_ascii_case("FINISH_REASON_MALFORMED_RESPONSE");
+    if !is_malformed_response {
+        return None;
+    }
+    let request_id = chunk
+        .get("request_id")
+        .and_then(Value::as_str)
+        .or_else(|| chunk.get("id").and_then(Value::as_str))
+        .map(diagnostic_string);
+    let mut classified = classify_error(&RawProviderError {
+        message: format!(
+            "OpenAI Chat stream terminated without output: finish_reason={} (native_finish_reason={native_trimmed})",
+            finish_reason.trim()
+        ),
+        code: Some(native_trimmed.to_string()),
+        error_request_id: request_id,
+        ..Default::default()
+    });
+    classified.kind = ProviderErrorKind::Overloaded;
+    if classified.code.is_none() {
+        classified.code = Some(native_trimmed.into());
+    }
+    Some(classified)
 }
 
 /// How to read this chunk: the shape the stream already settled on, or — for the
@@ -4962,6 +5037,7 @@ fn map_chat_chunk(chunk: &Value, state: &mut ChatState) -> Vec<ModelStreamEvent>
         {
             let visible = visible_chat_content(content, state);
             if !visible.is_empty() {
+                state.substantive_visible_text_emitted |= has_non_whitespace_text(&visible);
                 events.push(ModelStreamEvent::TextDelta { text: visible });
             }
         }
@@ -15775,5 +15851,119 @@ mod tests {
         assert!(chat["messages"][1]["content"][0]
             .get("cache_control")
             .is_some());
+    }
+
+    #[test]
+    fn chat_empty_malformed_response_stop_is_retryable_only_when_substantive_output_is_absent() {
+        // Empty stop with MALFORMED_RESPONSE (after reasoning and whitespace-only content)
+        // surfaces as a retryable Overloaded error.
+        let mut reasoning_only_state = ChatState::default();
+        let first = map_chat_stream_chunk(
+            &json!({
+                "id": "chatcmpl-malformed-1",
+                "model": "google/gemini-2.5-pro",
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "reasoning_content": "Inspecting workspace...",
+                        "content": "  \n\t"
+                    },
+                    "finish_reason": null
+                }]
+            }),
+            &mut reasoning_only_state,
+        )
+        .expect("initial reasoning chunk maps cleanly");
+        assert!(first
+            .iter()
+            .any(|event| matches!(event, ModelStreamEvent::ThinkingDelta { .. })));
+
+        let err = map_chat_stream_chunk(
+            &json!({
+                "id": "chatcmpl-malformed-1",
+                "model": "google/gemini-2.5-pro",
+                "choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": "stop",
+                    "native_finish_reason": "MALFORMED_RESPONSE"
+                }]
+            }),
+            &mut reasoning_only_state,
+        )
+        .expect_err("empty stop with MALFORMED_RESPONSE must fail for retry");
+        assert_eq!(err.kind, ProviderErrorKind::Overloaded);
+        assert_eq!(err.code, Some("MALFORMED_RESPONSE".into()));
+        assert_eq!(err.request_id, Some("chatcmpl-malformed-1".into()));
+
+        // Substantive visible text before the terminal chunk preserves normal stop.
+        let mut with_text_state = ChatState::default();
+        map_chat_stream_chunk(
+            &json!({
+                "model": "google/gemini-2.5-pro",
+                "choices": [{ "delta": { "content": "Valid reply" }, "finish_reason": null }]
+            }),
+            &mut with_text_state,
+        )
+        .expect("visible text chunk");
+        let terminal_ok = map_chat_stream_chunk(
+            &json!({
+                "model": "google/gemini-2.5-pro",
+                "choices": [{
+                    "delta": {},
+                    "finish_reason": "stop",
+                    "native_finish_reason": "MALFORMED_RESPONSE"
+                }]
+            }),
+            &mut with_text_state,
+        )
+        .expect("visible output must not be discarded");
+        assert!(terminal_ok.is_empty());
+
+        // Tool call before the terminal chunk also preserves normal stop.
+        let mut with_tool_state = ChatState::default();
+        map_chat_stream_chunk(
+            &json!({
+                "model": "google/gemini-2.5-pro",
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": 0,
+                            "id": "call_1",
+                            "function": { "name": "read", "arguments": "{\"path\":\"a\"}" }
+                        }]
+                    },
+                    "finish_reason": null
+                }]
+            }),
+            &mut with_tool_state,
+        )
+        .expect("tool call chunk");
+        assert!(map_chat_stream_chunk(
+            &json!({
+                "model": "google/gemini-2.5-pro",
+                "choices": [{
+                    "delta": {},
+                    "finish_reason": "stop",
+                    "native_finish_reason": "FINISH_REASON_MALFORMED_RESPONSE"
+                }]
+            }),
+            &mut with_tool_state,
+        )
+        .is_ok());
+
+        // Non-malformed native reasons (e.g. SAFETY or OTHER) on finish_reason=stop stay untouched.
+        for chunk in [
+            json!({"model": "google/gemini-2.5-pro", "choices": [{"delta": {}, "finish_reason": "stop", "native_finish_reason": "SAFETY"}]}),
+            json!({"model": "google/gemini-2.5-pro", "choices": [{"delta": {}, "finish_reason": "stop", "native_finish_reason": "OTHER"}]}),
+            json!({"model": "google/gemini-2.5-pro", "choices": [{"delta": {}, "finish_reason": "stop", "native_finish_reason": "STOP"}]}),
+            json!({"model": "google/gemini-2.5-pro", "choices": [{"delta": {}, "finish_reason": "stop", "native_finish_reason": "end_turn"}]}),
+        ] {
+            let mut other_state = ChatState::default();
+            assert!(
+                map_chat_stream_chunk(&chunk, &mut other_state).is_ok(),
+                "non-malformed native_finish_reason on finish_reason=stop must remain non-error"
+            );
+        }
     }
 }

@@ -757,6 +757,9 @@ mod r20261021_native_effort_catalog;
 #[path = "regressions/r20261024_child_inference_precedence.rs"]
 mod r20261024_child_inference_precedence;
 
+#[path = "regressions/r20261130_startup_cancel_and_openai_retries.rs"]
+mod r20261130_startup_cancel_and_openai_retries;
+
 #[path = "regressions/r20261024_skill_effort_override.rs"]
 mod r20261024_skill_effort_override;
 

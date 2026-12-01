@@ -387,7 +387,8 @@ impl Tool for ExecCommandTool {
             )
             .await;
 
-        let sandbox_denied = r.exited
+        let sandbox_denied = !ctx.signal.is_cancelled()
+            && r.exited
             && r.exit_code != Some(0)
             && crate::sandbox::denial::is_likely_sandbox_denied(
                 ctx.sandbox.kind(),
@@ -435,51 +436,96 @@ impl Tool for ExecCommandTool {
         }
 
         if let Some(session_id) = r.session_id.clone() {
-            let events = shell_sessions
-                .subscribe_events(&session_id)
-                .map_err(ToolError::new)?;
-            let stop_sessions = shell_sessions.clone();
-            let enqueue = ctx.enqueue_background_notice.clone();
-            ctx.background_processes
-                .adopt(AdoptBackgroundCommandOptions {
-                    id: session_id.clone(),
-                    command: command_for_process,
-                    cwd: cwd_for_process,
-                    max_output_bytes: self.max_output_bytes,
-                    events,
-                    stop: Arc::new(move |id, signal| stop_sessions.kill_with_signal(id, signal)),
-                    owner_agent_id: ctx
-                        .background_tasks
-                        .as_ref()
-                        .and_then(|registry| registry.caller_agent_id()),
-                    interactive_tty,
-                    on_complete: Some(Box::new(move |result| {
-                        if result.status
-                            == crate::tools::background_shells::BackgroundShellStatus::Killed
-                        {
-                            return;
-                        }
-                        if let Some(enqueue) = &enqueue {
-                            let code = result
-                                .exit_code
-                                .map(|value| format!(" (exit code {value})"))
-                                .unwrap_or_default();
-                            enqueue(
-                                RuntimeString::from("Background shell ")
-                                    .concat(&result.id)
-                                    .concat(&RuntimeString::from(" has finished"))
-                                    .concat(&RuntimeString::from_utf8(&code))
-                                    .concat(&RuntimeString::from(
-                                        ". Read its final output with write_stdin (sessionId: \"",
-                                    ))
-                                    .concat(&result.id)
-                                    .concat(&RuntimeString::from("\").")),
-                            );
-                        }
-                    })),
-                })
-                .await
-                .map_err(ToolError::new)?;
+            struct PendingAdoptionGuard<'a> {
+                sessions: &'a crate::tools::shell_session::ShellSessionManager,
+                session_id: Option<RuntimeString>,
+            }
+            impl PendingAdoptionGuard<'_> {
+                fn disarm(&mut self) {
+                    self.session_id = None;
+                }
+            }
+            impl Drop for PendingAdoptionGuard<'_> {
+                fn drop(&mut self) {
+                    if let Some(id) = self.session_id.take() {
+                        let _ = self.sessions.abort_unreturned_startup(&id);
+                    }
+                }
+            }
+            let mut adoption_guard = PendingAdoptionGuard {
+                sessions: &shell_sessions,
+                session_id: Some(session_id.clone()),
+            };
+            if ctx.signal.is_cancelled() {
+                adoption_guard.disarm();
+                if shell_sessions.abort_unreturned_startup(&session_id) {
+                    r.session_id = None;
+                    r.exited = true;
+                    r.exit_code = None;
+                    if r.output.is_empty() {
+                        r.output = RuntimeString::from("process read aborted");
+                    }
+                } else {
+                    let (settled_text, settled_exit, tokens, omitted) = shell_sessions
+                        .drain_completed_startup(&session_id, self.max_output_bytes)
+                        .await;
+                    r.session_id = None;
+                    r.exited = true;
+                    r.exit_code = settled_exit;
+                    r.output = settled_text;
+                    r.original_token_count = tokens;
+                    r.output_omitted_bytes = omitted;
+                }
+            } else {
+                let events = shell_sessions
+                    .subscribe_events(&session_id)
+                    .map_err(ToolError::new)?;
+                let stop_sessions = shell_sessions.clone();
+                let enqueue = ctx.enqueue_background_notice.clone();
+                ctx.background_processes
+                    .adopt(AdoptBackgroundCommandOptions {
+                        id: session_id.clone(),
+                        command: command_for_process,
+                        cwd: cwd_for_process,
+                        max_output_bytes: self.max_output_bytes,
+                        events,
+                        stop: Arc::new(move |id, signal| {
+                            stop_sessions.kill_with_signal(id, signal)
+                        }),
+                        owner_agent_id: ctx
+                            .background_tasks
+                            .as_ref()
+                            .and_then(|registry| registry.caller_agent_id()),
+                        interactive_tty,
+                        on_complete: Some(Box::new(move |result| {
+                            if result.status
+                                == crate::tools::background_shells::BackgroundShellStatus::Killed
+                            {
+                                return;
+                            }
+                            if let Some(enqueue) = &enqueue {
+                                let code = result
+                                    .exit_code
+                                    .map(|value| format!(" (exit code {value})"))
+                                    .unwrap_or_default();
+                                enqueue(
+                                    RuntimeString::from("Background shell ")
+                                        .concat(&result.id)
+                                        .concat(&RuntimeString::from(" has finished"))
+                                        .concat(&RuntimeString::from_utf8(&code))
+                                        .concat(&RuntimeString::from(
+                                            ". Read its final output with write_stdin (sessionId: \"",
+                                        ))
+                                        .concat(&result.id)
+                                        .concat(&RuntimeString::from("\").")),
+                                );
+                            }
+                        })),
+                    })
+                    .await
+                    .map_err(ToolError::new)?;
+                adoption_guard.disarm();
+            }
         }
 
         let header = session_response_header(
@@ -1476,6 +1522,81 @@ mod tests {
         assert_eq!(
             prevented.serializable.output.get("sessionBlocked"),
             Some(&rjson!(true))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn exec_command_cancelled_during_startup_window_kills_child_and_returns_no_session_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "klaus-exec-tool-cancel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("exec.pid");
+        let signal = crate::types::abort::AbortSignal::new();
+        let mut context = ctx();
+        context.cwd = RuntimePath::from(dir.to_string_lossy().into_owned());
+        context.signal = signal.clone();
+        let cancel_pid_file = pid_file.clone();
+        let cancel_task = tokio::spawn(async move {
+            for _ in 0..200 {
+                if cancel_pid_file.exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            signal.cancel();
+        });
+
+        let cmd = format!(
+            "printf '%s\\n' \"$$\" > '{}'; exec sleep 30",
+            pid_file.display()
+        );
+        let res = create_exec_command_tool()
+            .call(
+                rjson!({ "command": cmd, "yieldMs": 10_000 }),
+                &context,
+                None,
+            )
+            .await
+            .unwrap();
+        cancel_task.await.unwrap();
+
+        assert_eq!(res.serializable.is_error, Some(true));
+        assert_eq!(
+            res.serializable.output.get("sessionId"),
+            Some(&RuntimeJson::Null)
+        );
+        assert!(context
+            .background_processes
+            .shell_sessions()
+            .list()
+            .is_empty());
+        assert!(context.background_processes.snapshot().processes.is_empty());
+
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("exec child wrote pid")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        let mut dead = false;
+        for _ in 0..100 {
+            let alive = unsafe { libc::kill(pid, 0) == 0 };
+            if !alive {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            dead,
+            "cancelled exec_command child pid {pid} must be killed"
         );
     }
 }

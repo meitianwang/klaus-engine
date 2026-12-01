@@ -623,6 +623,19 @@ impl Tool for BashTool {
             .and_then(RuntimeJson::as_bool)
             .unwrap_or(false)
         {
+            if ctx.signal.is_cancelled() {
+                let mut output = RuntimeObject::new();
+                output.insert("exitCode", RuntimeJson::Null);
+                output.insert("timedOut", RuntimeJson::Bool(false));
+                output.insert("aborted", RuntimeJson::Bool(true));
+                output.insert("status", RuntimeJson::from("aborted"));
+                output.insert("shellId", RuntimeJson::Null);
+                return Ok(text_result(
+                    RuntimeJson::Object(output),
+                    RuntimeString::from("[command aborted]"),
+                    true,
+                ));
+            }
             // When the shell exits on its own, tell the model (task-notification) so it
             // stops polling TaskOutput. A model-initiated TaskStop is skipped — the
             // model already knows.
@@ -691,6 +704,35 @@ impl Tool for BashTool {
                 )
                 .await
                 .map_err(ToolError::new)?;
+            struct StartupBackgroundShellGuard<'a> {
+                processes: &'a crate::command_runtime::background::BackgroundCommandRegistry,
+                initial_notice: &'a Arc<std::sync::Mutex<InitialObservationNotice>>,
+                shell_id: Option<RuntimeString>,
+            }
+            impl StartupBackgroundShellGuard<'_> {
+                fn disarm(&mut self) {
+                    self.shell_id = None;
+                }
+            }
+            impl Drop for StartupBackgroundShellGuard<'_> {
+                fn drop(&mut self) {
+                    if let Some(id) = self.shell_id.take() {
+                        *self
+                            .initial_notice
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) =
+                            InitialObservationNotice::Finished;
+                        let _ = self
+                            .processes
+                            .kill_with_signal(&id, crate::tools::shell::Signal::Kill);
+                    }
+                }
+            }
+            let mut startup_guard = StartupBackgroundShellGuard {
+                processes: &ctx.background_processes,
+                initial_notice: &initial_notice,
+                shell_id: Some(shell_id.clone()),
+            };
             let requested = input
                 .get("yieldMs")
                 .and_then(RuntimeJson::as_u64)
@@ -705,6 +747,72 @@ impl Tool for BashTool {
                     None,
                 )
                 .await;
+            if ctx.signal.is_cancelled() || observed.is_err() {
+                *initial_notice.lock().unwrap_or_else(|e| e.into_inner()) =
+                    InitialObservationNotice::Finished;
+                startup_guard.disarm();
+                if ctx.signal.is_cancelled() {
+                    let stop = ctx
+                        .background_processes
+                        .stop_with_signal(&shell_id, crate::tools::shell::Signal::Kill);
+                    if !stop.accepted {
+                        let settled = ctx.background_processes.read_output(
+                            &shell_id,
+                            Some(0),
+                            Some(self.max_output_bytes),
+                        );
+                        let text = settled.output.concat(&RuntimeString::from_utf8(&format!(
+                            "\n[status: exited, exit code {}]",
+                            settled
+                                .exit_code
+                                .map_or_else(|| "unknown".into(), |code| code.to_string())
+                        )));
+                        let mut output = RuntimeObject::new();
+                        output.insert(
+                            "exitCode",
+                            settled
+                                .exit_code
+                                .map_or(RuntimeJson::Null, RuntimeJson::from),
+                        );
+                        output.insert("timedOut", RuntimeJson::Bool(false));
+                        output.insert("aborted", RuntimeJson::Bool(false));
+                        output.insert("status", RuntimeJson::from("exited"));
+                        output.insert("shellId", RuntimeJson::Null);
+                        return Ok(text_result(RuntimeJson::Object(output), text, false));
+                    }
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(50),
+                        ctx.background_processes.stop_with_signal_and_wait(
+                            &shell_id,
+                            crate::tools::shell::Signal::Kill,
+                        ),
+                    )
+                    .await;
+                    let partial = ctx.background_processes.read_output(
+                        &shell_id,
+                        Some(0),
+                        Some(self.max_output_bytes),
+                    );
+                    let text = if partial.output.is_empty() {
+                        RuntimeString::from("[command aborted]")
+                    } else {
+                        RuntimeString::from("[command aborted]\n").concat(&partial.output)
+                    };
+                    let mut output = RuntimeObject::new();
+                    output.insert("exitCode", RuntimeJson::Null);
+                    output.insert("timedOut", RuntimeJson::Bool(false));
+                    output.insert("aborted", RuntimeJson::Bool(true));
+                    output.insert("status", RuntimeJson::from("aborted"));
+                    output.insert("shellId", RuntimeJson::Null);
+                    return Ok(text_result(RuntimeJson::Object(output), text, true));
+                }
+                let error = observed.expect_err("non-cancelled error branch");
+                let _ = ctx
+                    .background_processes
+                    .kill_with_signal(&shell_id, crate::tools::shell::Signal::Kill);
+                return Err(ToolError::new(error));
+            }
+            startup_guard.disarm();
             let pending_notice = {
                 let mut state = initial_notice.lock().unwrap_or_else(|e| e.into_inner());
                 let next = if observed
@@ -2354,6 +2462,80 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert_eq!(notices.lock().unwrap().len(), 1);
         ctx.background_processes.remove(&rs(shell_id.as_str()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_in_background_cancelled_during_initial_observation_kills_child_without_leaking_shell(
+    ) {
+        let dir = temp_dir();
+        let pid_file = dir.join("bg.pid");
+        let cwd = dir.to_string_lossy().into_owned();
+        let notices = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = notices.clone();
+        let signal = AbortSignal::new();
+        let mut ctx = base_ctx(&cwd, Arc::new(ProcessSandbox::new()));
+        ctx.signal = signal.clone();
+        ctx.enqueue_background_notice = Some(Arc::new(move |t: RuntimeString| {
+            sink.lock().unwrap().push(ui_string(&t))
+        }));
+        let cancel_pid_file = pid_file.clone();
+        let cancel_task = tokio::spawn(async move {
+            for _ in 0..200 {
+                if cancel_pid_file.exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            signal.cancel();
+        });
+
+        let cmd = format!(
+            "printf '%s\\n' \"$$\" > '{}'; exec sleep 30",
+            pid_file.display()
+        );
+        let res = create_bash_tool()
+            .call(
+                rjson!({ "command": cmd, "runInBackground": true, "yieldMs": 10_000 }),
+                &ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        cancel_task.await.unwrap();
+
+        assert_eq!(res.serializable.is_error, Some(true));
+        assert_eq!(
+            res.serializable.output.get("shellId"),
+            Some(&RuntimeJson::Null)
+        );
+        assert_eq!(
+            res.serializable.output.get("aborted"),
+            Some(&RuntimeJson::Bool(true))
+        );
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("background child wrote pid")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        let mut dead = false;
+        for _ in 0..100 {
+            let alive = unsafe { libc::kill(pid, 0) == 0 };
+            if !alive {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(dead, "cancelled background shell pid {pid} must be killed");
+        assert!(notices.lock().unwrap().is_empty());
+        assert!(ctx
+            .background_processes
+            .snapshot()
+            .processes
+            .iter()
+            .all(|record| record.status.is_terminal()));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

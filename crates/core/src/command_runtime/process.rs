@@ -859,6 +859,27 @@ impl LocalExecProcessRegistry {
             .await
             .map_err(|error| error.message().clone())?;
         let controller = child.controller();
+        struct SpawnedChildAbortGuard(Option<RuntimeProcessController>);
+        impl SpawnedChildAbortGuard {
+            fn disarm(&mut self) {
+                self.0 = None;
+            }
+        }
+        impl Drop for SpawnedChildAbortGuard {
+            fn drop(&mut self) {
+                if let Some(controller) = self.0.take() {
+                    controller.signal(RuntimeSignal::Kill);
+                }
+            }
+        }
+        let mut spawn_guard = SpawnedChildAbortGuard(Some(controller.clone()));
+        if params
+            .signal
+            .as_ref()
+            .is_some_and(AbortSignal::is_cancelled)
+        {
+            return Err(RuntimeString::from("process start aborted"));
+        }
         let (input, transport) = if terminal_size.is_some() {
             let pty = child
                 .take_pty()
@@ -930,14 +951,42 @@ impl LocalExecProcessRegistry {
                 }
             }
         });
+        spawn_guard.disarm();
 
         let yield_ms = params.yield_ms.unwrap_or(250).clamp(0, 30_000) as u64;
         if yield_ms > 0 {
+            struct StartupWaitAbortGuard<'a> {
+                registry: &'a LocalExecProcessRegistry,
+                process_id: Option<RuntimeString>,
+            }
+            impl StartupWaitAbortGuard<'_> {
+                fn disarm(&mut self) {
+                    self.process_id = None;
+                }
+            }
+            impl Drop for StartupWaitAbortGuard<'_> {
+                fn drop(&mut self) {
+                    if let Some(process_id) = self.process_id.take() {
+                        let _ = self.registry.abort_unreturned_if_live(&process_id);
+                    }
+                }
+            }
+            let mut wait_guard = StartupWaitAbortGuard {
+                registry: self,
+                process_id: Some(process_id.clone()),
+            };
             let deadline = tokio::time::Instant::now() + Duration::from_millis(yield_ms);
             loop {
                 if self
                     .info(&process_id)
                     .is_none_or(|info| info.exited || info.closed)
+                {
+                    break;
+                }
+                if params
+                    .signal
+                    .as_ref()
+                    .is_some_and(AbortSignal::is_cancelled)
                 {
                     break;
                 }
@@ -958,8 +1007,42 @@ impl LocalExecProcessRegistry {
                     }
                 }
             }
+            wait_guard.disarm();
+            if params
+                .signal
+                .as_ref()
+                .is_some_and(AbortSignal::is_cancelled)
+                && self.abort_unreturned_if_live(&process_id)
+            {
+                return Err(RuntimeString::from("process start aborted"));
+            }
         }
         Ok(LocalProcessStartResult { process_id })
+    }
+
+    /// Terminates and removes a newly spawned process that has not yet been
+    /// handed back to a caller if it is still running. Returns `true` when a
+    /// live process was aborted, or `false` when the process had already
+    /// finished on its own so its buffered output and exit status remain
+    /// readable.
+    pub(crate) fn abort_unreturned_if_live(&self, process_id: &RuntimeString) -> bool {
+        let controller = {
+            let mut processes = self.processes();
+            let Some(entry) = processes.get_mut(process_id) else {
+                return true;
+            };
+            if entry.exited || entry.closed {
+                return false;
+            }
+            entry.input = None;
+            entry.mark_exited(None);
+            entry.mark_closed();
+            let controller = entry.controller.clone();
+            processes.remove(process_id);
+            controller
+        };
+        controller.signal(RuntimeSignal::Kill);
+        true
     }
 
     pub async fn read(
@@ -2345,5 +2428,75 @@ mod tests {
         assert!(registry.info(&runtime("cap-overflow")).is_some());
         assert_eq!(registry.list().len(), MAX_RETAINED_PROCESSES);
         registry.dispose_all();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_during_startup_yield_window_kills_and_evicts_unreturned_process() {
+        let registry = LocalExecProcessRegistry::new();
+        let pid_dir = std::env::temp_dir().join(format!(
+            "klaus-proc-startup-cancel-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&pid_dir).unwrap();
+        let pid_file = pid_dir.join("child.pid");
+        let cmd = format!(
+            "printf '%s\\n' \"$$\" > '{}'; exec sleep 30",
+            pid_file.display()
+        );
+        let signal = AbortSignal::new();
+        let cancel_signal = signal.clone();
+        let cancel_pid_file = pid_file.clone();
+        let cancel_task = tokio::spawn(async move {
+            for _ in 0..200 {
+                if cancel_pid_file.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            cancel_signal.cancel();
+        });
+
+        let result = registry
+            .start(
+                crate::runtime_process::test_runtime_process_context(),
+                LocalProcessStartParams {
+                    process_id: Some(runtime("startup-cancelled")),
+                    argv: vec![runtime("sh"), runtime("-c"), runtime(&cmd)],
+                    cwd: cwd(),
+                    sandbox: sandbox(),
+                    tty: false,
+                    pipe_stdin: true,
+                    yield_ms: Some(10_000),
+                    signal: Some(signal),
+                    ..Default::default()
+                },
+            )
+            .await;
+        cancel_task.await.unwrap();
+        assert_eq!(result, Err(runtime("process start aborted")));
+        assert!(registry.info(&runtime("startup-cancelled")).is_none());
+        assert!(registry.list().is_empty());
+
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("child wrote pid before cancellation")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        let mut dead = false;
+        for _ in 0..100 {
+            let alive = unsafe { libc::kill(pid, 0) == 0 };
+            if !alive {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = std::fs::remove_dir_all(&pid_dir);
+        assert!(dead, "cancelled startup child pid {pid} must be killed");
     }
 }

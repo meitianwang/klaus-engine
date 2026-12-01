@@ -288,8 +288,9 @@ static NETWORK_RE: LazyLock<Regex> = LazyLock::new(|| {
     // inside a longer identifier keeps its own classification; transports and
     // gateways that report only the code or OS transport phrase ("read ECONNRESET",
     // "write EPIPE", "broken pipe", "Connection closed.", rustls missing
-    // close_notify / unexpected EOF) must stay retryable.
-    Regex::new(r"(?i)network|fetch failed|\b(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN)\b|socket hang up|error sending request|error decoding response body|connection reset|connection refused|connection aborted|connection closed|peer closed connection|closed connection|other side closed|close_notify|unexpected[- ]eof|unexpected end of file|early eof|broken pipe|connection timeout|connect timeout|dns|tls handshake").unwrap()
+    // close_notify / unexpected EOF, or an upstream SSE stream drop) must stay
+    // retryable.
+    Regex::new(r"(?i)network|fetch failed|\b(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN)\b|socket hang up|error sending request|error decoding response body|connection reset|connection refused|connection aborted|connection closed|peer closed connection|closed connection|other side closed|close_notify|unexpected[- ]eof|unexpected end of file|early eof|broken pipe|connection timeout|connect timeout|dns|tls handshake|upstream (?:sse |event |http(?:/[12])? )?stream (?:failed|error|closed|interrupted|reset)|sse stream (?:failed|error|closed|interrupted|reset)").unwrap()
 });
 
 /// A rate-limit delay hint like "Please try again in 11.054s" / "try again in
@@ -1199,5 +1200,31 @@ mod tests {
             .kind,
             ProviderErrorKind::RateLimit
         );
+    }
+
+    #[test]
+    fn upstream_sse_stream_disconnect_is_retryable_network_while_quota_stays_terminal() {
+        for message in [
+            "upstream_error: upstream SSE stream failed",
+            "upstream event stream closed",
+            "SSE stream interrupted",
+        ] {
+            let e = classify_error(&RawProviderError {
+                code: Some("upstream_error".into()),
+                body_type: Some("upstream_error".into()),
+                message: message.into(),
+                ..raw()
+            });
+            assert_eq!(e.kind, ProviderErrorKind::Network, "{message}");
+        }
+
+        let quota = classify_error(&RawProviderError {
+            code: Some("upstream_error".into()),
+            body_type: Some("upstream_error".into()),
+            message: "upstream_error: You exceeded your current quota, please check your plan."
+                .into(),
+            ..raw()
+        });
+        assert_eq!(quota.kind, ProviderErrorKind::Quota);
     }
 }
