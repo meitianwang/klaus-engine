@@ -807,6 +807,15 @@ impl Shared {
             }
             self.attach_frozen_tool_projection(&mut prepared.request, messages);
         }
+        project_volatile_system_epoch(
+            self.tool_freeze.as_ref(),
+            &mut prepared.request,
+            messages,
+            bundle.as_ref(),
+            self.params.agent_id.is_none(),
+            &prepared.profile,
+            update_tool_freeze && !is_prediction_turn,
+        );
         self.observe_approval_context(
             messages,
             canonical_system_prompt,
@@ -1882,6 +1891,243 @@ fn last_user_side_uuid(messages: &[Message]) -> Option<RuntimeString> {
         })
         .find_map(user_side_uuid)
         .or_else(|| messages.iter().rev().find_map(user_side_uuid))
+}
+
+fn is_mode_policy_volatile_part(part: &SystemPromptPart) -> bool {
+    part.cacheable == Some(false)
+        && (part.name == "collaboration-mode"
+            || part.name == "multi-agent-role"
+            || part.name == "orchestration-mode"
+            || part.name == "orchestration-guidance"
+            || part.name == "permissions"
+            || part.name == "task-plan-reminder")
+}
+
+/// Freeze mode- and permission-governed `cacheable == Some(false)` system parts
+/// at the start of an epoch for providers that place `req.system` ahead of
+/// `messages` (`Anthropic` and direct `Gemini`), emitting later mode/policy
+/// transitions as anchored `<system-reminder>` blocks on the user-side message
+/// where the transition occurred so prior message cache breakpoints remain
+/// byte-identical.
+pub(crate) fn project_volatile_system_epoch(
+    tool_freeze: &super::ToolFreezeState,
+    request: &mut ModelRequest,
+    messages: &[Message],
+    bundle: &crate::engine::session::InferenceBundle,
+    is_main_role: bool,
+    profile: &ProviderBehaviorProfile,
+    allow_mutate: bool,
+) {
+    let is_system_prefix_cached_family = profile.prompt_style
+        == crate::provider::behavior::ProviderPromptStyle::AnthropicReminder
+        || matches!(profile.family, Some("claude" | "gemini"))
+        || profile
+            .provider
+            .try_to_utf8()
+            .is_ok_and(|p| p.eq_ignore_ascii_case("anthropic") || p.eq_ignore_ascii_case("gemini"));
+    if !bundle.preserves_mode_tool_prefix(is_main_role)
+        || !is_system_prefix_cached_family
+        || crate::context::runtime_reminders::project_all_non_cacheable(
+            &bundle.config,
+            Some(bundle.provider.info()),
+            &request.model,
+        )
+        || request.messages.is_empty()
+    {
+        return;
+    }
+    let compact_boundaries = messages
+        .iter()
+        .filter(|message| matches!(message, Message::CompactBoundary(_)))
+        .count();
+    let mut state = tool_freeze.volatile_system_epoch.lock_recover();
+    let need_rebase = match state.as_ref() {
+        None => true,
+        Some(epoch) => {
+            epoch.model != request.model
+                || epoch.compact_boundaries != compact_boundaries
+                || (epoch.prefix_len == 0 && !messages.is_empty())
+                || messages.len() < epoch.prefix_len
+                || super::precompute::history_hash(&messages[..epoch.prefix_len])
+                    != Some(epoch.prefix_hash)
+        }
+    };
+    let current_parts: Vec<SystemPromptPart> = request
+        .system
+        .iter()
+        .filter(|part| is_mode_policy_volatile_part(part))
+        .cloned()
+        .collect();
+    if need_rebase {
+        if !allow_mutate {
+            return;
+        }
+        let Some(prefix_hash) = super::precompute::history_hash(messages) else {
+            return;
+        };
+        *state = Some(super::VolatileSystemEpoch {
+            model: request.model.clone(),
+            prefix_len: messages.len(),
+            prefix_hash,
+            compact_boundaries,
+            baseline_parts: current_parts,
+            deltas: Vec::new(),
+        });
+        return;
+    }
+    let epoch = state.as_mut().expect("volatile epoch checked above");
+    let mut active_deltas = epoch.deltas.clone();
+    active_deltas.retain(|delta| {
+        request
+            .messages
+            .iter()
+            .any(|msg| message_uuid(msg).as_ref() == Some(&delta.anchor_uuid))
+    });
+    if allow_mutate {
+        if let Some(anchor_uuid) = last_user_side_uuid(&request.messages) {
+            while active_deltas
+                .last()
+                .is_some_and(|delta| delta.anchor_uuid == anchor_uuid)
+            {
+                active_deltas.pop();
+            }
+            let expected = active_deltas
+                .last()
+                .map(|delta| &delta.effective_parts)
+                .unwrap_or(&epoch.baseline_parts);
+            if &current_parts != expected {
+                if let Some(rendered) = render_volatile_system_delta(expected, &current_parts) {
+                    active_deltas.push(super::VolatileSystemDelta {
+                        anchor_uuid,
+                        effective_parts: current_parts,
+                        rendered,
+                    });
+                }
+            }
+        }
+        epoch.deltas = active_deltas.clone();
+    }
+    restore_baseline_volatile_parts(&mut request.system, &epoch.baseline_parts);
+    apply_volatile_system_deltas(&mut request.messages, &active_deltas);
+}
+
+fn restore_baseline_volatile_parts(
+    system: &mut Vec<SystemPromptPart>,
+    baseline_parts: &[SystemPromptPart],
+) {
+    // 1. Drop volatile mode/policy parts that were absent at epoch start.
+    system.retain(|part| {
+        !is_mode_policy_volatile_part(part)
+            || baseline_parts.iter().any(|base| base.name == part.name)
+    });
+    // 2. Replace existing volatile parts in place so interleaved parts (such as
+    //    `task-plan-reminder`) keep their exact original indices.
+    for part in system.iter_mut() {
+        if is_mode_policy_volatile_part(part) {
+            if let Some(base) = baseline_parts.iter().find(|base| base.name == part.name) {
+                *part = base.clone();
+            }
+        }
+    }
+    // 3. Re-insert any baseline volatile part that disappeared on a later turn
+    //    (for instance `orchestration-guidance` when leaving Orchestrate mode)
+    //    immediately after its predecessor in `baseline_parts`.
+    for (idx, base) in baseline_parts.iter().enumerate() {
+        if system.iter().any(|part| part.name == base.name) {
+            continue;
+        }
+        let insert_at = if idx > 0 {
+            let prev_name = &baseline_parts[idx - 1].name;
+            system
+                .iter()
+                .position(|part| &part.name == prev_name)
+                .map(|pos| pos + 1)
+                .unwrap_or(system.len())
+        } else {
+            system
+                .iter()
+                .position(is_mode_policy_volatile_part)
+                .unwrap_or(system.len())
+        };
+        system.insert(insert_at, base.clone());
+    }
+}
+
+fn render_volatile_system_delta(
+    previous: &[SystemPromptPart],
+    current: &[SystemPromptPart],
+) -> Option<RuntimeString> {
+    let mut entries: Vec<String> = Vec::new();
+    for part in current {
+        let prev_text = previous
+            .iter()
+            .find(|prev| prev.name == part.name)
+            .map(|prev| &prev.text);
+        if prev_text != Some(&part.text) {
+            let name = part.name.try_to_utf8().unwrap_or_default();
+            let text = part.text.try_to_utf8().unwrap_or_default();
+            entries.push(format!("[{name}]\n{}", text.trim()));
+        }
+    }
+    let had_orchestration_guidance = previous
+        .iter()
+        .any(|part| part.name == "orchestration-guidance");
+    let has_orchestration_guidance = current
+        .iter()
+        .any(|part| part.name == "orchestration-guidance");
+    if had_orchestration_guidance && !has_orchestration_guidance {
+        entries.push(
+            "[orchestration-guidance]\nOrchestration mode is no longer active for this turn. Do not call orchestrate_execution; follow the active collaboration mode directly.".to_string(),
+        );
+    }
+    if entries.is_empty() {
+        return None;
+    }
+    Some(RuntimeString::from(format!(
+        "<system-reminder>\nRuntime mode update. The entries below supersede earlier instructions with the same section names; only the latest entry for each section remains active.\n\n{}\n</system-reminder>",
+        entries.join("\n\n")
+    )))
+}
+
+fn apply_volatile_system_deltas(
+    messages: &mut Vec<Message>,
+    deltas: &[super::VolatileSystemDelta],
+) {
+    for (delta_idx, delta) in deltas.iter().enumerate() {
+        let block = ContentBlock::Text(TextBlock {
+            text: delta.rendered.clone(),
+            citations: None,
+            harness_envelope: None,
+            message_id: None,
+            phase: None,
+        });
+        let Some(pos) = messages
+            .iter()
+            .position(|msg| message_uuid(msg).as_ref() == Some(&delta.anchor_uuid))
+        else {
+            continue;
+        };
+        match &mut messages[pos] {
+            Message::User(user) => {
+                user.content.push(block);
+            }
+            Message::ToolResult(_) => {
+                messages.insert(
+                    pos + 1,
+                    Message::User(UserMessage {
+                        uuid: RuntimeString::from(format!(
+                            "volatile-system-delta:{}:{delta_idx}",
+                            delta.anchor_uuid.try_to_utf8().unwrap_or_default()
+                        )),
+                        is_meta: Some(true),
+                        question_answer: None,
+                        content: vec![block],
+                    }),
+                );
+            }
+            _ => {}
+        }
+    }
 }
 
 fn fold_deferred_names(

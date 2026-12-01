@@ -186,8 +186,8 @@ pub(crate) fn orchestration_guidance_with(text: &RuntimeString) -> SystemPromptP
     SystemPromptPart {
         name: ORCHESTRATION_GUIDANCE_PART.into(),
         text: text.clone(),
-        cacheable: Some(true),
-        cache_scope: Some(CacheScope::Global),
+        cacheable: Some(false),
+        cache_scope: None,
     }
 }
 

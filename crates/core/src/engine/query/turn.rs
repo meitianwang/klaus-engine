@@ -563,6 +563,12 @@ async fn run_turn(
                 .as_ref()
                 .and_then(|capture| capture.ultra_override)
                 .or_else(|| {
+                    inference
+                        .as_ref()
+                        .and_then(|capture| capture.latched_ultra_mode.as_ref())
+                        .map(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+                })
+                .or_else(|| {
                     captured
                         .as_ref()
                         .map(|guard| guard.bundle.config.ultra_mode)
@@ -845,6 +851,7 @@ async fn run_turn(
 
     let mut retrying_step = false;
     let mut review_budget_compacted = false;
+    let mut admitted_human_user_steer = false;
     loop {
         if signal.is_cancelled() {
             shared.q.push(EngineEvent::TurnCompleted {
@@ -872,7 +879,8 @@ async fn run_turn(
             // The first guard was captured before the base factory and prompt.
             // Every later normal request refreshes before any planning callback.
             if turn_count > 0 {
-                let changed = match shared.capture_step().await {
+                let user_steer_here = std::mem::take(&mut admitted_human_user_steer);
+                let changed = match shared.capture_step(user_steer_here).await {
                     Ok(changed) => changed,
                     Err(error) => {
                         emit_capture_failure(&shared.q, &shared.params, error, final_usage.clone());
@@ -1912,6 +1920,7 @@ async fn run_turn(
                 &mut messages,
                 &mut turn_pdf_bytes,
                 &mut turn_pdf_documents,
+                &mut admitted_human_user_steer,
             )
             .await
             {
@@ -4259,6 +4268,7 @@ async fn run_turn_tool_results(
     messages: &mut Vec<Message>,
     turn_pdf_bytes: &mut usize,
     turn_pdf_documents: &mut usize,
+    admitted_human_user_steer: &mut bool,
 ) -> bool {
     let mut final_results = tool_results.clone();
     let mut drained_queue: Option<(Arc<MessageQueue>, Vec<Arc<QueuedMessage>>)> = None;
@@ -4467,6 +4477,14 @@ async fn run_turn_tool_results(
                     appended_post_result_notices = true;
                 }
                 for cmd in &user_steers {
+                    if shared.params.agent_id.is_none()
+                        && cmd.delivery == Some(SteerDelivery::User)
+                        && cmd.is_meta != Some(true)
+                        && cmd.mode != "subagent-message"
+                        && cmd.mode != "task-notification"
+                    {
+                        *admitted_human_user_steer = true;
+                    }
                     let message = Message::User(UserMessage {
                         question_answer: None,
                         uuid: cmd

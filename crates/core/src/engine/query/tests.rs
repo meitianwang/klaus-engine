@@ -3252,6 +3252,8 @@ async fn missing_fixed_capture_fails_without_calling_legacy_transport() {
         model_override: None,
         effort_override: None,
         ultra_override: None,
+        latched_ultra_mode: None,
+        on_user_steer_relatch: None,
         last_wire_request: None,
     };
     let events =
@@ -3282,6 +3284,8 @@ async fn failed_main_capture_does_not_send_with_legacy_transport() {
         model_override: None,
         effort_override: None,
         ultra_override: None,
+        latched_ultra_mode: None,
+        on_user_steer_relatch: None,
         last_wire_request: None,
     };
     let events =
@@ -3307,6 +3311,8 @@ async fn cancelled_main_capture_settles_as_aborted_without_transport() {
         model_override: None,
         effort_override: None,
         ultra_override: None,
+        latched_ultra_mode: None,
+        on_user_steer_relatch: None,
         last_wire_request: None,
     };
     let task = tokio::spawn(async move {

@@ -394,7 +394,9 @@ impl Tool for RequestUserInputTool {
     }
 
     fn is_enabled(&self) -> bool {
-        self.runtime.mode() == CollaborationMode::Plan || self.runtime.default_questions_enabled()
+        self.runtime.preserve_tool_prefix()
+            || self.runtime.mode() == CollaborationMode::Plan
+            || self.runtime.default_questions_enabled()
     }
 
     fn is_concurrency_safe(&self, _input: &Json) -> bool {
@@ -453,7 +455,7 @@ impl Tool for UpdatePlanTool {
     }
 
     fn is_enabled(&self) -> bool {
-        self.runtime.mode() == CollaborationMode::Default
+        self.runtime.preserve_tool_prefix() || self.runtime.mode() == CollaborationMode::Default
     }
 
     fn is_concurrency_safe(&self, _input: &Json) -> bool {
@@ -510,15 +512,31 @@ pub fn retain_for_mode(
     root: bool,
     default_questions: bool,
 ) {
+    retain_for_mode_with_prefix_policy(tools, mode, root, default_questions, false);
+}
+
+/// Filter tool definitions for the active collaboration mode. When
+/// `preserve_root_prefix` is enabled on a root session, mode-specific tools keep
+/// their declarations in the top-level tool table so switching modes does not
+/// invalidate prompt caches; runtime dispatch and `Tool::call` enforce the
+/// active mode boundaries deterministically.
+pub fn retain_for_mode_with_prefix_policy(
+    tools: &mut Vec<Arc<dyn Tool>>,
+    mode: CollaborationMode,
+    root: bool,
+    default_questions: bool,
+    preserve_root_prefix: bool,
+) {
+    let keep_root_schema = root && preserve_root_prefix;
     tools.retain(|tool| match tool.name().try_to_utf8().ok().as_deref() {
         Some("request_user_input") => {
-            root && (mode == CollaborationMode::Plan || default_questions)
+            root && (keep_root_schema || mode == CollaborationMode::Plan || default_questions)
         }
-        Some("update_plan") => root && mode == CollaborationMode::Default,
+        Some("update_plan") => root && (keep_root_schema || mode == CollaborationMode::Default),
         Some("enter_plan_mode" | "create_plan" | "suggest_execution_mode") => false,
         Some(
             "write" | "edit" | "multi_edit" | "notebook_edit" | "EnterWorktree" | "ExitWorktree",
-        ) => mode != CollaborationMode::Plan,
+        ) => keep_root_schema || mode != CollaborationMode::Plan,
         _ => true,
     });
 }

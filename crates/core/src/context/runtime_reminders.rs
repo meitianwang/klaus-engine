@@ -4,7 +4,6 @@
 //! cuts and compaction own their lifetime. Request preparation only projects a
 //! possible next snapshot; the turn owner admits it before calling the model.
 
-use crate::provider::behavior::resolve_provider_behavior_profile;
 use crate::runtime_values::RuntimeString;
 use crate::schemas::config::ResolvedConfig;
 use crate::schemas::content::{ContentBlock, TextBlock};
@@ -80,11 +79,9 @@ pub(crate) fn enabled_with_provider(
 pub(crate) fn project_all_non_cacheable(
     config: &ResolvedConfig,
     provider_info: Option<&ProviderInfo>,
-    model: &RuntimeString,
+    _model: &RuntimeString,
 ) -> bool {
-    is_prefix_cached_compat_source(config, provider_info)
-        || (is_antigravity_source(config)
-            && resolve_provider_behavior_profile(provider_info, model).family == Some("gemini"))
+    is_prefix_cached_compat_source(config, provider_info) || is_antigravity_source(config)
 }
 
 fn is_dynamic(part: &SystemPromptPart, include_all_non_cacheable: bool) -> bool {

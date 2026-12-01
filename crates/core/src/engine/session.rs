@@ -1286,6 +1286,28 @@ pub struct LiveSideTaskSnapshot {
     pub(crate) history: Vec<Message>,
 }
 
+/// Session-level execution mode latched at user-message boundaries so changing
+/// the execution mode in the UI takes effect on the next user message rather
+/// than mutating in-flight tool steps or automatic non-user continuations.
+#[derive(Clone)]
+pub(crate) struct LatchedExecutionMode {
+    pub ultra_mode: bool,
+    pub orchestration_mode: bool,
+    pub orchestrator_target: Option<InferenceTargetState>,
+    pub orchestrator_fallback_to_main: bool,
+}
+
+impl LatchedExecutionMode {
+    pub(crate) fn from_bundle(bundle: &InferenceBundle) -> Self {
+        Self {
+            ultra_mode: bundle.config.ultra_mode,
+            orchestration_mode: bundle.orchestration_mode,
+            orchestrator_target: bundle.orchestrator_target.clone(),
+            orchestrator_fallback_to_main: bundle.orchestrator_fallback_to_main,
+        }
+    }
+}
+
 /// Owns the whole conversation + turn loop. Shared as `Arc<Session>`.
 pub struct Session {
     pub id: RuntimeString,
@@ -1296,6 +1318,7 @@ pub struct Session {
     inference_admission: Arc<Mutex<InferenceAdmission>>,
     inference_changed: tokio::sync::Notify,
     orchestration_fallback: Mutex<session_orchestrator_part::OrchestrationFallbackState>,
+    latched_execution_mode: Mutex<Option<LatchedExecutionMode>>,
     deps: SessionIdentityDeps,
     /// Session-scoped background compaction precompute state. Lives as long as
     /// the session; dropping it cancels every in-flight background summary.

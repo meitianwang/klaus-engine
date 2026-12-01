@@ -452,6 +452,8 @@ impl Session {
         let is_main_role = self.meta.role.is_none()
             || self.meta.role == Some(crate::schemas::rollout::SessionRole::Main);
         let turn_collaboration_mode = self.collaboration_mode();
+        let preserve_mode_prefix = bundle.preserves_mode_tool_prefix(is_main_role);
+        self.planning.set_preserve_tool_prefix(preserve_mode_prefix);
         let plugin_mcp_clients = self.plugin_mcp_clients_snapshot();
         let plugin_mcp_tools = Session::mcp_tools_from_clients(&plugin_mcp_clients);
         let late_mcp_expected = !plugin_mcp_clients.is_empty() && plugin_mcp_tools.is_empty();
@@ -477,17 +479,21 @@ impl Session {
             && turn_collaboration_mode != crate::planning::CollaborationMode::Plan;
         let mut available_tools = web_selection.tools;
         available_tools.retain(|tool| advisor_enabled || tool.name() != "advisor");
-        crate::planning::tools::retain_for_mode(
+        crate::planning::tools::retain_for_mode_with_prefix_policy(
             &mut available_tools,
             turn_collaboration_mode,
             is_main_role,
             self.config.request_user_input_default,
+            preserve_mode_prefix,
         );
         if orchestration_enabled {
             crate::tools::builtins::orchestrate::wrap_orchestration_planner_tools(
                 &mut available_tools,
             );
-            available_tools.push(
+        }
+        if orchestration_enabled || preserve_mode_prefix {
+            crate::tools::builtins::orchestrate::insert_orchestrate_execution_tool(
+                &mut available_tools,
                 crate::tools::builtins::orchestrate::create_orchestrate_execution_tool(Arc::new(
                     |_, _| {
                         Box::pin(async {
@@ -511,9 +517,10 @@ impl Session {
         let tool_specs = crate::tools::pool::to_tool_specs(&tools);
 
         let advisor_exposed = tools.iter().any(|tool| tool.name() == "advisor");
-        let orchestration_exposed = tools.iter().any(|tool| {
-            tool.name() == crate::tools::builtins::orchestrate::ORCHESTRATE_EXECUTION_TOOL_NAME
-        });
+        let orchestration_exposed = orchestration_enabled
+            && tools.iter().any(|tool| {
+                tool.name() == crate::tools::builtins::orchestrate::ORCHESTRATE_EXECUTION_TOOL_NAME
+            });
         let subagents_exposed = tools.iter().any(|tool| tool.name() == "task");
         let parts = self
             .assemble_turn_system_prompt_parts(
@@ -578,6 +585,15 @@ impl Session {
             &mut req,
             config,
             Some(bundle.provider.info()),
+        );
+        crate::engine::query::request::project_volatile_system_epoch(
+            &self.tool_freeze_state,
+            &mut req,
+            history,
+            bundle,
+            is_main_role,
+            &profile,
+            false,
         );
         req
     }
@@ -4346,6 +4362,8 @@ impl Session {
                 model_override: None,
                 effort_override: opts.effort,
                 ultra_override: None,
+                latched_ultra_mode: None,
+                on_user_steer_relatch: None,
                 last_wire_request: None,
             },
         );
@@ -4490,40 +4508,24 @@ impl Session {
                 cache_scope: None,
             });
         }
-        if advisor_exposed || orchestration_exposed {
+        if advisor_exposed {
             let guidance_metadata = bundle.provider.model_metadata(&bundle.config.model);
             let guidance_fragments = crate::prompt_catalog::ModelFragments::for_config(
                 &bundle.config,
                 guidance_metadata.model_messages.as_ref(),
             );
-            if advisor_exposed {
-                let boundary = parts
-                    .iter()
-                    .position(|part| {
-                        part.cache_scope != Some(crate::types::provider::CacheScope::Global)
-                    })
-                    .unwrap_or(parts.len());
-                parts.insert(
-                    boundary,
-                    crate::context::system_prompt::advisor_guidance_with(
-                        &guidance_fragments.advisor_guidance(),
-                    ),
-                );
-            }
-            if orchestration_exposed {
-                let boundary = parts
-                    .iter()
-                    .position(|part| {
-                        part.cache_scope != Some(crate::types::provider::CacheScope::Global)
-                    })
-                    .unwrap_or(parts.len());
-                parts.insert(
-                    boundary,
-                    crate::context::system_prompt::orchestration_guidance_with(
-                        &guidance_fragments.orchestration_guidance(),
-                    ),
-                );
-            }
+            let boundary = parts
+                .iter()
+                .position(|part| {
+                    part.cache_scope != Some(crate::types::provider::CacheScope::Global)
+                })
+                .unwrap_or(parts.len());
+            parts.insert(
+                boundary,
+                crate::context::system_prompt::advisor_guidance_with(
+                    &guidance_fragments.advisor_guidance(),
+                ),
+            );
         }
         if self.system_prompt_is_default {
             let is_wt = self.workspace.is_in_worktree();
@@ -4609,6 +4611,21 @@ impl Session {
             turn_collaboration_mode,
             collaboration_metadata.model_messages.as_ref(),
         ));
+        if orchestration_exposed {
+            let guidance_fragments = crate::prompt_catalog::ModelFragments::for_config(
+                &bundle.config,
+                collaboration_metadata.model_messages.as_ref(),
+            );
+            let combined_guidance = guidance_fragments
+                .orchestration_guidance()
+                .concat(&RuntimeString::from("\n\n"))
+                .concat(&RuntimeString::from(
+                    crate::context::multi_agent::ORCHESTRATION_EDIT_GATE_REMINDER,
+                ));
+            parts.push(crate::context::system_prompt::orchestration_guidance_with(
+                &combined_guidance,
+            ));
+        }
         parts
     }
 
@@ -4727,6 +4744,8 @@ impl Session {
         let is_main_role = self.meta.role.is_none()
             || self.meta.role == Some(crate::schemas::rollout::SessionRole::Main);
         let turn_collaboration_mode = self.collaboration_mode();
+        let preserve_mode_prefix = bundle.preserves_mode_tool_prefix(is_main_role);
+        self.planning.set_preserve_tool_prefix(preserve_mode_prefix);
 
         let plugin_mcp_clients = self.plugin_mcp_clients_snapshot();
         let plugin_mcp_tools = Session::mcp_tools_from_clients(&plugin_mcp_clients);
@@ -4748,22 +4767,33 @@ impl Session {
             bundle.provider.capabilities(&model).web_search,
         );
         let advisor_enabled = bundle.advisor_target.is_some();
+        let latched_orchestration_mode = self
+            .latched_execution_mode
+            .lock_recover()
+            .as_ref()
+            .map_or(bundle.orchestration_mode, |latched| {
+                latched.orchestration_mode
+            });
         let orchestration_enabled = is_main_role
-            && bundle.orchestration_mode
+            && latched_orchestration_mode
             && turn_collaboration_mode != crate::planning::CollaborationMode::Plan;
         let mut available_tools = web_selection.tools;
         available_tools.retain(|tool| advisor_enabled || tool.name() != "advisor");
-        crate::planning::tools::retain_for_mode(
+        crate::planning::tools::retain_for_mode_with_prefix_policy(
             &mut available_tools,
             turn_collaboration_mode,
             is_main_role,
             self.config.request_user_input_default,
+            preserve_mode_prefix,
         );
         if orchestration_enabled {
             crate::tools::builtins::orchestrate::wrap_orchestration_planner_tools(
                 &mut available_tools,
             );
-            available_tools.push(
+        }
+        if orchestration_enabled || preserve_mode_prefix {
+            crate::tools::builtins::orchestrate::insert_orchestrate_execution_tool(
+                &mut available_tools,
                 crate::tools::builtins::orchestrate::create_orchestrate_execution_tool(Arc::new(
                     |_, _| {
                         Box::pin(async {
@@ -4787,9 +4817,10 @@ impl Session {
         let tool_specs = crate::tools::pool::to_tool_specs(&tools);
 
         let advisor_exposed = tools.iter().any(|tool| tool.name() == "advisor");
-        let orchestration_exposed = tools.iter().any(|tool| {
-            tool.name() == crate::tools::builtins::orchestrate::ORCHESTRATE_EXECUTION_TOOL_NAME
-        });
+        let orchestration_exposed = orchestration_enabled
+            && tools.iter().any(|tool| {
+                tool.name() == crate::tools::builtins::orchestrate::ORCHESTRATE_EXECUTION_TOOL_NAME
+            });
         let subagents_exposed = tools.iter().any(|tool| tool.name() == "task");
         let system_prompt: SystemPromptThunk = {
             let this = self.clone();
@@ -5009,7 +5040,11 @@ impl Session {
             reminder_providers,
             edited_files_reminder: None,
             effort: prediction_effort,
-            ultra_mode: bundle.config.ultra_mode,
+            ultra_mode: self
+                .latched_execution_mode
+                .lock_recover()
+                .as_ref()
+                .map_or(bundle.config.ultra_mode, |latched| latched.ultra_mode),
             thinking: prediction_thinking,
             skip_cache_write,
             cache_ttl: self.effective_session_cache_ttl(&bundle.config),
@@ -5066,6 +5101,8 @@ impl Session {
                 model_override: None,
                 effort_override,
                 ultra_override: None,
+                latched_ultra_mode: None,
+                on_user_steer_relatch: None,
                 last_wire_request: None,
             },
         );

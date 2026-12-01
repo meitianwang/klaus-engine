@@ -590,9 +590,11 @@ impl Session {
             return Ok(None);
         };
         goal.set_progress_tool_enabled(
-            self.current_tools()
-                .iter()
-                .any(|tool| tool.name() == "update_plan"),
+            self.collaboration_mode() == crate::planning::CollaborationMode::Default
+                && self
+                    .current_tools()
+                    .iter()
+                    .any(|tool| tool.name() == "update_plan"),
         );
         match goal
             .continuation_if_idle(self.has_pending_user_prompt())
@@ -708,6 +710,35 @@ impl Session {
         let initial_bundle = inference_activity.bundle.clone();
         let advisor_enabled = initial_bundle.advisor_target.is_some();
         let is_main_role = this.meta.role.is_none() || this.meta.role == Some(SessionRole::Main);
+        let automatic_goal_turn = this
+            .goal_runtime()
+            .is_some_and(|goal| goal.is_automatic_turn());
+        let has_pending_user_message = pending_resume.as_ref().is_some_and(|batch| {
+            batch.items.iter().any(|item| {
+                item.is_meta != Some(true)
+                    && item.mode != "task-notification"
+                    && item.mode != "subagent-message"
+            })
+        });
+        let is_user_message_turn = !automatic_goal_turn
+            && !opts.meta_input
+            && (!to_content_blocks(&validated.input).is_empty() || has_pending_user_message);
+        let initial_latched_mode = {
+            let mut guard = this.latched_execution_mode.lock_recover();
+            if is_user_message_turn || guard.is_none() {
+                let next = super::LatchedExecutionMode::from_bundle(&initial_bundle);
+                *guard = Some(next.clone());
+                next
+            } else {
+                guard.clone().expect("checked is_some")
+            }
+        };
+        if !initial_latched_mode.orchestration_mode {
+            this.clear_orchestration_fallback();
+        }
+        let turn_latched_mode = Arc::new(Mutex::new(initial_latched_mode.clone()));
+        let latched_ultra_flag =
+            Arc::new(std::sync::atomic::AtomicBool::new(initial_latched_mode.ultra_mode));
         let turn_model = opts
             .model
             .clone()
@@ -752,6 +783,26 @@ impl Session {
             model_override: opts.model.clone(),
             effort_override: opts.effort.clone(),
             ultra_override: opts.ultra_mode,
+            latched_ultra_mode: Some(latched_ultra_flag.clone()),
+            on_user_steer_relatch: is_main_role.then(|| {
+                let session = this.clone();
+                let turn_latched = turn_latched_mode.clone();
+                let ultra_flag = latched_ultra_flag.clone();
+                Arc::new(move |bundle: &super::InferenceBundle| {
+                    let next = super::LatchedExecutionMode::from_bundle(bundle);
+                    let mut current = turn_latched.lock_recover();
+                    let changed = current.ultra_mode != next.ultra_mode
+                        || current.orchestration_mode != next.orchestration_mode;
+                    *current = next.clone();
+                    drop(current);
+                    *session.latched_execution_mode.lock_recover() = Some(next.clone());
+                    ultra_flag.store(next.ultra_mode, Ordering::SeqCst);
+                    if !next.orchestration_mode {
+                        session.clear_orchestration_fallback();
+                    }
+                    changed
+                }) as crate::engine::query::UserSteerModeRelatch
+            }),
             last_wire_request: is_main_role.then(|| last_wire_request.clone()),
         };
         // The turn identity is minted up front so every turn-scoped artifact this
@@ -1010,6 +1061,8 @@ impl Session {
         let turn_lsp_manager = this.current_lsp_manager();
 
         // Web-search selection.
+        let preserve_mode_prefix = initial_bundle.preserves_mode_tool_prefix(is_main_role);
+        this.planning.set_preserve_tool_prefix(preserve_mode_prefix);
         let plugin_mcp_clients = this.plugin_mcp_clients_snapshot();
         let plugin_mcp_tools = Session::mcp_tools_from_clients(&plugin_mcp_clients);
         let late_mcp_expected = !plugin_mcp_clients.is_empty() && plugin_mcp_tools.is_empty();
@@ -1030,13 +1083,14 @@ impl Session {
             initial_bundle.provider.capabilities(&turn_model).web_search,
         );
         let orchestration_enabled = is_main_role
-            && initial_bundle.orchestration_mode
+            && initial_latched_mode.orchestration_mode
             && turn_collaboration_mode != crate::planning::CollaborationMode::Plan;
         let turn_fallback_declined = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let build_orchestrate_tool = {
             let session = this.clone();
             let slot = inference_slot.clone();
             let initial = initial_bundle.clone();
+            let turn_latched = turn_latched_mode.clone();
             let turn_declined = turn_fallback_declined.clone();
             let wire_request = last_wire_request.clone();
             let warm_tokens = last_step_warm_tokens.clone();
@@ -1044,6 +1098,7 @@ impl Session {
                 let session = session.clone();
                 let slot = slot.clone();
                 let initial = initial.clone();
+                let turn_latched = turn_latched.clone();
                 let turn_declined = turn_declined.clone();
                 let wire_request = wire_request.clone();
                 let warm_tokens = warm_tokens.clone();
@@ -1053,11 +1108,22 @@ impl Session {
                         let turn_declined = turn_declined.clone();
                         let stage_wire_request = wire_request.lock_recover().clone();
                         let stage_warm_tokens = warm_tokens.load(Ordering::SeqCst);
+                        let latched = turn_latched.lock_recover().clone();
+                        if !is_main_role
+                            || !latched.orchestration_mode
+                            || turn_collaboration_mode == crate::planning::CollaborationMode::Plan
+                        {
+                            return Box::pin(async {
+                                Err(crate::types::errors::ToolError::new(
+                                    crate::tools::builtins::orchestrate::ORCHESTRATE_INACTIVE_MODE_REFUSAL,
+                                ))
+                            });
+                        }
                         let mut captured = (*Session::bundle_from_slot(&slot, &initial)).clone();
-                        captured.orchestrator_target = initial.orchestrator_target.clone();
-                        captured.orchestration_mode = initial.orchestration_mode;
+                        captured.orchestrator_target = latched.orchestrator_target;
+                        captured.orchestration_mode = latched.orchestration_mode;
                         captured.orchestrator_fallback_to_main =
-                            initial.orchestrator_fallback_to_main;
+                            latched.orchestrator_fallback_to_main;
                         let captured = Arc::new(captured);
                         Box::pin(async move {
                             session
@@ -1077,17 +1143,23 @@ impl Session {
         };
         let mut available_tools = web_selection.tools;
         available_tools.retain(|tool| advisor_enabled || tool.name() != "advisor");
-        crate::planning::tools::retain_for_mode(
+        crate::planning::tools::retain_for_mode_with_prefix_policy(
             &mut available_tools,
             turn_collaboration_mode,
             is_main_role,
             this.config.request_user_input_default,
+            preserve_mode_prefix,
         );
         if orchestration_enabled {
             crate::tools::builtins::orchestrate::wrap_orchestration_planner_tools(
                 &mut available_tools,
             );
-            available_tools.push(build_orchestrate_tool());
+        }
+        if orchestration_enabled || preserve_mode_prefix {
+            crate::tools::builtins::orchestrate::insert_orchestrate_execution_tool(
+                &mut available_tools,
+                build_orchestrate_tool(),
+            );
         }
         if let Some(definition) = &this.root_agent_definition {
             definition.retain_tools(&mut available_tools);
@@ -1127,23 +1199,49 @@ impl Session {
             Vec::new()
         };
         if let Some(goal) = &turn_goal {
-            goal.set_progress_tool_enabled(tools.iter().any(|tool| tool.name() == "update_plan"));
+            goal.set_progress_tool_enabled(
+                turn_collaboration_mode == crate::planning::CollaborationMode::Default
+                    && tools.iter().any(|tool| tool.name() == "update_plan"),
+            );
         }
+        let active_advisor_exposed = Arc::new(std::sync::atomic::AtomicBool::new(
+            tools.iter().any(|tool| tool.name() == "advisor"),
+        ));
+        let active_orchestration_exposed = Arc::new(std::sync::atomic::AtomicBool::new(
+            orchestration_enabled
+                && tools.iter().any(|tool| {
+                    tool.name()
+                        == crate::tools::builtins::orchestrate::ORCHESTRATE_EXECUTION_TOOL_NAME
+                }),
+        ));
+        let active_subagents_exposed = Arc::new(std::sync::atomic::AtomicBool::new(
+            tools.iter().any(|tool| tool.name() == "task"),
+        ));
         let refresh_tools_async: Option<crate::engine::query::AsyncRefreshTools> = {
             let this = this.clone();
             let slot = inference_slot.clone();
             let initial = initial_bundle.clone();
             let model_override = opts.model.clone();
             let build_orchestrate = build_orchestrate_tool.clone();
+            let turn_latched = turn_latched_mode.clone();
+            let advisor_flag = active_advisor_exposed.clone();
+            let orchestration_flag = active_orchestration_exposed.clone();
+            let subagents_flag = active_subagents_exposed.clone();
             Some(Box::new(move || {
                 let this = this.clone();
                 let build_orchestrate = build_orchestrate.clone();
+                let latched = turn_latched.lock_recover().clone();
+                let advisor_flag = advisor_flag.clone();
+                let orchestration_flag = orchestration_flag.clone();
+                let subagents_flag = subagents_flag.clone();
                 let bundle = Session::bundle_from_slot(&slot, &initial);
                 let turn_model = model_override
                     .clone()
                     .unwrap_or_else(|| bundle.config.model.clone());
                 Box::pin(async move {
                     let refresh_system_prompt = this.reconcile_plugin_mcp_for_step().await?;
+                    let step_preserve_prefix = bundle.preserves_mode_tool_prefix(is_main_role);
+                    this.planning.set_preserve_tool_prefix(step_preserve_prefix);
                     let mut base = this
                         .host_refresh_tools
                         .as_ref()
@@ -1173,17 +1271,26 @@ impl Session {
                     )
                     .tools;
                     tools.retain(|tool| advisor_enabled || tool.name() != "advisor");
-                    crate::planning::tools::retain_for_mode(
+                    crate::planning::tools::retain_for_mode_with_prefix_policy(
                         &mut tools,
                         turn_collaboration_mode,
                         is_main_role,
                         this.config.request_user_input_default,
+                        step_preserve_prefix,
                     );
-                    if orchestration_enabled {
+                    let step_orchestration_enabled = is_main_role
+                        && latched.orchestration_mode
+                        && turn_collaboration_mode != crate::planning::CollaborationMode::Plan;
+                    if step_orchestration_enabled {
                         crate::tools::builtins::orchestrate::wrap_orchestration_planner_tools(
                             &mut tools,
                         );
-                        tools.push(build_orchestrate());
+                    }
+                    if step_orchestration_enabled || step_preserve_prefix {
+                        crate::tools::builtins::orchestrate::insert_orchestrate_execution_tool(
+                            &mut tools,
+                            build_orchestrate(),
+                        );
                     }
                     if let Some(definition) = &this.root_agent_definition {
                         definition.retain_tools(&mut tools);
@@ -1193,9 +1300,22 @@ impl Session {
                     } else {
                         Vec::new()
                     };
+                    let next_advisor = tools.iter().any(|tool| tool.name() == "advisor");
+                    let next_orchestration = step_orchestration_enabled
+                        && tools.iter().any(|tool| {
+                            tool.name()
+                                == crate::tools::builtins::orchestrate::ORCHESTRATE_EXECUTION_TOOL_NAME
+                        });
+                    let next_subagents = tools.iter().any(|tool| tool.name() == "task");
+                    let exposure_changed = advisor_flag.swap(next_advisor, Ordering::SeqCst)
+                        != next_advisor
+                        || orchestration_flag.swap(next_orchestration, Ordering::SeqCst)
+                            != next_orchestration
+                        || subagents_flag.swap(next_subagents, Ordering::SeqCst)
+                            != next_subagents;
                     Ok(crate::engine::query::AsyncToolRefresh {
                         tools,
-                        refresh_system_prompt,
+                        refresh_system_prompt: refresh_system_prompt || exposure_changed,
                     })
                 })
             }))
@@ -1499,17 +1619,15 @@ impl Session {
         };
 
         // Per-turn system prompt.
-        let advisor_exposed = tools.iter().any(|tool| tool.name() == "advisor");
-        let orchestration_exposed = tools.iter().any(|tool| {
-            tool.name() == crate::tools::builtins::orchestrate::ORCHESTRATE_EXECUTION_TOOL_NAME
-        });
-        let subagents_exposed = tools.iter().any(|tool| tool.name() == "task");
         let system_prompt: SystemPromptThunk = {
             let this = this.clone();
             let slot = inference_slot.clone();
             let initial = initial_bundle.clone();
             let model_override = opts.model.clone();
             let append = opts.system_prompt_append.clone();
+            let advisor_flag = active_advisor_exposed.clone();
+            let orchestration_flag = active_orchestration_exposed.clone();
+            let subagents_flag = active_subagents_exposed.clone();
             this.turn.set_last_system_prompt_append(append.clone());
             Arc::new(move || {
                 let this = this.clone();
@@ -1518,6 +1636,9 @@ impl Session {
                     .clone()
                     .unwrap_or_else(|| bundle.config.model.clone());
                 let append = append.clone();
+                let advisor_exposed = advisor_flag.load(Ordering::SeqCst);
+                let orchestration_exposed = orchestration_flag.load(Ordering::SeqCst);
+                let subagents_exposed = subagents_flag.load(Ordering::SeqCst);
                 Box::pin(async move {
                     this.assemble_turn_system_prompt_parts(
                         &bundle,
@@ -1960,7 +2081,7 @@ impl Session {
                 .effort
                 .clone()
                 .or_else(|| initial_bundle.config.effort.clone()),
-            ultra_mode: opts.ultra_mode.unwrap_or(initial_bundle.config.ultra_mode),
+            ultra_mode: opts.ultra_mode.unwrap_or(initial_latched_mode.ultra_mode),
             thinking: if initial_bundle.config.thinking {
                 Some(ThinkingConfig::Adaptive)
             } else {
@@ -2228,6 +2349,13 @@ impl Session {
                     .enable_form_input_for_turn(question_generation);
             }
             if initial_bundle.provider.capabilities(&turn_model).tools && !plugin_mcp_clients.is_empty() {
+                let reconcile_main_role =
+                    this2.meta.role.is_none() || this2.meta.role == Some(SessionRole::Main);
+                let reconcile_preserve_prefix =
+                    initial_bundle.preserves_mode_tool_prefix(reconcile_main_role);
+                this2
+                    .planning
+                    .set_preserve_tool_prefix(reconcile_preserve_prefix);
                 let plugin_mcp_tools = Session::mcp_tools_from_clients(&plugin_mcp_clients);
                 let late_mcp_expected = plugin_mcp_tools.is_empty();
                 let selected = select_web_search(
@@ -2248,7 +2376,13 @@ impl Session {
                 );
                 params.tools = selected.tools;
                 params.tools.retain(|tool| advisor_enabled || tool.name() != "advisor");
-                crate::planning::tools::retain_for_mode(&mut params.tools,turn_collaboration_mode,this2.meta.role.is_none()||this2.meta.role==Some(SessionRole::Main),this2.config.request_user_input_default);
+                crate::planning::tools::retain_for_mode_with_prefix_policy(
+                    &mut params.tools,
+                    turn_collaboration_mode,
+                    reconcile_main_role,
+                    this2.config.request_user_input_default,
+                    reconcile_preserve_prefix,
+                );
                 if let Some(definition) = &this2.root_agent_definition {
                     definition.retain_tools(&mut params.tools);
                 }
@@ -2286,7 +2420,12 @@ impl Session {
                     crate::tools::builtins::orchestrate::wrap_orchestration_planner_tools(
                         &mut params.tools,
                     );
-                    params.tools.push(build_orchestrate_tool());
+                }
+                if orchestration_enabled || reconcile_preserve_prefix {
+                    crate::tools::builtins::orchestrate::insert_orchestrate_execution_tool(
+                        &mut params.tools,
+                        build_orchestrate_tool(),
+                    );
                 }
                 if let Some(definition) = &this2.root_agent_definition {
                     definition.retain_tools(&mut params.tools);

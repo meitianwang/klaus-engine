@@ -306,14 +306,19 @@ pub type ToolContextFactory = Arc<dyn Fn() -> ToolContext + Send + Sync>;
 type CaptureInferenceFuture =
     Pin<Box<dyn Future<Output = Result<Arc<InferenceActivityGuard>, String>> + Send>>;
 type CaptureNextInference = Arc<dyn Fn(AbortSignal) -> CaptureInferenceFuture + Send + Sync>;
+pub(crate) type UserSteerModeRelatch = Arc<dyn Fn(&InferenceBundle) -> bool + Send + Sync>;
 
 pub(crate) struct InferenceCapture {
     pub slot: InferenceSlot,
     pub next: Option<CaptureNextInference>,
     pub model_override: Option<RuntimeString>,
     pub effort_override: Option<EffortValue>,
-    /// Per-turn local orchestration override; `None` reads the captured bundle.
+    /// Per-turn local orchestration override; `None` reads the latched turn mode.
     pub ultra_override: Option<bool>,
+    /// Turn-latched `ultra_mode` flag, updated only on user-message boundaries.
+    pub latched_ultra_mode: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Re-latches session execution mode when a mid-turn human user steer arrives.
+    pub on_user_steer_relatch: Option<UserSteerModeRelatch>,
     /// Optional sink capturing the most recent post-projection wire `ModelRequest`
     /// dispatched in this query so idle prompt-cache keep-alive can replay the
     /// exact cached prefix.
@@ -737,26 +742,47 @@ pub(super) struct DeferredAnnouncementEpoch {
     pub(super) plan: crate::types::provider::DeferredAnnouncementPlan,
 }
 
-/// Session-scoped holder for [`ToolFreezeEpoch`] and
-/// [`DeferredAnnouncementEpoch`], shared across turns of the same conversation
-/// so tool freezing and incremental change batches persist until a history
-/// discontinuity (compaction, rollback, restore) resets them.
+#[derive(Clone)]
+pub(super) struct VolatileSystemDelta {
+    pub(super) anchor_uuid: RuntimeString,
+    pub(super) effective_parts: Vec<SystemPromptPart>,
+    pub(super) rendered: RuntimeString,
+}
+
+#[derive(Clone)]
+pub(super) struct VolatileSystemEpoch {
+    pub(super) model: RuntimeString,
+    pub(super) prefix_len: usize,
+    pub(super) prefix_hash: [u8; 32],
+    pub(super) compact_boundaries: usize,
+    pub(super) baseline_parts: Vec<SystemPromptPart>,
+    pub(super) deltas: Vec<VolatileSystemDelta>,
+}
+
+/// Session-scoped holder for [`ToolFreezeEpoch`],
+/// [`DeferredAnnouncementEpoch`], and [`VolatileSystemEpoch`], shared across
+/// turns of the same conversation so tool freezing and incremental mode/policy
+/// deltas persist until a history discontinuity (compaction, rollback, restore)
+/// resets them.
 #[derive(Default)]
 pub(crate) struct ToolFreezeState {
     tool_epoch: Mutex<Option<ToolFreezeEpoch>>,
     deferred_epoch: Mutex<Option<DeferredAnnouncementEpoch>>,
+    volatile_system_epoch: Mutex<Option<VolatileSystemEpoch>>,
 }
 
 impl ToolFreezeState {
     pub(crate) fn clear(&self) {
         *self.tool_epoch.lock_recover() = None;
         *self.deferred_epoch.lock_recover() = None;
+        *self.volatile_system_epoch.lock_recover() = None;
     }
 
     pub(crate) fn snapshot_clone(&self) -> Self {
         Self {
             tool_epoch: Mutex::new(self.tool_epoch.lock_recover().clone()),
             deferred_epoch: Mutex::new(self.deferred_epoch.lock_recover().clone()),
+            volatile_system_epoch: Mutex::new(self.volatile_system_epoch.lock_recover().clone()),
         }
     }
 
@@ -852,7 +878,15 @@ impl Shared {
         {
             if let Some(bundle) = self.bundle() {
                 let model = self.step_model.lock_recover().clone();
-                return bundle.config_for_model(&model);
+                let mut config = bundle.config_for_model(&model);
+                if let Some(flag) = self
+                    .inference
+                    .as_ref()
+                    .and_then(|capture| capture.latched_ultra_mode.as_ref())
+                {
+                    config.ultra_mode = flag.load(std::sync::atomic::Ordering::SeqCst);
+                }
+                return config;
             }
         }
         self.params.config.clone()
@@ -873,7 +907,7 @@ impl Shared {
         }
     }
 
-    async fn capture_step(&self) -> Result<bool, String> {
+    async fn capture_step(&self, user_steer_admitted: bool) -> Result<bool, String> {
         let Some(capture) = &self.inference else {
             return Ok(false);
         };
@@ -882,26 +916,43 @@ impl Shared {
         }
         self.q.bind(None);
         let guard = capture.capture(&self.params.signal).await?;
+        let relatch_changed = if user_steer_admitted {
+            capture
+                .on_user_steer_relatch
+                .as_ref()
+                .is_some_and(|relatch| relatch(&guard.bundle))
+        } else {
+            false
+        };
         let mut current = self.captured.lock_recover();
-        let changed = current.as_ref().is_none_or(|old| {
-            old.bundle.revision != guard.bundle.revision
-                || std::iter::once(&guard.bundle.config.model)
-                    .chain(guard.bundle.config.fallback_models.iter())
-                    .chain(capture.model_override.iter())
-                    .any(|model| {
-                        old.bundle.provider.capabilities(model)
-                            != guard.bundle.provider.capabilities(model)
-                    })
-        });
+        let changed = relatch_changed
+            || current.as_ref().is_none_or(|old| {
+                old.bundle.revision != guard.bundle.revision
+                    || std::iter::once(&guard.bundle.config.model)
+                        .chain(guard.bundle.config.fallback_models.iter())
+                        .chain(capture.model_override.iter())
+                        .any(|model| {
+                            old.bundle.provider.capabilities(model)
+                                != guard.bundle.provider.capabilities(model)
+                        })
+            });
         if changed {
             let mut context = self.turn_context.lock_recover();
+            if user_steer_admitted && capture.ultra_override.is_none() {
+                context.ultra_override = None;
+            }
             context.model = context
                 .model_override
                 .clone()
                 .unwrap_or_else(|| guard.bundle.config.model.clone());
+            let base_ultra = capture
+                .latched_ultra_mode
+                .as_ref()
+                .map(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+                .unwrap_or(guard.bundle.config.ultra_mode);
             context.effort = selected_effort(
                 guard.bundle.config.effort.clone(),
-                guard.bundle.config.ultra_mode,
+                base_ultra,
                 context.effort_override.clone(),
                 context.ultra_override,
             );

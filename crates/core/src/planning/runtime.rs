@@ -20,6 +20,7 @@ pub struct PlanningRuntime {
     mutation_gate: Mutex<()>,
     observer: Mutex<Option<PlanningObserver>>,
     default_questions: bool,
+    preserve_tool_prefix: std::sync::atomic::AtomicBool,
 }
 impl PlanningRuntime {
     pub fn new(
@@ -90,7 +91,16 @@ impl PlanningRuntime {
             mutation_gate: Mutex::new(()),
             observer: Mutex::new(None),
             default_questions,
+            preserve_tool_prefix: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+    pub fn preserve_tool_prefix(&self) -> bool {
+        self.preserve_tool_prefix
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub fn set_preserve_tool_prefix(&self, enabled: bool) {
+        self.preserve_tool_prefix
+            .store(enabled, std::sync::atomic::Ordering::Release);
     }
     pub fn mode(&self) -> CollaborationMode {
         {

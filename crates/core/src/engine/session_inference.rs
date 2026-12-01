@@ -50,6 +50,20 @@ pub(crate) struct InferenceBundle {
     pub context_downshift: Option<Arc<ContextWindowDownshift>>,
 }
 
+impl InferenceBundle {
+    /// Configured root sessions keep a fixed tool-schema table across mode
+    /// transitions (`Default` / `Orchestrate` / `Parallel` / `Goal` / `Plan`)
+    /// so switching modes mid-conversation preserves prompt-cache prefixes.
+    pub(crate) fn preserves_mode_tool_prefix(&self, is_main_role: bool) -> bool {
+        is_main_role
+            && (self.source.is_some()
+                || self.config.model_source.is_some()
+                || self.orchestration_mode
+                || self.orchestrator_target.is_some()
+                || self.orchestrator_fallback_to_main)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PriorContextBounds {
     pub(crate) usable_window: u64,
@@ -1308,7 +1322,7 @@ impl Session {
         };
         next.context_downshift = previous.downshift_to(&next.config_for_model(&next.config.model));
         *current = Arc::new(next);
-        if !orchestration_mode {
+        if !orchestration_mode && admission.active == 0 {
             self.clear_orchestration_fallback();
         }
         if next_policy != previous_policy {

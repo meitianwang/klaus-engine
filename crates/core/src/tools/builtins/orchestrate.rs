@@ -203,6 +203,23 @@ impl Tool for OrchestrateExecutionTool {
 
 /// Gate direct workspace file-editing tools on the root session while
 /// orchestration mode is active so edits flow through `orchestrate_execution`.
+pub const ORCHESTRATE_INACTIVE_MODE_REFUSAL: &str =
+    "orchestrate_execution is only active when Orchestration mode is enabled for the current turn. Execute the task directly with the available workspace tools, or switch to Orchestration mode for the next user message.";
+
+/// Insert `orchestrate_execution` in sorted tool-name order so root sessions keep
+/// one stable tool table regardless of which execution mode starts or runs.
+pub fn insert_orchestrate_execution_tool(tools: &mut Vec<Arc<dyn Tool>>, tool: Arc<dyn Tool>) {
+    let target = tool.name();
+    if tools.iter().any(|existing| existing.name() == target) {
+        return;
+    }
+    let idx = tools
+        .iter()
+        .position(|existing| existing.name() > target)
+        .unwrap_or(tools.len());
+    tools.insert(idx, tool);
+}
+
 pub fn wrap_orchestration_planner_tools(tools: &mut [Arc<dyn Tool>]) {
     for slot in tools.iter_mut() {
         let name = slot.name();

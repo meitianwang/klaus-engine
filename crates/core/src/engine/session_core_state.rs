@@ -1453,6 +1453,7 @@ impl Session {
             inference_admission: Arc::new(Mutex::new(super::InferenceAdmission::default())),
             inference_changed: tokio::sync::Notify::new(),
             orchestration_fallback: Mutex::new(Default::default()),
+            latched_execution_mode: Mutex::new(None),
             deps: super::SessionIdentityDeps {
                 uuid: deps.uuid.clone(),
                 now: deps.now.clone(),
