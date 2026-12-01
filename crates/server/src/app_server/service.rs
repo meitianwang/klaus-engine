@@ -7386,6 +7386,11 @@ const NETWORK_PROXY_PASSWORD_CREDENTIAL_KEY: &str = "network-proxy:password";
 struct NetworkProxyRuntimeHint {
     host_configured: bool,
     system_proxy_known: bool,
+    system_proxy_unreachable_url: Option<Option<String>>,
+    tun_active: bool,
+    fail_closed_reset: bool,
+    guard_armed: bool,
+    pac_enabled: bool,
     system_proxy_url: Option<String>,
     system_bypass: Vec<String>,
     international_sources: Option<Vec<String>>,
@@ -7480,6 +7485,19 @@ async fn apply_network_proxy_rpc(
                 .map(|u| u.trim().to_string())
                 .filter(|u| !u.is_empty());
         }
+        if let Some(unreachable) = params.system_proxy_unreachable_url {
+            guard.system_proxy_unreachable_url = Some(unreachable);
+        }
+        if let Some(active) = params.tun_active {
+            guard.tun_active = active;
+        }
+        if let Some(armed) = params.guard_armed {
+            guard.guard_armed = armed;
+        }
+        if let Some(enabled) = params.pac_enabled {
+            guard.pac_enabled = enabled;
+        }
+        guard.fail_closed_reset |= params.fail_closed_reset.unwrap_or(false);
         if let Some(sys_bypass) = params.system_bypass {
             guard.system_bypass = sys_bypass;
         }
@@ -7528,11 +7546,15 @@ async fn refresh_network_proxy_from_document(
     let raw_proxy = desktop_section
         .get("networkProxy")
         .filter(|v| v.is_object());
-    let hint = state
-        .network_proxy_runtime
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+    let hint = {
+        let mut runtime = state
+            .network_proxy_runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let hint = runtime.clone();
+        runtime.fail_closed_reset = false;
+        hint
+    };
     let stored_password = read_network_proxy_password(state).await;
     let effective_password = hint
         .runtime_password
@@ -7569,17 +7591,26 @@ async fn refresh_network_proxy_from_document(
     }
     settings.international_sources = intl;
 
+    settings.tun_active = hint.tun_active;
+    settings.guard_armed = hint.guard_armed;
+    settings.pac_enabled = hint.pac_enabled;
+    settings.fail_closed_reset = hint.fail_closed_reset;
     if settings.mode == NetworkProxyMode::System {
         if hint.system_proxy_known {
             settings.system_proxy_url = hint.system_proxy_url;
             settings.system_bypass = hint.system_bypass;
         } else {
-            let (os_url, os_bypass) = detect_os_system_proxy();
+            let (os_url, os_bypass, unreachable) = detect_os_system_proxy();
+            settings.system_proxy_unreachable_url = unreachable;
             settings.system_proxy_url = os_url;
             settings.system_bypass = os_bypass;
         }
     }
 
+    if let Some(unreachable) = hint.system_proxy_unreachable_url {
+        settings.system_proxy_unreachable_url =
+            unreachable.or(settings.system_proxy_unreachable_url);
+    }
     let gen = configure_network_proxy(settings);
     Ok(wire::EngineConfigureNetworkProxyResult {
         generation: gen,

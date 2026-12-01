@@ -155,6 +155,7 @@ pub(super) async fn usage(
     if accounts.is_empty() {
         return Ok(json!({"signedIn": false, "accounts": []}));
     }
+    klaus_agent_core::provider::proxy_routing::check_source_egress_allowed("subscription")?;
     validate_endpoint(&options.endpoint)?;
     validate_endpoint(&options.config.token_url)?;
     let fetch: Arc<dyn HttpFetch> = Arc::new(UsageFetch::new()?);

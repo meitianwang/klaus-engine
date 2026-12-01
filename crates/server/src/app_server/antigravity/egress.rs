@@ -155,9 +155,16 @@ fn state_slot() -> &'static Mutex<Option<Egress>> {
 /// Return a live relay endpoint, spawning or respawning the child process when
 /// none is running or the previous child has exited.
 pub(super) fn ensure_endpoint() -> Option<Endpoint> {
-    let desired_proxy =
-        klaus_agent_core::provider::proxy_routing::proxy_env_for_source("antigravity");
     let mut guard = state_slot().lock().unwrap_or_else(|p| p.into_inner());
+    let desired_proxy =
+        match klaus_agent_core::provider::proxy_routing::checked_proxy_env_for_source("antigravity")
+        {
+            Ok(proxy) => proxy,
+            Err(_) => {
+                *guard = None;
+                return None;
+            }
+        };
     if let Some(existing) = guard.as_mut() {
         if existing.proxy_env != desired_proxy {
             *guard = None;
@@ -229,6 +236,24 @@ pub(super) type RoutedRequest = (String, Vec<(String, String)>);
 /// fail closed with `antigravity_egress_unavailable` when no relay is running
 /// unless `KLAUS_ANTIGRAVITY_ALLOW_DIRECT=1` is explicitly enabled.
 pub(super) fn route(url: &str, pool_key: Option<&str>) -> Result<RoutedRequest, &'static str> {
+    route_checked(url, pool_key, || {
+        klaus_agent_core::provider::proxy_routing::check_source_egress_allowed("antigravity")
+            .is_ok()
+    })
+}
+
+fn route_checked(
+    url: &str,
+    pool_key: Option<&str>,
+    egress_allowed: impl FnOnce() -> bool,
+) -> Result<RoutedRequest, &'static str> {
+    if !url::Url::parse(url).is_ok_and(|routed| routed.scheme() == "https") {
+        return Ok((url.to_string(), Vec::new()));
+    }
+    if !egress_allowed() {
+        invalidate();
+        return Err("antigravity_proxy_blocked");
+    }
     route_with(ensure_endpoint().as_ref(), allow_direct(), url, pool_key)
 }
 
@@ -276,6 +301,21 @@ mod tests {
     use klaus_agent_core::runtime_process::{
         remove_process_environment_var, set_process_environment_var,
     };
+
+    #[test]
+    fn proxy_guard_blocks_https_but_not_http_fixtures() {
+        assert_eq!(
+            super::route_checked("https://example.invalid", None, || false),
+            Err("antigravity_proxy_blocked")
+        );
+        let local = "http://127.0.0.1:8080/path";
+        assert_eq!(
+            super::route_checked(local, None, || panic!(
+                "loopback fixture checked proxy guard"
+            )),
+            Ok((local.to_string(), Vec::new()))
+        );
+    }
 
     fn endpoint() -> Endpoint {
         Endpoint {

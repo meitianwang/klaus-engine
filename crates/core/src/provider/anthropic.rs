@@ -939,6 +939,7 @@ impl AnthropicProvider {
     }
 
     async fn count_tokens_request(&self, req: &ModelRequest) -> Option<u64> {
+        super::proxy_routing::check_route_egress_allowed(&self.transport_route).ok()?;
         // Token counting never writes cache; mirror the native-vs-forced dispatch
         // so the tool array we count matches what we'll send.
         let (image_limits, media_budget) = self.resolve_request_media_policy(
@@ -1278,7 +1279,8 @@ impl ModelProvider for AnthropicProvider {
                 ModelStreamEvent::Error { error }
             }));
         }
-        let client = self.transport_route.http_client();
+        let transport_route = self.transport_route.clone();
+        let client = transport_route.http_client();
         let api_key = self.api_key.clone();
         let auth_source = self.auth_source.clone();
         if let Some(auth) = &auth_source {
@@ -1598,6 +1600,7 @@ impl ModelProvider for AnthropicProvider {
             let credential_request_id = uuid::Uuid::new_v4().to_string();
             let ctx = Arc::new(AttemptCtx {
                 client,
+                transport_route,
                 url: request_url,
                 api_key,
                 auth_source: auth_source.clone(),
@@ -2637,6 +2640,7 @@ fn remediate_cold_foreign_signature_rejection(ctx: &AttemptCtx, raw: &RawProvide
 /// Per-request transport state. Request-local budget and media repairs update
 /// only the normalized body across establishment attempts.
 struct AttemptCtx {
+    transport_route: super::proxy_routing::TransportRoute,
     client: reqwest::Client,
     url: String,
     api_key: Option<String>,
@@ -3192,6 +3196,13 @@ async fn attempt_once(
             }
         }
     }
+    super::proxy_routing::check_route_egress_allowed(&ctx.transport_route).map_err(|message| {
+        RawProviderError {
+            error_type: Some("invalid_request_error".into()),
+            message,
+            ..Default::default()
+        }
+    })?;
     let resp = rb
         .body(payload)
         .send()
@@ -9859,6 +9870,37 @@ mod tests {
             ..Default::default()
         });
         assert!(!minimal.capabilities(&"any-model".into()).native_pdf);
+    }
+
+    #[test]
+    fn protected_contract_ignores_anthropic_base_url_environment() {
+        const CHILD: &str = "KLAUS_TEST_ANTHROPIC_PROTECTED_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let provider = AnthropicProvider::new(AnthropicProviderOptions {
+                protected_first_party_contract: true,
+                ..Default::default()
+            });
+            assert_eq!(
+                provider.messages_url,
+                "https://api.anthropic.com/v1/messages"
+            );
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "protected_contract_ignores_anthropic_base_url_environment",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("ANTHROPIC_BASE_URL", "https://override.invalid")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

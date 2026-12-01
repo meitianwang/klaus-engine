@@ -141,8 +141,11 @@ fn parses_macos_scutil_and_windows_registry_proxy_outputs() {
     assert_eq!(win_bypass, vec!["localhost", "10.*", "<local>"]);
 }
 
+static ROUTER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn split_pool_routes_proxied_source_via_proxy_and_keeps_domestic_source_direct() {
+    let _lock = ROUTER_TEST_LOCK.lock().await;
     let _guard = TEST_LOCK.lock().await;
     let prev = current_network_proxy();
 
@@ -233,6 +236,7 @@ async fn split_pool_routes_proxied_source_via_proxy_and_keeps_domestic_source_di
 
 #[tokio::test]
 async fn socks5_pool_authenticates_and_resolves_remote_dns_without_local_leak() {
+    let _lock = ROUTER_TEST_LOCK.lock().await;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let prev = current_network_proxy();
@@ -350,4 +354,90 @@ async fn loopback_liveness_probe_and_expanded_domestic_domains_protect_existing_
             "expected {domestic_url} to default to direct"
         );
     }
+}
+
+#[tokio::test]
+async fn unavailable_proxy_rejects_http_and_preserves_direct_routes() {
+    let settings = NetworkProxySettings::from_config_json(&serde_json::json!({"mode": "manual"}));
+    assert!(ResolvedRoutingSnapshot::from_settings(settings)
+        .fail_closed_block_reason()
+        .is_some());
+    let mut settings =
+        NetworkProxySettings::from_config_json(&serde_json::json!({"mode": "system"}));
+    settings.system_proxy_unreachable_url = Some("http://127.0.0.1:1".into());
+    let snapshot = ResolvedRoutingSnapshot::from_settings(settings.clone());
+    let target = reqwest::Url::parse("http://example.invalid/guard").unwrap();
+    let sink = snapshot
+        .proxy_for_route_and_url(&TransportRoute::for_source("codex"), &target)
+        .unwrap();
+    assert_eq!(sink, fail_closed_sink_proxy_url());
+    for route in [
+        TransportRoute::for_source("qoder"),
+        TransportRoute::explicit(false),
+    ] {
+        assert!(snapshot.proxy_for_route_and_url(&route, &target).is_none());
+    }
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .proxy(reqwest::Proxy::all(sink).unwrap())
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .unwrap()
+        .get(target)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    assert_eq!(response.headers()["x-klaus-proxy-guard"], "fail-closed");
+
+    settings.tun_active = true;
+    assert!(ResolvedRoutingSnapshot::from_settings(settings.clone())
+        .fail_closed_block_reason()
+        .is_some());
+    settings.system_proxy_unreachable_url = None;
+    let tun = ResolvedRoutingSnapshot::from_settings(settings.clone());
+    assert!(tun.fail_closed_block_reason().is_none());
+    settings.tun_active = false;
+    let mut disconnected = ResolvedRoutingSnapshot::from_settings(settings.clone());
+    disconnected.carry_guard_from(&tun);
+    assert!(disconnected.fail_closed_block_reason().is_some());
+    settings.system_proxy_url = Some("http://proxy.example.invalid:8080".into());
+    let active = ResolvedRoutingSnapshot::from_settings(settings.clone());
+    assert!(active.effective_proxy.is_some());
+    settings.system_proxy_url = None;
+    disconnected = ResolvedRoutingSnapshot::from_settings(settings.clone());
+    disconnected.carry_guard_from(&active);
+    assert!(disconnected.fail_closed_block_reason().is_some());
+    settings.fail_closed_reset = true;
+    let mut reset = ResolvedRoutingSnapshot::from_settings(settings.clone());
+    reset.carry_guard_from(&disconnected);
+    assert!(reset.fail_closed_block_reason().is_none());
+    settings.fail_closed_reset = false;
+    settings.fail_closed = false;
+    let mut opted_out = ResolvedRoutingSnapshot::from_settings(settings.clone());
+    opted_out.carry_guard_from(&disconnected);
+    assert!(opted_out.fail_closed_block_reason().is_none());
+    settings.fail_closed = true;
+    settings.mode = NetworkProxyMode::Direct;
+    let mut direct = ResolvedRoutingSnapshot::from_settings(settings);
+    direct.carry_guard_from(&disconnected);
+    assert!(direct.fail_closed_block_reason().is_none());
+}
+
+#[test]
+fn persisted_guard_blocks_cold_start_but_allows_pac() {
+    let mut settings = NetworkProxySettings {
+        mode: NetworkProxyMode::System,
+        fail_closed: true,
+        guard_armed: true,
+        ..Default::default()
+    };
+    let previous = ResolvedRoutingSnapshot::from_settings(NetworkProxySettings::default());
+    let mut cold = ResolvedRoutingSnapshot::from_settings(settings.clone());
+    cold.carry_guard_from(&previous);
+    assert!(cold.fail_closed_block_reason().is_some());
+    settings.pac_enabled = true;
+    let mut pac = ResolvedRoutingSnapshot::from_settings(settings);
+    pac.carry_guard_from(&cold);
+    assert!(pac.fail_closed_block_reason().is_none());
 }

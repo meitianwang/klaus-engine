@@ -531,7 +531,7 @@ fn has_explicit_quota_wording(
     })
 }
 
-const ERROR_TAGS: [&str; 19] = [
+const ERROR_TAGS: [&str; 20] = [
     "antigravity_model_access_denied",
     "antigravity_model_not_offered",
     "antigravity_model_unlisted",
@@ -543,6 +543,7 @@ const ERROR_TAGS: [&str; 19] = [
     "antigravity_verification_required",
     "antigravity_permission_denied",
     "antigravity_egress_unavailable",
+    "antigravity_proxy_blocked",
     "antigravity_auth_required",
     "antigravity_login_expired",
     "antigravity_refresh_unavailable",

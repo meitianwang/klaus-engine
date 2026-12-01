@@ -349,6 +349,7 @@ impl Default for ReqwestFetch {
 #[async_trait::async_trait]
 impl HttpFetch for ReqwestFetch {
     async fn fetch(&self, url: &str, req: HttpRequest) -> Result<HttpResponse, ProviderError> {
+        super::proxy_routing::check_route_egress_allowed(&self.route).map_err(network_error)?;
         let method = reqwest::Method::from_bytes(req.method.as_bytes())
             .map_err(|e| network_error(e.to_string()))?;
         let client = self.route.http_client();

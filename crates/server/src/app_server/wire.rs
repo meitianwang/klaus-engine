@@ -2287,6 +2287,20 @@ pub struct EngineConfigureNetworkProxyParams {
     /// OS proxy URL observed by the host when mode is `system` (`Some(None)` clears it; `None` keeps previous).
     #[serde(default, deserialize_with = "deserialize_optional_nullable_string")]
     pub system_proxy_url: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_nullable_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub system_proxy_unreachable_url: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tun_active: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_armed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pac_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail_closed_reset: Option<bool>,
     /// OS proxy bypass entries observed by the host.
     #[serde(default)]
     pub system_bypass: Option<Vec<String>>,

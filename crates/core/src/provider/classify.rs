@@ -343,6 +343,7 @@ fn specific_kind(signal: Option<&str>) -> Option<ProviderErrorKind> {
             | "antigravity_verification_required"
             | "antigravity_permission_denied"
             | "antigravity_egress_unavailable"
+            | "antigravity_proxy_blocked"
             | "image_preprocessing_failed",
         ) => Some(ProviderErrorKind::InvalidRequest),
         Some(

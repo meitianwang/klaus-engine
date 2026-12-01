@@ -77,6 +77,13 @@ pub struct NetworkProxySettings {
     pub bypass: Vec<String>,
     pub source_overrides: HashMap<String, bool>,
     pub international_sources: HashSet<String>,
+    pub fail_closed: bool,
+    pub system_proxy_unreachable_url: Option<String>,
+    pub tun_active: bool,
+    pub guard_armed: bool,
+    pub pac_enabled: bool,
+    pub fail_closed_blocked_reason: Option<String>,
+    pub fail_closed_reset: bool,
     pub system_proxy_url: Option<String>,
     pub system_bypass: Vec<String>,
     pub browser_and_search: bool,
@@ -98,6 +105,13 @@ impl Default for NetworkProxySettings {
             bypass: Vec::new(),
             source_overrides: HashMap::new(),
             international_sources: HashSet::new(),
+            fail_closed: true,
+            system_proxy_unreachable_url: None,
+            tun_active: false,
+            guard_armed: false,
+            pac_enabled: false,
+            fail_closed_blocked_reason: None,
+            fail_closed_reset: false,
             system_proxy_url: None,
             system_bypass: Vec::new(),
             browser_and_search: true,
@@ -216,6 +230,16 @@ impl NetworkProxySettings {
             bypass,
             source_overrides,
             international_sources: HashSet::new(),
+            fail_closed: obj
+                .get("failClosed")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            system_proxy_unreachable_url: None,
+            tun_active: false,
+            guard_armed: false,
+            pac_enabled: false,
+            fail_closed_blocked_reason: None,
+            fail_closed_reset: false,
             system_proxy_url: None,
             system_bypass: Vec::new(),
             browser_and_search,
@@ -660,7 +684,7 @@ pub fn is_loopback_proxy_reachable(raw_proxy_url: &str) -> bool {
 
 /// Detect the operating system proxy when running without a host-supplied
 /// `system_proxy_url` (for example in standalone CLI sessions).
-pub fn detect_os_system_proxy() -> (Option<String>, Vec<String>) {
+pub fn detect_os_system_proxy() -> (Option<String>, Vec<String>, Option<String>) {
     let mut merged_bypass: Vec<String> = Vec::new();
     let mut os_proxy: Option<String> = None;
 
@@ -676,11 +700,16 @@ pub fn detect_os_system_proxy() -> (Option<String>, Vec<String>) {
         os_proxy = proxy;
     }
 
-    if let Some(proxy) = os_proxy.filter(|u| is_loopback_proxy_reachable(u)) {
-        return (Some(proxy), merged_bypass);
+    if let Some(proxy) = os_proxy.clone().filter(|u| is_loopback_proxy_reachable(u)) {
+        return (Some(proxy), merged_bypass, None);
     }
 
-    let env_proxy = ambient_env_proxy_url().filter(|u| is_loopback_proxy_reachable(u));
+    let env_proxy = ambient_env_proxy_url();
+    let reachable = env_proxy.clone().filter(|u| is_loopback_proxy_reachable(u));
+    let unreachable = reachable
+        .is_none()
+        .then(|| os_proxy.or(env_proxy))
+        .flatten();
     if let Some(raw_np) = ambient_env_no_proxy() {
         for part in raw_np.split([',', ';']) {
             let trimmed = part.trim();
@@ -689,7 +718,7 @@ pub fn detect_os_system_proxy() -> (Option<String>, Vec<String>) {
             }
         }
     }
-    (env_proxy, merged_bypass)
+    (reachable, merged_bypass, unreachable)
 }
 
 #[cfg(target_os = "macos")]
@@ -877,7 +906,7 @@ struct ResolvedRoutingSnapshot {
 }
 
 impl ResolvedRoutingSnapshot {
-    fn from_settings(settings: NetworkProxySettings) -> Self {
+    fn from_settings(mut settings: NetworkProxySettings) -> Self {
         let (effective_proxy, extra_system_bypass) = match settings.mode {
             NetworkProxyMode::Direct => (None, Vec::new()),
             NetworkProxyMode::Manual => {
@@ -908,20 +937,22 @@ impl ResolvedRoutingSnapshot {
                 (url, Vec::new())
             }
             NetworkProxyMode::System => {
-                if let Some(ref pushed) = settings.system_proxy_url {
-                    (
-                        normalize_reqwest_proxy_url(pushed, None, None),
-                        settings.system_bypass.clone(),
-                    )
-                } else if settings.configured {
-                    // Host explicitly configured `mode = system` with `system_proxy_url = None`
-                    // (meaning OS has no system proxy enabled).
-                    (None, settings.system_bypass.clone())
-                } else {
-                    let env_url = ambient_env_proxy_url()
-                        .and_then(|u| normalize_reqwest_proxy_url(&u, None, None));
-                    (env_url, settings.system_bypass.clone())
-                }
+                let candidate = settings.system_proxy_url.clone().or_else(|| {
+                    if settings.configured {
+                        None
+                    } else {
+                        ambient_env_proxy_url()
+                    }
+                });
+                let proxy = candidate.and_then(|raw| {
+                    if is_loopback_proxy_reachable(&raw) {
+                        normalize_reqwest_proxy_url(&raw, None, None)
+                    } else {
+                        settings.system_proxy_unreachable_url = Some(raw);
+                        None
+                    }
+                });
+                (proxy, settings.system_bypass.clone())
             }
         };
 
@@ -952,8 +983,51 @@ impl ResolvedRoutingSnapshot {
         }
     }
 
+    fn had_active_protection(&self) -> bool {
+        self.settings.mode != NetworkProxyMode::Direct
+            && self.settings.fail_closed
+            && (self.effective_proxy.is_some()
+                || self.settings.tun_active
+                || self.settings.fail_closed_blocked_reason.is_some())
+    }
+
+    fn carry_guard_from(&mut self, previous: &Self) {
+        let reset = std::mem::take(&mut self.settings.fail_closed_reset);
+        if reset || self.settings.mode == NetworkProxyMode::Direct {
+            self.settings.guard_armed = false;
+        } else {
+            self.settings.guard_armed |=
+                previous.settings.guard_armed || previous.had_active_protection();
+        }
+        self.settings.fail_closed_blocked_reason = (self.settings.fail_closed
+            && self.settings.mode == NetworkProxyMode::System
+            && self.effective_proxy.is_none()
+            && !self.settings.tun_active
+            && !self.settings.pac_enabled
+            && self.settings.system_proxy_unreachable_url.is_none()
+            && self.settings.guard_armed)
+            .then(|| "Proxy protection blocked the request because the proxy disconnected.".into());
+    }
+
+    fn fail_closed_block_reason(&self) -> Option<&str> {
+        if !self.settings.fail_closed || self.effective_proxy.is_some() {
+            return None;
+        }
+        match self.settings.mode {
+            NetworkProxyMode::Manual => Some("Proxy protection blocked the request because the manual proxy is invalid or missing."),
+            NetworkProxyMode::System if self.settings.system_proxy_unreachable_url.is_some() =>
+                Some("Proxy protection blocked the request because the system proxy is unreachable."),
+            NetworkProxyMode::System if !self.settings.tun_active => self.settings.fail_closed_blocked_reason.as_deref(),
+            _ => None,
+        }
+    }
+
     fn should_proxy_source(&self, source: &str) -> bool {
-        if self.settings.mode == NetworkProxyMode::Direct || self.effective_proxy.is_none() {
+        self.effective_proxy.is_some() && self.source_prefers_proxy(source)
+    }
+
+    fn source_prefers_proxy(&self, source: &str) -> bool {
+        if self.settings.mode == NetworkProxyMode::Direct {
             return false;
         }
         let normalized = source.trim().to_ascii_lowercase();
@@ -968,7 +1042,6 @@ impl ResolvedRoutingSnapshot {
         route: &TransportRoute,
         url: &reqwest::Url,
     ) -> Option<reqwest::Url> {
-        let proxy_url = self.effective_proxy.as_ref()?;
         if self.settings.mode == NetworkProxyMode::Direct {
             return None;
         }
@@ -978,19 +1051,25 @@ impl ResolvedRoutingSnapshot {
         let route_allows = match route {
             TransportRoute::Explicit { use_proxy } => *use_proxy,
             TransportRoute::BrowserAndSearch => self.settings.browser_and_search,
-            TransportRoute::Source(source) => self.should_proxy_source(source),
+            TransportRoute::Source(source) => self.source_prefers_proxy(source),
             TransportRoute::Auto => {
                 // When configured, auto-routed requests keep domestic API hosts direct unless
                 // overridden on their corresponding source. When unconfigured (legacy env fallback),
                 // honor ambient proxy for non-bypassed hosts.
-                if self.settings.configured {
+                if self.settings.configured || self.effective_proxy.is_none() {
                     !url.host_str().is_some_and(is_domestic_api_host)
                 } else {
                     true
                 }
             }
         };
-        route_allows.then(|| proxy_url.clone())
+        if !route_allows {
+            return None;
+        }
+        self.effective_proxy.clone().or_else(|| {
+            self.fail_closed_block_reason()
+                .map(|_| fail_closed_sink_proxy_url())
+        })
     }
 }
 
@@ -1065,22 +1144,93 @@ fn current_snapshot() -> ResolvedRoutingSnapshot {
     let guard = ROUTER_STATE
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.settings.configured {
+        return guard.clone();
+    }
+    drop(guard);
+    let mut guard = ROUTER_STATE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !guard.settings.configured {
-        // Re-evaluate ambient env dynamically when no explicit settings were pushed.
-        let settings = guard.settings.clone();
-        drop(guard);
-        return ResolvedRoutingSnapshot::from_settings(settings);
+        let mut settings = guard.settings.clone();
+        settings.system_proxy_unreachable_url = None;
+        let mut next = ResolvedRoutingSnapshot::from_settings(settings);
+        next.carry_guard_from(&guard);
+        *guard = next;
     }
     guard.clone()
+}
+
+fn fail_closed_sink_proxy_url() -> reqwest::Url {
+    static SINK: LazyLock<reqwest::Url> = LazyLock::new(|| {
+        let socket = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|listener| {
+            let addr = listener.local_addr()?;
+            std::thread::Builder::new().name("proxy-guard".into()).spawn(move || {
+                use std::io::{Read, Write};
+                for mut stream in listener.incoming().filter_map(Result::ok) {
+                    let timeout = std::time::Duration::from_millis(250);
+                    let deadline = std::time::Instant::now() + timeout;
+                    let mut buffer = [0; 8192];
+                    let mut received = 0;
+                    while received < buffer.len() {
+                        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() { break; }
+                        let _ = stream.set_read_timeout(Some(remaining));
+                        match stream.read(&mut buffer[received..]) {
+                            Ok(n) if n > 0 => received += n,
+                            _ => break,
+                        }
+                        if buffer[..received].windows(4).any(|w| w == b"\r\n\r\n") { break; }
+                    }
+                    let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nX-Klaus-Proxy-Guard: fail-closed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                }
+            })?;
+            Ok(addr.to_string())
+        });
+        let addr = socket.unwrap_or_else(|_| "127.0.0.1:0".into());
+        reqwest::Url::parse(&format!("http://{addr}")).expect("valid loopback proxy URL")
+    });
+    SINK.clone()
+}
+
+pub fn current_fail_closed_block_reason() -> Option<String> {
+    current_snapshot()
+        .fail_closed_block_reason()
+        .map(str::to_owned)
+}
+
+pub fn check_source_egress_allowed(source: &str) -> Result<(), String> {
+    check_route_egress_allowed(&TransportRoute::for_source(source))
+}
+
+pub fn check_route_egress_allowed(route: &TransportRoute) -> Result<(), String> {
+    let snapshot = current_snapshot();
+    let requires_proxy = match route {
+        TransportRoute::Source(source) => snapshot.source_prefers_proxy(source),
+        TransportRoute::Explicit { use_proxy } => *use_proxy,
+        TransportRoute::BrowserAndSearch => snapshot.settings.browser_and_search,
+        // Auto requires a URL to decide. The client proxy callback checks it.
+        TransportRoute::Auto => false,
+    };
+    if let Some(reason) = snapshot
+        .fail_closed_block_reason()
+        .filter(|_| requires_proxy)
+    {
+        return Err(reason.to_owned());
+    }
+    Ok(())
 }
 
 /// Replace the active network proxy configuration and bump the pool generation
 /// whenever the effective routing parameters changed.
 pub fn configure_network_proxy(settings: NetworkProxySettings) -> u64 {
-    let next = ResolvedRoutingSnapshot::from_settings(settings);
+    let mut next = ResolvedRoutingSnapshot::from_settings(settings);
     let mut guard = ROUTER_STATE
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    next.carry_guard_from(&guard);
     let changed = guard.settings != next.settings
         || guard.effective_proxy != next.effective_proxy
         || guard.bypass_rules != next.bypass_rules;
@@ -1226,7 +1376,24 @@ pub fn http1_client_for_source(source: &str) -> reqwest::Client {
 /// to `source` (such as the Go `antigravity-egress` relay). Returns `None` when
 /// `source` is configured for direct access.
 pub fn proxy_env_for_source(source: &str) -> Option<(String, String)> {
+    proxy_env_from_snapshot(current_snapshot(), source)
+}
+
+pub fn checked_proxy_env_for_source(source: &str) -> Result<Option<(String, String)>, String> {
     let snap = current_snapshot();
+    if let Some(reason) = snap
+        .fail_closed_block_reason()
+        .filter(|_| snap.source_prefers_proxy(source))
+    {
+        return Err(reason.to_owned());
+    }
+    Ok(proxy_env_from_snapshot(snap, source))
+}
+
+fn proxy_env_from_snapshot(
+    snap: ResolvedRoutingSnapshot,
+    source: &str,
+) -> Option<(String, String)> {
     if !snap.should_proxy_source(source) {
         return None;
     }

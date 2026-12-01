@@ -22,3 +22,14 @@ fn antigravity_egress_unavailable_classifies_as_terminal_invalid_request() {
     );
     assert!(!is_retryable(&classified));
 }
+
+#[test]
+fn antigravity_proxy_blocked_classifies_as_terminal_invalid_request() {
+    let classified = classify_error(&RawProviderError {
+        code: Some("antigravity_proxy_blocked".into()),
+        message: "antigravity_proxy_blocked".into(),
+        ..Default::default()
+    });
+    assert_eq!(classified.kind, ProviderErrorKind::InvalidRequest);
+    assert!(!is_retryable(&classified));
+}

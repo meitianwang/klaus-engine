@@ -7896,6 +7896,19 @@ impl ModelProvider for OpenAIProvider {
             selected.retry = selected.retry.for_single_attempt();
             return selected.stream(req, signal);
         }
+        if let Err(message) =
+            super::proxy_routing::check_route_egress_allowed(&self.transport_route)
+        {
+            return Box::pin(futures::stream::once(async move {
+                ModelStreamEvent::Error {
+                    error: classify_error(&RawProviderError {
+                        error_type: Some("invalid_request_error".into()),
+                        message,
+                        ..Default::default()
+                    }),
+                }
+            }));
+        }
         if self.api != OpenAiApi::Responses
             && crate::provider::native_compaction::contains_native_checkpoint(&req.messages)
         {
