@@ -13,8 +13,8 @@ use serde_json::json;
 
 use crate::fs::node_path::project_runtime_path;
 use crate::fs::ripgrep::{
-    default_search_roots, expand_path, node_stat_error_message, run_task_ripgrep, to_relative_path,
-    RipgrepError,
+    default_search_roots, expand_path, macos_container_exclude_args, node_stat_error_message,
+    run_task_ripgrep, to_relative_path, RipgrepError,
 };
 use crate::runtime_values::{
     RuntimeJson, RuntimeNumber, RuntimeObject, RuntimePath, RuntimeString,
@@ -1435,6 +1435,9 @@ impl Tool for GrepTool {
             None if path_explicit => vec![absolute_path.clone()],
             None => default_search_roots(&ctx.cwd, &ctx.permission.additional_writable_roots),
         };
+        if pinned_search.is_none() {
+            args.extend(macos_container_exclude_args(&rg_targets));
+        }
         let results = match run_task_ripgrep(ctx, &args, &rg_targets).await {
             Ok(r) => r,
             Err(RipgrepError::Unavailable(msg)) => {

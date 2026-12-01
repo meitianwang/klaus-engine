@@ -62,19 +62,22 @@ impl ModelProvider for NoopProvider {
     }
 }
 
-pub(super) fn process_supervisor() -> Arc<RuntimeProcessSupervisor> {
+pub(super) fn supervisor_runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    })
+}
+
+pub(super) fn process_supervisor() -> Arc<RuntimeProcessSupervisor> {
     static SUPERVISOR: OnceLock<Arc<RuntimeProcessSupervisor>> = OnceLock::new();
     SUPERVISOR
         .get_or_init(|| {
-            let runtime = RUNTIME.get_or_init(|| {
-                tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .enable_all()
-                    .build()
-                    .unwrap()
-            });
-            RuntimeProcessSupervisor::initialize(runtime.handle().clone()).unwrap()
+            RuntimeProcessSupervisor::initialize(supervisor_runtime().handle().clone()).unwrap()
         })
         .clone()
 }

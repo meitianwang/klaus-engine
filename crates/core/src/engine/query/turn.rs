@@ -642,6 +642,7 @@ async fn run_turn(
         captured: Mutex::new(captured),
         advisor_request: Mutex::new(None),
         truncation: Mutex::new(TruncationRecovery::default()),
+        turn_rejected_media: Default::default(),
     });
 
     let private_review = shared
@@ -1091,10 +1092,16 @@ async fn run_turn(
                 continue;
             };
             system_prompt.retain(|part| part.name != refresh.name);
-            if !tool_specs
+            let tool_available = tool_specs
                 .iter()
                 .any(|tool| tool.name == refresh.required_tool)
-            {
+                || (refresh.allow_deferred_tool
+                    && shared
+                        .params
+                        .tools
+                        .iter()
+                        .any(|tool| tool.name() == refresh.required_tool && tool.is_enabled()));
+            if !tool_available {
                 continue;
             }
             let ctx = ReminderContext {
@@ -3186,6 +3193,7 @@ async fn run_turn_stream_with_retry(
                     &mut prepared.request,
                     error,
                     prepared.profile.provider == "anthropic",
+                    Some(shared.rejected_media()),
                 ) {
                     if *emitted_text {
                         shared.q.push(EngineEvent::Tombstone {

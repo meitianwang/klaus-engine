@@ -134,16 +134,29 @@ fn checked_output_path(
     destination: &Path,
     entry_path: &Path,
 ) -> Result<PathBuf, PluginArchiveError> {
+    checked_output_path_for_platform(destination, entry_path, cfg!(windows))
+}
+
+pub fn checked_output_path_for_platform(
+    destination: &Path,
+    entry_path: &Path,
+    windows_semantics: bool,
+) -> Result<PathBuf, PluginArchiveError> {
     let mut output = destination.to_path_buf();
     let mut has_component = false;
     for component in entry_path.components() {
         match component {
-            std::path::Component::Normal(part) => {
+            // On Windows, `PathBuf::push` reparses a nested drive prefix (and NTFS treats `:` as
+            // an alternate data stream separator), which can redirect writes outside `destination`.
+            std::path::Component::Normal(part)
+                if !windows_semantics || !part.as_encoded_bytes().contains(&b':') =>
+            {
                 has_component = true;
                 output.push(part);
             }
             std::path::Component::CurDir => {}
-            std::path::Component::ParentDir
+            std::path::Component::Normal(_)
+            | std::path::Component::ParentDir
             | std::path::Component::RootDir
             | std::path::Component::Prefix(_) => {
                 return Err(PluginArchiveError::PathEscapesRoot {
@@ -330,5 +343,46 @@ mod tests {
         let out = base.join("out");
 
         assert!(unpack_tar_gz_file(&archive, &out, 8).await.is_err());
+    }
+
+    #[test]
+    fn windows_path_validation_rejects_colon_containing_components() {
+        let out = Path::new("/tmp/plugin-staging");
+        for path in [
+            "package/C:../evil",
+            r"package\d:\evil",
+            "package/readme.md:zone",
+        ] {
+            assert!(
+                matches!(
+                    checked_output_path_for_platform(out, Path::new(path), true),
+                    Err(PluginArchiveError::PathEscapesRoot { .. })
+                ),
+                "expected `{path}` to be rejected under Windows semantics"
+            );
+        }
+        assert!(
+            checked_output_path_for_platform(out, Path::new("package/plugin.json"), true).is_ok()
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn rejects_nested_drive_prefixes_on_windows() {
+        let base = temp_dir();
+        for (idx, entry) in ["package/C:../evil", r"package\d:\evil"]
+            .into_iter()
+            .enumerate()
+        {
+            let archive = base.join(format!("colon-{idx}.tgz"));
+            write_raw_archive(&archive, entry, b'0', b"nope");
+            let out = base.join(format!("out-{idx}"));
+            assert!(
+                unpack_tar_gz_file(&archive, &out, MAX_PLUGIN_BUNDLE_EXTRACT_BYTES)
+                    .await
+                    .is_err(),
+                "expected `{entry}` to fail extraction on Windows"
+            );
+        }
     }
 }

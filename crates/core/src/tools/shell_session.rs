@@ -34,6 +34,7 @@ pub use crate::command_runtime::interactive::{
 /// Process-backed compatibility manager for the exec_command / write_stdin tools.
 pub struct ShellSessionManager {
     registry: LocalExecProcessRegistry,
+    commands: Mutex<HashMap<RuntimeString, RuntimeString>>,
     cursors: Mutex<HashMap<RuntimeString, u64>>,
     /// Cumulative consumed output bytes per session, tracked alongside the
     /// sequence cursor so an evicted middle span can be reported exactly.
@@ -120,6 +121,7 @@ pub enum WriteStdinErrorCode {
     WriteFailed,
     ReadFailed,
     ProcessFailed,
+    Cancelled,
 }
 
 impl WriteStdinErrorCode {
@@ -134,6 +136,7 @@ impl WriteStdinErrorCode {
             Self::WriteFailed => "write_failed",
             Self::ReadFailed => "read_failed",
             Self::ProcessFailed => "process_failed",
+            Self::Cancelled => "cancelled",
         }
     }
 
@@ -144,9 +147,11 @@ impl WriteStdinErrorCode {
             | Self::SessionClosed
             | Self::StdinClosed
             | Self::ProcessFailed => WriteStdinErrorClass::Terminal,
-            Self::SessionStarting | Self::ResizeFailed | Self::WriteFailed | Self::ReadFailed => {
-                WriteStdinErrorClass::Transient
-            }
+            Self::SessionStarting
+            | Self::ResizeFailed
+            | Self::WriteFailed
+            | Self::ReadFailed
+            | Self::Cancelled => WriteStdinErrorClass::Transient,
         }
     }
 }
@@ -187,6 +192,7 @@ impl ShellSessionManager {
     pub fn new() -> Self {
         Self {
             registry: LocalExecProcessRegistry::new(),
+            commands: Mutex::new(HashMap::new()),
             cursors: Mutex::new(HashMap::new()),
             offsets: Mutex::new(HashMap::new()),
             failure_states: Mutex::new(HashMap::new()),
@@ -204,18 +210,22 @@ impl ShellSessionManager {
         let window_ms = clamp_exec_yield_ms(params.yield_ms);
         let cap = params.max_output_bytes.unwrap_or(EXEC_OUTPUT_MAX_BYTES);
         let signal = params.signal.clone();
+        let invocation = build_runtime_shell_invocation(&params.command);
+        let mut env = session_env(params.env);
+        invocation.apply_to_env(&mut env);
+        let original_command = params.command.clone();
         let process_id = match self
             .registry
             .start(
                 process_context,
                 LocalProcessStartParams {
                     process_id: None,
-                    argv: build_runtime_shell_invocation(&params.command),
+                    argv: invocation.argv,
                     cwd: params.cwd,
                     sandbox: params.sandbox,
                     // Deterministic session environment: no color, no pagers,
                     // a pinned UTF-8 locale, and the agent marker.
-                    env: Some(session_env(params.env)),
+                    env: Some(env),
                     network_allowed: params.network_allowed,
                     managed_network: None,
                     writable_roots: params.writable_roots,
@@ -267,6 +277,10 @@ impl ShellSessionManager {
             manager: self,
             process_id: Some(process_id.clone()),
         };
+        self.commands
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(process_id.clone(), original_command);
         self.clear_failure_state(&process_id);
 
         let window_start = std::time::Instant::now();
@@ -394,8 +408,59 @@ impl ShellSessionManager {
         params: WriteStdinParams,
     ) -> Result<WriteStdinResult, WriteStdinFailure> {
         let session_id = params.session_id.clone();
+        if params
+            .signal
+            .as_ref()
+            .is_some_and(AbortSignal::is_cancelled)
+        {
+            let info = self.registry.info(&session_id);
+            return Err(write_stdin_failure(
+                WriteStdinErrorCode::Cancelled,
+                RuntimeString::from("write_stdin cancelled before sending input"),
+                &session_id,
+                info.as_ref(),
+                info.as_ref()
+                    .is_some_and(|entry| !entry.exited && !entry.closed),
+                false,
+            ));
+        }
         let gate = self.session_gate(&session_id);
-        let _guard = gate.lock().await;
+        let _guard = if let Some(signal) = &params.signal {
+            tokio::select! {
+                biased;
+                _ = signal.cancelled() => {
+                    let info = self.registry.info(&session_id);
+                    return Err(write_stdin_failure(
+                        WriteStdinErrorCode::Cancelled,
+                        RuntimeString::from("write_stdin cancelled before sending input"),
+                        &session_id,
+                        info.as_ref(),
+                        info.as_ref()
+                            .is_some_and(|entry| !entry.exited && !entry.closed),
+                        false,
+                    ));
+                }
+                guard = gate.lock() => guard,
+            }
+        } else {
+            gate.lock().await
+        };
+        if params
+            .signal
+            .as_ref()
+            .is_some_and(AbortSignal::is_cancelled)
+        {
+            let info = self.registry.info(&session_id);
+            return Err(write_stdin_failure(
+                WriteStdinErrorCode::Cancelled,
+                RuntimeString::from("write_stdin cancelled before sending input"),
+                &session_id,
+                info.as_ref(),
+                info.as_ref()
+                    .is_some_and(|entry| !entry.exited && !entry.closed),
+                false,
+            ));
+        }
         self.prune_failure_states();
         if let Some(failure) = self.blocked_failure(&session_id) {
             return Err(failure);
@@ -408,6 +473,7 @@ impl ShellSessionManager {
                 }
                 Ok(result)
             }
+            Err(failure) if failure.code == WriteStdinErrorCode::Cancelled => Err(failure),
             Err(failure) => Err(self.record_failure(&session_id, failure)),
         }
     }
@@ -454,6 +520,23 @@ impl ShellSessionManager {
 
         let mut resized = false;
         if let Some(size) = params.resize.map(process_terminal_size) {
+            if params
+                .signal
+                .as_ref()
+                .is_some_and(AbortSignal::is_cancelled)
+            {
+                let latest_info = self.registry.info(&runtime_session_id);
+                return Err(write_stdin_failure(
+                    WriteStdinErrorCode::Cancelled,
+                    RuntimeString::from("write_stdin cancelled before resizing terminal"),
+                    &runtime_session_id,
+                    latest_info.as_ref(),
+                    latest_info
+                        .as_ref()
+                        .is_some_and(|entry| !entry.exited && !entry.closed),
+                    false,
+                ));
+            }
             match self.registry.resize(&runtime_session_id, size).await {
                 Ok(result) => resized = result,
                 Err(error) => {
@@ -472,6 +555,24 @@ impl ShellSessionManager {
                     ));
                 }
             }
+        }
+
+        if params
+            .signal
+            .as_ref()
+            .is_some_and(AbortSignal::is_cancelled)
+        {
+            let latest_info = self.registry.info(&runtime_session_id);
+            return Err(write_stdin_failure(
+                WriteStdinErrorCode::Cancelled,
+                RuntimeString::from("write_stdin cancelled before sending input"),
+                &runtime_session_id,
+                latest_info.as_ref(),
+                latest_info
+                    .as_ref()
+                    .is_some_and(|entry| !entry.exited && !entry.closed),
+                resized,
+            ));
         }
 
         if wrote_input && input == EOT && !initial_info.terminal {
@@ -588,10 +689,19 @@ impl ShellSessionManager {
                 }
                 Err(error) => {
                     let latest_info = self.registry.info(&runtime_session_id);
-                    let code = classify_registry_error(
-                        latest_info.as_ref(),
-                        WriteStdinErrorCode::WriteFailed,
-                    );
+                    let cancelled = error == "process write aborted"
+                        || params
+                            .signal
+                            .as_ref()
+                            .is_some_and(AbortSignal::is_cancelled);
+                    let code = if cancelled {
+                        WriteStdinErrorCode::Cancelled
+                    } else {
+                        classify_registry_error(
+                            latest_info.as_ref(),
+                            WriteStdinErrorCode::WriteFailed,
+                        )
+                    };
                     return Err(write_stdin_failure(
                         code,
                         error,
@@ -774,19 +884,34 @@ impl ShellSessionManager {
     }
 
     pub fn list(&self) -> Vec<SessionListEntry> {
-        self.registry
+        let commands = self
+            .commands
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut entries: Vec<SessionListEntry> = self
+            .registry
             .list()
             .into_iter()
             .filter(|info| !info.exited && !info.closed)
-            .map(|info| SessionListEntry {
-                id: info.process_id,
-                command: info.argv.last().cloned().unwrap_or_default(),
-                exited: info.exited,
-                exit_code: info.exit_code,
-                terminal: info.terminal,
-                terminal_size: info.terminal_size.map(interactive_terminal_options),
+            .map(|info| {
+                let command = commands
+                    .get(&info.process_id)
+                    .cloned()
+                    .or_else(|| info.argv.last().cloned())
+                    .unwrap_or_default();
+                SessionListEntry {
+                    id: info.process_id,
+                    command,
+                    exited: info.exited,
+                    exit_code: info.exit_code,
+                    terminal: info.terminal,
+                    terminal_size: info.terminal_size.map(interactive_terminal_options),
+                }
             })
-            .collect()
+            .collect();
+        entries.sort_by(|a, b| a.id.cmp(&b.id));
+        entries
     }
 
     pub fn subscribe_events(
@@ -798,6 +923,10 @@ impl ShellSessionManager {
 
     pub fn dispose_all(&self) {
         self.registry.dispose_all();
+        self.commands
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         self.cursors
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -944,6 +1073,10 @@ impl ShellSessionManager {
     }
 
     fn remove_cursor(&self, id: &RuntimeString) {
+        self.commands
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(id);
         self.cursors
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

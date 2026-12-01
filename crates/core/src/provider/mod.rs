@@ -31,6 +31,8 @@ pub mod sigv4;
 pub mod tool_choice;
 pub(crate) mod util;
 
+pub use util::{extract_nested_error_code, read_bounded_body_stream, MAX_ERROR_BODY_BYTES};
+
 use std::sync::LazyLock;
 
 /// Process-wide native root certificate store so provider and classifier client

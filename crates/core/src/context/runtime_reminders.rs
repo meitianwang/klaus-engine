@@ -86,6 +86,7 @@ pub(crate) fn project_all_non_cacheable(
 
 fn is_dynamic(part: &SystemPromptPart, include_all_non_cacheable: bool) -> bool {
     part.name == "task-plan-reminder"
+        || part.name == "interactive-shell-sessions"
         || part.name == "edited-files"
         || part.name == "loop-recovery"
         || part.name == "total-tokens"

@@ -3218,7 +3218,7 @@ async fn attempt_once(
         .map(str::to_owned);
     if !status.is_success() {
         let hdrs = header_hashmap(resp.headers());
-        let body = resp.text().await.unwrap_or_default();
+        let body = crate::provider::util::read_bounded_error_body(resp).await;
         return Err(raw_from_http(status.as_u16(), &body, hdrs));
     }
 
@@ -3380,11 +3380,7 @@ fn raw_from_http(status: u16, body: &str, headers: HashMap<String, String>) -> R
     let err = v.get("error");
     RawProviderError {
         status: Some(status),
-        code: err
-            .and_then(|e| e.get("code"))
-            .or_else(|| v.get("code"))
-            .and_then(Value::as_str)
-            .map(diagnostic_string),
+        code: crate::provider::util::extract_nested_error_code(&v),
         message: err
             .and_then(|e| e.get("message"))
             .and_then(Value::as_str)
@@ -3418,11 +3414,7 @@ fn raw_from_http(status: u16, body: &str, headers: HashMap<String, String>) -> R
 fn raw_from_sse(json: &Value) -> RawProviderError {
     let err = json.get("error");
     RawProviderError {
-        code: err
-            .and_then(|e| e.get("code"))
-            .or_else(|| json.get("code"))
-            .and_then(Value::as_str)
-            .map(diagnostic_string),
+        code: crate::provider::util::extract_nested_error_code(json),
         message: err
             .and_then(|e| e.get("message"))
             .and_then(Value::as_str)

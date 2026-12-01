@@ -48,6 +48,7 @@ use crate::context::date_change_reminder::create_date_change_reminder_provider;
 use crate::context::edited_files_reminder::create_edited_files_reminder_provider;
 use crate::context::env_info::environment_block;
 use crate::context::env_info::EnvBlockOptions;
+use crate::context::interactive_sessions_reminder::create_interactive_sessions_reminder_provider;
 use crate::context::nested_memory_reminder::create_nested_memory_reminder_provider;
 use crate::context::nested_memory_reminder::NestedMemoryReminderDeps;
 use crate::engine::agent_definitions::AgentDefinition;
@@ -3418,6 +3419,13 @@ impl Session {
                     gates: Some(memory_gates_from(&self.config.memory)),
                     user_config_dir: None,
                 },
+            )));
+        }
+        {
+            let background_processes = self.background_processes.clone();
+            let owner_id = RuntimeString::from(effective_agent_id.as_str());
+            child_reminder_providers.push(Arc::new(create_interactive_sessions_reminder_provider(
+                move || background_processes.active_interactive_sessions_for_owner(Some(&owner_id)),
             )));
         }
         child_reminder_providers

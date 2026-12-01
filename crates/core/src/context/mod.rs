@@ -12,6 +12,7 @@ pub mod env_info;
 pub mod images;
 pub(crate) mod inspection_images;
 pub mod instruction_policy;
+pub mod interactive_sessions_reminder;
 pub mod manager;
 pub mod media_budget;
 pub mod memory_files;

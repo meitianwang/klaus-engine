@@ -128,10 +128,20 @@ pub fn decode_text_buffer(buf: &[u8]) -> TextFile {
     }
 }
 
+fn decode_round_trip_text_buffer(buf: &[u8]) -> io::Result<TextFile> {
+    if detect_encoding(buf) == Encoding::Utf16Le && !buf.len().is_multiple_of(2) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "UTF-16LE file has an odd byte length and cannot be edited without losing its trailing byte",
+        ));
+    }
+    Ok(decode_text_buffer(buf))
+}
+
 /// Read a text file faithfully: detected encoding, LF-normalized content, original line endings.
 pub async fn read_text_file(path: impl AsRef<Path>) -> io::Result<TextFile> {
     let buf = fs::read(path).await?;
-    Ok(decode_text_buffer(&buf))
+    decode_round_trip_text_buffer(&buf)
 }
 
 /// Handle-owned equivalent of [`read_text_file`]. Restricted maintenance tools
@@ -141,7 +151,7 @@ pub(crate) fn read_text_file_from_file(file: &mut std::fs::File) -> io::Result<T
     file.seek(SeekFrom::Start(0))?;
     let mut buf = Vec::new();
     file.read_to_end(&mut buf)?;
-    Ok(decode_text_buffer(&buf))
+    decode_round_trip_text_buffer(&buf)
 }
 
 /// Normalize CRLF to the canonical LF content returned by a later file read.
@@ -387,6 +397,32 @@ mod tests {
         assert_eq!(buf[1], 0xfe);
         let (decoded, _, _) = encoding_rs::UTF_16LE.decode(&buf);
         assert!(decoded.contains("wörld"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn round_trip_reads_refuse_odd_length_utf16le_while_inspection_keeps_complete_units() {
+        let dir = temp_dir();
+        let p = dir.join("odd-u16.txt");
+        let mut bytes = vec![0xff, 0xfe];
+        for unit in "hello\n".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        bytes.push(0x7f);
+        std::fs::write(&p, &bytes).unwrap();
+
+        let err = read_text_file(&p).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("odd byte length"));
+
+        let mut handle = std::fs::File::open(&p).unwrap();
+        let handle_err = read_text_file_from_file(&mut handle).unwrap_err();
+        assert_eq!(handle_err.kind(), io::ErrorKind::InvalidData);
+
+        let inspected = decode_text_buffer(&bytes);
+        assert_eq!(inspected.encoding, Encoding::Utf16Le);
+        assert!(inspected.content.contains("hello\n"));
+        assert_eq!(std::fs::read(&p).unwrap(), bytes);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

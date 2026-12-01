@@ -44,6 +44,17 @@ const POWERSHELL_UTF8_PREFIX: &str =
 const POWERSHELL_EXITCODE_SUFFIX: &str =
     "\n$__ae_ec = if ($null -ne $LASTEXITCODE) { $LASTEXITCODE } elseif ($?) { 0 } else { 1 }\nexit $__ae_ec";
 
+/// Environment variable used on Windows to deliver a POSIX shell command to
+/// native `bash.exe` (Git for Windows / MSYS / Cygwin) without crossing the
+/// Cygwin runtime's ~8 KB quoted-argument truncation or newline word-splitting.
+pub const WINDOWS_BASH_COMMAND_ENV_VAR: &str = "KLAUS_SHELL_COMMAND";
+
+/// Runner passed via `-c` when [`WINDOWS_BASH_COMMAND_ENV_VAR`] carries the
+/// command. `unset` shares the command's first line so `$LINENO` stays 1-based
+/// and child processes do not inherit the variable; `--` prevents a leading `-`
+/// in the command from being parsed as an `eval` option.
+pub const WINDOWS_BASH_ENV_RUNNER: &str = ": \"${KLAUS_SHELL_COMMAND?klaus: missing KLAUS_SHELL_COMMAND}\"; eval -- \"unset KLAUS_SHELL_COMMAND; $KLAUS_SHELL_COMMAND\"";
+
 /// Well-known absolute fallbacks when a shell is not found on PATH.
 fn well_known(bin: &str) -> &'static [&'static str] {
     match bin {
@@ -284,45 +295,105 @@ pub fn reset_shell_cache() {
         .unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// Options for [`build_shell_invocation`].
+/// True when a Windows shell path refers to a native Windows POSIX `bash`/`sh`
+/// (Git for Windows, MSYS2, Cygwin) whose command should travel in
+/// [`WINDOWS_BASH_COMMAND_ENV_VAR`] rather than `argv`. WSL launcher stubs and
+/// Store execution aliases do not forward arbitrary Windows environment
+/// variables into the guest and therefore keep direct `-c` argv delivery.
+pub fn uses_windows_bash_env_transport(shell_path: &str, env: &Env) -> bool {
+    let normalized = shell_path
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    let base = normalized.rsplit('/').next().unwrap_or("");
+    if !matches!(base, "bash.exe" | "bash" | "sh.exe" | "sh") {
+        return false;
+    }
+    if normalized
+        .split('/')
+        .any(|segment| segment == "windowsapps")
+    {
+        return false;
+    }
+    !is_wsl_bash_stub(std::path::Path::new(shell_path), env)
+}
+
+/// Options for [`build_shell_invocation`] and [`build_shell_invocation_plan`].
 #[derive(Default)]
 pub struct BuildShellOptions {
     /// Defaults to the current process platform.
     pub platform: Option<Platform>,
     /// Override the Windows shell resolver (tests / custom shells).
     pub resolve_shell: Option<Box<dyn Fn() -> ShellResolution>>,
+    /// Optional host environment snapshot used for WSL stub classification.
+    pub env: Option<Env>,
 }
 
-/// Build the argv that runs `command` through the platform shell. The result is
-/// the INNER command handed to the sandbox layer (which wraps it on Unix via
-/// sandbox-exec/bwrap, or passes it through unchanged on Windows).
-pub fn build_shell_invocation(command: &str, opts: BuildShellOptions) -> Vec<String> {
+/// Concrete shell argv plus any environment variable required to transport the command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellInvocationPlan {
+    pub argv: Vec<String>,
+    pub env_var: Option<(&'static str, String)>,
+}
+
+/// Build the argv and optional environment payload that runs `command` through
+/// the platform shell.
+pub fn build_shell_invocation_plan(command: &str, opts: BuildShellOptions) -> ShellInvocationPlan {
     let platform = opts.platform.unwrap_or_else(current_platform);
     if platform != Platform::Win32 {
-        return vec!["bash".to_string(), "-c".to_string(), command.to_string()];
+        return ShellInvocationPlan {
+            argv: vec!["bash".to_string(), "-c".to_string(), command.to_string()],
+            env_var: None,
+        };
     }
+    let host_env = opts.env.unwrap_or_else(process_env);
     let shell = match &opts.resolve_shell {
         Some(resolve) => resolve(),
-        None => resolve_windows_shell(&process_env()),
+        None => resolve_windows_shell(&host_env),
     };
     match shell.kind {
-        // Real bash (git-bash/WSL): the agent's POSIX command runs verbatim.
-        ShellKind::Bash => vec![shell.path, "-c".to_string(), command.to_string()],
-        ShellKind::Cmd => vec![shell.path, "/c".to_string(), command.to_string()],
+        ShellKind::Bash if uses_windows_bash_env_transport(&shell.path, &host_env) => {
+            ShellInvocationPlan {
+                argv: vec![
+                    shell.path,
+                    "-c".to_string(),
+                    WINDOWS_BASH_ENV_RUNNER.to_string(),
+                ],
+                env_var: Some((WINDOWS_BASH_COMMAND_ENV_VAR, command.to_string())),
+            }
+        }
+        ShellKind::Bash => ShellInvocationPlan {
+            argv: vec![shell.path, "-c".to_string(), command.to_string()],
+            env_var: None,
+        },
+        ShellKind::Cmd => ShellInvocationPlan {
+            argv: vec![shell.path, "/c".to_string(), command.to_string()],
+            env_var: None,
+        },
         // PowerShell: command is a single argv element so PS parses it (no manual
         // quoting). Prepend the UTF-8 console line so output isn't mojibake, and
         // append the exit-code resolver so a failing command's code propagates.
         ShellKind::Pwsh | ShellKind::Powershell => {
             let script = format!("{POWERSHELL_UTF8_PREFIX}{command}{POWERSHELL_EXITCODE_SUFFIX}");
-            vec![
-                shell.path,
-                "-NoProfile".to_string(),
-                "-NonInteractive".to_string(),
-                "-Command".to_string(),
-                script,
-            ]
+            ShellInvocationPlan {
+                argv: vec![
+                    shell.path,
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-Command".to_string(),
+                    script,
+                ],
+                env_var: None,
+            }
         }
     }
+}
+
+/// Build the argv that runs `command` through the platform shell. Callers that
+/// spawn the returned command on Windows must prefer [`build_shell_invocation_plan`]
+/// so [`ShellInvocationPlan::env_var`] is populated when native Windows bash is selected.
+pub fn build_shell_invocation(command: &str, opts: BuildShellOptions) -> Vec<String> {
+    build_shell_invocation_plan(command, opts).argv
 }
 
 /// True when `detached` (POSIX process-group) spawning applies. `None` means the
@@ -450,23 +521,50 @@ mod tests {
     }
 
     #[test]
-    fn runs_command_through_real_bash_on_windows_when_available() {
-        // git-bash present → the agent's `&&`/`grep`/`$(...)` command runs verbatim.
-        let argv = build_shell_invocation(
+    fn runs_command_through_real_bash_on_windows_via_env_var() {
+        let plan = build_shell_invocation_plan(
             "grep -r foo . && echo $(date)",
             BuildShellOptions {
                 platform: Some(Platform::Win32),
                 resolve_shell: Some(Box::new(bash_shell)),
+                env: Some(Env::new()),
             },
         );
         assert_eq!(
-            argv,
+            plan.argv,
             sv(&[
                 "C:\\Program Files\\Git\\bin\\bash.exe",
                 "-c",
-                "grep -r foo . && echo $(date)",
+                WINDOWS_BASH_ENV_RUNNER,
             ])
         );
+        assert_eq!(
+            plan.env_var,
+            Some((
+                WINDOWS_BASH_COMMAND_ENV_VAR,
+                "grep -r foo . && echo $(date)".to_string(),
+            ))
+        );
+    }
+
+    #[test]
+    fn wsl_bash_override_on_windows_keeps_argv_delivery() {
+        let plan = build_shell_invocation_plan(
+            "echo wsl",
+            BuildShellOptions {
+                platform: Some(Platform::Win32),
+                resolve_shell: Some(Box::new(|| ShellResolution {
+                    path: "C:\\Windows\\System32\\bash.exe".to_string(),
+                    kind: ShellKind::Bash,
+                })),
+                env: Some(env(&[("SystemRoot", "C:\\Windows")])),
+            },
+        );
+        assert_eq!(
+            plan.argv,
+            sv(&["C:\\Windows\\System32\\bash.exe", "-c", "echo wsl"])
+        );
+        assert_eq!(plan.env_var, None);
     }
 
     #[test]
@@ -476,6 +574,7 @@ mod tests {
             BuildShellOptions {
                 platform: Some(Platform::Win32),
                 resolve_shell: Some(Box::new(pwsh_shell)),
+                ..Default::default()
             },
         );
         assert_eq!(argv[0], "C:\\pwsh.exe");
@@ -495,6 +594,7 @@ mod tests {
             BuildShellOptions {
                 platform: Some(Platform::Win32),
                 resolve_shell: Some(Box::new(pwsh_shell)),
+                ..Default::default()
             },
         );
         let script = argv.get(4).cloned().unwrap_or_default();
@@ -512,6 +612,7 @@ mod tests {
             BuildShellOptions {
                 platform: Some(Platform::Win32),
                 resolve_shell: Some(Box::new(cmd_shell)),
+                ..Default::default()
             },
         );
         assert_eq!(argv, sv(&["C:\\Windows\\System32\\cmd.exe", "/c", "dir"]));

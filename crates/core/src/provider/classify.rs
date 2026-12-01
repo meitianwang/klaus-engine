@@ -83,9 +83,13 @@ pub fn classify_error(err: &RawProviderError) -> ProviderError {
             Some("context_length_exceeded" | "prompt_too_long" | "model_context_window_exceeded")
         )
     });
-    let kind = if token_signal || (status == Some(413) && is_prompt_too_long(&message)) {
+    let bedrock_throttled = BEDROCK_THROTTLING_RE.is_match(&message);
+    let kind = if bedrock_throttled {
+        Some(ProviderErrorKind::RateLimit)
+    } else if token_signal || (status == Some(413) && is_prompt_too_long(&message)) {
         Some(ProviderErrorKind::PromptTooLong)
     } else if status == Some(413)
+        || DECODED_BODY_EXCEEDS_RE.is_match(&message)
         || signals.iter().any(|signal| {
             matches!(
                 *signal,
@@ -137,7 +141,9 @@ pub fn classify_error(err: &RawProviderError) -> ProviderError {
     // congestion window against a refusal that only clears on its reset date. A
     // message that also names a rate limit stays transient.
     .or_else(|| {
-        if !RATE_LIMIT_RE.is_match(&message) && ALLOWANCE_EXHAUSTED_RE.is_match(&message) {
+        if SPEND_LIMIT_RE.is_match(&message)
+            || (!RATE_LIMIT_RE.is_match(&message) && ALLOWANCE_EXHAUSTED_RE.is_match(&message))
+        {
             Some(ProviderErrorKind::Quota)
         } else {
             None
@@ -202,6 +208,24 @@ static PROMPT_TOO_LONG_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static RATE_LIMIT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)rate.?limit|too many requests").unwrap());
+
+/// Bedrock throttling refusals often include "Too many tokens, please wait
+/// before trying again" on HTTP 400 or 429; match the throttling prefix/code
+/// ahead of `PROMPT_TOO_LONG_RE` so transient token-rate throttling backs off
+/// instead of triggering context compaction.
+static BEDROCK_THROTTLING_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bThrottlingException\b|(?:^|:\s*)throttling error:").unwrap()
+});
+
+/// Gateway refusal when the decoded request payload (commonly base64 media)
+/// exceeds its byte ceiling on HTTP 400.
+static DECODED_BODY_EXCEEDS_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)decoded body exceeds \d+\s*bytes").unwrap());
+
+/// Explicit spend-cap exhaustion, terminal even when wrapped in a 429 envelope.
+static SPEND_LIMIT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bspend_limit_reached\b|spend limit (?:has been |is )?reached").unwrap()
+});
 
 /// A provider rejection whose payload (not the whole prompt) is too large:
 /// one oversized image, too many images, or an over-page PDF. Distinct from
@@ -355,9 +379,11 @@ fn specific_kind(signal: Option<&str>) -> Option<ProviderErrorKind> {
         Some("antigravity_quota_exhausted") => Some(ProviderErrorKind::Quota),
         Some("antigravity_rate_limited") => Some(ProviderErrorKind::RateLimit),
         Some("antigravity_service_unavailable") => Some(ProviderErrorKind::Overloaded),
-        Some("rate_limit_exceeded") | Some("rate_limit_error") => {
-            Some(ProviderErrorKind::RateLimit)
-        }
+        Some("rate_limit_exceeded")
+        | Some("rate_limit_error")
+        | Some("ThrottlingException")
+        | Some("throttling_exception")
+        | Some("Throttling") => Some(ProviderErrorKind::RateLimit),
         Some("context_length_exceeded" | "prompt_too_long" | "model_context_window_exceeded") => {
             Some(ProviderErrorKind::PromptTooLong)
         }
@@ -368,6 +394,7 @@ fn specific_kind(signal: Option<&str>) -> Option<ProviderErrorKind> {
         | Some("pre_consume_token_quota_failed")
         | Some("usage_limit_reached")
         | Some("usage_not_included")
+        | Some("spend_limit_reached")
         | Some("billing_error") => Some(ProviderErrorKind::Quota),
         // Token Plan stamps an exhausted monthly allowance on HTTP 429 with this
         // composite code. The allowance only resets on its published date, so the
@@ -470,6 +497,12 @@ fn is_prompt_too_long(message: &str) -> bool {
 /// kept narrow (no bare "billing") so that URL doesn't flip a rate limit to
 /// terminal.
 fn kind_from_message(message: &str) -> Option<ProviderErrorKind> {
+    if BEDROCK_THROTTLING_RE.is_match(message) {
+        return Some(ProviderErrorKind::RateLimit);
+    }
+    if SPEND_LIMIT_RE.is_match(message) {
+        return Some(ProviderErrorKind::Quota);
+    }
     if RATE_LIMIT_RE.is_match(message) {
         return Some(ProviderErrorKind::RateLimit);
     }

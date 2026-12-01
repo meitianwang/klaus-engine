@@ -141,13 +141,17 @@ impl CodeModeSessionDelegate for EngineCodeModeDelegate {
                     "code mode nested tools are unavailable",
                 ));
             };
+            if cancellation_token.is_cancelled() {
+                return Err(CodeModeToolRejection::plain("cancelled"));
+            }
             let tool_name = invocation.tool_name.clone();
             let tool_input = invocation.input.unwrap_or(RuntimeJson::Null);
             let result = tokio::select! {
-                result = invoke_tool(tool_name.clone(), tool_input) => result,
+                biased;
                 _ = cancellation_token.cancelled() => {
                     return Err(CodeModeToolRejection::plain("cancelled"))
                 },
+                result = invoke_tool(tool_name.clone(), tool_input) => result,
             }
             .map_err(CodeModeToolRejection::tool)?;
             invoke_tool_result_to_json(&tool_name, result)

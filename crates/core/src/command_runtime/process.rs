@@ -1109,6 +1109,13 @@ impl LocalExecProcessRegistry {
         if params.write_id.is_empty() {
             return Err(RuntimeString::from("writeId must not be empty"));
         }
+        if params
+            .signal
+            .as_ref()
+            .is_some_and(AbortSignal::is_cancelled)
+        {
+            return Err(RuntimeString::from("process write aborted"));
+        }
         // Serialize with reads and with pruning on the same process.
         let interaction = {
             let processes = self.processes();
@@ -1121,7 +1128,22 @@ impl LocalExecProcessRegistry {
                 status: WriteStatus::UnknownProcess,
             });
         };
-        let _interaction_guard = interaction.lock().await;
+        let _interaction_guard = if let Some(signal) = &params.signal {
+            tokio::select! {
+                biased;
+                _ = signal.cancelled() => return Err(RuntimeString::from("process write aborted")),
+                guard = interaction.lock() => guard,
+            }
+        } else {
+            interaction.lock().await
+        };
+        if params
+            .signal
+            .as_ref()
+            .is_some_and(AbortSignal::is_cancelled)
+        {
+            return Err(RuntimeString::from("process write aborted"));
+        }
         self.touch_last_used(&params.process_id);
         let (input, mut wake) = {
             let mut processes = self.processes();
@@ -1145,7 +1167,6 @@ impl LocalExecProcessRegistry {
                     status: WriteStatus::Accepted,
                 });
             }
-            entry.accepted_write_ids.remember(params.write_id.clone());
             let Some(input) = entry.input.clone() else {
                 return Ok(LocalProcessWriteResponse {
                     status: WriteStatus::StdinClosed,
@@ -1155,7 +1176,33 @@ impl LocalExecProcessRegistry {
         };
 
         {
-            let mut input = input.lock().await;
+            let mut input = if let Some(signal) = &params.signal {
+                tokio::select! {
+                    biased;
+                    _ = signal.cancelled() => return Err(RuntimeString::from("process write aborted")),
+                    guard = input.lock() => guard,
+                }
+            } else {
+                input.lock().await
+            };
+            if params
+                .signal
+                .as_ref()
+                .is_some_and(AbortSignal::is_cancelled)
+            {
+                return Err(RuntimeString::from("process write aborted"));
+            }
+            {
+                let mut processes = self.processes();
+                if let Some(entry) = processes.get_mut(&params.process_id) {
+                    if entry.accepted_write_ids.contains(&params.write_id) {
+                        return Ok(LocalProcessWriteResponse {
+                            status: WriteStatus::Accepted,
+                        });
+                    }
+                    entry.accepted_write_ids.remember(params.write_id.clone());
+                }
+            }
             if let Err(error) = input.write_all(&params.chunk).await {
                 publish_process_failure(
                     &self.processes,

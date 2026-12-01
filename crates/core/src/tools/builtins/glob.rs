@@ -14,8 +14,8 @@ use crate::fs::node_path::{
     dirname_runtime, is_absolute_runtime, project_runtime_path, resolve_runtime,
 };
 use crate::fs::ripgrep::{
-    default_search_roots, expand_path, is_env_truthy, node_stat_error_message, run_task_ripgrep,
-    to_relative_path, RipgrepError,
+    default_search_roots, expand_path, is_env_truthy, macos_container_exclude_args,
+    node_stat_error_message, run_task_ripgrep, to_relative_path, RipgrepError,
 };
 use crate::runtime_values::{
     RuntimeJson, RuntimeNumber, RuntimeObject, RuntimePath, RuntimeString,
@@ -425,6 +425,9 @@ impl Tool for GlobTool {
             None if search_dir_explicit => vec![rg_search_dir.clone()],
             None => default_search_roots(&ctx.cwd, &ctx.permission.additional_writable_roots),
         };
+        if pinned_search.is_none() {
+            args.extend(macos_container_exclude_args(&rg_targets));
+        }
         let all_paths = match run_task_ripgrep(ctx, &args, &rg_targets).await {
             Ok(r) => r,
             Err(RipgrepError::Unavailable(msg)) => {

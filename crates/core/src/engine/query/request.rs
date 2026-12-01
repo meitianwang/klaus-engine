@@ -311,7 +311,10 @@ pub(super) fn render_query_owned_system_parts(
                 _ if part.name == "hook-context" => {
                     Some(QueryEnvelopeProducer::HookAdditionalContext)
                 }
-                _ if part.name == "reminder" || part.name == "task-plan-reminder" => {
+                _ if part.name == "reminder"
+                    || part.name == "task-plan-reminder"
+                    || part.name == "interactive-shell-sessions" =>
+                {
                     Some(QueryEnvelopeProducer::MemoryFreshness)
                 }
                 _ if part.name == "edited-files" => Some(QueryEnvelopeProducer::EditedFilesDiff),
@@ -665,6 +668,8 @@ impl Shared {
                 &prepared.request,
                 None,
             );
+            self.rejected_media()
+                .apply_for_model(&prepared.request.model, &mut prepared.request.messages);
             self.freeze_subagent_context(canonical_system_prompt);
             return prepared;
         };
@@ -784,6 +789,8 @@ impl Shared {
             &metadata.media_input_mime_types,
         );
         super::tool_dispatch::gate_request_images(&mut prepared.request);
+        self.rejected_media()
+            .apply_for_model(&prepared.request.model, &mut prepared.request.messages);
         if update_tool_freeze {
             if let Some(specs) = self.defer_oversized_inventory(&prepared) {
                 return self.prepare_inner(
@@ -1900,7 +1907,8 @@ fn is_mode_policy_volatile_part(part: &SystemPromptPart) -> bool {
             || part.name == "orchestration-mode"
             || part.name == "orchestration-guidance"
             || part.name == "permissions"
-            || part.name == "task-plan-reminder")
+            || part.name == "task-plan-reminder"
+            || part.name == "interactive-shell-sessions")
 }
 
 /// Freeze mode- and permission-governed `cacheable == Some(false)` system parts
@@ -1918,13 +1926,12 @@ pub(crate) fn project_volatile_system_epoch(
     profile: &ProviderBehaviorProfile,
     allow_mutate: bool,
 ) {
-    let is_system_prefix_cached_family = profile.prompt_style
-        == crate::provider::behavior::ProviderPromptStyle::AnthropicReminder
-        || matches!(profile.family, Some("claude" | "gemini"))
-        || profile
-            .provider
-            .try_to_utf8()
-            .is_ok_and(|p| p.eq_ignore_ascii_case("anthropic") || p.eq_ignore_ascii_case("gemini"));
+    let is_system_prefix_cached_family =
+        profile.prompt_style == crate::provider::behavior::ProviderPromptStyle::AnthropicReminder
+            || matches!(profile.family, Some("claude" | "gemini"))
+            || profile.provider.try_to_utf8().is_ok_and(|p| {
+                p.eq_ignore_ascii_case("anthropic") || p.eq_ignore_ascii_case("gemini")
+            });
     if !bundle.preserves_mode_tool_prefix(is_main_role)
         || !is_system_prefix_cached_family
         || crate::context::runtime_reminders::project_all_non_cacheable(

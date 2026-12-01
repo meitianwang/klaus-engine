@@ -5,7 +5,10 @@ use crate::runtime_values::{
     runtime_codec, RuntimeCodecError, RuntimeCodecErrorKind, RuntimeDecode, RuntimeEncode,
     RuntimeEncoder, RuntimeJson, RuntimeObjectEncoder, RuntimePath, RuntimeString,
 };
-use crate::tools::shell::{process_env, resolve_windows_shell, ShellKind};
+use crate::tools::shell::{
+    process_env, resolve_windows_shell, uses_windows_bash_env_transport, ShellKind,
+    WINDOWS_BASH_COMMAND_ENV_VAR, WINDOWS_BASH_ENV_RUNNER,
+};
 use crate::types::sandbox::{ExecRequest, SandboxBackend, SandboxPolicy, SpawnSpec};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, VecDeque};
@@ -516,40 +519,90 @@ impl CommandSpawnRequest {
                 .map(|network| network.allow_local_binding),
             ..Default::default()
         };
+        let invocation = build_runtime_shell_invocation(&self.command);
+        let env = invocation.overlay_env(self.env.as_ref());
         let req = ExecRequest {
-            argv: build_runtime_shell_invocation(&self.command),
+            argv: invocation.argv,
             cwd: self.cwd.clone(),
-            env: self.env.clone(),
+            env,
             timeout_ms: None,
         };
         sandbox.transform(&req, &policy)
     }
 }
 
-pub(crate) fn build_runtime_shell_invocation(command: &RuntimeString) -> Vec<RuntimeString> {
-    if !cfg!(windows) {
-        return vec![
-            RuntimeString::from("bash"),
-            RuntimeString::from("-c"),
-            command.clone(),
-        ];
+pub(crate) struct RuntimeShellInvocation {
+    pub(crate) argv: Vec<RuntimeString>,
+    pub(crate) env_var: Option<(&'static str, RuntimeString)>,
+}
+
+impl RuntimeShellInvocation {
+    pub(crate) fn apply_to_env(&self, env: &mut RuntimeEnv) {
+        if let Some((key, value)) = &self.env_var {
+            env.insert(RuntimeString::from(*key), value.clone());
+        }
     }
-    let shell = resolve_windows_shell(&process_env());
+
+    pub(crate) fn overlay_env(&self, base: Option<&RuntimeEnv>) -> Option<RuntimeEnv> {
+        match (&self.env_var, base) {
+            (None, None) => None,
+            (None, Some(existing)) => Some(existing.clone()),
+            (Some((key, value)), existing) => {
+                let mut merged = existing.cloned().unwrap_or_default();
+                merged.insert(RuntimeString::from(*key), value.clone());
+                Some(merged)
+            }
+        }
+    }
+}
+
+pub(crate) fn build_runtime_shell_invocation(command: &RuntimeString) -> RuntimeShellInvocation {
+    if !cfg!(windows) {
+        return RuntimeShellInvocation {
+            argv: vec![
+                RuntimeString::from("bash"),
+                RuntimeString::from("-c"),
+                command.clone(),
+            ],
+            env_var: None,
+        };
+    }
+    let host_env = process_env();
+    let shell = resolve_windows_shell(&host_env);
+    let use_bash_env =
+        shell.kind == ShellKind::Bash && uses_windows_bash_env_transport(&shell.path, &host_env);
     let file = RuntimeString::from(shell.path);
     match shell.kind {
-        ShellKind::Bash => vec![file, RuntimeString::from("-c"), command.clone()],
-        ShellKind::Cmd => vec![file, RuntimeString::from("/c"), command.clone()],
+        ShellKind::Bash if use_bash_env => RuntimeShellInvocation {
+            argv: vec![
+                file,
+                RuntimeString::from("-c"),
+                RuntimeString::from(WINDOWS_BASH_ENV_RUNNER),
+            ],
+            env_var: Some((WINDOWS_BASH_COMMAND_ENV_VAR, command.clone())),
+        },
+        ShellKind::Bash => RuntimeShellInvocation {
+            argv: vec![file, RuntimeString::from("-c"), command.clone()],
+            env_var: None,
+        },
+        ShellKind::Cmd => RuntimeShellInvocation {
+            argv: vec![file, RuntimeString::from("/c"), command.clone()],
+            env_var: None,
+        },
         ShellKind::Pwsh | ShellKind::Powershell => {
             let script = RuntimeString::from(POWERSHELL_UTF8_PREFIX)
                 .concat(command)
                 .concat(&RuntimeString::from(POWERSHELL_EXITCODE_SUFFIX));
-            vec![
-                file,
-                RuntimeString::from("-NoProfile"),
-                RuntimeString::from("-NonInteractive"),
-                RuntimeString::from("-Command"),
-                script,
-            ]
+            RuntimeShellInvocation {
+                argv: vec![
+                    file,
+                    RuntimeString::from("-NoProfile"),
+                    RuntimeString::from("-NonInteractive"),
+                    RuntimeString::from("-Command"),
+                    script,
+                ],
+                env_var: None,
+            }
         }
     }
 }
@@ -689,11 +742,20 @@ mod tests {
 
         assert!(!spec.file.is_empty());
         assert_eq!(spec.cwd, RuntimePath::from("/tmp"));
-        assert_eq!(spec.env, env);
+        assert_eq!(
+            spec.env.get(&RuntimeString::from("FOO")),
+            env.get(&RuntimeString::from("FOO"))
+        );
 
         let (exec_request, policy) = captured.lock().unwrap().clone().unwrap();
         assert_eq!(exec_request.cwd, RuntimePath::from("/tmp"));
-        assert_eq!(exec_request.env, Some(env));
+        assert_eq!(
+            exec_request
+                .env
+                .as_ref()
+                .and_then(|map| map.get(&RuntimeString::from("FOO"))),
+            env.get(&RuntimeString::from("FOO"))
+        );
         assert_eq!(
             policy.writable_roots,
             vec![RuntimeString::from("/tmp/project")]
@@ -724,10 +786,15 @@ mod tests {
 
         let logical_spec = request.to_spawn_spec(&sandbox);
         let (logical_request, logical_policy) = captured.lock().unwrap().clone().unwrap();
-        assert!(runtime_json::stringify(
-            &runtime_codec::encode_value(&logical_request.argv).unwrap()
-        )
-        .contains(r"\ud800"));
+        let command_in_argv =
+            runtime_json::stringify(&runtime_codec::encode_value(&logical_request.argv).unwrap())
+                .contains(r"\ud800");
+        let command_in_env = logical_request
+            .env
+            .as_ref()
+            .and_then(|map| map.get(&RuntimeString::from(WINDOWS_BASH_COMMAND_ENV_VAR)))
+            .is_some_and(|val| val == &RuntimeString::from("printf ").concat(lone));
+        assert!(command_in_argv || command_in_env);
         assert!(runtime_json::stringify(
             &runtime_codec::encode_value(&logical_policy.writable_roots).unwrap(),
         )
@@ -740,10 +807,15 @@ mod tests {
         // `SpawnSpec` was `String`-backed. The projection itself is proven end to end by
         // `tools::builtins::bash::tests::parsed_lone_surrogate_command_projects_at_spawn`,
         // which runs a real command and reads the U+FFFD filename back off disk.
-        assert!(logical_spec
+        let spec_carries_command = logical_spec
             .args
             .iter()
-            .any(|arg| arg == &RuntimeString::from("printf ").concat(lone)));
+            .any(|arg| arg == &RuntimeString::from("printf ").concat(lone))
+            || logical_spec
+                .env
+                .get(&RuntimeString::from(WINDOWS_BASH_COMMAND_ENV_VAR))
+                == Some(&RuntimeString::from("printf ").concat(lone));
+        assert!(spec_carries_command);
         assert_eq!(
             logical_spec.cwd.as_runtime_string(),
             &RuntimeString::from("/tmp/").concat(lone)

@@ -131,3 +131,97 @@ fn single_string_property(tools: &[ToolSpec]) -> RuntimeString {
     }
     candidate.unwrap_or_else(|| RuntimeString::from("value"))
 }
+
+/// Maximum bytes read from a non-2xx HTTP error response body so a gateway that
+/// echoes multi-megabyte request payloads (such as base64 media) cannot exhaust
+/// memory or stall regex classification.
+pub const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+const ERROR_BODY_TRUNCATED_SUFFIX: &str = " …[error body truncated]";
+
+/// Drain at most `limit` bytes from a byte chunk stream, stopping immediately
+/// once `limit` is crossed so the remaining network body is dropped unread.
+pub async fn read_bounded_body_stream<S, E>(mut stream: S, limit: usize) -> String
+where
+    S: futures::Stream<Item = Result<bytes::Bytes, E>> + Unpin,
+{
+    use futures::StreamExt as _;
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    while let Some(chunk) = stream.next().await {
+        let Ok(chunk) = chunk else {
+            break;
+        };
+        let remaining = limit.saturating_sub(buf.len());
+        if chunk.len() > remaining {
+            buf.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+        if buf.len() == limit {
+            if let Some(Ok(next)) = stream.next().await {
+                if !next.is_empty() {
+                    truncated = true;
+                }
+            }
+            break;
+        }
+    }
+    let mut text = String::from_utf8_lossy(&buf).into_owned();
+    if truncated {
+        text.push_str(ERROR_BODY_TRUNCATED_SUFFIX);
+    }
+    text
+}
+
+/// Read a non-2xx HTTP response body up to [`MAX_ERROR_BODY_BYTES`].
+pub(crate) async fn read_bounded_error_body(resp: reqwest::Response) -> String {
+    read_bounded_body_stream(resp.bytes_stream(), MAX_ERROR_BODY_BYTES).await
+}
+
+fn extract_details_error_code(details: &RuntimeJson) -> Option<&RuntimeString> {
+    if let Some(code) = details
+        .get("error_code")
+        .or_else(|| details.get("errorCode"))
+        .or_else(|| details.get("code"))
+        .and_then(RuntimeJson::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(code);
+    }
+    if let RuntimeJson::Array(items) = details {
+        for item in items {
+            if let Some(code) = item
+                .get("error_code")
+                .or_else(|| item.get("errorCode"))
+                .or_else(|| item.get("code"))
+                .or_else(|| item.get("reason"))
+                .and_then(RuntimeJson::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
+/// Extract a machine-readable error code from `error.code`, nested
+/// `error.details.error_code` / `error.details[*].error_code`, or top-level `code`.
+pub fn extract_nested_error_code(root: &RuntimeJson) -> Option<String> {
+    let err = root.get("error");
+    err.and_then(|e| e.get("code"))
+        .and_then(RuntimeJson::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            err.and_then(|e| e.get("details"))
+                .and_then(extract_details_error_code)
+        })
+        .or_else(|| root.get("details").and_then(extract_details_error_code))
+        .or_else(|| {
+            root.get("code")
+                .and_then(RuntimeJson::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .map(diagnostic_string)
+}

@@ -93,6 +93,7 @@ use crate::command_runtime::background::{
 };
 use crate::context::date_change_reminder::create_date_change_reminder_provider;
 use crate::context::edited_files_reminder::create_edited_files_reminder_provider;
+use crate::context::interactive_sessions_reminder::create_interactive_sessions_reminder_provider;
 use crate::context::nested_memory_reminder::create_nested_memory_reminder_provider;
 use crate::context::nested_memory_reminder::NestedMemoryReminderDeps;
 use crate::context::system_prompt::create_system_prompt_provider;
@@ -1953,6 +1954,20 @@ impl Session {
                     file_state: this.file_state.clone() as Arc<dyn FileStateCache>,
                     gates: Some(memory_gates_from(&config.memory)),
                     user_config_dir: this.user_config_dir.clone(),
+                },
+            )));
+        }
+        {
+            let interactive_session = Arc::downgrade(this);
+            out.push(Arc::new(create_interactive_sessions_reminder_provider(
+                move || {
+                    interactive_session
+                        .upgrade()
+                        .map_or_else(Vec::new, |session| {
+                            session
+                                .background_processes
+                                .active_interactive_sessions_for_owner(None)
+                        })
                 },
             )));
         }

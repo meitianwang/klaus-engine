@@ -247,9 +247,30 @@ impl WindowsTtyInputNormalizer {
     }
 }
 
+struct SpawnedChildAbortGuard(Option<RuntimeProcessController>);
+
+impl SpawnedChildAbortGuard {
+    fn disarmed() -> Self {
+        Self(None)
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for SpawnedChildAbortGuard {
+    fn drop(&mut self) {
+        if let Some(controller) = self.0.take() {
+            controller.signal(RuntimeSignal::Kill);
+        }
+    }
+}
+
 struct SpawnedSession {
     input: Option<SessionInput>,
     terminator: SessionTerminator,
+    spawn_guard: SpawnedChildAbortGuard,
 }
 
 /// Append output, stamp the arrival time, and wake any pending wait.
@@ -663,8 +684,8 @@ impl InteractiveCommandRegistry {
             }
         };
 
-        let (input_handle, terminator) = match spawned {
-            Ok(spawned) => (spawned.input, spawned.terminator),
+        let (input_handle, terminator, mut spawn_guard) = match spawned {
+            Ok(spawned) => (spawned.input, spawned.terminator, spawned.spawn_guard),
             Err(e) => {
                 // The OS failed to launch the child: surface the message and
                 // treat it as an immediately-exited one-shot.
@@ -673,7 +694,11 @@ impl InteractiveCommandRegistry {
                     .concat(&RuntimeString::from("\n"));
                 push_output(&shared, &msg.to_node_utf8(), (self.now)());
                 mark_exited(&shared, None);
-                (None, SessionTerminator::new(None))
+                (
+                    None,
+                    SessionTerminator::new(None),
+                    SpawnedChildAbortGuard::disarmed(),
+                )
             }
         };
 
@@ -711,6 +736,7 @@ impl InteractiveCommandRegistry {
             shared: &shared,
             terminator: Some(session.terminator.clone()),
         };
+        spawn_guard.disarm();
 
         let yield_ms = clamp(params.yield_ms.unwrap_or(10_000), 250, 30_000);
         let deadline = (self.now)() + yield_ms as f64;
@@ -782,6 +808,7 @@ impl InteractiveCommandRegistry {
             RuntimeSpawnRequest::from_spawn_spec(spec, RuntimeProcessSurface::ShellSession);
         let mut child = spawner.spawn(request).await?;
         let controller = child.controller();
+        let spawn_guard = SpawnedChildAbortGuard(Some(controller.clone()));
         let stdout = child.take_stdout().ok_or_else(|| {
             RuntimeSpawnError::stdio_shape(std::io::Error::other(
                 "interactive pipe session was spawned without a stdout pipe",
@@ -800,6 +827,7 @@ impl InteractiveCommandRegistry {
         Ok(SpawnedSession {
             input: stdin,
             terminator: SessionTerminator::new(Some(controller)),
+            spawn_guard,
         })
     }
 
@@ -820,6 +848,7 @@ impl InteractiveCommandRegistry {
         );
         let mut child = spawner.spawn(request).await?;
         let controller = child.controller();
+        let spawn_guard = SpawnedChildAbortGuard(Some(controller.clone()));
         let master = child.take_pty().ok_or_else(|| {
             RuntimeSpawnError::stdio_shape(std::io::Error::other(
                 "interactive PTY session was spawned without a PTY master",
@@ -831,6 +860,7 @@ impl InteractiveCommandRegistry {
         Ok(SpawnedSession {
             input: Some(SessionInput::Pty(writer)),
             terminator: SessionTerminator::new(Some(controller)),
+            spawn_guard,
         })
     }
 
@@ -857,42 +887,104 @@ impl InteractiveCommandRegistry {
                 output_omitted_bytes: None,
             };
         };
+        if params
+            .signal
+            .as_ref()
+            .is_some_and(AbortSignal::is_cancelled)
+        {
+            let (exited, exit_code) = self.snapshot_exit(&session.shared);
+            let terminal_size = *session.terminal_size.lock_recover();
+            return WriteStdinResult {
+                found: true,
+                output: RuntimeString::from("process write aborted"),
+                exited,
+                exit_code,
+                session_id: (!exited).then_some(params.session_id),
+                terminal: terminal_size.is_some(),
+                terminal_size,
+                resized: false,
+                tail: None,
+                chunk_id: RuntimeString::default(),
+                wall_time_ms: 0,
+                original_token_count: 0,
+                output_omitted_bytes: None,
+            };
+        }
         {
             session.shared.inner.lock_recover().last_used = (self.now)();
         }
 
         let mut resized = false;
         if let Some(size) = params.resize.map(TerminalOptions::normalized) {
-            if !self.snapshot_exited(&session.shared) {
+            if !self.snapshot_exited(&session.shared)
+                && !params
+                    .signal
+                    .as_ref()
+                    .is_some_and(AbortSignal::is_cancelled)
+            {
                 if let Some(input) = session.input.lock().await.as_mut() {
-                    resized = input.resize(size).unwrap_or(false);
-                    if resized {
-                        *session.terminal_size.lock_recover() = Some(size);
+                    if !params
+                        .signal
+                        .as_ref()
+                        .is_some_and(AbortSignal::is_cancelled)
+                    {
+                        resized = input.resize(size).unwrap_or(false);
+                        if resized {
+                            *session.terminal_size.lock_recover() = Some(size);
+                        }
                     }
                 }
             }
         }
         let is_terminal = session.terminal_size.lock_recover().is_some();
         let input = params.input.clone().unwrap_or_default();
-        if !input.is_empty() && !self.snapshot_exited(&session.shared) {
+        if !input.is_empty()
+            && !self.snapshot_exited(&session.shared)
+            && !params
+                .signal
+                .as_ref()
+                .is_some_and(AbortSignal::is_cancelled)
+        {
             if input == EOT && !is_terminal {
                 // Over a pipe `\x04` is just a byte, not EOF (only a PTY treats
                 // it as EOF). Honor the intent by closing stdin so e.g. `cat`
                 // terminates.
-                let taken = session.input.lock().await.take();
-                drop(taken);
-            } else if let Some(s) = session.input.lock().await.as_mut() {
-                let input = input.to_node_utf8();
-                #[cfg(windows)]
-                let input = match s {
-                    SessionInput::Pty(writer) if writer.is_conpty() => {
-                        session.conpty_normalizer.lock_recover().normalize(&input)
+                let mut guard = session.input.lock().await;
+                if !params
+                    .signal
+                    .as_ref()
+                    .is_some_and(AbortSignal::is_cancelled)
+                {
+                    drop(guard.take());
+                }
+            } else {
+                let mut guard = session.input.lock().await;
+                if !params
+                    .signal
+                    .as_ref()
+                    .is_some_and(AbortSignal::is_cancelled)
+                {
+                    if let Some(s) = guard.as_mut() {
+                        let input = input.to_node_utf8();
+                        #[cfg(windows)]
+                        let input = match s {
+                            SessionInput::Pty(writer) if writer.is_conpty() => {
+                                session.conpty_normalizer.lock_recover().normalize(&input)
+                            }
+                            _ => input,
+                        };
+                        let _ = s.write_all(&input).await;
                     }
-                    _ => input,
-                };
-                let _ = s.write_all(&input).await;
+                }
+                drop(guard);
             }
-            delay(100).await; // let the child react before polling
+            if !params
+                .signal
+                .as_ref()
+                .is_some_and(AbortSignal::is_cancelled)
+            {
+                delay(100).await; // let the child react before polling
+            }
         }
 
         let default_yield = if !input.is_empty() { 10_000 } else { 5_000 };

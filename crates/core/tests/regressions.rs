@@ -10,6 +10,9 @@
 //! - The file header records what broke, the one-line root cause, and the
 //!   fixing commit / work item for traceability.
 
+#[path = "regressions/r20261201_runtime_hardening.rs"]
+mod r20261201_runtime_hardening;
+
 #[path = "regressions/r20261128_mcp_stateless_protocol.rs"]
 mod r20261128_mcp_stateless_protocol;
 

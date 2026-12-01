@@ -854,9 +854,16 @@ struct Shared {
     reminder_spend: Mutex<PaddedCountdownSpend>,
     task_countdown_anchor: Arc<Mutex<crate::context::total_tokens_reminder::TaskCountdownAnchor>>,
     reminder_anchor_pending: Mutex<bool>,
+    turn_rejected_media: crate::context::context_hints::RejectedMediaLedger,
 }
 
 impl Shared {
+    fn rejected_media(&self) -> &crate::context::context_hints::RejectedMediaLedger {
+        self.params
+            .context_hint_state
+            .as_deref()
+            .map_or(&self.turn_rejected_media, |state| state.rejected_media())
+    }
     fn bundle(&self) -> Option<Arc<InferenceBundle>> {
         self.captured
             .lock_recover()

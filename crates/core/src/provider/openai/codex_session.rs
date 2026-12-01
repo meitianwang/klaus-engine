@@ -969,7 +969,7 @@ async fn open_codex_websocket(
         );
         if status != reqwest::StatusCode::SWITCHING_PROTOCOLS {
             let disable_ws = matches!(status.as_u16(), 400 | 404 | 405 | 426 | 501);
-            let body_text = response.text().await.unwrap_or_default();
+            let body_text = crate::provider::util::read_bounded_error_body(response).await;
             return Err((
                 classify_error(&RawProviderError {
                     status: Some(status.as_u16()),

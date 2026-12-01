@@ -772,6 +772,89 @@ pub fn default_search_roots(
     roots
 }
 
+const MACOS_PROTECTED_CONTAINERS: [(&str, &str); 2] = [
+    ("Library/Containers", "!**/Library/Containers/"),
+    ("Library/Group Containers", "!**/Library/Group Containers/"),
+];
+
+fn normalize_macos_private_prefix(path: &Path) -> PathBuf {
+    if let Ok(rest) = path.strip_prefix("/private/var") {
+        return Path::new("/var").join(rest);
+    }
+    if let Ok(rest) = path.strip_prefix("/private/tmp") {
+        return Path::new("/tmp").join(rest);
+    }
+    path.components().collect()
+}
+
+fn path_is_equal_or_descendant(candidate: &Path, root: &Path) -> bool {
+    let candidate = normalize_macos_private_prefix(candidate);
+    let root = normalize_macos_private_prefix(root);
+    candidate == root || candidate.starts_with(&root)
+}
+
+fn path_is_strict_ancestor(ancestor: &Path, descendant: &Path) -> bool {
+    let ancestor = normalize_macos_private_prefix(ancestor);
+    let descendant = normalize_macos_private_prefix(descendant);
+    ancestor != descendant && descendant.starts_with(&ancestor)
+}
+
+/// Compute ripgrep `--glob` exclusions for macOS TCC-protected app container
+/// trees (`~/Library/Containers` and `~/Library/Group Containers`) when a
+/// search walks down from a broader parent directory (such as `$HOME`,
+/// `~/Library`, `/Users`, or `/`), while leaving explicit searches inside those
+/// container directories untouched.
+pub fn macos_container_exclude_args_for_paths(
+    targets: &[&Path],
+    home_dir: Option<&Path>,
+    is_macos: bool,
+) -> Vec<RuntimeString> {
+    if !is_macos || targets.is_empty() {
+        return Vec::new();
+    }
+    let mut args = Vec::new();
+    for (rel_container, glob_exclusion) in MACOS_PROTECTED_CONTAINERS {
+        let container_dir = home_dir.map(|home| home.join(rel_container));
+        let explicitly_targeted = container_dir.as_deref().is_some_and(|container| {
+            targets
+                .iter()
+                .any(|target| path_is_equal_or_descendant(target, container))
+        });
+        if explicitly_targeted {
+            continue;
+        }
+        let walks_across_container = targets.iter().any(|target| {
+            let normalized = normalize_macos_private_prefix(target);
+            normalized == Path::new("/")
+                || normalized == Path::new("/Users")
+                || container_dir
+                    .as_deref()
+                    .is_some_and(|container| path_is_strict_ancestor(target, container))
+        });
+        if walks_across_container {
+            args.push(RuntimeString::from("--glob"));
+            args.push(RuntimeString::from(glob_exclusion));
+        }
+    }
+    args
+}
+
+/// Runtime wrapper resolving `targets` and the current user's home directory.
+pub fn macos_container_exclude_args(targets: &[RuntimePath]) -> Vec<RuntimeString> {
+    if !cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    let projected: Vec<PathBuf> = targets
+        .iter()
+        .filter_map(|target| project_runtime_path(target, "path").ok())
+        .collect();
+    let refs: Vec<&Path> = projected.iter().map(PathBuf::as_path).collect();
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    macos_container_exclude_args_for_paths(&refs, home.as_deref(), true)
+}
+
 // ---- shared path / env helpers for the search tools ----
 
 /// ECMAScript WhiteSpace + LineTerminator characters used by `String.trim`

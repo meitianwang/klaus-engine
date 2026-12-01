@@ -26,10 +26,12 @@ pub struct ReminderContext {
     pub has_task_tool: bool,
 }
 
-/// A named request-time reminder, refreshed only while its tool is visible.
+/// A named request-time reminder, refreshed while its required tool is in scope.
 pub struct RequestReminder {
     pub name: &'static str,
     pub required_tool: &'static str,
+    /// Refresh even while `required_tool` is still deferred in the session tool pool.
+    pub allow_deferred_tool: bool,
 }
 
 /// Ephemeral context evaluated at user-turn entry by default. Request-time

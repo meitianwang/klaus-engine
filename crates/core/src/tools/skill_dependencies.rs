@@ -13,7 +13,7 @@ use std::time::Duration;
 use tokio::sync::Mutex;
 
 #[cfg(not(windows))]
-use super::shell::{build_shell_invocation, BuildShellOptions};
+use super::shell::BuildShellOptions;
 #[cfg(not(windows))]
 use super::shell_env_snapshot::{capture_login_shell_env, CaptureShellEnvOptions};
 use crate::runtime_process::{ParentEnvSnapshot, RuntimeEnv, RuntimeProcessContext};
@@ -322,7 +322,7 @@ async fn check_with_environment(
     recovered: RuntimeEnv,
 ) -> Result<SkillDependencyResult, String> {
     let parent = ParentEnvSnapshot::capture();
-    let environment = crate::sandbox::process::scrub_env(&parent, &recovered);
+    let mut environment = crate::sandbox::process::scrub_env(&parent, &recovered);
     let missing_env = env
         .iter()
         .filter(|key| {
@@ -338,7 +338,17 @@ async fn check_with_environment(
             unsupported: !os.is_empty() && !os.iter().any(|value| value == platform()),
         });
     }
-    let invocation = build_shell_invocation(&probe_script(bins), BuildShellOptions::default());
+    let plan = super::shell::build_shell_invocation_plan(
+        &probe_script(bins),
+        BuildShellOptions::default(),
+    );
+    if let Some((key, value)) = &plan.env_var {
+        environment.insert(
+            RuntimeString::from(*key),
+            RuntimeString::from(value.as_str()),
+        );
+    }
+    let invocation = plan.argv;
     let output = context
         .exec_completed(
             RuntimeCompletedProcessRequest::new(

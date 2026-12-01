@@ -71,6 +71,7 @@ impl MediaRecovery {
         request: &mut ModelRequest,
         error: &ProviderError,
         _messages_wire: bool,
+        rejected_media: Option<&crate::context::context_hints::RejectedMediaLedger>,
     ) -> Option<String> {
         if error.status != Some(400)
             || matches!(
@@ -141,10 +142,19 @@ impl MediaRecovery {
                             format!("media-strip:{}:{message_index}.{block_index}", kind.label());
                         if !targets.is_empty() && !self.reasons.contains(&reason) {
                             let mut next = request.messages.clone();
-                            for target in targets {
-                                replace(&mut next, target, &marker);
+                            let mut digests = Vec::new();
+                            for target in &targets {
+                                if let Some(digest) = fingerprint_at(&request.messages, *target) {
+                                    digests.push(digest);
+                                }
+                                replace(&mut next, *target, &marker);
                             }
                             if next != request.messages {
+                                if let Some(ledger) = rejected_media {
+                                    for digest in digests {
+                                        ledger.record(&request.model, digest, marker.clone());
+                                    }
+                                }
                                 self.reasons.insert(reason.clone());
                                 request.messages = next;
                                 return Some(reason);
@@ -178,10 +188,19 @@ impl MediaRecovery {
                 continue;
             }
             let mut next = request.messages.clone();
-            for target in targets {
-                replace(&mut next, target, &marker);
+            let mut digests = Vec::new();
+            for target in &targets {
+                if let Some(digest) = fingerprint_at(&request.messages, *target) {
+                    digests.push(digest);
+                }
+                replace(&mut next, *target, &marker);
             }
             if next != request.messages {
+                if let Some(ledger) = rejected_media {
+                    for digest in digests {
+                        ledger.record(&request.model, digest, marker.clone());
+                    }
+                }
                 request.messages = next;
                 self.untargeted += 1;
                 self.reasons.insert(reason.clone());
@@ -450,6 +469,51 @@ fn kind_at(messages: &[Message], target: Location) -> Option<Kind> {
             match value {
                 ContentBlock::Image(_) => Some(Kind::Image),
                 ContentBlock::Document(_) => Some(Kind::Document),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn fingerprint_at(messages: &[Message], target: Location) -> Option<[u8; 32]> {
+    use crate::context::context_hints::RejectedMediaLedger;
+    match target {
+        Location::Result { message, output } => {
+            let Message::ToolResult(result) = messages.get(message)? else {
+                return None;
+            };
+            match result.content.get(output)? {
+                OutputBlock::Image(image) => Some(RejectedMediaLedger::fingerprint_image(image)),
+                OutputBlock::Text(_) => None,
+            }
+        }
+        Location::Content {
+            message,
+            extra,
+            block,
+            output,
+        } => {
+            let blocks = match messages.get(message)? {
+                Message::User(user) if !extra => &user.content,
+                Message::Assistant(assistant) if !extra => &assistant.content,
+                Message::ToolResult(result) if extra => result.extra_user_blocks.as_ref()?,
+                _ => return None,
+            };
+            let value = blocks.get(block)?;
+            if let Some(output) = output {
+                let ContentBlock::ToolResult(result) = value else {
+                    return None;
+                };
+                return match result.content.get(output)? {
+                    OutputBlock::Image(image) => {
+                        Some(RejectedMediaLedger::fingerprint_image(image))
+                    }
+                    OutputBlock::Text(_) => None,
+                };
+            }
+            match value {
+                ContentBlock::Image(image) => Some(RejectedMediaLedger::fingerprint_image(image)),
+                ContentBlock::Document(doc) => Some(RejectedMediaLedger::fingerprint_document(doc)),
                 _ => None,
             }
         }

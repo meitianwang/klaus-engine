@@ -8423,6 +8423,7 @@ fn request_metadata_state(
     const KLAUS_ONLY_SYSTEM_FRAGMENTS: &[&str] = &[
         "browser-surfaces",
         "capability-boundaries",
+        "interactive-shell-sessions",
         "reminder",
         "subagent-model-selection",
     ];

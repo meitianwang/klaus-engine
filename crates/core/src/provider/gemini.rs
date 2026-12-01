@@ -816,7 +816,7 @@ impl GeminiClient for RealGeminiClient {
         let status = resp.status();
         if !status.is_success() {
             let hdrs = header_map(resp.headers());
-            let text = resp.text().await.unwrap_or_default();
+            let text = crate::provider::util::read_bounded_error_body(resp).await;
             let message = if text.is_empty() {
                 format!("Gemini request failed ({})", status.as_u16())
             } else {
@@ -1179,8 +1179,14 @@ fn is_grounding_tool_conflict(message: &RuntimeString) -> bool {
 /// Fold a raw Gemini transport error into the shared classifier's raw signals.
 /// Gemini only ever surfaces `status` / `message` / `headers`.
 fn raw_from_gemini(err: &GeminiApiError) -> RawProviderError {
+    let parsed =
+        crate::runtime_values::runtime_json::parse(&RuntimeString::from(err.message.as_str())).ok();
+    let code = parsed
+        .as_ref()
+        .and_then(crate::provider::util::extract_nested_error_code);
     RawProviderError {
         status: err.status,
+        code,
         message: err.message.clone(),
         headers: err.headers.clone().unwrap_or_default(),
         ..Default::default()

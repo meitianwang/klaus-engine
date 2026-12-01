@@ -90,6 +90,179 @@ struct FrozenHintResults {
 #[derive(Default)]
 pub struct ContextHintState {
     inner: Mutex<FrozenHintResults>,
+    rejected_media: RejectedMediaLedger,
+}
+
+const MAX_REJECTED_MEDIA_ENTRIES: usize = 256;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RejectedMediaKey {
+    model: RuntimeString,
+    digest: [u8; 32],
+}
+
+#[derive(Default, Clone)]
+struct RejectedMediaInner {
+    order: std::collections::VecDeque<RejectedMediaKey>,
+    entries: HashMap<RejectedMediaKey, TextBlock>,
+}
+
+/// Session- and turn-scoped memory of permanently rejected media blocks so
+/// later tool steps and subsequent turns do not repeatedly re-upload multi-MB
+/// attachments that the target model has already rejected with HTTP 400.
+#[derive(Default)]
+pub struct RejectedMediaLedger {
+    inner: Mutex<RejectedMediaInner>,
+}
+
+impl RejectedMediaLedger {
+    pub fn snapshot_clone(&self) -> Self {
+        Self {
+            inner: Mutex::new(
+                self.inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+            ),
+        }
+    }
+
+    pub fn normalize_model_key(model: &RuntimeString) -> RuntimeString {
+        let units = model.as_utf16();
+        if units.last() == Some(&u16::from(b']')) {
+            if let Some(start) = units.iter().rposition(|unit| *unit == u16::from(b'[')) {
+                return model.slice_utf16(..start);
+            }
+        }
+        model.clone()
+    }
+
+    pub fn fingerprint_image(image: &crate::schemas::content::ImageBlock) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"image\0");
+        for unit in image.mime_type.as_utf16() {
+            hasher.update(unit.to_le_bytes());
+        }
+        hasher.update(b"\0");
+        for unit in image.base64.as_utf16() {
+            hasher.update(unit.to_le_bytes());
+        }
+        hasher.finalize().into()
+    }
+
+    pub fn fingerprint_document(doc: &crate::schemas::content::DocumentBlock) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"document\0");
+        for unit in doc.mime_type.as_utf16() {
+            hasher.update(unit.to_le_bytes());
+        }
+        hasher.update(b"\0");
+        for unit in doc.base64.as_utf16() {
+            hasher.update(unit.to_le_bytes());
+        }
+        hasher.finalize().into()
+    }
+
+    pub fn record(&self, model: &RuntimeString, digest: [u8; 32], marker: TextBlock) {
+        let key = RejectedMediaKey {
+            model: Self::normalize_model_key(model),
+            digest,
+        };
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let std::collections::hash_map::Entry::Occupied(mut existing) =
+            inner.entries.entry(key.clone())
+        {
+            existing.insert(marker);
+            return;
+        }
+        if inner.entries.len() >= MAX_REJECTED_MEDIA_ENTRIES {
+            if let Some(oldest) = inner.order.pop_front() {
+                inner.entries.remove(&oldest);
+            }
+        }
+        inner.order.push_back(key.clone());
+        inner.entries.insert(key, marker);
+    }
+
+    pub fn apply_for_model(&self, model: &RuntimeString, messages: &mut [Message]) -> usize {
+        let normalized_model = Self::normalize_model_key(model);
+        let entries = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if inner.entries.is_empty() {
+                return 0;
+            }
+            inner.entries.clone()
+        };
+        let lookup = |digest: [u8; 32]| -> Option<TextBlock> {
+            entries
+                .get(&RejectedMediaKey {
+                    model: normalized_model.clone(),
+                    digest,
+                })
+                .cloned()
+        };
+        let apply_blocks = |blocks: &mut [ContentBlock]| -> usize {
+            let mut replaced = 0;
+            for block in blocks.iter_mut() {
+                match block {
+                    ContentBlock::Image(image) => {
+                        if let Some(marker) = lookup(Self::fingerprint_image(image)) {
+                            *block = ContentBlock::Text(marker);
+                            replaced += 1;
+                        }
+                    }
+                    ContentBlock::Document(doc) => {
+                        if let Some(marker) = lookup(Self::fingerprint_document(doc)) {
+                            *block = ContentBlock::Text(marker);
+                            replaced += 1;
+                        }
+                    }
+                    ContentBlock::ToolResult(result) => {
+                        for out in &mut result.content {
+                            if let OutputBlock::Image(image) = out {
+                                if let Some(marker) = lookup(Self::fingerprint_image(image)) {
+                                    *out = OutputBlock::Text(marker);
+                                    replaced += 1;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            replaced
+        };
+        let mut total = 0;
+        for message in messages.iter_mut() {
+            match message {
+                Message::User(user) => total += apply_blocks(&mut user.content),
+                Message::Assistant(assistant) => total += apply_blocks(&mut assistant.content),
+                Message::ToolResult(result) => {
+                    for out in &mut result.content {
+                        if let OutputBlock::Image(image) = out {
+                            if let Some(marker) = lookup(Self::fingerprint_image(image)) {
+                                *out = OutputBlock::Text(marker);
+                                total += 1;
+                            }
+                        }
+                    }
+                    if let Some(extra) = &mut result.extra_user_blocks {
+                        total += apply_blocks(extra);
+                    }
+                }
+                Message::System(_) | Message::CompactBoundary(_) => {}
+            }
+        }
+        total
+    }
 }
 
 impl std::fmt::Debug for ContextHintState {
@@ -113,7 +286,12 @@ impl ContextHintState {
         copy.cold_reclaim_armed = false;
         Self {
             inner: Mutex::new(copy),
+            rejected_media: self.rejected_media.snapshot_clone(),
         }
+    }
+
+    pub fn rejected_media(&self) -> &RejectedMediaLedger {
+        &self.rejected_media
     }
 
     /// Arm a one-shot cold-cache reclaim pass for the next main-thread turn.

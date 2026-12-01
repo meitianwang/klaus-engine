@@ -525,6 +525,9 @@ impl Tool for ExecCommandTool {
                     .await
                     .map_err(ToolError::new)?;
                 adoption_guard.disarm();
+                if let Some(surface) = &ctx.surface_tools {
+                    let _ = surface(vec![RuntimeString::from("write_stdin")]).await;
+                }
             }
         }
 
@@ -682,6 +685,11 @@ impl Tool for WriteStdinTool {
         ctx: &ToolContext,
         _on_progress: Option<ToolProgress>,
     ) -> Result<ToolResult, ToolError> {
+        if ctx.signal.is_cancelled() {
+            return Err(ToolError::new(
+                "write_stdin cancelled before sending input".to_string(),
+            ));
+        }
         let session_id = input
             .get("sessionId")
             .and_then(RuntimeJson::as_str)
@@ -713,6 +721,13 @@ impl Tool for WriteStdinTool {
             .await;
         let r = match r {
             Ok(result) => result,
+            Err(failure)
+                if failure.code == crate::tools::shell_session::WriteStdinErrorCode::Cancelled =>
+            {
+                return Err(ToolError::new(
+                    String::from_utf8_lossy(&failure.detail.to_node_utf8()).into_owned(),
+                ));
+            }
             Err(failure) => return Ok(write_stdin_error_result(&session_id, failure)),
         };
         let header = session_response_header(

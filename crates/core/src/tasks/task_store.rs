@@ -2943,6 +2943,7 @@ impl ReminderProvider for TaskReminderProvider {
         Some(RequestReminder {
             name: "task-plan-reminder",
             required_tool: "TaskWrite",
+            allow_deferred_tool: false,
         })
     }
 

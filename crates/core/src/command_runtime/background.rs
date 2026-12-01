@@ -510,6 +510,45 @@ impl BackgroundCommandRegistry {
         self.shell_sessions.clone()
     }
 
+    /// Live retained interactive terminal sessions owned by `owner_agent_id`
+    /// (`None` for the primary session, `Some(agent_id)` for a sub-agent).
+    pub fn active_interactive_sessions_for_owner(
+        &self,
+        owner_agent_id: Option<&RuntimeString>,
+    ) -> Vec<crate::command_runtime::interactive::SessionListEntry> {
+        let live = self.shell_sessions.list();
+        if live.is_empty() {
+            return Vec::new();
+        }
+        let adopted: BTreeMap<RuntimeString, (Option<RuntimeString>, RuntimeString)> = self
+            .commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|cmd| {
+                let state = cmd.shared.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    state.record.shell_id.clone(),
+                    (state.owner_agent_id.clone(), state.record.command.clone()),
+                )
+            })
+            .collect();
+        live.into_iter()
+            .filter_map(|mut entry| match adopted.get(&entry.id) {
+                Some((recorded_owner, recorded_command)) => {
+                    if recorded_owner.as_ref() != owner_agent_id {
+                        return None;
+                    }
+                    if !recorded_command.is_empty() {
+                        entry.command = recorded_command.clone();
+                    }
+                    Some(entry)
+                }
+                None => owner_agent_id.is_none().then_some(entry),
+            })
+            .collect()
+    }
+
     pub fn subscribe(&self, sink: BackgroundProcessEventSink) -> Box<dyn Fn() + Send + Sync> {
         let id = {
             let mut subscribers = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());

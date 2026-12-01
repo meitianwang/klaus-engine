@@ -6291,11 +6291,7 @@ pub(super) fn raw_http_error(
     RawProviderError {
         status: Some(status),
         message,
-        code: err_obj
-            .and_then(|e| e.get("code"))
-            .or_else(|| parsed.get("code"))
-            .and_then(|c| c.as_str())
-            .map(diagnostic_string),
+        code: crate::provider::util::extract_nested_error_code(&parsed),
         body_type: err_obj
             .and_then(|e| e.get("type"))
             .and_then(|t| t.as_str())
@@ -6414,7 +6410,7 @@ async fn establish_stream(
                 if !resp.status().is_success() {
                     let status = resp.status().as_u16();
                     let headers = collect_headers(resp.headers());
-                    let text = resp.text().await.unwrap_or_default();
+                    let text = crate::provider::util::read_bounded_error_body(resp).await;
                     let error = raw_http_error(status, &headers, &text);
                     report_attempt(
                         interceptor.as_ref(),

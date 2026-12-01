@@ -1505,6 +1505,16 @@ fn execute_tool_call_body(
             .await
             .into());
         }
+        if ctx.signal.is_cancelled() || shared.params.signal.is_cancelled() {
+            return Ok(error_result(
+                &call,
+                &shared,
+                "Tool execution was cancelled.".into(),
+                &hook_context,
+            )
+            .await
+            .into());
+        }
         let tool_outcome = tool
             .call_with_id(
                 &call.visible.id,
