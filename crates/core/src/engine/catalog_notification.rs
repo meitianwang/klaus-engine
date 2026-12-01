@@ -385,8 +385,8 @@ fn render(delta: &CatalogDelta) -> RuntimeString {
     text.concat(&RuntimeString::from("\n</deferred-tool-catalog>"))
 }
 
-/// `mcp__server__tool` groups under `mcp__server__*`; everything else groups
-/// under its bare name prefix bucket.
+/// `mcp__server__tool` groups under `mcp__server__*` and `<namespace>__<tool>`
+/// groups under `<namespace>__*`; un-namespaced entries fall back to `other tools`.
 fn server_group(name: &RuntimeString) -> RuntimeString {
     let Ok(name) = name.try_to_utf8() else {
         return RuntimeString::from("other");
@@ -394,6 +394,11 @@ fn server_group(name: &RuntimeString) -> RuntimeString {
     if let Some(rest) = name.strip_prefix("mcp__") {
         if let Some((server, _)) = rest.split_once("__") {
             return RuntimeString::from(format!("mcp__{server}__*"));
+        }
+    }
+    if let Some((ns, rest)) = name.split_once("__") {
+        if !ns.is_empty() && !rest.is_empty() {
+            return RuntimeString::from(format!("{ns}__*"));
         }
     }
     RuntimeString::from("other tools")
@@ -664,5 +669,53 @@ mod tests {
             reannounced,
         ];
         assert!(catalog_notification_message(&config(), &settled, &tools, false).is_none());
+    }
+
+    #[test]
+    fn namespaced_dynamic_tools_collapse_under_namespace_wildcard() {
+        let mut names_and_descs: Vec<(String, String)> = (0..35)
+            .flat_map(|server| {
+                (0..20).map(move |tool| {
+                    (
+                        format!("mcp__srv{server}__tool{tool}"),
+                        format!(
+                            "A lengthy capability description for tool {tool} of service {server} that pushes the catalog past the notification budget when combined across servers."
+                        ),
+                    )
+                })
+            })
+            .collect();
+        for idx in 0..12 {
+            names_and_descs.push((
+                format!("threads__tool_{idx}"),
+                format!("Manage workspace threads and conversations across hosts ({idx})"),
+            ));
+        }
+        for idx in 0..4 {
+            names_and_descs.push((
+                format!("media__tool_{idx}"),
+                format!("Generate media outputs with multimodal backends ({idx})"),
+            ));
+        }
+        for idx in 0..3 {
+            names_and_descs.push((
+                format!("cron__tool_{idx}"),
+                format!("Manage persistent scheduled tasks and reminders ({idx})"),
+            ));
+        }
+        names_and_descs.push((
+            "bare_deferred_tool".to_string(),
+            "Un-namespaced deferred tool".to_string(),
+        ));
+        let refs: Vec<(&str, &str)> = names_and_descs
+            .iter()
+            .map(|(n, d)| (n.as_str(), d.as_str()))
+            .collect();
+        let msg = catalog_notification_message(&config(), &[], &pool(&refs), false).unwrap();
+        let text = notification_text(&msg);
+        assert!(text.contains("+ cron__*: 3 tools"), "{text}");
+        assert!(text.contains("+ media__*: 4 tools"), "{text}");
+        assert!(text.contains("+ threads__*: 12 tools"), "{text}");
+        assert!(text.contains("+ other tools: 1 tools"), "{text}");
     }
 }

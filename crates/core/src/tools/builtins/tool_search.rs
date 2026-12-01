@@ -17,11 +17,11 @@ use crate::runtime_values::{
 use crate::tools::build_tool::text_result;
 use crate::types::errors::ToolError;
 use crate::types::json::{Json, JsonSchema};
-use crate::types::permission::PermissionResult;
+use crate::types::permission::{PermissionReason, PermissionResult};
 use crate::types::provider::ToolSpecKind;
 use crate::types::tool::{
-    PathTargets, PermissionPathKind, Tool, ToolCatalogEntry, ToolContext, ToolExposure,
-    ToolInputKind, ToolProgress, ToolResult, ValidationResult,
+    PathTargets, PermissionPathKind, PlanningToolCapability, Tool, ToolCatalogEntry, ToolContext,
+    ToolExposure, ToolInputKind, ToolProgress, ToolResult, ValidationResult,
 };
 
 /// Default number of results `tool_search` returns.
@@ -600,6 +600,39 @@ fn find_catalog_tool<'a>(
         }
     }
     let utf8 = needle.try_to_utf8().ok()?;
+    if !utf8.contains('.') && !utf8.contains("__") {
+        let mut unique_namespaced: Option<&'a ToolCatalogEntry> = None;
+        let mut ambiguous = false;
+        for tool in catalog {
+            if tool
+                .name
+                .try_to_utf8()
+                .is_ok_and(|full| full.starts_with("mcp__"))
+            {
+                continue;
+            }
+            let matches_short = tool.spec.as_ref().is_some_and(|spec| {
+                spec.namespace.is_some()
+                    && lowercase_runtime(&spec.wire_short_name())
+                        .try_to_utf8()
+                        .as_deref()
+                        == Ok(utf8.as_str())
+            });
+            if matches_short {
+                if unique_namespaced.is_some() {
+                    ambiguous = true;
+                    break;
+                }
+                unique_namespaced = Some(tool);
+            }
+        }
+        if !ambiguous {
+            if let Some(found) = unique_namespaced {
+                return Some(found);
+            }
+        }
+        return None;
+    }
     let (ns, short) = utf8.split_once('.')?;
     if short.is_empty() {
         return None;
@@ -1278,24 +1311,33 @@ fn resolve_indirect_catalog_target(
     server: Option<&RuntimeString>,
     catalog: &[ToolCatalogEntry],
 ) -> Option<RuntimeString> {
-    if let Some(found) = find_catalog_tool(catalog, raw_name) {
-        if found.exposure != ToolExposure::Hidden && found.name != CALL_MCP_TOOL_NAME {
-            return Some(found.name.clone());
-        }
-    }
     if let Some(server) = server.filter(|s| !s.is_empty()) {
         if let Ok(name_utf8) = raw_name.try_to_utf8() {
             if !name_utf8.starts_with("mcp__") {
-                let candidate = RuntimeString::from("mcp__")
+                let mcp_candidate = RuntimeString::from("mcp__")
                     .concat(server)
                     .concat(&RuntimeString::from("__"))
                     .concat(raw_name);
-                if let Some(found) = find_catalog_tool(catalog, &candidate) {
+                if let Some(found) = find_catalog_tool(catalog, &mcp_candidate) {
+                    if found.exposure != ToolExposure::Hidden && found.name != CALL_MCP_TOOL_NAME {
+                        return Some(found.name.clone());
+                    }
+                }
+                let ns_candidate = server
+                    .clone()
+                    .concat(&RuntimeString::from("__"))
+                    .concat(raw_name);
+                if let Some(found) = find_catalog_tool(catalog, &ns_candidate) {
                     if found.exposure != ToolExposure::Hidden && found.name != CALL_MCP_TOOL_NAME {
                         return Some(found.name.clone());
                     }
                 }
             }
+        }
+    }
+    if let Some(found) = find_catalog_tool(catalog, raw_name) {
+        if found.exposure != ToolExposure::Hidden && found.name != CALL_MCP_TOOL_NAME {
+            return Some(found.name.clone());
         }
     }
     if let Ok(utf8) = raw_name.try_to_utf8() {
@@ -1345,6 +1387,26 @@ impl Tool for CallMcpTool {
 
     fn is_destructive(&self, _input: &Json) -> Option<bool> {
         Some(false)
+    }
+
+    fn planning_capability(&self, _input: &Json) -> PlanningToolCapability {
+        // Pure 1:1 indirect router; `invoke_tool` enforces Plan-mode read-only
+        // restrictions against the resolved target tool and its arguments.
+        PlanningToolCapability::Research
+    }
+
+    async fn check_permissions(
+        &self,
+        _input: &Json,
+        _ctx: &ToolContext,
+    ) -> Option<PermissionResult> {
+        // Defer permission prompts to `invoke_tool` so read-only deferred tools
+        // run without spurious outer prompts and mutating deferred tools prompt
+        // once with the resolved tool's identity and arguments.
+        Some(PermissionResult::Allow {
+            updated_input: None,
+            reason: PermissionReason::ToolSelfCheck,
+        })
     }
 
     fn parse_input(&self, input: &Json) -> Result<Json, ToolError> {
@@ -3422,6 +3484,79 @@ mod tests {
         assert_eq!(
             *surfaced.lock().unwrap(),
             vec!["read", "mcp__calendar__create_event", "probe"]
+        );
+    }
+
+    #[tokio::test]
+    async fn bare_select_and_indirect_call_resolve_unambiguous_host_namespaced_tools() {
+        let tool = create_tool_search_tool(None);
+        let mut ctx = mk_ctx();
+
+        let mut cron_create =
+            entry_with_spec("cron__CronCreate", "CronCreate", ToolExposure::Deferred);
+        if let Some(spec) = cron_create.spec.as_mut() {
+            spec.namespace = Some("cron".into());
+        }
+        let mut create_thread = entry_with_spec(
+            "threads__create_thread",
+            "create_thread",
+            ToolExposure::Deferred,
+        );
+        if let Some(spec) = create_thread.spec.as_mut() {
+            spec.namespace = Some("threads".into());
+        }
+        let mut alpha_ping = entry_with_spec("alpha__ping", "ping", ToolExposure::Deferred);
+        if let Some(spec) = alpha_ping.spec.as_mut() {
+            spec.namespace = Some("alpha".into());
+        }
+        let mut beta_ping = entry_with_spec("beta__ping", "ping", ToolExposure::Deferred);
+        if let Some(spec) = beta_ping.spec.as_mut() {
+            spec.namespace = Some("beta".into());
+        }
+
+        let catalog_entries = vec![
+            cron_create,
+            create_thread,
+            alpha_ping,
+            beta_ping,
+            entry(
+                "mcp__linear__create_thread",
+                "Create Linear thread",
+                ToolExposure::Deferred,
+            ),
+        ];
+        let surfaced = with_catalog(&mut ctx, catalog_entries.clone());
+
+        let res = call_search(
+            &tool,
+            &ctx,
+            rjson!({ "query": "select:CronCreate,create_thread,ping" }),
+        )
+        .await;
+        assert_eq!(
+            res.serializable.output.get("matched"),
+            Some(&rjson!(["cron__CronCreate", "threads__create_thread"]))
+        );
+        assert_eq!(
+            res.serializable.output.get("missing"),
+            Some(&rjson!(["ping"]))
+        );
+        assert_eq!(
+            *surfaced.lock().unwrap(),
+            vec!["cron__CronCreate", "threads__create_thread"]
+        );
+
+        assert_eq!(
+            resolve_indirect_catalog_target(&rs("create_thread"), None, &catalog_entries),
+            Some(rs("threads__create_thread"))
+        );
+        assert_eq!(
+            resolve_indirect_catalog_target(&rs("ping"), Some(&rs("beta")), &catalog_entries),
+            Some(rs("beta__ping"))
+        );
+        assert_eq!(
+            resolve_indirect_catalog_target(&rs("ping"), None, &catalog_entries),
+            None
         );
     }
 }

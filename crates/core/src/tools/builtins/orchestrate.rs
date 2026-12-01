@@ -548,9 +548,16 @@ pub fn rebind_orchestrated_executor_tools(
         .into_iter()
         .filter(|tool| {
             let name = tool.name();
-            !EXECUTOR_EXCLUDED_TOOLS
-                .iter()
-                .any(|excluded| name == *excluded)
+            let host_short_name = tool
+                .mcp_server()
+                .is_none()
+                .then(|| crate::tools::pool::to_tool_spec(tool.as_ref()).wire_short_name());
+            !EXECUTOR_EXCLUDED_TOOLS.iter().any(|excluded| {
+                name == *excluded
+                    || host_short_name
+                        .as_ref()
+                        .is_some_and(|short| short == *excluded)
+            })
         })
         .map(|tool| {
             Arc::new(OrchestratedExecutorGuardTool {

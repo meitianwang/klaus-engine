@@ -2789,8 +2789,15 @@ impl Agent {
             // e.g. its own `web_search` wants: the builtin (with its injected-or-
             // default backend) yields to the host implementation wholesale.
             if !mcp_tools.is_empty() {
-                let host_owned: HashSet<RuntimeString> =
+                let mut host_owned: HashSet<RuntimeString> =
                     mcp_tools.iter().map(|tool| tool.name()).collect();
+                for tool in &mcp_tools {
+                    if tool.mcp_server().is_none() {
+                        host_owned.insert(
+                            crate::tools::pool::to_tool_spec(tool.as_ref()).wire_short_name(),
+                        );
+                    }
+                }
                 builtins.retain(|tool| !host_owned.contains(&tool.name()));
             }
             builtins.extend(mcp_tools);
@@ -11080,6 +11087,92 @@ mod tests {
             .any(|name| name == "mcp__session_docs__lookup"));
         assert_eq!(first_tools, second_tools, "the frozen tool list shifted");
         assert_eq!(mcp_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn namespaced_host_dynamic_tool_shadows_same_named_builtin() {
+        struct NamespacedHostCronTool {
+            schema: crate::types::json::JsonSchema,
+        }
+
+        #[async_trait]
+        impl Tool for NamespacedHostCronTool {
+            fn static_name(&self) -> &str {
+                "cron__CronCreate"
+            }
+
+            fn static_description(&self) -> &str {
+                "Schedule a persistent host task"
+            }
+
+            fn wire_namespace(&self) -> Option<RuntimeString> {
+                Some(RuntimeString::from("cron"))
+            }
+
+            fn exposure(&self) -> crate::types::tool::ToolExposure {
+                crate::types::tool::ToolExposure::Deferred
+            }
+
+            fn static_input_schema(&self) -> &crate::types::json::JsonSchema {
+                &self.schema
+            }
+
+            fn is_enabled(&self) -> bool {
+                true
+            }
+
+            fn is_concurrency_safe(&self, _input: &Json) -> bool {
+                false
+            }
+
+            fn is_read_only(&self, _input: &Json) -> bool {
+                true
+            }
+
+            async fn call(
+                &self,
+                _input: Json,
+                _ctx: &crate::types::tool::ToolContext,
+                _on_progress: Option<crate::types::tool::ToolProgress>,
+            ) -> Result<crate::types::tool::ToolResult, crate::types::errors::ToolError>
+            {
+                Err(crate::types::errors::ToolError::new(
+                    "not exercised by this test",
+                ))
+            }
+        }
+
+        let requests: Arc<Mutex<Vec<ModelRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let agent = test_agent_with_runtime(
+            Some(serde_json::json!({ "cron": true })),
+            Vec::new(),
+            Some(recording_call_model(requests.clone())),
+            None,
+        );
+        let session = agent.start_session(StartSessionOptions {
+            mcp_tools: Some(vec![Arc::new(NamespacedHostCronTool {
+                schema: crate::types::json::JsonSchema::new(),
+            })]),
+            ..Default::default()
+        });
+        let _ = session
+            .run(Input::Text("hello".into()), TurnOptions::default())
+            .await;
+
+        let requests = requests.lock().unwrap();
+        let first_tools = request_tool_names(&requests[0]);
+        assert!(
+            !first_tools.iter().any(|name| name == "CronCreate"),
+            "namespaced host CronCreate must shadow builtin CronCreate: {first_tools:?}"
+        );
+        assert!(
+            !first_tools.iter().any(|name| name == "cron__CronCreate"),
+            "deferred host CronCreate must not be loaded before tool_search: {first_tools:?}"
+        );
+        assert!(
+            first_tools.iter().any(|name| name == "tool_search"),
+            "deferred host CronCreate must install tool_search: {first_tools:?}"
+        );
     }
 
     #[tokio::test]
