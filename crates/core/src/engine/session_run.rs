@@ -737,8 +737,9 @@ impl Session {
             this.clear_orchestration_fallback();
         }
         let turn_latched_mode = Arc::new(Mutex::new(initial_latched_mode.clone()));
-        let latched_ultra_flag =
-            Arc::new(std::sync::atomic::AtomicBool::new(initial_latched_mode.ultra_mode));
+        let latched_ultra_flag = Arc::new(std::sync::atomic::AtomicBool::new(
+            initial_latched_mode.ultra_mode,
+        ));
         let turn_model = opts
             .model
             .clone()
@@ -1311,8 +1312,7 @@ impl Session {
                         != next_advisor
                         || orchestration_flag.swap(next_orchestration, Ordering::SeqCst)
                             != next_orchestration
-                        || subagents_flag.swap(next_subagents, Ordering::SeqCst)
-                            != next_subagents;
+                        || subagents_flag.swap(next_subagents, Ordering::SeqCst) != next_subagents;
                     Ok(crate::engine::query::AsyncToolRefresh {
                         tools,
                         refresh_system_prompt: refresh_system_prompt || exposure_changed,

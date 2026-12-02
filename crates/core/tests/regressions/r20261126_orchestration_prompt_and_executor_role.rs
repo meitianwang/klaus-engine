@@ -989,11 +989,22 @@ async fn cross_mode_switches_preserve_prefix_bytes_and_enforce_runtime_gates() {
             steps.push_back(ScriptStep::Immediate(text_reply("Turn 1 default done.")));
         }
         let res1 = session
-            .run(Input::Text("Turn 1 default request.".into()), TurnOptions::default())
+            .run(
+                Input::Text("Turn 1 default request.".into()),
+                TurnOptions::default(),
+            )
             .await;
-        assert!(res1.error.is_none(), "{source_name} turn1 failed: {:?}", res1.error);
+        assert!(
+            res1.error.is_none(),
+            "{source_name} turn1 failed: {:?}",
+            res1.error
+        );
         let reqs_t1 = main.captured_requests();
-        assert_eq!(reqs_t1.len(), 3, "{source_name} expected 3 requests in turn 1");
+        assert_eq!(
+            reqs_t1.len(),
+            3,
+            "{source_name} expected 3 requests in turn 1"
+        );
         let t1_final_msgs = flatten_message_texts(&reqs_t1[2]);
         assert!(
             t1_final_msgs.contains("orchestrate_execution is only active when Orchestration mode is enabled"),
@@ -1040,17 +1051,32 @@ async fn cross_mode_switches_preserve_prefix_bytes_and_enforce_runtime_gates() {
                 "orchestrate_execution",
                 json!({ "description": "run stage", "plan": "Update target file." }),
             )));
-            steps.push_back(ScriptStep::Immediate(text_reply("Turn 2 orchestrate done.")));
+            steps.push_back(ScriptStep::Immediate(text_reply(
+                "Turn 2 orchestrate done.",
+            )));
         }
         let res2 = session
-            .run(Input::Text("Turn 2 orchestrate request.".into()), TurnOptions::default())
+            .run(
+                Input::Text("Turn 2 orchestrate request.".into()),
+                TurnOptions::default(),
+            )
             .await;
-        assert!(res2.error.is_none(), "{source_name} turn2 failed: {:?}", res2.error);
+        assert!(
+            res2.error.is_none(),
+            "{source_name} turn2 failed: {:?}",
+            res2.error
+        );
         let reqs_t2 = main.captured_requests();
         let t2_first = &reqs_t2[3];
         let t2_last = &reqs_t2[5];
-        assert_eq!(t2_first.tools, baseline_tools, "{source_name} Default -> Orchestrate tools drifted");
-        assert_eq!(t2_first.system, baseline_system, "{source_name} Default -> Orchestrate system drifted");
+        assert_eq!(
+            t2_first.tools, baseline_tools,
+            "{source_name} Default -> Orchestrate tools drifted"
+        );
+        assert_eq!(
+            t2_first.system, baseline_system,
+            "{source_name} Default -> Orchestrate system drifted"
+        );
         assert_eq!(
             &t2_first.messages[..reqs_t1[2].messages.len()],
             reqs_t1[2].messages.as_slice(),
@@ -1070,13 +1096,26 @@ async fn cross_mode_switches_preserve_prefix_bytes_and_enforce_runtime_gates() {
             .unwrap()
             .push_back(ScriptStep::Immediate(text_reply("Turn 3 parallel done.")));
         let res3 = session
-            .run(Input::Text("Turn 3 parallel request.".into()), TurnOptions::default())
+            .run(
+                Input::Text("Turn 3 parallel request.".into()),
+                TurnOptions::default(),
+            )
             .await;
-        assert!(res3.error.is_none(), "{source_name} turn3 failed: {:?}", res3.error);
+        assert!(
+            res3.error.is_none(),
+            "{source_name} turn3 failed: {:?}",
+            res3.error
+        );
         let reqs_t3 = main.captured_requests();
         let t3_req = &reqs_t3[6];
-        assert_eq!(t3_req.tools, baseline_tools, "{source_name} Orchestrate -> Parallel tools drifted");
-        assert_eq!(t3_req.system, baseline_system, "{source_name} Orchestrate -> Parallel system drifted");
+        assert_eq!(
+            t3_req.tools, baseline_tools,
+            "{source_name} Orchestrate -> Parallel tools drifted"
+        );
+        assert_eq!(
+            t3_req.system, baseline_system,
+            "{source_name} Orchestrate -> Parallel system drifted"
+        );
         assert_eq!(
             &t3_req.messages[..t2_last.messages.len()],
             t2_last.messages.as_slice(),
@@ -1119,14 +1158,27 @@ async fn cross_mode_switches_preserve_prefix_bytes_and_enforce_runtime_gates() {
             steps.push_back(ScriptStep::Immediate(text_reply("Turn 4 plan done.")));
         }
         let res4 = session
-            .run(Input::Text("Turn 4 plan request.".into()), TurnOptions::default())
+            .run(
+                Input::Text("Turn 4 plan request.".into()),
+                TurnOptions::default(),
+            )
             .await;
-        assert!(res4.error.is_none(), "{source_name} turn4 failed: {:?}", res4.error);
+        assert!(
+            res4.error.is_none(),
+            "{source_name} turn4 failed: {:?}",
+            res4.error
+        );
         let reqs_t4 = main.captured_requests();
         let t4_first = &reqs_t4[7];
         let t4_last = &reqs_t4[10];
-        assert_eq!(t4_first.tools, baseline_tools, "{source_name} Parallel -> Plan tools drifted");
-        assert_eq!(t4_first.system, baseline_system, "{source_name} Parallel -> Plan system drifted");
+        assert_eq!(
+            t4_first.tools, baseline_tools,
+            "{source_name} Parallel -> Plan tools drifted"
+        );
+        assert_eq!(
+            t4_first.system, baseline_system,
+            "{source_name} Parallel -> Plan system drifted"
+        );
         assert_eq!(
             &t4_first.messages[..t3_req.messages.len()],
             t3_req.messages.as_slice(),
@@ -1142,7 +1194,10 @@ async fn cross_mode_switches_preserve_prefix_bytes_and_enforce_runtime_gates() {
                 && t4_tail.contains("Plan mode is read-only; no mutating actions are permitted."),
             "{source_name} Turn 4 must activate Plan mode and refuse execution/write tools:\n{t4_tail}"
         );
-        assert!(!blocked_path.exists(), "{source_name} Plan mode must not write files");
+        assert!(
+            !blocked_path.exists(),
+            "{source_name} Plan mode must not write files"
+        );
 
         // Turn 5: Switch Plan -> Default (`CollaborationMode::Default`).
         // Verify prefix remains byte-identical and `update_plan` works again.
@@ -1157,17 +1212,32 @@ async fn cross_mode_switches_preserve_prefix_bytes_and_enforce_runtime_gates() {
                 "update_plan",
                 json!({ "plan": [{ "step": "Execute", "status": "completed" }] }),
             )));
-            steps.push_back(ScriptStep::Immediate(text_reply("Turn 5 back to default done.")));
+            steps.push_back(ScriptStep::Immediate(text_reply(
+                "Turn 5 back to default done.",
+            )));
         }
         let res5 = session
-            .run(Input::Text("Turn 5 default request.".into()), TurnOptions::default())
+            .run(
+                Input::Text("Turn 5 default request.".into()),
+                TurnOptions::default(),
+            )
             .await;
-        assert!(res5.error.is_none(), "{source_name} turn5 failed: {:?}", res5.error);
+        assert!(
+            res5.error.is_none(),
+            "{source_name} turn5 failed: {:?}",
+            res5.error
+        );
         let reqs_t5 = main.captured_requests();
         let t5_first = &reqs_t5[11];
         let t5_last = &reqs_t5[12];
-        assert_eq!(t5_first.tools, baseline_tools, "{source_name} Plan -> Default tools drifted");
-        assert_eq!(t5_first.system, baseline_system, "{source_name} Plan -> Default system drifted");
+        assert_eq!(
+            t5_first.tools, baseline_tools,
+            "{source_name} Plan -> Default tools drifted"
+        );
+        assert_eq!(
+            t5_first.system, baseline_system,
+            "{source_name} Plan -> Default system drifted"
+        );
         assert_eq!(
             &t5_first.messages[..t4_last.messages.len()],
             t4_last.messages.as_slice(),
@@ -1200,9 +1270,16 @@ async fn cross_mode_switches_preserve_prefix_bytes_and_enforce_runtime_gates() {
             steps.push_back(ScriptStep::Immediate(text_reply("Turn 6 goal completed.")));
         }
         let res6 = session
-            .run(Input::Text("Turn 6 goal request.".into()), TurnOptions::default())
+            .run(
+                Input::Text("Turn 6 goal request.".into()),
+                TurnOptions::default(),
+            )
             .await;
-        assert!(res6.error.is_none(), "{source_name} turn6 failed: {:?}", res6.error);
+        assert!(
+            res6.error.is_none(),
+            "{source_name} turn6 failed: {:?}",
+            res6.error
+        );
         let reqs_t6 = main.captured_requests();
         let t6_first = &reqs_t6[13];
         let t6_mid = &reqs_t6[14];
