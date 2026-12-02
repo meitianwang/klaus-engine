@@ -154,6 +154,9 @@ fn looks_like_version(value: &str) -> bool {
 pub(crate) fn codex_account(config_root: &Path) -> Option<Map<String, Value>> {
     let raw = std::fs::read_to_string(codex_store_path(config_root)).ok()?;
     let store: Value = serde_json::from_str(&raw).ok()?;
+    if let Some(synced) = sync_codex_local_if_needed(config_root, &store) {
+        return Some(synced);
+    }
     default_codex_account(&store).cloned()
 }
 
@@ -645,6 +648,204 @@ pub fn delete_codex_login(config_root: &Path) -> Result<bool, String> {
 
 pub fn codex_store_path(config_root: &Path) -> PathBuf {
     config_root.join("openai-subscription-oauth.json")
+}
+
+fn decode_jwt_claims(token: &str) -> Map<String, Value> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let Some(segment) = token.split('.').nth(1) else {
+        return Map::new();
+    };
+    let Ok(bytes) = URL_SAFE_NO_PAD.decode(segment.trim_end_matches('=')) else {
+        return Map::new();
+    };
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn non_empty_str<'a>(map: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    map.get(key)
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+}
+
+fn codex_auth_claim<'a>(claims: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    claims
+        .get("https://api.openai.com/auth")
+        .and_then(Value::as_object)
+        .and_then(|auth| non_empty_str(auth, key))
+}
+
+fn codex_local_account_identity(tokens: &Map<String, Value>) -> (String, String) {
+    let access_claims = non_empty_str(tokens, "access_token")
+        .map(decode_jwt_claims)
+        .unwrap_or_default();
+    let id_claims = non_empty_str(tokens, "id_token")
+        .map(decode_jwt_claims)
+        .unwrap_or_default();
+    let account_id = non_empty_str(tokens, "account_id")
+        .or_else(|| codex_auth_claim(&access_claims, "chatgpt_account_id"))
+        .or_else(|| codex_auth_claim(&id_claims, "chatgpt_account_id"))
+        .unwrap_or("codex-account")
+        .to_string();
+    let email = non_empty_str(&id_claims, "email")
+        .or_else(|| non_empty_str(&access_claims, "email"))
+        .unwrap_or("")
+        .to_string();
+    (account_id, email)
+}
+
+fn codex_user_identity(access_token: &str, id_token: &str, email: &str) -> String {
+    let id_claims = decode_jwt_claims(id_token);
+    let access_claims = decode_jwt_claims(access_token);
+    codex_auth_claim(&id_claims, "chatgpt_user_id")
+        .or_else(|| codex_auth_claim(&access_claims, "chatgpt_user_id"))
+        .or_else(|| non_empty_str(&id_claims, "sub"))
+        .or_else(|| non_empty_str(&access_claims, "sub"))
+        .map(str::to_string)
+        .unwrap_or_else(|| email.trim().to_ascii_lowercase())
+}
+
+fn local_codex_auth_path(config_root: &Path) -> Option<PathBuf> {
+    if let Ok(explicit) = std::env::var("KLAUS_CODEX_LOCAL_AUTH_PATH") {
+        let trimmed = explicit.trim();
+        return (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
+    }
+    if cfg!(test) || std::env::var("KLAUS_TEST").ok().as_deref() == Some("1") {
+        return None;
+    }
+    // Only follow `~/.codex/auth.json` when resolving against the active Klaus
+    // config home so isolated test/ephemeral config roots never adopt the user's
+    // personal login.
+    let active_home = PathBuf::from(klaus_agent_core::fs::paths::config_home());
+    if config_root != active_home {
+        return None;
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    Some(PathBuf::from(home).join(".codex").join("auth.json"))
+}
+
+/// Keep locally-imported Codex credentials aligned when `~/.codex/auth.json`
+/// rotates its single-use refresh token and mints a newer access token.
+fn sync_codex_local_if_needed(config_root: &Path, store: &Value) -> Option<Map<String, Value>> {
+    let local_path = local_codex_auth_path(config_root)?;
+    sync_codex_local_from_path(config_root, &local_path, store)
+}
+
+fn sync_codex_local_from_path(
+    config_root: &Path,
+    local_path: &Path,
+    store: &Value,
+) -> Option<Map<String, Value>> {
+    let selected_key = default_codex_account_key(store)?;
+    let stored = store.get("accounts")?.get(&selected_key)?.as_object()?;
+    let source = stored.get("source").and_then(Value::as_str).unwrap_or("");
+    if source == "device" {
+        return None;
+    }
+    let raw_local = std::fs::read_to_string(local_path).ok()?;
+    let parsed_local: Value = serde_json::from_str(&raw_local).ok()?;
+    let tokens = parsed_local.get("tokens")?.as_object()?;
+    let local_access = non_empty_str(tokens, "access_token")?;
+    let local_access_claims = decode_jwt_claims(local_access);
+    let local_exp_ms = local_access_claims
+        .get("exp")
+        .and_then(Value::as_i64)?
+        .checked_mul(1000)?;
+    let now = now_ms();
+    if local_exp_ms <= now + 60_000 {
+        return None;
+    }
+    let (local_account_id, local_email) = codex_local_account_identity(tokens);
+    let stored_access = non_empty_str(stored, "accessToken").unwrap_or("");
+    let stored_account_id = non_empty_str(stored, "accountId").unwrap_or("");
+    if local_access == stored_access && local_account_id == stored_account_id {
+        return None;
+    }
+    if source != "local" {
+        let stored_identity = codex_user_identity(
+            stored_access,
+            non_empty_str(stored, "idToken").unwrap_or(""),
+            non_empty_str(stored, "email").unwrap_or(""),
+        );
+        let local_identity = codex_user_identity(
+            local_access,
+            non_empty_str(tokens, "id_token").unwrap_or(""),
+            &local_email,
+        );
+        let same_refresh = non_empty_str(stored, "refreshToken")
+            .is_some_and(|rt| Some(rt) == non_empty_str(tokens, "refresh_token"));
+        if !same_refresh && (stored_identity.is_empty() || stored_identity != local_identity) {
+            return None;
+        }
+        let stored_claims = decode_jwt_claims(stored_access);
+        let stored_iat = stored_claims
+            .get("iat")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let local_iat = local_access_claims
+            .get("iat")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let stored_exp_ms = stored
+            .get("accessTokenExpiresAt")
+            .and_then(Value::as_i64)
+            .or_else(|| {
+                stored_claims
+                    .get("exp")
+                    .and_then(Value::as_i64)
+                    .and_then(|exp| exp.checked_mul(1000))
+            })
+            .unwrap_or(0);
+        let local_is_newer = local_iat > stored_iat
+            || (local_iat == 0 && local_exp_ms > stored_exp_ms)
+            || stored_exp_ms <= now + 60_000;
+        if !local_is_newer {
+            return None;
+        }
+    }
+
+    let mut next = Map::new();
+    next.insert("accountId".into(), json!(local_account_id));
+    if !local_email.is_empty() {
+        next.insert("email".into(), json!(local_email));
+    }
+    next.insert("source".into(), json!("local"));
+    if let Some(refresh) = non_empty_str(tokens, "refresh_token") {
+        next.insert("refreshToken".into(), json!(refresh));
+    }
+    next.insert("accessToken".into(), json!(local_access));
+    if let Some(id_token) = non_empty_str(tokens, "id_token") {
+        next.insert("idToken".into(), json!(id_token));
+    }
+    next.insert("accessTokenExpiresAt".into(), json!(local_exp_ms));
+    next.insert("updatedAt".into(), json!(now));
+
+    let _guard = CODEX_LOGIN_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let path = codex_store_path(config_root);
+    let current_raw = std::fs::read_to_string(&path).ok()?;
+    let mut current_store: Value = serde_json::from_str(&current_raw).ok()?;
+    let current_key = default_codex_account_key(&current_store)?;
+    if current_key != selected_key
+        || current_store
+            .get("accounts")
+            .and_then(|accounts| accounts.get(&current_key))
+            .and_then(Value::as_object)
+            != Some(stored)
+    {
+        return None;
+    }
+    let accounts = current_store.get_mut("accounts")?.as_object_mut()?;
+    if local_account_id != selected_key {
+        accounts.remove(&selected_key);
+    }
+    accounts.insert(local_account_id.clone(), Value::Object(next.clone()));
+    current_store["defaultAccountId"] = json!(local_account_id);
+    write_private_json(&path, &current_store).ok()?;
+    Some(next)
 }
 
 /// The Codex auth host, for the login flow's own endpoints.
@@ -1475,12 +1676,16 @@ async fn codex(
     })?;
     let store: Value = serde_json::from_str(&raw)
         .map_err(|error| format!("{} is not readable JSON: {error}", path.display()))?;
-    let account = default_codex_account(&store).ok_or_else(|| {
-        format!(
-            "{} holds no signed-in account — run `klaus login codex`",
-            path.display()
-        )
-    })?;
+    let synced_account = sync_codex_local_if_needed(config_root, &store);
+    let account = synced_account
+        .as_ref()
+        .or_else(|| default_codex_account(&store))
+        .ok_or_else(|| {
+            format!(
+                "{} holds no signed-in account — run `klaus login codex`",
+                path.display()
+            )
+        })?;
     let access = account
         .get("accessToken")
         .and_then(Value::as_str)
@@ -3283,6 +3488,143 @@ mod tests {
         delete_codex_login(root.path()).unwrap();
         assert!(write_refreshed_codex_login(root.path(), a.as_object().unwrap(), renewed).is_err());
         assert!(!codex_store_path(root.path()).exists());
+    }
+
+    fn fake_jwt(payload: Value) -> String {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
+        let body = URL_SAFE_NO_PAD.encode(payload.to_string());
+        format!("{header}.{body}.sig")
+    }
+
+    #[test]
+    fn codex_local_sync_adopts_rotated_local_tokens_and_respects_source_and_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let local_auth = root.path().join("local-codex-auth.json");
+        let now_sec = now_ms() / 1000;
+        let fresh_access = fake_jwt(json!({
+            "exp": now_sec + 3600,
+            "iat": now_sec,
+            "email": "user@example.com",
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acct-1",
+                "chatgpt_user_id": "user-1"
+            }
+        }));
+        let stale_access = fake_jwt(json!({
+            "exp": now_sec - 3600,
+            "iat": now_sec - 7200,
+            "email": "user@example.com",
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acct-1",
+                "chatgpt_user_id": "user-1"
+            }
+        }));
+        std::fs::write(
+            &local_auth,
+            json!({
+                "tokens": {
+                    "access_token": fresh_access,
+                    "refresh_token": "fresh-refresh",
+                    "account_id": "acct-1"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 1. Imported local login with an expired access token adopts the fresh local pair.
+        write_codex_login(
+            root.path(),
+            json!({
+                "accountId": "acct-1",
+                "email": "user@example.com",
+                "source": "local",
+                "accessToken": stale_access,
+                "refreshToken": "stale-refresh",
+                "accessTokenExpiresAt": (now_sec - 3600) * 1000
+            }),
+        )
+        .unwrap();
+        let store: Value =
+            serde_json::from_str(&std::fs::read_to_string(codex_store_path(root.path())).unwrap())
+                .unwrap();
+        let synced = sync_codex_local_from_path(root.path(), &local_auth, &store)
+            .expect("stale local login should adopt fresh local auth.json");
+        assert_eq!(synced["accessToken"], json!(fresh_access));
+        assert_eq!(synced["refreshToken"], json!("fresh-refresh"));
+        assert_eq!(
+            codex_account(root.path()).unwrap()["accessToken"],
+            json!(fresh_access)
+        );
+
+        // 2. Explicit device-flow login never gets overwritten by local auth.json.
+        write_codex_login(
+            root.path(),
+            json!({
+                "accountId": "acct-device",
+                "source": "device",
+                "accessToken": stale_access,
+                "refreshToken": "device-refresh",
+                "accessTokenExpiresAt": (now_sec - 3600) * 1000
+            }),
+        )
+        .unwrap();
+        let device_store: Value =
+            serde_json::from_str(&std::fs::read_to_string(codex_store_path(root.path())).unwrap())
+                .unwrap();
+        assert!(sync_codex_local_from_path(root.path(), &local_auth, &device_store).is_none());
+
+        // 3. Legacy entry without `source` adopts newer local tokens only for the same user.
+        write_codex_login(
+            root.path(),
+            json!({
+                "accountId": "acct-other",
+                "email": "other@example.com",
+                "accessToken": fake_jwt(json!({
+                    "exp": now_sec - 3600,
+                    "iat": now_sec - 7200,
+                    "email": "other@example.com",
+                    "https://api.openai.com/auth": { "chatgpt_user_id": "user-other" }
+                })),
+                "refreshToken": "other-refresh",
+                "accessTokenExpiresAt": (now_sec - 3600) * 1000
+            }),
+        )
+        .unwrap();
+        let other_store: Value =
+            serde_json::from_str(&std::fs::read_to_string(codex_store_path(root.path())).unwrap())
+                .unwrap();
+        assert!(sync_codex_local_from_path(root.path(), &local_auth, &other_store).is_none());
+
+        // 4. Expired local auth.json is never adopted.
+        std::fs::write(
+            &local_auth,
+            json!({
+                "tokens": {
+                    "access_token": stale_access,
+                    "refresh_token": "still-stale",
+                    "account_id": "acct-1"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        write_codex_login(
+            root.path(),
+            json!({
+                "accountId": "acct-1",
+                "source": "local",
+                "accessToken": "old",
+                "refreshToken": "old-refresh",
+                "accessTokenExpiresAt": (now_sec - 3600) * 1000
+            }),
+        )
+        .unwrap();
+        let expired_store: Value =
+            serde_json::from_str(&std::fs::read_to_string(codex_store_path(root.path())).unwrap())
+                .unwrap();
+        assert!(sync_codex_local_from_path(root.path(), &local_auth, &expired_store).is_none());
     }
 
     #[tokio::test]
