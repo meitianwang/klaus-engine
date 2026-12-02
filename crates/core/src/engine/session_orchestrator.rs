@@ -283,6 +283,15 @@ fn stage_message_id_and_phase(
     }
 }
 
+fn is_stage_reconnect_notice(message: &RuntimeString) -> bool {
+    let Ok(text) = message.try_to_utf8() else {
+        return false;
+    };
+    text.starts_with("Reconnecting...")
+        || text.starts_with("provider connect error (")
+        || text.starts_with("Falling back from WebSockets")
+}
+
 async fn drain_orchestration_stage(
     ctx: &ToolContext,
     run: ForegroundSubAgentRun,
@@ -417,6 +426,12 @@ async fn drain_orchestration_stage(
                     item: ThreadItem::Reasoning { .. },
                     ..
                 }
+        ) || matches!(
+            &e,
+            EngineEvent::Notification {
+                level: crate::types::events::NotificationLevel::Warn,
+                message,
+            } if is_stage_reconnect_notice(message)
         );
         if forward_auxiliary {
             emit_stage_progress_event(ctx, &agent_id, &mut items, e).await;
@@ -1045,6 +1060,23 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage_reconnect_notice_filter_matches_only_transient_reconnect_warnings() {
+        assert!(is_stage_reconnect_notice(&RuntimeString::from(
+            "Reconnecting... 1/3"
+        )));
+        assert!(is_stage_reconnect_notice(&RuntimeString::from(
+            "provider connect error (network): retrying in 1000ms"
+        )));
+        assert!(is_stage_reconnect_notice(&RuntimeString::from(
+            "Falling back from WebSockets to HTTPS transport."
+        )));
+        assert!(!is_stage_reconnect_notice(&RuntimeString::from(
+            "ordinary child status notification"
+        )));
+        assert!(!is_stage_reconnect_notice(&RuntimeString::from("")));
+    }
 
     #[test]
     fn fallback_reason_classification_distinguishes_auth_quota_missing_and_transient() {

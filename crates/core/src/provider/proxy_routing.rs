@@ -1266,12 +1266,19 @@ pub fn resolve_proxy_for_url(route: &TransportRoute, url: &reqwest::Url) -> Opti
     current_snapshot().proxy_for_route_and_url(route, url)
 }
 
+const DEFAULT_TCP_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(30);
+const DEFAULT_TCP_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+const DEFAULT_TCP_KEEPALIVE_RETRIES: u32 = 3;
+
 /// Return a `reqwest::ClientBuilder` whose proxy behavior is strictly governed
 /// by `route` (never leaking ambient OS/environment proxies onto direct routes).
 pub fn client_builder_for_route(route: &TransportRoute) -> reqwest::ClientBuilder {
     let owned_route = route.clone();
     reqwest::Client::builder()
         .no_proxy()
+        .tcp_keepalive(Some(DEFAULT_TCP_KEEPALIVE))
+        .tcp_keepalive_interval(Some(DEFAULT_TCP_KEEPALIVE_INTERVAL))
+        .tcp_keepalive_retries(Some(DEFAULT_TCP_KEEPALIVE_RETRIES))
         .proxy(reqwest::Proxy::custom(move |url| {
             resolve_proxy_for_url(&owned_route, url)
         }))

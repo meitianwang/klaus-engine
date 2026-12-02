@@ -447,6 +447,10 @@ mod r20260905_assistant_message_phase;
 #[path = "regressions/r20260906_post_compact_hooks_match_trigger.rs"]
 mod r20260906_post_compact_hooks_match_trigger;
 
+#[cfg(feature = "testing")]
+#[path = "regressions/r20261202_codex_stream_stall_resilience.rs"]
+mod r20261202_codex_stream_stall_resilience;
+
 #[path = "regressions/r8399e9e_memory_fork_approval.rs"]
 mod r8399e9e_memory_fork_approval;
 

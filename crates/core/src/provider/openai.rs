@@ -6917,6 +6917,17 @@ impl OpenAIProvider {
         self
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    pub fn testing_set_ws_heartbeat(
+        &self,
+        send_timeout: std::time::Duration,
+        ping_interval: std::time::Duration,
+        pong_timeout: std::time::Duration,
+    ) {
+        self.codex_transport
+            .set_ws_heartbeat_for_test(send_timeout, ping_interval, pong_timeout);
+    }
+
     fn endpoint_origin(&self) -> String {
         let normalized = self
             .request_base_url

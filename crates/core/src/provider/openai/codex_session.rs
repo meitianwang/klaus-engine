@@ -30,7 +30,28 @@ const MAX_AFFINITY_COOKIE_BYTES: usize = 8 * 1024;
 const DEFAULT_COOKIE_TTL: Duration = Duration::from_secs(60 * 60);
 const MAX_WEBSOCKET_AGE: Duration = Duration::from_secs(55 * 60);
 const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+const WS_HEARTBEAT_PONG_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_UPGRADE_REJECT_COOLDOWN: Duration = Duration::from_secs(60);
+const WS_MIDSTREAM_FALLBACK_THRESHOLD: u32 = 2;
+
+#[derive(Clone, Copy, Debug)]
+struct WsHeartbeatPolicy {
+    send_timeout: Duration,
+    ping_interval: Duration,
+    pong_timeout: Duration,
+}
+
+impl Default for WsHeartbeatPolicy {
+    fn default() -> Self {
+        Self {
+            send_timeout: WS_SEND_TIMEOUT,
+            ping_interval: WS_HEARTBEAT_INTERVAL,
+            pong_timeout: WS_HEARTBEAT_PONG_TIMEOUT,
+        }
+    }
+}
 
 const AFFINITY_COOKIE_NAMES: [&str; 2] = ["__oailb", "__cflb"];
 
@@ -83,6 +104,9 @@ pub(super) struct CodexTransportState {
     turn_states: Mutex<HashMap<String, TurnStickyEntry>>,
     ws_sessions: Mutex<HashMap<String, CodexWsSession>>,
     ws_disabled_until: Mutex<HashMap<String, Instant>>,
+    ws_stream_failures: Mutex<HashMap<(String, String), u32>>,
+    ws_fallback_sessions: Mutex<HashMap<(String, String), u64>>,
+    ws_heartbeat: Mutex<WsHeartbeatPolicy>,
 }
 
 impl CodexTransportState {
@@ -363,6 +387,18 @@ impl CodexTransportState {
             }
             disabled.remove(origin);
         }
+        drop(disabled);
+        if let Some(session_key) = transport_session_key(req) {
+            let key = (session_key, origin.to_string());
+            let current_gen = crate::provider::proxy_routing::generation();
+            let mut fallback = self.ws_fallback_sessions.lock_recover();
+            if let Some(recorded_gen) = fallback.get(&key).copied() {
+                if recorded_gen == current_gen {
+                    return false;
+                }
+                fallback.remove(&key);
+            }
+        }
         true
     }
 
@@ -371,6 +407,57 @@ impl CodexTransportState {
             origin.to_string(),
             Instant::now() + WS_UPGRADE_REJECT_COOLDOWN,
         );
+    }
+
+    pub(super) fn record_ws_stream_success(&self, session_key: &str, origin: &str) {
+        self.ws_stream_failures
+            .lock_recover()
+            .remove(&(session_key.to_string(), origin.to_string()));
+    }
+
+    /// Track a mid-stream WebSocket failure or stall for `(session_key, origin)`.
+    /// Once failures reach the threshold (or immediately on a dead keepalive probe),
+    /// disable WebSocket for this session under the current proxy generation so
+    /// retries switch cleanly to HTTP SSE.
+    pub(super) fn record_ws_stream_failure(
+        &self,
+        session_key: &str,
+        origin: &str,
+        immediate_fallback: bool,
+    ) -> bool {
+        self.ws_sessions.lock_recover().remove(session_key);
+        let key = (session_key.to_string(), origin.to_string());
+        let failures = {
+            let mut map = self.ws_stream_failures.lock_recover();
+            let count = map.entry(key.clone()).or_insert(0);
+            *count = count.saturating_add(1);
+            *count
+        };
+        if immediate_fallback || failures >= WS_MIDSTREAM_FALLBACK_THRESHOLD {
+            self.ws_fallback_sessions
+                .lock_recover()
+                .insert(key, crate::provider::proxy_routing::generation());
+            return true;
+        }
+        false
+    }
+
+    fn heartbeat_policy(&self) -> WsHeartbeatPolicy {
+        *self.ws_heartbeat.lock_recover()
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) fn set_ws_heartbeat_for_test(
+        &self,
+        send_timeout: Duration,
+        ping_interval: Duration,
+        pong_timeout: Duration,
+    ) {
+        *self.ws_heartbeat.lock_recover() = WsHeartbeatPolicy {
+            send_timeout,
+            ping_interval,
+            pong_timeout,
+        };
     }
 
     fn take_ws_session(
@@ -1085,6 +1172,27 @@ pub(super) enum WsStreamOutcome {
     FallbackToHttp,
 }
 
+struct WsIdleTimeoutGuard {
+    transport_state: Arc<CodexTransportState>,
+    session_key: String,
+    origin: String,
+    liveness: Option<crate::observability::provider_timing::StreamLiveness>,
+    disarmed: bool,
+}
+
+impl Drop for WsIdleTimeoutGuard {
+    fn drop(&mut self) {
+        if !self.disarmed
+            && self.liveness.as_ref().is_some_and(
+                crate::observability::provider_timing::StreamLiveness::is_idle_timed_out,
+            )
+        {
+            self.transport_state
+                .record_ws_stream_failure(&self.session_key, &self.origin, false);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn drive_codex_websocket_turn(
     transport_state: Arc<CodexTransportState>,
@@ -1103,6 +1211,13 @@ pub(super) async fn drive_codex_websocket_turn(
 ) -> WsStreamOutcome {
     let Some(session_key) = transport_session_key(&req) else {
         return WsStreamOutcome::FallbackToHttp;
+    };
+    let mut idle_guard = WsIdleTimeoutGuard {
+        transport_state: transport_state.clone(),
+        session_key: session_key.clone(),
+        origin: origin.clone(),
+        liveness: crate::observability::provider_timing::current_stream_liveness(),
+        disarmed: false,
     };
     let thread_id = routing_thread_key(&req);
     let (auth_scope, resolved_auth_headers) =
@@ -1171,17 +1286,22 @@ pub(super) async fn drive_codex_websocket_turn(
             return WsStreamOutcome::FallbackToHttp;
         };
 
+        let heartbeat = transport_state.heartbeat_policy();
         let send_res = tokio::select! {
             _ = signal.cancelled() => return WsStreamOutcome::Completed,
-            res = active.socket.send(WsMessage::Text(encoded_text)) => res,
+            res = tokio::time::timeout(
+                heartbeat.send_timeout,
+                active.socket.send(WsMessage::Text(encoded_text)),
+            ) => res,
         };
-        if send_res.is_err() {
-            // Stale idle socket closed before any frame was read: reconnect once
-            // or fall back cleanly to HTTP SSE.
+        if !matches!(send_res, Ok(Ok(()))) {
+            // Stale idle socket closed or stalled while sending before any frame
+            // was read: reconnect once or fall back cleanly to HTTP SSE.
             if allow_full_retry {
                 allow_full_retry = false;
                 continue;
             }
+            transport_state.record_ws_stream_failure(&session_key, &origin, true);
             return WsStreamOutcome::FallbackToHttp;
         }
 
@@ -1197,12 +1317,66 @@ pub(super) async fn drive_codex_websocket_turn(
         let mut retry_without_anchor = false;
         let mut reuse_active_on_retry = false;
         let mut fallback_to_http = false;
+        let mut awaiting_pong = false;
+        let mut heartbeat_deadline = tokio::time::Instant::now() + heartbeat.ping_interval;
 
         'frames: loop {
+            if idle_guard.liveness.is_none() {
+                idle_guard.liveness =
+                    crate::observability::provider_timing::current_stream_liveness();
+            }
             let next_msg = tokio::select! {
                 _ = signal.cancelled() => return WsStreamOutcome::Completed,
                 msg = active.socket.next() => msg,
+                _ = tokio::time::sleep_until(heartbeat_deadline) => {
+                    if !awaiting_pong {
+                        let ping_res = tokio::select! {
+                            _ = signal.cancelled() => return WsStreamOutcome::Completed,
+                            res = tokio::time::timeout(
+                                heartbeat.pong_timeout,
+                                active.socket.send(WsMessage::Ping(Default::default())),
+                            ) => res,
+                        };
+                        if matches!(ping_res, Ok(Ok(()))) {
+                            awaiting_pong = true;
+                            heartbeat_deadline =
+                                tokio::time::Instant::now() + heartbeat.pong_timeout;
+                            continue 'frames;
+                        }
+                    }
+                    // Either the keepalive ping failed to send or no frame arrived
+                    // before the pong deadline: treat the socket as half-open/dead
+                    // and switch this session to HTTP SSE.
+                    transport_state.record_ws_stream_failure(&session_key, &origin, true);
+                    idle_guard.disarmed = true;
+                    if !emitted_downstream {
+                        fallback_to_http = true;
+                        break 'frames;
+                    }
+                    let mut error = ProviderError {
+                        kind: ProviderErrorKind::Timeout,
+                        message: "WebSocket stream stalled with no response to keepalive ping"
+                            .into(),
+                        status: None,
+                        code: Some("websocket_keepalive_timeout".into()),
+                        error_type: None,
+                        request_id: None,
+                        media_origins: None,
+                        media_repair_complete: false,
+                        credential_recovery: None,
+                        retry_after_ms: None,
+                    };
+                    if review_stream {
+                        error = error.mark_stream_interrupted();
+                    }
+                    let _ = tx.send(ModelStreamEvent::Error { error });
+                    return WsStreamOutcome::Completed;
+                }
             };
+            if matches!(next_msg, Some(Ok(_))) {
+                awaiting_pong = false;
+                heartbeat_deadline = tokio::time::Instant::now() + heartbeat.ping_interval;
+            }
             let raw_text = match next_msg {
                 Some(Ok(WsMessage::Text(text))) => RuntimeString::from(text.as_str()),
                 Some(Ok(WsMessage::Binary(bytes))) => match String::from_utf8(bytes.to_vec()) {
@@ -1222,6 +1396,8 @@ pub(super) async fn drive_codex_websocket_turn(
                         } else {
                             fallback_to_http = true;
                         }
+                    } else {
+                        transport_state.record_ws_stream_failure(&session_key, &origin, false);
                     }
                     break 'frames;
                 }
@@ -1238,6 +1414,8 @@ pub(super) async fn drive_codex_websocket_turn(
                         }
                         break 'frames;
                     }
+                    transport_state.record_ws_stream_failure(&session_key, &origin, false);
+                    idle_guard.disarmed = true;
                     let error = classify_ws_stream_error(&err);
                     let _ = tx.send(ModelStreamEvent::Error {
                         error: if review_stream {
@@ -1399,6 +1577,8 @@ pub(super) async fn drive_codex_websocket_turn(
                 output_items: completed_output_items,
             });
         }
+        transport_state.record_ws_stream_success(&session_key, &origin);
+        idle_guard.disarmed = true;
         transport_state.put_ws_session(session_key, active);
         return WsStreamOutcome::Completed;
     }
@@ -1462,5 +1642,45 @@ mod tests {
         let classified = classify_ws_stream_error(&non_transport);
         assert_eq!(classified.kind, ProviderErrorKind::Unknown);
         assert!(!is_retryable(&classified));
+    }
+
+    #[test]
+    fn ws_midstream_failures_arm_session_http_fallback_after_threshold_and_reset_on_success() {
+        let state = CodexTransportState::default();
+        let make_req = |session_id: &str| -> ModelRequest {
+            let raw = format!(
+                r#"{{"model":"gpt-6.2-sol","system":[],"messages":[],"tools":[],"maxOutputTokens":1024,"cacheKey":"{session_id}"}}"#
+            );
+            crate::runtime_values::runtime_codec::decode_value(
+                &crate::runtime_values::runtime_json::parse(&RuntimeString::from(raw)).unwrap(),
+            )
+            .unwrap()
+        };
+        let req_a = make_req("session-a");
+        let req_b = make_req("session-b");
+        let origin = "https://chatgpt.com";
+        let base_url = "https://chatgpt.com/backend-api/codex";
+
+        assert!(state.should_use_websocket(base_url, origin, Some(true), false, false, &req_a));
+        assert!(state.should_use_websocket(base_url, origin, Some(true), false, false, &req_b));
+
+        // First non-immediate failure does not disable WebSocket yet.
+        assert!(!state.record_ws_stream_failure("session-a", origin, false));
+        assert!(state.should_use_websocket(base_url, origin, Some(true), false, false, &req_a));
+
+        // A clean completed stream clears the streak.
+        state.record_ws_stream_success("session-a", origin);
+        assert!(!state.record_ws_stream_failure("session-a", origin, false));
+        assert!(state.should_use_websocket(base_url, origin, Some(true), false, false, &req_a));
+
+        // Second consecutive mid-stream failure arms session-scoped HTTPS SSE fallback.
+        assert!(state.record_ws_stream_failure("session-a", origin, false));
+        assert!(!state.should_use_websocket(base_url, origin, Some(true), false, false, &req_a));
+        // Other sessions remain unaffected.
+        assert!(state.should_use_websocket(base_url, origin, Some(true), false, false, &req_b));
+
+        // Immediate fallback (e.g. dead keepalive probe) arms on the very first failure.
+        assert!(state.record_ws_stream_failure("session-b", origin, true));
+        assert!(!state.should_use_websocket(base_url, origin, Some(true), false, false, &req_b));
     }
 }

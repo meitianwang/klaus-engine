@@ -3366,10 +3366,9 @@ async fn run_turn_stream_with_retry(
                 0
             } else if error.kind == ProviderErrorKind::Timeout
                 && error.status.is_none()
-                && error
-                    .code
-                    .as_ref()
-                    .is_none_or(|code| code != "stream_idle_timeout")
+                && error.code.as_ref().is_none_or(|code| {
+                    code != "stream_idle_timeout" && code != "websocket_keepalive_timeout"
+                })
             {
                 shared.config().max_retries.min(1)
             } else {

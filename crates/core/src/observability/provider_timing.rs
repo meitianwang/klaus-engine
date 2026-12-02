@@ -13,15 +13,20 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(30);
+/// Upper bound on inter-event silence once the model is actively streaming
+/// visible text or tool-call arguments. Prefill and reasoning phases continue
+/// to use the full configured `stream_idle_timeout_ms`.
+pub(crate) const ACTIVE_OUTPUT_IDLE_TIMEOUT_MS: u64 = 90_000;
 
 #[derive(Clone, Default)]
-struct StreamLiveness {
+pub(crate) struct StreamLiveness {
     inner: std::sync::Arc<StreamLivenessInner>,
 }
 
 #[derive(Default)]
 struct StreamLivenessInner {
     active: std::sync::atomic::AtomicBool,
+    idle_timed_out: std::sync::atomic::AtomicBool,
     notify: tokio::sync::Notify,
 }
 
@@ -37,6 +42,18 @@ impl StreamLiveness {
         self.inner
             .active
             .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    fn mark_idle_timed_out(&self) {
+        self.inner
+            .idle_timed_out
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn is_idle_timed_out(&self) -> bool {
+        self.inner
+            .idle_timed_out
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     async fn notified(&self) {
@@ -56,6 +73,13 @@ pub(crate) fn note_stream_liveness() {
     let _ = STREAM_LIVENESS.try_with(StreamLiveness::touch);
 }
 
+/// Capture the active request's liveness handle so stateful transports can
+/// observe whether a cancelled stream was aborted specifically due to an
+/// engine idle timeout (as opposed to user cancellation).
+pub(crate) fn current_stream_liveness() -> Option<StreamLiveness> {
+    STREAM_LIVENESS.try_with(Clone::clone).ok()
+}
+
 pub(crate) enum StreamStep {
     Event(Option<ModelStreamEvent>),
     Timeout { total: bool },
@@ -65,11 +89,15 @@ pub(crate) enum StreamStep {
 pub(crate) struct RequestTiming {
     fields: Value,
     started: Instant,
+    last_activity_at: Instant,
     next_progress: Instant,
     events: u64,
     first_model_event: bool,
+    in_active_output: bool,
     last_event_kind: Option<&'static str>,
     idle_ms: u64,
+    active_output_idle_ms: u64,
+    liveness: StreamLiveness,
     signal: AbortSignal,
     finished: bool,
     #[cfg(test)]
@@ -104,14 +132,19 @@ impl RequestTiming {
         if let Some(id) = session_id.and_then(|id| id.try_to_utf8().ok()) {
             fields["sessionId"] = json!(id);
         }
+        let active_output_idle_ms = idle_ms.min(ACTIVE_OUTPUT_IDLE_TIMEOUT_MS);
         let timing = Self {
             fields,
             started,
+            last_activity_at: started,
             next_progress: started + PROGRESS_INTERVAL,
             events: 0,
             first_model_event: false,
+            in_active_output: false,
             last_event_kind: None,
             idle_ms,
+            active_output_idle_ms,
+            liveness: StreamLiveness::default(),
             signal,
             finished: false,
             #[cfg(test)]
@@ -121,9 +154,19 @@ impl RequestTiming {
         timing
     }
 
+    pub(crate) fn effective_idle_ms(&self) -> u64 {
+        if self.in_active_output {
+            self.active_output_idle_ms
+        } else {
+            self.idle_ms
+        }
+    }
+
     fn record(&self, kind: &str) {
         let mut fields = self.fields.clone();
         fields["elapsedMs"] = json!(self.started.elapsed().as_millis() as u64);
+        fields["idleElapsedMs"] = json!(self.last_activity_at.elapsed().as_millis() as u64);
+        fields["activeIdleBudgetMs"] = json!(self.effective_idle_ms());
         fields["eventCount"] = json!(self.events);
         fields["lastEventKind"] = json!(self.last_event_kind);
         #[cfg(test)]
@@ -135,9 +178,26 @@ impl RequestTiming {
     }
 
     fn observe(&mut self, event: &ModelStreamEvent) {
+        let now = Instant::now();
         self.events = self.events.saturating_add(1);
+        self.last_activity_at = now;
         self.last_event_kind = Some(event_kind(event));
-        self.next_progress = Instant::now() + PROGRESS_INTERVAL;
+        self.next_progress = now + PROGRESS_INTERVAL;
+        match event {
+            ModelStreamEvent::ToolUseInputDelta { .. } | ModelStreamEvent::TextDelta { .. } => {
+                self.in_active_output = true;
+            }
+            ModelStreamEvent::ToolUseStop { .. }
+            | ModelStreamEvent::TextMessageCompleted { .. }
+            | ModelStreamEvent::ThinkingDelta { .. }
+            | ModelStreamEvent::ThinkingBlock { .. }
+            | ModelStreamEvent::RedactedThinkingBlock { .. }
+            | ModelStreamEvent::MessageStop { .. }
+            | ModelStreamEvent::RetryScheduled { .. } => {
+                self.in_active_output = false;
+            }
+            _ => {}
+        }
         if let ModelStreamEvent::Error { error } = event {
             self.fields["errorKind"] = json!(error.kind.as_str());
             self.fields["status"] = json!(error.status);
@@ -198,8 +258,10 @@ impl RequestTiming {
         total_deadline: Instant,
         watch_cancellation: bool,
     ) -> StreamStep {
-        let mut idle_deadline = Instant::now() + Duration::from_millis(self.idle_ms);
-        let liveness = StreamLiveness::default();
+        let idle_budget = Duration::from_millis(self.effective_idle_ms());
+        let mut idle_deadline = Instant::now() + idle_budget;
+        let liveness = self.liveness.clone();
+        let _ = liveness.take_activity();
         let next = STREAM_LIVENESS.scope(liveness.clone(), stream.next());
         tokio::pin!(next);
         loop {
@@ -208,7 +270,8 @@ impl RequestTiming {
                 return StreamStep::Timeout { total: true };
             }
             if liveness.take_activity() {
-                idle_deadline = now + Duration::from_millis(self.idle_ms);
+                self.last_activity_at = now;
+                idle_deadline = now + idle_budget;
             }
             let total_is_next = total_deadline <= idle_deadline;
             let deadline = total_deadline.min(idle_deadline);
@@ -223,12 +286,19 @@ impl RequestTiming {
                 }
                 _ = liveness.notified() => {
                     let _ = liveness.take_activity();
-                    idle_deadline = Instant::now() + Duration::from_millis(self.idle_ms);
+                    let now = Instant::now();
+                    self.last_activity_at = now;
+                    idle_deadline = now + idle_budget;
                 }
                 _ = tokio::time::sleep_until(deadline) => {
                     if !total_is_next && liveness.take_activity() {
-                        idle_deadline = Instant::now() + Duration::from_millis(self.idle_ms);
+                        let now = Instant::now();
+                        self.last_activity_at = now;
+                        idle_deadline = now + idle_budget;
                         continue;
+                    }
+                    if !total_is_next {
+                        liveness.mark_idle_timed_out();
                     }
                     return StreamStep::Timeout { total: total_is_next };
                 }
@@ -1049,5 +1119,102 @@ mod tests {
             StreamStep::Timeout { total: true } => {}
             _ => panic!("endless keepalives must still hit total_deadline"),
         }
+    }
+
+    #[tokio::test]
+    async fn phased_idle_timeout_tightens_during_active_output_and_records_idle_elapsed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("provider-timing.log");
+        let mut timing = RequestTiming::start(
+            "turn",
+            "phased-idle-req",
+            &"gpt-6.2-sol".into(),
+            Some(&"openai".into()),
+            Some(&"session-phased".into()),
+            1,
+            300_000,
+            1_200_000,
+            AbortSignal::new(),
+        );
+        timing.test_path = Some(path.clone());
+
+        // Prefill phase uses the full configured idle budget.
+        assert_eq!(timing.effective_idle_ms(), 300_000);
+
+        // Active text or tool-argument streaming tightens to ACTIVE_OUTPUT_IDLE_TIMEOUT_MS.
+        timing.observe(&ModelStreamEvent::ToolUseInputDelta {
+            id: "call_1".into(),
+            partial_json: "{\"path\":\"a.py\"}".into(),
+        });
+        assert_eq!(timing.effective_idle_ms(), ACTIVE_OUTPUT_IDLE_TIMEOUT_MS);
+
+        // Ending a tool call or entering reasoning restores the full idle budget.
+        timing.observe(&ModelStreamEvent::ToolUseStop {
+            id: "call_1".into(),
+        });
+        assert_eq!(timing.effective_idle_ms(), 300_000);
+
+        timing.observe(&ModelStreamEvent::TextDelta { text: "hi".into() });
+        assert_eq!(timing.effective_idle_ms(), ACTIVE_OUTPUT_IDLE_TIMEOUT_MS);
+
+        timing.observe(&ModelStreamEvent::ThinkingDelta { text: "hmm".into() });
+        assert_eq!(timing.effective_idle_ms(), 300_000);
+
+        // Now verify real timeout behavior with scaled budgets:
+        // prefill/thinking allows 350ms, active tool-argument output allows 90ms.
+        timing.idle_ms = 350;
+        timing.active_output_idle_ms = 90;
+        let start = Instant::now();
+        let mut stream: ModelStream = Box::pin(async_stream::stream! {
+            // Prefill silence (160ms) exceeds active budget (90ms) but stays within prefill budget (350ms).
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            yield ModelStreamEvent::ToolUseInputDelta {
+                id: "call_1".into(),
+                partial_json: "{\"chunk\":1}".into(),
+            };
+            // After active output starts, stalling for 500ms must trip the 90ms active budget.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            yield ModelStreamEvent::TextDelta {
+                text: "too-late".into(),
+            };
+        });
+
+        match timing
+            .next_event(&mut stream, start + Duration::from_secs(5), false)
+            .await
+        {
+            StreamStep::Event(Some(ModelStreamEvent::ToolUseInputDelta { .. })) => {}
+            _ => panic!("prefill event within 350ms budget should succeed"),
+        }
+        assert_eq!(timing.effective_idle_ms(), 90);
+        assert!(!timing.liveness.is_idle_timed_out());
+
+        let stall_start = Instant::now();
+        match timing
+            .next_event(&mut stream, start + Duration::from_secs(5), false)
+            .await
+        {
+            StreamStep::Timeout { total: false } => {}
+            _ => panic!("active output stall must trigger idle timeout"),
+        }
+        let stall_elapsed = stall_start.elapsed();
+        assert!(
+            stall_elapsed < Duration::from_millis(260),
+            "active output idle timeout must fire near 90ms, not wait for 350ms prefill budget (got {stall_elapsed:?})"
+        );
+        assert!(
+            timing.liveness.is_idle_timed_out(),
+            "idle timeout must mark liveness handle so stateful transports observe the stall"
+        );
+        timing.finish("idle_timeout");
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let last: Value = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
+        assert_eq!(last["kind"], "idle_timeout");
+        assert_eq!(last["activeIdleBudgetMs"], 90);
+        assert!(
+            last["idleElapsedMs"].as_u64().is_some_and(|ms| ms >= 80),
+            "timing log must record idleElapsedMs alongside elapsedMs: {last}"
+        );
     }
 }

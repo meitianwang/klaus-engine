@@ -804,7 +804,6 @@ async fn stream_and_dispatch_inner(
         attempt.cancel();
         return Outcome::ProviderAdmissionError { message };
     }
-    let idle = shared.config().stream_idle_timeout_ms;
     let total = shared.config().stream_total_timeout_ms;
     let stream_deadline = tokio::time::Instant::now() + Duration::from_millis(total);
     let prediction_query = shared
@@ -846,6 +845,7 @@ async fn stream_and_dispatch_inner(
                 total: total_deadline_is_next,
             } => {
                 attempt.cancel();
+                let effective_idle = timing.effective_idle_ms();
                 timing.finish(if total_deadline_is_next {
                     "total_timeout"
                 } else {
@@ -858,7 +858,8 @@ async fn stream_and_dispatch_inner(
                             format!("stream total timeout: model response exceeded {total}ms")
                                 .into()
                         } else {
-                            format!("stream idle timeout: no model event for {idle}ms").into()
+                            format!("stream idle timeout: no model event for {effective_idle}ms")
+                                .into()
                         },
                         status: None,
                         code: Some(
