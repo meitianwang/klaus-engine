@@ -17,7 +17,7 @@ use crate::types::tool::{
     Tool, ToolContext, ToolProgress, ToolResult, ValidationResult, WorktreeEnterResult,
     WorktreeExitAction, WorktreeExitResult,
 };
-use crate::worktree::worktree::{count_worktree_changes, validate_worktree_slug};
+use crate::worktree::worktree::{count_worktree_changes_with_branch, validate_worktree_slug};
 
 // ---- EnterWorktree ---------------------------------------------------------
 
@@ -282,10 +282,11 @@ impl Tool for ExitWorktreeTool {
         // determined — treat that as unsafe (fail-closed) rather than risk a
         // silent data loss.
         if is_remove && !discard_changes {
-            let changes = count_worktree_changes(
+            let changes = count_worktree_changes_with_branch(
                 &ctx.process_context,
                 &active.worktree_path,
                 active.original_head_commit.as_ref(),
+                active.worktree_branch.as_ref(),
             )
             .await;
             match changes {
@@ -959,6 +960,80 @@ mod tests {
         let text = text_of(&res);
         assert!(text.contains("It was NOT removed"), "text: {text:?}");
         assert!(text.contains("uncommitted file(s)"), "text: {text:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn exit_remove_refuses_resumed_worktree_with_unpushed_branch_commit() {
+        let _external = crate::test_support::external_process_lock().await;
+        let dir = std::fs::canonicalize(temp_dir()).unwrap();
+        git(&["init", "-q"], &dir);
+        git(&["checkout", "-q", "-b", "work"], &dir);
+        git(&["config", "user.email", "a@b.c"], &dir);
+        git(&["config", "user.name", "T"], &dir);
+        std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        git(&["add", "."], &dir);
+        git(&["commit", "-q", "-m", "first"], &dir);
+        let root = runtime_path(&dir);
+        let mut ctx = base_ctx();
+        let created = get_or_create_worktree(&ctx.process_context, &root, "unpushed", None)
+            .await
+            .unwrap();
+        let wt_dir = host_path(&created.worktree_path);
+        std::fs::write(wt_dir.join("feat.txt"), "keep\n").unwrap();
+        git(&["add", "."], &wt_dir);
+        git(&["commit", "-q", "-m", "branch unique commit"], &wt_dir);
+
+        // Resuming sets `original_head_commit` equal to the current HEAD.
+        let resumed = get_or_create_worktree(&ctx.process_context, &root, "unpushed", None)
+            .await
+            .unwrap();
+        assert!(resumed.existed);
+
+        let tool = create_exit_worktree_tool();
+        ctx.worktree = Some(Arc::new(MockWorktree {
+            active: Mutex::new(Some(ActiveWorktree {
+                worktree_path: resumed.worktree_path.clone(),
+                worktree_name: "unpushed".into(),
+                worktree_branch: Some(resumed.worktree_branch.clone()),
+                original_head_commit: resumed.head_commit.clone(),
+            })),
+            enter_result: WorktreeEnterResult {
+                worktree_path: RuntimePath::default(),
+                worktree_branch: None,
+                message: RuntimeString::default(),
+            },
+            exit_result: WorktreeExitResult {
+                action: WorktreeExitAction::Remove,
+                original_cwd: root.clone(),
+                worktree_path: resumed.worktree_path.clone(),
+                worktree_branch: None,
+                message: RuntimeString::default(),
+            },
+        }));
+
+        let blocked = tool
+            .call(
+                exact_json(r#"{"action":"remove","discard_changes":false}"#),
+                &ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked.serializable.is_error, Some(true));
+        let text = text_of(&blocked);
+        assert!(text.contains("It was NOT removed"), "text: {text:?}");
+        assert!(text.contains("1 new commit(s)"), "text: {text:?}");
+
+        let forced = tool
+            .call(
+                exact_json(r#"{"action":"remove","discard_changes":true}"#),
+                &ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(forced.serializable.is_error, Some(false));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

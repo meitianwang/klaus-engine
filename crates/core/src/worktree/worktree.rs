@@ -444,13 +444,32 @@ impl RuntimeDecode for ChangeSummary {
     }
 }
 
-/// Count uncommitted files + new commits in a worktree, or return `None` when the
-/// state can't be reliably determined. Callers MUST treat `None` as "unknown,
-/// assume unsafe" (fail-closed) — a silent 0/0 would let removal destroy real work.
+/// Count uncommitted files + new/unique commits in a worktree, or return `None`
+/// when the state can't be reliably determined. Callers MUST treat `None` as
+/// "unknown, assume unsafe" (fail-closed) — a silent 0/0 would let removal
+/// destroy real work.
 pub async fn count_worktree_changes(
     process: &RuntimeProcessContext,
     worktree_path: &RuntimePath,
     original_head_commit: Option<&RuntimeString>,
+) -> Option<ChangeSummary> {
+    count_worktree_changes_with_branch(process, worktree_path, original_head_commit, None).await
+}
+
+/// Same as [`count_worktree_changes`], while also checking whether the worktree
+/// (and its named branch, if supplied) holds commits not reachable from any
+/// other local branch, remote tracking branch, tag, or the main checkout `HEAD`.
+///
+/// Resuming an existing worktree resets `original_head_commit` to that tree's
+/// current `HEAD`, so `original_head_commit..HEAD` alone reports 0 even when
+/// earlier unpushed commits live only on the worktree branch. Taking the max of
+/// both counts keeps automatic teardown and `ExitWorktree(remove)` from wiping
+/// those commits.
+pub async fn count_worktree_changes_with_branch(
+    process: &RuntimeProcessContext,
+    worktree_path: &RuntimePath,
+    original_head_commit: Option<&RuntimeString>,
+    worktree_branch: Option<&RuntimeString>,
 ) -> Option<ChangeSummary> {
     let status = run_git(
         process,
@@ -497,13 +516,179 @@ pub async fn count_worktree_changes(
     if rev_list.code != 0 {
         return None;
     }
-    let commits = runtime_scalar(&trim_runtime(&rev_list.stdout))
+    let baseline_commits = runtime_scalar(&trim_runtime(&rev_list.stdout))
         .parse::<usize>()
-        .unwrap_or(0);
+        .ok()?;
+    let unique_commits =
+        count_unique_branch_commits(process, worktree_path, worktree_branch).await?;
     Some(ChangeSummary {
         changed_files,
-        commits,
+        commits: baseline_commits.max(unique_commits),
     })
+}
+
+/// Escape git glob metacharacters so `--exclude=<pattern>` matches one literal
+/// branch name even if the caller checked out a branch containing `*`, `?`, or `[`.
+fn escape_git_glob(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if matches!(ch, '*' | '?' | '[' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Count commits reachable from `HEAD` (and `worktree_branch` when it still
+/// exists as a local branch) that are not referenced by any other local branch,
+/// remote tracking branch, tag, or the main repository's `HEAD`.
+///
+/// Returns `None` if git cannot determine reachability (fail-closed).
+pub async fn count_unique_branch_commits(
+    process: &RuntimeProcessContext,
+    worktree_path: &RuntimePath,
+    worktree_branch: Option<&RuntimeString>,
+) -> Option<usize> {
+    let named_branch = worktree_branch
+        .and_then(|value| value.try_to_utf8().ok())
+        .map(|value| {
+            value
+                .trim()
+                .strip_prefix("refs/heads/")
+                .unwrap_or(value.trim())
+                .to_string()
+        })
+        .filter(|value| !value.is_empty());
+
+    // When no branch name is supplied, check whether the worktree is on a local
+    // branch so `--branches` does not count that very branch as an external ref.
+    let excluded_branch = match named_branch.clone() {
+        Some(branch) => Some(branch),
+        None => {
+            let sym = run_git(
+                process,
+                &[
+                    "-C".into(),
+                    worktree_path.as_runtime_string().clone(),
+                    "symbolic-ref".into(),
+                    "-q".into(),
+                    "--short".into(),
+                    "HEAD".into(),
+                ],
+                worktree_path,
+                None,
+            )
+            .await?;
+            if sym.code == 0 {
+                let short = runtime_scalar(&trim_runtime(&sym.stdout));
+                (!short.is_empty()).then_some(short)
+            } else {
+                None
+            }
+        }
+    };
+
+    let mut args: Vec<RuntimeString> = vec![
+        "-C".into(),
+        worktree_path.as_runtime_string().clone(),
+        "rev-list".into(),
+        "--count".into(),
+        "HEAD".into(),
+    ];
+
+    // If the worktree branch still exists locally, include it as a positive tip
+    // even when HEAD was detached or switched elsewhere, because `remove_worktree`
+    // deletes that branch with `git branch -D`.
+    if let Some(branch) = &named_branch {
+        let full_ref = format!("refs/heads/{branch}");
+        let verify = run_git(
+            process,
+            &[
+                "-C".into(),
+                worktree_path.as_runtime_string().clone(),
+                "rev-parse".into(),
+                "-q".into(),
+                "--verify".into(),
+                format!("{full_ref}^{{commit}}").into(),
+            ],
+            worktree_path,
+            None,
+        )
+        .await?;
+        if verify.code == 0 {
+            args.push(full_ref.into());
+        }
+    }
+
+    args.push("--not".into());
+    if let Some(branch) = &excluded_branch {
+        // `--branches` strips `refs/heads/` before applying `--exclude`.
+        args.push(format!("--exclude={}", escape_git_glob(branch)).into());
+    }
+    args.push("--branches".into());
+    args.push("--remotes".into());
+    args.push("--tags".into());
+
+    // Preserve the detached main-checkout case: a freshly branched worktree off a
+    // detached main repo has no other local branch pointing at its base commit,
+    // yet that commit is still held by the main repo's own `HEAD`. Only apply
+    // this when `worktree_path` is a linked worktree (`git_dir != common_dir`),
+    // so running against a main checkout never excludes its own `HEAD`.
+    let dirs = run_git(
+        process,
+        &[
+            "-C".into(),
+            worktree_path.as_runtime_string().clone(),
+            "rev-parse".into(),
+            "--path-format=absolute".into(),
+            "--git-dir".into(),
+            "--git-common-dir".into(),
+        ],
+        worktree_path,
+        None,
+    )
+    .await?;
+    if dirs.code == 0 {
+        let lines = split_runtime(&dirs.stdout, u16::from(b'\n'));
+        let git_dir = lines.first().map(trim_runtime).unwrap_or_default();
+        let common = lines.get(1).map(trim_runtime).unwrap_or_default();
+        if !git_dir.is_empty()
+            && !common.is_empty()
+            && fold_host_path(&git_dir) != fold_host_path(&common)
+        {
+            if let Some(main_head) = run_git(
+                process,
+                &[
+                    "--git-dir".into(),
+                    common,
+                    "rev-parse".into(),
+                    "-q".into(),
+                    "--verify".into(),
+                    "HEAD^{commit}".into(),
+                ],
+                worktree_path,
+                None,
+            )
+            .await
+            {
+                if main_head.code == 0 {
+                    let sha = trim_runtime(&main_head.stdout);
+                    if !sha.is_empty() {
+                        args.push(sha);
+                    }
+                }
+            }
+        }
+    }
+
+    let rev_list = run_git(process, &args, worktree_path, None).await?;
+    if rev_list.code != 0 {
+        return None;
+    }
+    runtime_scalar(&trim_runtime(&rev_list.stdout))
+        .parse::<usize>()
+        .ok()
 }
 
 /// Process-wide ledger of the live sessions and spawned agents that currently
@@ -973,6 +1158,153 @@ mod tests {
         git(&["commit", "-q", "-m", "work commit"], &worktree_host);
         let ch = count_worktree_changes(&process, &c.worktree_path, c.head_commit.as_ref()).await;
         assert_eq!(ch.unwrap().commits, 1);
+    }
+
+    #[tokio::test]
+    async fn protects_unpushed_unique_commits_when_resuming_an_unchanged_worktree() {
+        let (_repo, root, process) = setup("resume-unique").await;
+        let first = get_or_create_worktree(&process, &root, "resume-unique", None)
+            .await
+            .unwrap();
+        let worktree_host = host_path(&first.worktree_path);
+        std::fs::write(worktree_host.join("only-here.txt"), "keep me\n").unwrap();
+        git(&["add", "."], &worktree_host);
+        git(
+            &["commit", "-q", "-m", "unpushed branch commit"],
+            &worktree_host,
+        );
+
+        // Resuming resets `head_commit` to the branch's current HEAD. Even with
+        // zero new commits since resume, the branch still owns an unpushed commit
+        // unreachable from any other ref.
+        let resumed = get_or_create_worktree(&process, &root, "resume-unique", None)
+            .await
+            .unwrap();
+        assert!(resumed.existed);
+        let ch = count_worktree_changes_with_branch(
+            &process,
+            &resumed.worktree_path,
+            resumed.head_commit.as_ref(),
+            Some(&resumed.worktree_branch),
+        )
+        .await;
+        assert_eq!(
+            ch,
+            Some(ChangeSummary {
+                changed_files: 0,
+                commits: 1,
+            })
+        );
+
+        // Pushing the branch to a remote protects the commit via the remote
+        // tracking ref, so a clean resumed worktree becomes safe to clean up.
+        let bare = unique_dir("ae-wt-bare", "resume-unique");
+        std::fs::create_dir_all(&bare).unwrap();
+        git(&["init", "-q", "--bare"], &bare);
+        git(
+            &["remote", "add", "origin", bare.to_str().unwrap()],
+            &host_path(&root),
+        );
+        git(
+            &["push", "-q", "origin", "worktree-resume-unique"],
+            &worktree_host,
+        );
+        let after_push = count_worktree_changes_with_branch(
+            &process,
+            &resumed.worktree_path,
+            resumed.head_commit.as_ref(),
+            Some(&resumed.worktree_branch),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&bare);
+        assert_eq!(
+            after_push,
+            Some(ChangeSummary {
+                changed_files: 0,
+                commits: 0,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn protects_unique_branch_commit_even_when_worktree_head_is_detached_to_main() {
+        let (_repo, root, process) = setup("detached-wt").await;
+        let first = get_or_create_worktree(&process, &root, "detached-wt", None)
+            .await
+            .unwrap();
+        let worktree_host = host_path(&first.worktree_path);
+        std::fs::write(worktree_host.join("only-branch.txt"), "data\n").unwrap();
+        git(&["add", "."], &worktree_host);
+        git(&["commit", "-q", "-m", "branch tip"], &worktree_host);
+
+        // Detach HEAD back to the main branch while `worktree-detached-wt` still
+        // points to the unpushed commit.
+        git(&["checkout", "-q", "--detach", "work"], &worktree_host);
+        let resumed = get_or_create_worktree(&process, &root, "detached-wt", None)
+            .await
+            .unwrap();
+        let ch = count_worktree_changes_with_branch(
+            &process,
+            &resumed.worktree_path,
+            resumed.head_commit.as_ref(),
+            Some(&resumed.worktree_branch),
+        )
+        .await;
+        assert_eq!(
+            ch,
+            Some(ChangeSummary {
+                changed_files: 0,
+                commits: 1,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn handles_detached_main_repo_without_false_positives() {
+        let (repo, root, process) = setup("detached-main").await;
+        let main_dir_str = repo.dir();
+        let main_dir = Path::new(&main_dir_str);
+        let base_sha = git_out(&["rev-parse", "HEAD"], main_dir);
+        git(&["checkout", "-q", "--detach", &base_sha], main_dir);
+        git(&["branch", "-D", "work"], main_dir);
+
+        let created = get_or_create_worktree(&process, &root, "detached-main", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            count_worktree_changes_with_branch(
+                &process,
+                &created.worktree_path,
+                created.head_commit.as_ref(),
+                Some(&created.worktree_branch),
+            )
+            .await,
+            Some(ChangeSummary {
+                changed_files: 0,
+                commits: 0,
+            })
+        );
+
+        let worktree_host = host_path(&created.worktree_path);
+        std::fs::write(worktree_host.join("new.txt"), "hello\n").unwrap();
+        git(&["add", "."], &worktree_host);
+        git(&["commit", "-q", "-m", "only on wt"], &worktree_host);
+        let resumed = get_or_create_worktree(&process, &root, "detached-main", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            count_worktree_changes_with_branch(
+                &process,
+                &resumed.worktree_path,
+                resumed.head_commit.as_ref(),
+                Some(&resumed.worktree_branch),
+            )
+            .await,
+            Some(ChangeSummary {
+                changed_files: 0,
+                commits: 1,
+            })
+        );
     }
 
     #[tokio::test]

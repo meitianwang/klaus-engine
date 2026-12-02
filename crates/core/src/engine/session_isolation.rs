@@ -78,7 +78,7 @@ use crate::types::tool::WorktreeEnterResult;
 use crate::types::tool::WorktreeExitAction;
 use crate::types::tool::WorktreeExitResult;
 use crate::worktree::worktree::build_worktree_notice;
-use crate::worktree::worktree::count_worktree_changes;
+use crate::worktree::worktree::count_worktree_changes_with_branch;
 use crate::worktree::worktree::find_canonical_git_root;
 use crate::worktree::worktree::get_or_create_worktree;
 use crate::worktree::worktree::remove_worktree;
@@ -1136,7 +1136,13 @@ impl Session {
         if worktree_has_other_holders(path, "") {
             return;
         }
-        let changes = count_worktree_changes(&self.process_context, path, head.as_ref()).await;
+        let changes = count_worktree_changes_with_branch(
+            &self.process_context,
+            path,
+            head.as_ref(),
+            Some(branch),
+        )
+        .await;
         if let Some(c) = changes {
             if c.changed_files == 0 && c.commits == 0 {
                 remove_worktree(&self.process_context, root, path, Some(branch)).await;
@@ -3092,5 +3098,138 @@ mod workflow_capture_tests {
         session_a.shutdown_and_wait().await.unwrap();
         session_b.shutdown_and_wait().await.unwrap();
         session_d.shutdown_and_wait().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn teardown_agent_isolation_preserves_resumed_worktree_with_unpushed_commit() {
+        let _external = crate::test_support::external_process_lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let cfg = tmp.path().join("cfg");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&cfg).unwrap();
+        let run_git_sync = |cwd: &std::path::Path, args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .expect("git runs");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git_sync(&repo, &["init", "-q", "-b", "main"]);
+        run_git_sync(&repo, &["config", "user.email", "t@example.com"]);
+        run_git_sync(&repo, &["config", "user.name", "Test"]);
+        std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        run_git_sync(&repo, &["add", "."]);
+        run_git_sync(&repo, &["commit", "-q", "-m", "init"]);
+
+        let repo_canon = std::fs::canonicalize(&repo).unwrap();
+        let repo_path = super::super::runtime_path_from_host_path(&repo_canon);
+        let cfg_path = super::super::runtime_path_from_host_path(&cfg);
+        let agent = Agent::new(AgentOptions {
+            process_context: crate::runtime_process::test_runtime_process_context(),
+            provider: Arc::new(fake_provider()),
+            config: Some(serde_json::json!({
+                "model": "fake-model",
+                "prewarm": false,
+                "fork": false,
+                "memory": {"enabled": false},
+                "autoMemory": false,
+                "autoDream": false,
+                "memoryRecall": false,
+                "speculativeCompaction": false,
+                "earlyMicrocompact": false,
+                "idleMicrocompact": false,
+                "compactionSelfCheck": false,
+                "loopDetection": false,
+            })),
+            tools: Some(Vec::new()),
+            observer: Some(None),
+            include_default_agents: Some(false),
+            web_fetch_page: None,
+            browser_runtime: None,
+            capability_roots: Vec::new(),
+            cwd: None,
+            deps: EngineDepsOverrides::default(),
+            compactor: None,
+            approval_handler: None,
+            approval_reviewer: None,
+            elicit_handler: None,
+            credential_store: None,
+            hooks: Vec::new(),
+            logger: None,
+            pricing: None,
+            agents: None,
+            skills: None,
+            output_styles: None,
+            workflows: None,
+            mcp_catalog: None,
+            plugin_catalog: None,
+            lsp_servers: None,
+            agent_memory: None,
+            mcp_clients: None,
+            mcp_server_configs: Vec::new(),
+            mcp_tools: None,
+            refresh_tools: None,
+            system_prompt_provider: None,
+            plugins: Vec::new(),
+            plugin_load_report: None,
+        });
+        let session = agent.start_session(StartSessionOptions {
+            cwd: Some(repo_path.clone()),
+            user_config_dir: Some(cfg_path.clone()),
+            ..Default::default()
+        });
+
+        let created =
+            get_or_create_worktree(&session.process_context, &repo_path, "sub-keep", None)
+                .await
+                .unwrap();
+        let wt_host = std::path::PathBuf::from(
+            created
+                .worktree_path
+                .as_runtime_string()
+                .try_to_utf8()
+                .unwrap(),
+        );
+        std::fs::write(wt_host.join("work.txt"), "important\n").unwrap();
+        run_git_sync(&wt_host, &["add", "."]);
+        run_git_sync(&wt_host, &["commit", "-q", "-m", "unpushed subagent work"]);
+
+        // Simulate resuming the same worktree where `head_commit` matches HEAD
+        // and no new edits were made during the resumed run.
+        let resumed =
+            get_or_create_worktree(&session.process_context, &repo_path, "sub-keep", None)
+                .await
+                .unwrap();
+        let guard =
+            WorktreeHolderGuard::acquire_unique(resumed.worktree_path.clone(), "subagent:sub-keep");
+        let agent_wt = Some(AgentWorktree::Git {
+            root: repo_path.clone(),
+            path: resumed.worktree_path.clone(),
+            notice: RuntimeString::default(),
+            branch: resumed.worktree_branch.clone(),
+            head: resumed.head_commit.clone(),
+            holder: std::sync::Mutex::new(Some(guard)),
+        });
+
+        session.teardown_agent_isolation(&agent_wt).await;
+        assert!(
+            wt_host.exists(),
+            "teardown must preserve a resumed worktree that still owns an unpushed branch commit"
+        );
+        let branch_check = std::process::Command::new("git")
+            .args(["branch", "--list", "worktree-sub-keep"])
+            .current_dir(&repo)
+            .output()
+            .expect("git branch runs");
+        assert!(
+            String::from_utf8_lossy(&branch_check.stdout).contains("worktree-sub-keep"),
+            "teardown must preserve the unpushed branch"
+        );
+
+        session.shutdown_and_wait().await.unwrap();
     }
 }
