@@ -2726,12 +2726,41 @@ pub async fn delete_task_bound(
     Ok(deleted)
 }
 
+/// Verify that a task exists and passes `binding` without learning new IDs.
+pub async fn has_task_bound(
+    list_id: &RuntimeString,
+    id: &RuntimeString,
+    binding: Option<&TaskPlanBinding>,
+) -> io::Result<bool> {
+    let dir = dir_of(list_id);
+    ensure_dir(&dir).await?;
+    let publication_gate = task_publication_gate(&dir);
+    let _publication = publication_gate.lock().await;
+    let lock_path = task_list_lock_path(&dir);
+    with_lock(
+        lock_path
+            .to_str()
+            .expect("task-list lock path is a UTF-8 host path"),
+        || async {
+            plan::recover_transaction(&dir).await?;
+            if read_task_file(&dir, id).await?.is_none() {
+                return Ok(false);
+            }
+            plan::check_task_binding(&dir, list_id, id, binding, false).await?;
+            Ok(true)
+        },
+        LOCK_OPTS,
+    )
+    .await
+}
+
 /// Add a bidirectional dependency edge: `from` blocks `to` (idempotent).
+/// Returns `Ok(false)` when either endpoint task does not exist.
 pub async fn block_task(
     list_id: &RuntimeString,
     from_id: &RuntimeString,
     to_id: &RuntimeString,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     block_task_bound(list_id, from_id, to_id, None).await
 }
 
@@ -2740,25 +2769,25 @@ pub async fn block_task_bound(
     from_id: &RuntimeString,
     to_id: &RuntimeString,
     binding: Option<&TaskPlanBinding>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let dir = dir_of(list_id);
     ensure_dir(&dir).await?;
     let publication_gate = task_publication_gate(&dir);
     let _publication = publication_gate.lock().await;
     let lock_path = task_list_lock_path(&dir);
-    let state = with_lock(
+    let (linked, state) = with_lock(
         lock_path
             .to_str()
             .expect("task-list lock path is a UTF-8 host path"),
         || async {
             plan::recover_transaction(&dir).await?;
-            plan::check_task_binding(&dir, list_id, from_id, binding, false).await?;
-            plan::check_task_binding(&dir, list_id, to_id, binding, false).await?;
             let from = read_task_file(&dir, from_id).await?;
             let to = read_task_file(&dir, to_id).await?;
             let (Some(from), Some(to)) = (from, to) else {
-                return Ok(None);
+                return Ok((false, None));
             };
+            plan::check_task_binding(&dir, list_id, from_id, binding, false).await?;
+            plan::check_task_binding(&dir, list_id, to_id, binding, false).await?;
             if !from.blocks.iter().any(|x| x == to_id) {
                 let mut blocks = from.blocks.clone();
                 blocks.push(to_id.clone());
@@ -2806,7 +2835,7 @@ pub async fn block_task_bound(
                 .await?;
             }
             let (state, changed) = refresh_task_state_locked(list_id, &dir).await?;
-            Ok(changed.then_some(state))
+            Ok((true, changed.then_some(state)))
         },
         LOCK_OPTS,
     )
@@ -2814,7 +2843,7 @@ pub async fn block_task_bound(
     if let Some(state) = state {
         publish_task_state(&state);
     }
-    Ok(())
+    Ok(linked)
 }
 
 /// After the first tool round, remind unplanned work to assess whether a plan
@@ -3235,8 +3264,9 @@ mod tests {
         let list = list();
         create_task(&list, input("a", "d")).await.unwrap();
         create_task(&list, input("b", "d")).await.unwrap();
-        block_task(&list, &rs("1"), &rs("2")).await.unwrap();
-        block_task(&list, &rs("1"), &rs("2")).await.unwrap(); // idempotent
+        assert!(block_task(&list, &rs("1"), &rs("2")).await.unwrap());
+        assert!(block_task(&list, &rs("1"), &rs("2")).await.unwrap()); // idempotent
+        assert!(!block_task(&list, &rs("1"), &rs("99")).await.unwrap());
         assert_eq!(
             get_task(&list, &rs("1")).await.unwrap().unwrap().blocks,
             vec![rs("2")]

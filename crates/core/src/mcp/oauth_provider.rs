@@ -47,11 +47,25 @@ fn decode_provider_unit_enum<T: Copy>(
     })
 }
 
-/// Refresh the access token proactively when it has at most this long to live.
+/// Refresh the access token proactively when it has at most this long to live,
+/// capped at half the grant's lifetime so short-lived tokens are not refreshed
+/// on every request.
 const REFRESH_LEEWAY_MS: i64 = 300_000; // 5 min
 
 /// Default absolute lifetime when a token grant omits `expires_in`.
 const DEFAULT_TOKEN_TTL_MS: i64 = 3_600_000; // 1h
+
+fn token_ttl_ms(tokens: &OAuthTokens) -> i64 {
+    tokens
+        .expires_in
+        .filter(|e| e.is_finite() && *e >= 0.0)
+        .map(|e| (e * 1000.0) as i64)
+        .unwrap_or(DEFAULT_TOKEN_TTL_MS)
+}
+
+fn refresh_leeway_ms(tokens: &OAuthTokens) -> i64 {
+    REFRESH_LEEWAY_MS.min(token_ttl_ms(tokens) / 2)
+}
 
 /// A persisted token grant plus the absolute instant it expires.
 #[derive(Debug, Clone)]
@@ -417,7 +431,7 @@ impl McpOAuthProvider {
                     .flatten()
                     .unwrap_or_else(|| bundle.clone());
                 // A peer refreshed while we waited for the lock.
-                if current.expires_at - now_ms() > REFRESH_LEEWAY_MS {
+                if current.expires_at - now_ms() > refresh_leeway_ms(&current.tokens) {
                     return Ok(current.tokens);
                 }
                 let refresh_token = match current.tokens.refresh_token.clone() {
@@ -528,7 +542,7 @@ impl OAuthClientProvider for McpOAuthProvider {
             None => return Ok(None),
         };
         let needs_refresh = bundle.tokens.refresh_token.is_some()
-            && (bundle.expires_at - now_ms()) <= REFRESH_LEEWAY_MS;
+            && (bundle.expires_at - now_ms()) <= refresh_leeway_ms(&bundle.tokens);
         if !needs_refresh {
             return Ok(Some(bundle.tokens));
         }
@@ -536,10 +550,7 @@ impl OAuthClientProvider for McpOAuthProvider {
     }
 
     async fn save_tokens(&self, tokens: OAuthTokens) -> Result<(), AuthError> {
-        let ttl = tokens
-            .expires_in
-            .map(|e| (e * 1000.0) as i64)
-            .unwrap_or(DEFAULT_TOKEN_TTL_MS);
+        let ttl = token_ttl_ms(&tokens);
         let bundle = StoredTokenBundle {
             tokens,
             expires_at: now_ms() + ttl,
@@ -663,6 +674,7 @@ mod tests {
     struct MockAuthServer {
         token_grants: Arc<StdMutex<Vec<String>>>,
         issued: Arc<AtomicUsize>,
+        expires_in_secs: u64,
     }
 
     #[async_trait]
@@ -734,7 +746,7 @@ mod tests {
                     serde_json::json!({
                         "access_token": format!("AT{}", n),
                         "token_type": "Bearer",
-                        "expires_in": 3600,
+                        "expires_in": self.expires_in_secs,
                         "refresh_token": format!("RT{}", n),
                         "scope": "read",
                     }),
@@ -750,10 +762,17 @@ mod tests {
     }
 
     fn mock_auth_server() -> (Arc<dyn McpFetch>, Arc<StdMutex<Vec<String>>>) {
+        mock_auth_server_with_ttl(3600)
+    }
+
+    fn mock_auth_server_with_ttl(
+        expires_in_secs: u64,
+    ) -> (Arc<dyn McpFetch>, Arc<StdMutex<Vec<String>>>) {
         let grants = Arc::new(StdMutex::new(Vec::new()));
         let server = MockAuthServer {
             token_grants: grants.clone(),
             issued: Arc::new(AtomicUsize::new(0)),
+            expires_in_secs,
         };
         (Arc::new(server), grants)
     }
@@ -913,7 +932,67 @@ mod tests {
         let dir = temp_dir("refresh");
         let (fetch, grants) = mock_auth_server();
         let store = Arc::new(InMemoryCredentialStore::new());
-        let provider = make_provider(store, fetch.clone(), Arc::new(|_u| {}), dir.clone());
+        let provider = make_provider(store.clone(), fetch.clone(), Arc::new(|_u| {}), dir.clone());
+
+        provider
+            .save_discovery_state(OAuthDiscoveryState {
+                authorization_server_url: Some(RuntimeString::from(AS)),
+                resource_metadata_url: None,
+                resource_metadata: None,
+                authorization_server_metadata: Some(OAuthMetadata {
+                    issuer: RuntimeString::from(AS),
+                    authorization_endpoint: RuntimeString::from(format!("{}/authorize", AS)),
+                    token_endpoint: RuntimeString::from(format!("{}/token", AS)),
+                    response_types_supported: vec![RuntimeString::from("code")],
+                    ..Default::default()
+                }),
+            })
+            .await
+            .unwrap();
+        provider
+            .save_client_information(OAuthClientInformationFull {
+                client_id: RuntimeString::from("dyn-client-1"),
+                redirect_uris: vec![RuntimeString::from("http://127.0.0.1:33418/callback")],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let seeded = StoredTokenBundle {
+            tokens: OAuthTokens {
+                access_token: RuntimeString::from("STALE"),
+                token_type: RuntimeString::from("Bearer"),
+                expires_in: Some(3600.0),
+                refresh_token: Some(RuntimeString::from("RT-seed")),
+                ..Default::default()
+            },
+            expires_at: now_ms() + 10_000,
+        };
+        store
+            .set(
+                &provider.key("tokens"),
+                &runtime_oauth_credential_json_to_store_host(
+                    &runtime_codec::encode_text(&seeded).unwrap(),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let tokens = provider.tokens().await.unwrap().unwrap();
+        assert!(grants
+            .lock()
+            .unwrap()
+            .contains(&"refresh_token".to_string()));
+        assert_eq!(tokens.access_token, "AT1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn short_lived_tokens_are_used_for_half_their_lifetime_before_refreshing() {
+        let dir = temp_dir("short-lived-refresh");
+        let (fetch, grants) = mock_auth_server_with_ttl(300);
+        let store = Arc::new(InMemoryCredentialStore::new());
+        let provider = make_provider(store.clone(), fetch, Arc::new(|_u| {}), dir.clone());
 
         provider
             .save_discovery_state(OAuthDiscoveryState {
@@ -940,21 +1019,62 @@ mod tests {
             .unwrap();
         provider
             .save_tokens(OAuthTokens {
-                access_token: RuntimeString::from("STALE"),
+                access_token: RuntimeString::from("SHORT-FRESH"),
                 token_type: RuntimeString::from("Bearer"),
-                expires_in: Some(10.0),
-                refresh_token: Some(RuntimeString::from("RT-seed")),
+                expires_in: Some(300.0),
+                refresh_token: Some(RuntimeString::from("RT-short")),
                 ..Default::default()
             })
             .await
             .unwrap();
 
-        let tokens = provider.tokens().await.unwrap().unwrap();
-        assert!(grants
-            .lock()
-            .unwrap()
-            .contains(&"refresh_token".to_string()));
-        assert_eq!(tokens.access_token, "AT1");
+        // Fresh 5-minute grant has 300s > 150s remaining: reused without refreshing.
+        let initial = provider.tokens().await.unwrap().unwrap();
+        assert_eq!(initial.access_token, "SHORT-FRESH");
+        assert!(grants.lock().unwrap().is_empty());
+
+        // Still above half lifetime (200s > 150s): reused without refreshing.
+        let above_half = StoredTokenBundle {
+            tokens: initial.clone(),
+            expires_at: now_ms() + 200_000,
+        };
+        store
+            .set(
+                &provider.key("tokens"),
+                &runtime_oauth_credential_json_to_store_host(
+                    &runtime_codec::encode_text(&above_half).unwrap(),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let reused = provider.tokens().await.unwrap().unwrap();
+        assert_eq!(reused.access_token, "SHORT-FRESH");
+        assert!(grants.lock().unwrap().is_empty());
+
+        // Below half lifetime (140s <= 150s): proactively refreshed once, and the
+        // newly issued 5-minute grant is then reused on the next read.
+        let below_half = StoredTokenBundle {
+            tokens: initial,
+            expires_at: now_ms() + 140_000,
+        };
+        store
+            .set(
+                &provider.key("tokens"),
+                &runtime_oauth_credential_json_to_store_host(
+                    &runtime_codec::encode_text(&below_half).unwrap(),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let refreshed = provider.tokens().await.unwrap().unwrap();
+        assert_eq!(refreshed.access_token, "AT1");
+        assert_eq!(*grants.lock().unwrap(), vec!["refresh_token".to_string()]);
+
+        let after_refresh = provider.tokens().await.unwrap().unwrap();
+        assert_eq!(after_refresh.access_token, "AT1");
+        assert_eq!(*grants.lock().unwrap(), vec!["refresh_token".to_string()]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

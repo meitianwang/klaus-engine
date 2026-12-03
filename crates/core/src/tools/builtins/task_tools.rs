@@ -10,8 +10,8 @@ use crate::hooks::types::HookEvent;
 use crate::runtime_values::{runtime_codec, RuntimeJson, RuntimeObject, RuntimeString};
 use crate::tasks::task_store::{
     block_task_bound, create_task_bound_receipt, delete_task_bound, get_task_bound,
-    get_task_list_id, list_plan_view, update_task_bound, write_task_plan_approved, CreateTaskInput,
-    Task, TaskPlanApprover, TaskPlanWriteEntry, TaskStatus, TaskUpdate,
+    get_task_list_id, has_task_bound, list_plan_view, update_task_bound, write_task_plan_approved,
+    CreateTaskInput, Task, TaskPlanApprover, TaskPlanWriteEntry, TaskStatus, TaskUpdate,
 };
 use crate::tools::build_tool::text_result;
 use crate::types::errors::ToolError;
@@ -493,6 +493,21 @@ pub fn create_task_update_tool() -> Arc<dyn Tool> {
     })
 }
 
+fn task_not_found_result(task_id: &RuntimeString, missing_id: &RuntimeString) -> ToolResult {
+    // Non-error result: a missing task shouldn't cancel sibling tool calls.
+    text_result(
+        runtime_object([
+            ("success", RuntimeJson::Bool(false)),
+            ("taskId", RuntimeJson::String(task_id.clone())),
+            ("error", RuntimeJson::from("not found")),
+        ]),
+        RuntimeString::from("Task #")
+            .concat(missing_id)
+            .concat(&RuntimeString::from(" does not exist.")),
+        false,
+    )
+}
+
 #[async_trait]
 impl Tool for TaskUpdateTool {
     fn static_name(&self) -> &str {
@@ -567,18 +582,7 @@ impl Tool for TaskUpdateTool {
             .await
             .map_err(store_err)?;
         let Some(current) = current else {
-            // Non-error result: a missing task shouldn't cancel sibling tool calls.
-            return Ok(text_result(
-                runtime_object([
-                    ("success", RuntimeJson::Bool(false)),
-                    ("taskId", RuntimeJson::String(task_id.clone())),
-                    ("error", RuntimeJson::from("not found")),
-                ]),
-                RuntimeString::from("Task #")
-                    .concat(&task_id)
-                    .concat(&RuntimeString::from(" does not exist.")),
-                false,
-            ));
+            return Ok(task_not_found_result(&task_id, &task_id));
         };
         wait_at_task_update_after_read_gate().await;
 
@@ -681,6 +685,25 @@ impl Tool for TaskUpdateTool {
                 false,
             ));
         }
+        // Dependency edges (bidirectional). Validate endpoints up front so a
+        // missing target does not fire TaskCompleted hooks or leave partial writes.
+        let add_blocks: Vec<RuntimeString> = string_array(input.get("addBlocks"))
+            .iter()
+            .map(normalize_task_id)
+            .collect();
+        let add_blocked_by: Vec<RuntimeString> = string_array(input.get("addBlockedBy"))
+            .iter()
+            .map(normalize_task_id)
+            .collect();
+        for id in add_blocks.iter().chain(add_blocked_by.iter()) {
+            if id != &task_id
+                && !has_task_bound(&list_id, id, Some(&operation_binding))
+                    .await
+                    .map_err(store_err)?
+            {
+                return Ok(task_not_found_result(&task_id, id));
+            }
+        }
         // Completing a task may be vetoed by a TaskCompleted hook.
         if in_status.is_some_and(|status| status == "completed")
             && current.status != TaskStatus::Completed
@@ -730,32 +753,46 @@ impl Tool for TaskUpdateTool {
             }
         }
 
-        if !updated_fields.is_empty() {
-            update_task_bound(&list_id, &task_id, &updates, Some(&operation_binding))
+        if !updated_fields.is_empty()
+            && update_task_bound(&list_id, &task_id, &updates, Some(&operation_binding))
                 .await
-                .map_err(store_err)?;
+                .map_err(store_err)?
+                .is_none()
+        {
+            return Ok(task_not_found_result(&task_id, &task_id));
         }
-        // Dependency edges (bidirectional). addBlockedBy is the reverse direction.
-        let add_blocks: Vec<RuntimeString> = string_array(input.get("addBlocks"))
-            .iter()
-            .map(normalize_task_id)
-            .collect();
-        let add_blocked_by: Vec<RuntimeString> = string_array(input.get("addBlockedBy"))
-            .iter()
-            .map(normalize_task_id)
-            .collect();
         for id in &add_blocks {
-            if !current.blocks.iter().any(|b| b == id) {
-                block_task_bound(&list_id, &task_id, id, Some(&operation_binding))
+            if !current.blocks.iter().any(|b| b == id)
+                && !block_task_bound(&list_id, &task_id, id, Some(&operation_binding))
                     .await
-                    .map_err(store_err)?;
+                    .map_err(store_err)?
+            {
+                let missing = if has_task_bound(&list_id, &task_id, Some(&operation_binding))
+                    .await
+                    .map_err(store_err)?
+                {
+                    id
+                } else {
+                    &task_id
+                };
+                return Ok(task_not_found_result(&task_id, missing));
             }
         }
         for id in &add_blocked_by {
-            if !current.blocked_by.iter().any(|b| b == id) {
-                block_task_bound(&list_id, id, &task_id, Some(&operation_binding))
+            if !current.blocked_by.iter().any(|b| b == id)
+                && !block_task_bound(&list_id, id, &task_id, Some(&operation_binding))
                     .await
-                    .map_err(store_err)?;
+                    .map_err(store_err)?
+            {
+                let missing = if has_task_bound(&list_id, &task_id, Some(&operation_binding))
+                    .await
+                    .map_err(store_err)?
+                {
+                    id
+                } else {
+                    &task_id
+                };
+                return Ok(task_not_found_result(&task_id, missing));
             }
         }
         if !add_blocks.is_empty() {
@@ -1358,6 +1395,69 @@ mod tests {
             res.serializable.output,
             rjson!({ "success": false, "taskId": "42", "error": "not found" })
         );
+    }
+
+    #[tokio::test]
+    async fn update_rejects_dependency_edges_targeting_missing_tasks() {
+        use crate::tasks::task_store::TaskPlanBinding;
+        let _home = TestHome::new();
+        let mut ctx = ctx();
+        ctx.task_plan = Some(TaskPlanBinding::capture(&rs(LIST)));
+        let create = create_task_create_tool();
+        let update = create_task_update_tool();
+        create
+            .call(
+                rjson!({ "subject": "first", "description": "d" }),
+                &ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        create
+            .call(
+                rjson!({ "subject": "ephemeral", "description": "d" }),
+                &ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        update
+            .call(rjson!({ "taskId": "2", "status": "deleted" }), &ctx, None)
+            .await
+            .unwrap();
+
+        // Never-created target in addBlocks: fails cleanly without partial status writes.
+        let res = update
+            .call(
+                rjson!({ "taskId": "1", "status": "in_progress", "addBlocks": ["#99"] }),
+                &ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.serializable.is_error, Some(false));
+        assert_eq!(text_of(&res), "Task #99 does not exist.");
+        assert_eq!(
+            res.serializable.output,
+            rjson!({ "success": false, "taskId": "1", "error": "not found" })
+        );
+        let stored = get_task(&rs(LIST), &rs("1")).await.unwrap().unwrap();
+        assert_eq!(stored.status, TaskStatus::Pending);
+        assert!(stored.blocks.is_empty());
+
+        // Previously observed, now-deleted target in addBlockedBy: also rejected.
+        let res = update
+            .call(rjson!({ "taskId": "1", "addBlockedBy": ["2"] }), &ctx, None)
+            .await
+            .unwrap();
+        assert_eq!(res.serializable.is_error, Some(false));
+        assert_eq!(text_of(&res), "Task #2 does not exist.");
+        assert_eq!(
+            res.serializable.output,
+            rjson!({ "success": false, "taskId": "1", "error": "not found" })
+        );
+        let stored = get_task(&rs(LIST), &rs("1")).await.unwrap().unwrap();
+        assert!(stored.blocked_by.is_empty());
     }
 
     #[tokio::test]

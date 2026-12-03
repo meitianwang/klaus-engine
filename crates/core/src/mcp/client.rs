@@ -6191,7 +6191,6 @@ mod tests {
     async fn oauth_connect_refreshes_persisted_tokens_before_the_remote_handshake() {
         use crate::mcp::oauth::{
             OAuthClientInformationFull, OAuthClientProvider, OAuthDiscoveryState, OAuthMetadata,
-            OAuthTokens,
         };
 
         let server = oauth_http_server::OAuthHttpTestServer::start();
@@ -6242,14 +6241,24 @@ mod tests {
             })
             .await
             .unwrap();
-        provider
-            .save_tokens(OAuthTokens {
-                access_token: RuntimeString::from("stale-access-secret"),
-                refresh_token: Some(RuntimeString::from("persisted-refresh-secret")),
-                token_type: RuntimeString::from("Bearer"),
-                expires_in: Some(1.0),
-                ..Default::default()
-            })
+        let now_epoch_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        store
+            .set(
+                &format!("mcp:oauth:{}:tokens", oauth_server_key_of(&config).unwrap()),
+                &serde_json::json!({
+                    "tokens": {
+                        "access_token": "stale-access-secret",
+                        "refresh_token": "persisted-refresh-secret",
+                        "token_type": "Bearer",
+                        "expires_in": 3600
+                    },
+                    "expiresAt": now_epoch_ms + 1_000
+                })
+                .to_string(),
+            )
             .await
             .unwrap();
 
