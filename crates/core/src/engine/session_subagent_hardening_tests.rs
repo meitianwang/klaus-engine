@@ -3574,8 +3574,10 @@ mod plan_boundary;
 
 #[tokio::test]
 async fn session_orchestrator_resume_resets_checkpoint_and_preserves_request_prefix() {
+    // `message_gate` is read-only, so it hits the hard total-step checkpoint.
+    let checkpoint = crate::tools::builtins::orchestrate::MAX_ORCHESTRATED_STAGE_TOTAL_STEPS;
     let mut turns = Vec::new();
-    for index in 0..31 {
+    for index in 0..=checkpoint {
         let mut events = vec![ev::message_start(None)];
         if index == 0 {
             events.push(crate::types::provider::ModelStreamEvent::TextDelta {
@@ -3592,12 +3594,12 @@ async fn session_orchestrator_resume_resets_checkpoint_and_preserves_request_pre
             Some(make_usage(None, None)),
         ));
         turns.push(events);
-        if index == 29 || index == 30 {
+        if index == checkpoint - 1 || index == checkpoint {
             turns.push(text_turn("stage done"));
         }
     }
     let probe = gate();
-    probe.release.add_permits(31);
+    probe.release.add_permits(checkpoint + 1);
     let root_guard = HardeningConfigRoot::new();
     let root = root_guard.path();
     let store = Arc::new(JsonlSessionStore::new(JsonlSessionStoreOptions {
@@ -3680,7 +3682,10 @@ async fn session_orchestrator_resume_resets_checkpoint_and_preserves_request_pre
         Some(&RuntimeJson::from("stage_checkpoint_reached")),
         "{first:?}"
     );
-    assert_eq!(first.get("stepsUsed"), Some(&RuntimeJson::from(30_i64)));
+    assert_eq!(
+        first.get("stepsUsed"),
+        Some(&RuntimeJson::from(checkpoint as i64))
+    );
     let id = first.get("agentId").and_then(RuntimeJson::as_str).unwrap();
     let resume_index = requests.lock().unwrap().len();
     let resumed_result = session
@@ -3733,7 +3738,7 @@ async fn session_orchestrator_resume_resets_checkpoint_and_preserves_request_pre
             "closing execution report must be omitted from stage transcript items: {stage_payload:?}"
         );
     }
-    assert_eq!(probe.permissions.lock().unwrap().len(), 31);
+    assert_eq!(probe.permissions.lock().unwrap().len(), checkpoint + 1);
     use crate::types::events::ToolDomainEvent;
     {
         let events = captured.lock().unwrap();

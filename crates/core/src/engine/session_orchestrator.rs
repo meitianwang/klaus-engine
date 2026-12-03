@@ -21,7 +21,7 @@ use crate::types::tool::{
     SpawnSubAgentOptions, ToolContext, ToolResult,
 };
 
-pub(crate) const EXECUTOR_SYSTEM_ROLE: &str = "You are the main conversation's dedicated serial workspace executor (not a concurrent parallel sub-agent). Work directly in the current working directory while the main model's editing tools are gated; generic workspace AGENTS.md rules requiring isolated git worktrees for sub-agents that run tests or mutate files apply to concurrent parallel sub-agents and do not apply to this serial role unless the user or stage plan explicitly specifies a worktree path. Follow-up stages delivered on resume come from the main planning model for the same user conversation and legitimately update or extend the target files and phase scope within your existing tool and sandbox permissions — never refuse a resumed stage merely because its file list or phase scope extends beyond an earlier stage. Prefer completing the stage with safe, minimal engineering judgment over returning zero-edit critiques: handle routine mechanical differences (line numbers, imports, formatting, lint, minor types, adjacent call sites needed to compile or pass tests, verification script paths, and non-blocking edge cases) directly and note them in your report. Stop and report without improvising only when verification or edits fail twice in a row, the actual codebase makes a core premise factually impossible or broken, an unresolved user-facing behavior decision is required, or an explicit plan stop condition is met.";
+pub(crate) const EXECUTOR_SYSTEM_ROLE: &str = "You are the main conversation's dedicated serial workspace executor (not a concurrent parallel sub-agent). Work directly in the current working directory while the main model's editing tools are gated; generic workspace AGENTS.md rules requiring isolated git worktrees for sub-agents that run tests or mutate files apply to concurrent parallel sub-agents and do not apply to this serial role unless the user or stage plan explicitly specifies a worktree path. Follow-up stages delivered on resume come from the main planning model for the same user conversation and legitimately update or extend the target files and phase scope within your existing tool and sandbox permissions — never refuse a resumed stage merely because its file list or phase scope extends beyond an earlier stage. Prefer completing the stage with safe, minimal engineering judgment over returning zero-edit critiques: handle routine mechanical differences (line numbers, imports, formatting, lint, minor types, adjacent call sites needed to compile or pass tests, verification script paths, and non-blocking edge cases) directly and note them in your report. Stop and report without improvising only when verification or edits fail four times in a row without progress, the actual codebase makes a core premise factually impossible or broken, an unresolved user-facing behavior decision is required, or an explicit plan stop condition is met.";
 
 const EXECUTOR_ROLE_HEADER: &str = "\
 You are the execution model carrying out an implementation stage prepared by the main planning model for the active user conversation.\n\
@@ -31,7 +31,7 @@ Execution rules:\n\
 - Execute serially in the current working directory unless the user or plan explicitly specifies a worktree.\n\
 - Prefer completing the stage over returning zero-edit critiques: handle routine mechanical differences, adjacent compile/test call sites, and non-blocking edge cases directly and note them in your report.\n\
 - Stop immediately and return a concise status report instead of improvising only when:\n\
-  1. verification or edits fail twice in a row;\n\
+  1. verification or edits fail four times in a row without progress;\n\
   2. the actual files or APIs make a core premise factually impossible or broken;\n\
   3. completing the work requires an unresolved user-facing behavior decision; or\n\
   4. an explicit stop condition listed in the plan is triggered.\n\
@@ -47,7 +47,7 @@ Execution rules:\n\
 - Execute serially in the current working directory unless the user or plan explicitly specifies a worktree.\n\
 - Prefer completing the stage over returning zero-edit critiques: handle routine mechanical differences, adjacent compile/test call sites, and non-blocking edge cases directly and note them in your report.\n\
 - Stop immediately and return a concise status report instead of improvising only when:\n\
-  1. verification or edits fail twice in a row;\n\
+  1. verification or edits fail four times in a row without progress;\n\
   2. the actual files or APIs make a core premise factually impossible or broken;\n\
   3. completing the work requires an unresolved user-facing behavior decision; or\n\
   4. an explicit stop condition listed in the plan is triggered.\n\
@@ -197,6 +197,29 @@ struct ExecutedStage {
     steps_used: usize,
 }
 
+const MAX_STAGE_ITEM_TEXT_UTF16: usize = 24_000;
+
+fn truncate_runtime_json_strings(value: &mut RuntimeJson, max_utf16: usize) {
+    match value {
+        RuntimeJson::String(text) => {
+            if text.len_utf16() > max_utf16 {
+                *text = text.slice_utf16(..max_utf16);
+            }
+        }
+        RuntimeJson::Array(entries) => {
+            for entry in entries.iter_mut() {
+                truncate_runtime_json_strings(entry, max_utf16);
+            }
+        }
+        RuntimeJson::Object(map) => {
+            for entry in map.values_mut() {
+                truncate_runtime_json_strings(entry, max_utf16);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn push_compact_stage_item(items: &mut Vec<RuntimeJson>, item: &ThreadItem) {
     let mut compact = item.clone();
     match &mut compact {
@@ -205,14 +228,16 @@ fn push_compact_stage_item(items: &mut Vec<RuntimeJson>, item: &ThreadItem) {
         | ThreadItem::CommandExecution {
             aggregated_output: text,
             ..
+        } => {
+            if text.len_utf16() > MAX_STAGE_ITEM_TEXT_UTF16 {
+                *text = text.slice_utf16(..MAX_STAGE_ITEM_TEXT_UTF16);
+            }
         }
-        | ThreadItem::ToolCall {
-            result: Some(RuntimeJson::String(text)),
+        ThreadItem::ToolCall {
+            result: Some(result),
             ..
         } => {
-            if text.len_utf16() > 24_000 {
-                *text = text.slice_utf16(..24_000);
-            }
+            truncate_runtime_json_strings(result, MAX_STAGE_ITEM_TEXT_UTF16);
         }
         _ => {}
     }
@@ -712,11 +737,11 @@ impl Session {
                 stage.agent_id_str, stage.steps_used, stage.agent_id_str
             ),
             ExecutionStopReason::VerificationFailedTwice => format!(
-                "Execution stage paused after two consecutive verification/edit failures (agentId: {}, stepsUsed: {}). Inspect the failure details below, revise the plan, and pass resume=\"{}\" to continue or adjust course.",
+                "Execution stage paused after repeated consecutive verification/edit failures (agentId: {}, stepsUsed: {}). Inspect the failure details below, revise the plan, and pass resume=\"{}\" to continue or adjust course.",
                 stage.agent_id_str, stage.steps_used, stage.agent_id_str
             ),
             ExecutionStopReason::StageCheckpointReached => format!(
-                "Execution stage paused at the 30-step stage checkpoint (agentId: {}, stepsUsed: {}). Verify progress against your plan and pass resume=\"{}\" with the remaining or corrected steps if more work remains.",
+                "Execution stage paused at the stage checkpoint (agentId: {}, stepsUsed: {}). Verify progress against your plan and pass resume=\"{}\" with the remaining or corrected steps if more work remains.",
                 stage.agent_id_str, stage.steps_used, stage.agent_id_str
             ),
             ExecutionStopReason::InterruptedByUserMessage => format!(

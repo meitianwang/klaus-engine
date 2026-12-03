@@ -32,13 +32,19 @@ use crate::types::tool::{
 
 pub const ORCHESTRATE_EXECUTION_TOOL_NAME: &str = "orchestrate_execution";
 
-/// Maximum tool invocations permitted in a single execution stage before
-/// returning a checkpoint report to the main model.
-pub const MAX_ORCHESTRATED_STAGE_STEPS: usize = 30;
+/// Maximum non-read-only execution or verification tool invocations permitted
+/// in a single execution stage before returning a checkpoint report to the main
+/// model. Read-only inspection calls do not burn this budget up to
+/// [`MAX_ORCHESTRATED_STAGE_TOTAL_STEPS`].
+pub const MAX_ORCHESTRATED_STAGE_STEPS: usize = 60;
+
+/// Hard upper bound on all tool invocations (including read-only inspection)
+/// within a single execution stage.
+pub const MAX_ORCHESTRATED_STAGE_TOTAL_STEPS: usize = 120;
 
 /// Consecutive verification or mutation failures allowed before halting blind
 /// retries and returning control to the main model.
-pub const MAX_CONSECUTIVE_EXECUTION_FAILURES: usize = 2;
+pub const MAX_CONSECUTIVE_EXECUTION_FAILURES: usize = 4;
 
 const PLANNER_GATED_EDIT_TOOLS: &[&str] = &[
     "write",
@@ -370,38 +376,26 @@ impl ExecutionStopReason {
             Self::InterruptedByUserMessage => "interrupted_by_user_message",
         }
     }
-
-    fn lock_message(self) -> &'static str {
-        match self {
-            Self::Completed => "",
-            Self::VerificationFailedTwice => {
-                "Two consecutive verification or edit steps failed. Further tool calls are locked for this stage: stop attempting fixes and return a concise status report now (completed changes, exact failure details, and what requires re-planning)."
-            }
-            Self::StageCheckpointReached => {
-                "Stage checkpoint reached (30 tool invocations). Further tool calls are locked for this stage: return a concise status report now (completed steps, verification results, and remaining steps)."
-            }
-            Self::InterruptedByUserMessage => {
-                "A new user message arrived in the main conversation. Further tool calls are locked: stop immediately and return a concise status report of completed and remaining work so the main model can address the user's message."
-            }
-        }
-    }
 }
 
 /// Shared runtime state tracking deterministic guardrails across one execution leg.
 pub struct OrchestratedExecutionGuard {
     steps_used: AtomicUsize,
+    action_steps_used: AtomicUsize,
     consecutive_failures: AtomicUsize,
     stop_reason: Mutex<Option<ExecutionStopReason>>,
     has_pending_user_input: Arc<dyn Fn() -> bool + Send + Sync>,
     max_steps: usize,
+    max_total_steps: usize,
     max_consecutive_failures: usize,
 }
 
 impl OrchestratedExecutionGuard {
     pub fn new(has_pending_user_input: Arc<dyn Fn() -> bool + Send + Sync>) -> Arc<Self> {
-        Self::with_limits(
+        Self::with_step_limits(
             has_pending_user_input,
             MAX_ORCHESTRATED_STAGE_STEPS,
+            MAX_ORCHESTRATED_STAGE_TOTAL_STEPS,
             MAX_CONSECUTIVE_EXECUTION_FAILURES,
         )
     }
@@ -411,12 +405,30 @@ impl OrchestratedExecutionGuard {
         max_steps: usize,
         max_consecutive_failures: usize,
     ) -> Arc<Self> {
+        let action_limit = max_steps.max(1);
+        Self::with_step_limits(
+            has_pending_user_input,
+            action_limit,
+            action_limit.saturating_mul(2),
+            max_consecutive_failures,
+        )
+    }
+
+    pub fn with_step_limits(
+        has_pending_user_input: Arc<dyn Fn() -> bool + Send + Sync>,
+        max_steps: usize,
+        max_total_steps: usize,
+        max_consecutive_failures: usize,
+    ) -> Arc<Self> {
+        let action_limit = max_steps.max(1);
         Arc::new(Self {
             steps_used: AtomicUsize::new(0),
+            action_steps_used: AtomicUsize::new(0),
             consecutive_failures: AtomicUsize::new(0),
             stop_reason: Mutex::new(None),
             has_pending_user_input,
-            max_steps: max_steps.max(1),
+            max_steps: action_limit,
+            max_total_steps: max_total_steps.max(action_limit),
             max_consecutive_failures: max_consecutive_failures.max(1),
         })
     }
@@ -425,26 +437,49 @@ impl OrchestratedExecutionGuard {
         self.steps_used.load(Ordering::Acquire)
     }
 
+    pub fn action_steps_used(&self) -> usize {
+        self.action_steps_used.load(Ordering::Acquire)
+    }
+
     pub fn stop_reason(&self) -> ExecutionStopReason {
         self.stop_reason
             .lock_recover()
             .unwrap_or(ExecutionStopReason::Completed)
     }
 
+    fn lock_message(&self, reason: ExecutionStopReason) -> String {
+        match reason {
+            ExecutionStopReason::Completed => String::new(),
+            ExecutionStopReason::VerificationFailedTwice => format!(
+                "{} consecutive verification or edit steps failed. Further tool calls are locked for this stage: stop attempting fixes and return a concise status report now (completed changes, exact failure details, and what requires re-planning).",
+                self.max_consecutive_failures
+            ),
+            ExecutionStopReason::StageCheckpointReached => format!(
+                "Stage checkpoint reached ({} execution steps / {} total tool invocations). Further tool calls are locked for this stage: return a concise status report now (completed steps, verification results, and remaining steps).",
+                self.max_steps, self.max_total_steps
+            ),
+            ExecutionStopReason::InterruptedByUserMessage => {
+                "A new user message arrived in the main conversation. Further tool calls are locked: stop immediately and return a concise status report of completed and remaining work so the main model can address the user's message."
+                    .to_string()
+            }
+        }
+    }
+
     fn check_before_call(&self) -> Result<(), ToolError> {
         if let Some(reason) = *self.stop_reason.lock_recover() {
-            return Err(ToolError::new(reason.lock_message()));
+            return Err(ToolError::new(self.lock_message(reason)));
         }
         if (self.has_pending_user_input)() {
             let mut guard = self.stop_reason.lock_recover();
             let reason = *guard.get_or_insert(ExecutionStopReason::InterruptedByUserMessage);
-            return Err(ToolError::new(reason.lock_message()));
+            return Err(ToolError::new(self.lock_message(reason)));
         }
-        let current = self.steps_used.load(Ordering::Acquire);
-        if current >= self.max_steps {
+        let action_steps = self.action_steps_used.load(Ordering::Acquire);
+        let total_steps = self.steps_used.load(Ordering::Acquire);
+        if action_steps >= self.max_steps || total_steps >= self.max_total_steps {
             let mut guard = self.stop_reason.lock_recover();
             let reason = *guard.get_or_insert(ExecutionStopReason::StageCheckpointReached);
-            return Err(ToolError::new(reason.lock_message()));
+            return Err(ToolError::new(self.lock_message(reason)));
         }
         Ok(())
     }
@@ -453,13 +488,20 @@ impl OrchestratedExecutionGuard {
         &self,
         tool_name: &RuntimeString,
         failed: bool,
+        read_only_tool: bool,
         read_only_inspection: bool,
-    ) -> Option<&'static str> {
-        let step = self.steps_used.fetch_add(1, Ordering::AcqRel) + 1;
+    ) -> Option<String> {
+        let total_steps = self.steps_used.fetch_add(1, Ordering::AcqRel) + 1;
+        let is_read_only = read_only_tool || read_only_inspection;
+        let action_steps = if is_read_only {
+            self.action_steps_used.load(Ordering::Acquire)
+        } else {
+            self.action_steps_used.fetch_add(1, Ordering::AcqRel) + 1
+        };
         let tracked = EXECUTOR_VERIFICATION_OR_EDIT_TOOLS
             .iter()
             .any(|candidate| tool_name == *candidate);
-        if tracked && !read_only_inspection {
+        if tracked && !is_read_only {
             if failed {
                 let count = self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
                 if count >= self.max_consecutive_failures {
@@ -467,17 +509,17 @@ impl OrchestratedExecutionGuard {
                     if guard.is_none() {
                         *guard = Some(ExecutionStopReason::VerificationFailedTwice);
                     }
-                    return Some(ExecutionStopReason::VerificationFailedTwice.lock_message());
+                    return Some(self.lock_message(ExecutionStopReason::VerificationFailedTwice));
                 }
             } else {
                 self.consecutive_failures.store(0, Ordering::Release);
             }
         }
-        if step >= self.max_steps {
+        if action_steps >= self.max_steps || total_steps >= self.max_total_steps {
             let mut guard = self.stop_reason.lock_recover();
             if guard.is_none() {
                 *guard = Some(ExecutionStopReason::StageCheckpointReached);
-                return Some(ExecutionStopReason::StageCheckpointReached.lock_message());
+                return Some(self.lock_message(ExecutionStopReason::StageCheckpointReached));
             }
         }
         None
@@ -719,25 +761,30 @@ impl Tool for OrchestratedExecutorGuardTool {
     ) -> Result<ToolResult, ToolError> {
         self.guard.check_before_call()?;
         let tool_name = self.inner.name();
+        let read_only_tool = self.inner.is_read_only(&input);
         let read_only_inspection =
             tool_name == "bash" && is_read_only_inspection_bash_command(&input, ctx);
         match self.inner.call(input, ctx, on_progress).await {
             Ok(result) => {
                 let failed = result.serializable.is_error == Some(true);
-                if let Some(notice) =
-                    self.guard
-                        .record_outcome(&tool_name, failed, read_only_inspection)
-                {
-                    Ok(Self::append_notice(result, notice))
+                if let Some(notice) = self.guard.record_outcome(
+                    &tool_name,
+                    failed,
+                    read_only_tool,
+                    read_only_inspection,
+                ) {
+                    Ok(Self::append_notice(result, &notice))
                 } else {
                     Ok(result)
                 }
             }
             Err(error) => {
-                if let Some(notice) =
-                    self.guard
-                        .record_outcome(&tool_name, true, read_only_inspection)
-                {
+                if let Some(notice) = self.guard.record_outcome(
+                    &tool_name,
+                    true,
+                    read_only_tool,
+                    read_only_inspection,
+                ) {
                     Err(ToolError::new(
                         error
                             .message
@@ -759,6 +806,7 @@ impl Tool for OrchestratedExecutorGuardTool {
     ) -> Result<ToolResult, ToolError> {
         self.guard.check_before_call()?;
         let tool_name = self.inner.name();
+        let read_only_tool = self.inner.is_read_only(&input);
         let read_only_inspection =
             tool_name == "bash" && is_read_only_inspection_bash_command(&input, ctx);
         match self
@@ -768,20 +816,24 @@ impl Tool for OrchestratedExecutorGuardTool {
         {
             Ok(result) => {
                 let failed = result.serializable.is_error == Some(true);
-                if let Some(notice) =
-                    self.guard
-                        .record_outcome(&tool_name, failed, read_only_inspection)
-                {
-                    Ok(Self::append_notice(result, notice))
+                if let Some(notice) = self.guard.record_outcome(
+                    &tool_name,
+                    failed,
+                    read_only_tool,
+                    read_only_inspection,
+                ) {
+                    Ok(Self::append_notice(result, &notice))
                 } else {
                     Ok(result)
                 }
             }
             Err(error) => {
-                if let Some(notice) =
-                    self.guard
-                        .record_outcome(&tool_name, true, read_only_inspection)
-                {
+                if let Some(notice) = self.guard.record_outcome(
+                    &tool_name,
+                    true,
+                    read_only_tool,
+                    read_only_inspection,
+                ) {
                     Err(ToolError::new(
                         error
                             .message
@@ -1009,19 +1061,53 @@ mod tests {
     #[tokio::test]
     async fn executor_guard_locks_on_stage_checkpoint_and_user_interruption() {
         let guard = OrchestratedExecutionGuard::with_limits(Arc::new(|| false), 2, 2);
-        let wrapped =
-            wrap_orchestrated_executor_tools(vec![DummyTool::erased("read", false)], guard.clone());
+        let wrapped = wrap_orchestrated_executor_tools(
+            vec![
+                DummyTool::erased("read", false),
+                DummyTool::erased("edit", false),
+            ],
+            guard.clone(),
+        );
         let read = &wrapped[0];
+        let edit = &wrapped[1];
         let ctx = make_ctx("/tmp");
         let empty = RuntimeJson::Object(Default::default());
 
+        // Read-only calls do not burn the action-step budget.
         read.call(empty.clone(), &ctx, None).await.unwrap();
         read.call(empty.clone(), &ctx, None).await.unwrap();
+        assert_eq!(guard.steps_used(), 2);
+        assert_eq!(guard.action_steps_used(), 0);
+        assert_eq!(guard.stop_reason(), ExecutionStopReason::Completed);
+        assert!(read.parse_input(&empty).is_ok());
+
+        // Reaching the action-step limit locks the stage.
+        edit.call(empty.clone(), &ctx, None).await.unwrap();
+        edit.call(empty.clone(), &ctx, None).await.unwrap();
+        assert_eq!(guard.steps_used(), 4);
+        assert_eq!(guard.action_steps_used(), 2);
         assert_eq!(
             guard.stop_reason(),
             ExecutionStopReason::StageCheckpointReached
         );
         assert!(read.parse_input(&empty).is_err());
+
+        // Pure read-only loops still stop at the hard total-step ceiling.
+        let read_guard = OrchestratedExecutionGuard::with_step_limits(Arc::new(|| false), 2, 3, 2);
+        let read_only = wrap_orchestrated_executor_tools(
+            vec![DummyTool::erased("read", false)],
+            read_guard.clone(),
+        );
+        for _ in 0..3 {
+            read_only[0].call(empty.clone(), &ctx, None).await.unwrap();
+        }
+        assert_eq!(read_guard.action_steps_used(), 0);
+        assert_eq!(read_guard.steps_used(), 3);
+        assert_eq!(
+            read_guard.stop_reason(),
+            ExecutionStopReason::StageCheckpointReached
+        );
+        assert!(read_only[0].parse_input(&empty).is_err());
 
         let preempted = OrchestratedExecutionGuard::with_limits(Arc::new(|| true), 30, 2);
         let wrapped_preempt = wrap_orchestrated_executor_tools(
@@ -1033,5 +1119,42 @@ mod tests {
             preempted.stop_reason(),
             ExecutionStopReason::InterruptedByUserMessage
         );
+    }
+
+    #[tokio::test]
+    async fn default_guard_allows_diagnostic_test_runs_and_edit_reset_before_locking() {
+        let guard = OrchestratedExecutionGuard::new(Arc::new(|| false));
+        let wrapped = wrap_orchestrated_executor_tools(
+            vec![
+                DummyTool::erased("bash", true),
+                DummyTool::erased("edit", false),
+            ],
+            guard.clone(),
+        );
+        let failing_bash = &wrapped[0];
+        let ok_edit = &wrapped[1];
+        let ctx = make_ctx("/tmp");
+        let empty = RuntimeJson::Object(Default::default());
+
+        // Three failing diagnostic test runs do not trip the default 4-failure breaker.
+        for _ in 0..3 {
+            failing_bash.call(empty.clone(), &ctx, None).await.unwrap();
+            assert_eq!(guard.stop_reason(), ExecutionStopReason::Completed);
+        }
+        // A successful edit resets the failure streak.
+        ok_edit.call(empty.clone(), &ctx, None).await.unwrap();
+        assert_eq!(guard.stop_reason(), ExecutionStopReason::Completed);
+
+        // Four consecutive failures without recovery still lock the stage.
+        for _ in 0..3 {
+            failing_bash.call(empty.clone(), &ctx, None).await.unwrap();
+            assert_eq!(guard.stop_reason(), ExecutionStopReason::Completed);
+        }
+        failing_bash.call(empty.clone(), &ctx, None).await.unwrap();
+        assert_eq!(
+            guard.stop_reason(),
+            ExecutionStopReason::VerificationFailedTwice
+        );
+        assert!(failing_bash.parse_input(&empty).is_err());
     }
 }
