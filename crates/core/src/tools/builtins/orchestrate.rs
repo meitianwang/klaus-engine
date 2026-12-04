@@ -26,8 +26,8 @@ use crate::types::errors::ToolError;
 use crate::types::json::{Json, JsonSchema};
 use crate::types::permission::PermissionResult;
 use crate::types::tool::{
-    BrowserDependencyPersistence, PathTargets, PlanningToolCapability, Tool, ToolContext,
-    ToolExposure, ToolInputKind, ToolProgress, ToolResult, ValidationResult,
+    BrowserDependencyPersistence, PathTargets, PermissionPathKind, PlanningToolCapability, Tool,
+    ToolContext, ToolExposure, ToolInputKind, ToolProgress, ToolResult, ValidationResult,
 };
 
 pub const ORCHESTRATE_EXECUTION_TOOL_NAME: &str = "orchestrate_execution";
@@ -356,6 +356,9 @@ impl Tool for OrchestrationPlannerGateTool {
     }
     fn get_raw_path(&self, input: &Json) -> Option<Json> {
         self.inner.get_raw_path(input)
+    }
+    fn permission_path_kind(&self) -> Option<PermissionPathKind> {
+        self.inner.permission_path_kind()
     }
 }
 
@@ -858,6 +861,9 @@ impl Tool for OrchestratedExecutorGuardTool {
     fn get_raw_path(&self, input: &Json) -> Option<Json> {
         self.inner.get_raw_path(input)
     }
+    fn permission_path_kind(&self) -> Option<PermissionPathKind> {
+        self.inner.permission_path_kind()
+    }
 }
 
 #[cfg(test)]
@@ -905,6 +911,13 @@ mod tests {
         fn is_read_only(&self, _input: &Json) -> bool {
             self.name == "read"
         }
+        fn permission_path_kind(&self) -> Option<PermissionPathKind> {
+            match self.name {
+                "read" => Some(PermissionPathKind::Read),
+                "write" | "edit" => Some(PermissionPathKind::Edit),
+                _ => None,
+            }
+        }
         async fn call(
             &self,
             _input: Json,
@@ -917,6 +930,44 @@ mod tests {
                 self.fail,
             ))
         }
+    }
+
+    #[test]
+    fn wrappers_preserve_permission_path_kind() {
+        let mut planner_tools = vec![
+            DummyTool::erased("read", false),
+            DummyTool::erased("write", false),
+            DummyTool::erased("bash", false),
+        ];
+        wrap_orchestration_planner_tools(&mut planner_tools);
+        assert_eq!(
+            planner_tools[0].permission_path_kind(),
+            Some(PermissionPathKind::Read)
+        );
+        assert_eq!(
+            planner_tools[1].permission_path_kind(),
+            Some(PermissionPathKind::Edit)
+        );
+        assert_eq!(planner_tools[2].permission_path_kind(), None);
+
+        let guard = OrchestratedExecutionGuard::new(Arc::new(|| false));
+        let executor_tools = wrap_orchestrated_executor_tools(
+            vec![
+                DummyTool::erased("read", false),
+                DummyTool::erased("write", false),
+                DummyTool::erased("bash", false),
+            ],
+            guard,
+        );
+        assert_eq!(
+            executor_tools[0].permission_path_kind(),
+            Some(PermissionPathKind::Read)
+        );
+        assert_eq!(
+            executor_tools[1].permission_path_kind(),
+            Some(PermissionPathKind::Edit)
+        );
+        assert_eq!(executor_tools[2].permission_path_kind(), None);
     }
 
     #[test]

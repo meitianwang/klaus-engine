@@ -10,6 +10,9 @@
 //! - The file header records what broke, the one-line root cause, and the
 //!   fixing commit / work item for traceability.
 
+#[path = "regressions/r20261204_orchestrated_executor_workspace_write_permission.rs"]
+mod r20261204_orchestrated_executor_workspace_write_permission;
+
 #[path = "regressions/r20261202_orchestration_guardrails_and_stage_compaction.rs"]
 mod r20261202_orchestration_guardrails_and_stage_compaction;
 
