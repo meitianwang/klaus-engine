@@ -451,7 +451,7 @@ pub async fn cancel(owner: usize, id: &str) -> Value {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     #[tokio::test]
     async fn browser_start_registers_an_independent_device_and_validates_the_pkce_callback() {
         use bytes::Bytes;

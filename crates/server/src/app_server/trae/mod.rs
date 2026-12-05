@@ -42,7 +42,11 @@ pub(super) fn config_root() -> PathBuf {
             std::env::var_os("KLAUS_CONFIG_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| {
-                    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".klaus")
+                    std::env::var_os("HOME")
+                        .or_else(|| std::env::var_os("USERPROFILE"))
+                        .map(PathBuf::from)
+                        .unwrap_or_default()
+                        .join(".klaus")
                 })
         })
 }
