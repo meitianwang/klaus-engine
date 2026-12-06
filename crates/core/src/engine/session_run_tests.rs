@@ -207,13 +207,11 @@ use std::sync::Condvar;
 use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-#[cfg(unix)]
 struct ConfigEnvGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
     previous: Option<String>,
 }
 
-#[cfg(unix)]
 impl ConfigEnvGuard {
     fn set(value: &str) -> Self {
         let lock = crate::test_support::CONFIG_ENV_LOCK
@@ -228,7 +226,6 @@ impl ConfigEnvGuard {
     }
 }
 
-#[cfg(unix)]
 impl Drop for ConfigEnvGuard {
     fn drop(&mut self) {
         match &self.previous {

@@ -302,6 +302,30 @@ impl PlanningRuntime {
             Ok(())
         })
     }
+    pub fn open_progress_steps(&self) -> Vec<String> {
+        let s = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(progress) = &s.snapshot.progress else {
+            return Vec::new();
+        };
+        let Some(items) = progress.get("plan").and_then(RuntimeJson::as_array) else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .filter_map(|item| {
+                let obj = item.as_object()?;
+                let status = obj.get("status")?.as_str()?.try_to_utf8().ok()?;
+                if status != "pending" && status != "in_progress" {
+                    return None;
+                }
+                let step = obj.get("step")?.as_str()?.try_to_utf8().ok()?;
+                Some(format!("[{status}] {step}"))
+            })
+            .collect()
+    }
     pub async fn update_progress(
         &self,
         progress: RuntimeJson,

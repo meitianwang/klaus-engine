@@ -498,8 +498,39 @@ impl Tool for UpdateGoalTool {
         {
             return Ok(goal_error("This turn has not adopted a goal generation; read the current goal before a new explicit turn."));
         }
+        let open_tasks = if status == ThreadGoalStatus::Complete && runtime.is_task_plan_used() {
+            if let Some(list_id) = ctx.task_list_id.as_ref() {
+                crate::tasks::task_store::list_plan_tasks(list_id, ctx.task_plan.as_ref())
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|task| {
+                        task.status != crate::tasks::task_store::TaskStatus::Completed
+                            && !task
+                                .metadata
+                                .as_ref()
+                                .and_then(|meta| meta.get("_internal"))
+                                .and_then(RuntimeJson::as_bool)
+                                .unwrap_or(false)
+                    })
+                    .filter_map(|task| {
+                        let subject = task.subject.try_to_utf8().ok()?;
+                        Some(format!("[{}] {}", task.status.as_str(), subject))
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         let outcome = runtime
-            .update_goal_status_for_tool_with_signal(status, expected.as_ref(), &ctx.signal)
+            .update_goal_status_for_tool_with_open_tasks(
+                status,
+                expected.as_ref(),
+                &ctx.signal,
+                &open_tasks,
+            )
             .await;
         match outcome {
             GoalUpdateOutcome::Updated(goal) => {

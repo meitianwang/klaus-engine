@@ -218,6 +218,104 @@ fn join_lines(values: &[RuntimeString]) -> RuntimeString {
     output
 }
 
+// ---- Active thread goal contract ----
+
+/// Active goal execution contract that must remain visible if mid-turn
+/// compaction drops the turn's meta goal context message.
+pub(crate) struct ActiveGoalSection {
+    text: Option<RuntimeString>,
+    payload: Option<String>,
+}
+
+impl ActiveGoalSection {
+    pub(crate) fn new(
+        goal: Option<(crate::goal::types::ThreadGoal, bool)>,
+        messages: &[Message],
+    ) -> Self {
+        let Some((goal, progress_enabled)) = goal else {
+            return Self {
+                text: None,
+                payload: None,
+            };
+        };
+        if goal.status != crate::goal::types::ThreadGoalStatus::Active {
+            return Self {
+                text: None,
+                payload: None,
+            };
+        }
+        let escaped = crate::goal::steering::escape_xml_text(
+            &goal.objective.try_to_utf8().unwrap_or_default(),
+        );
+        let tagged_objective = format!("<objective>\n{escaped}\n</objective>");
+        let tagged_edited = format!("<untrusted_objective>\n{escaped}\n</untrusted_objective>");
+        let mut has_unwrapped_audit = false;
+        let mut has_unwrapped_objective = false;
+        for message in messages {
+            let Message::User(user) = message else {
+                continue;
+            };
+            if user.is_meta != Some(true) {
+                continue;
+            }
+            for block in &user.content {
+                let ContentBlock::Text(text) = block else {
+                    continue;
+                };
+                if text.harness_envelope.is_some() {
+                    continue;
+                }
+                let Ok(rendered) = text.text.try_to_utf8() else {
+                    continue;
+                };
+                if rendered.contains("Completion audit:") {
+                    has_unwrapped_audit = true;
+                }
+                if rendered.contains(&tagged_objective) || rendered.contains(&tagged_edited) {
+                    has_unwrapped_objective = true;
+                }
+            }
+        }
+        if has_unwrapped_audit && has_unwrapped_objective {
+            return Self {
+                text: None,
+                payload: None,
+            };
+        }
+        let payload = crate::goal::steering::retained_active_goal_prompt(&goal, progress_enabled);
+        Self {
+            text: Some(RuntimeString::from(payload.as_str())),
+            payload: Some(payload),
+        }
+    }
+}
+
+impl RetainedFragmentSection for ActiveGoalSection {
+    fn matches_retained_fragment(&self, role: &str, text: &str) -> bool {
+        role == "user"
+            && retained_payload(text, crate::goal::steering::ACTIVE_GOAL_RETENTION_PREFIX).is_some()
+    }
+
+    fn matches_current_retained_fragment(&self, role: &str, text: &str) -> bool {
+        role == "user"
+            && match (
+                &self.payload,
+                retained_payload(text, crate::goal::steering::ACTIVE_GOAL_RETENTION_PREFIX),
+            ) {
+                (Some(expected), Some(actual)) => actual == expected,
+                _ => false,
+            }
+    }
+
+    fn render_current(&self) -> Option<RetainedFragmentRender> {
+        Some(RetainedFragmentRender {
+            id: "active-goal-contract",
+            order: 5,
+            text: self.text.clone()?,
+        })
+    }
+}
+
 // ---- Running background tasks ----
 
 const RUNNING_TASKS_CLASS_PREFIX: &str = "These background tasks are still running";
@@ -1336,5 +1434,80 @@ mod tests {
         );
         assert!(skill_blocks[0].contains("push-code/SKILL.md"));
         assert!(skill_blocks[0].contains("engine-test/SKILL.md"));
+    }
+
+    #[test]
+    fn active_goal_section_reinjects_only_when_unwrapped_contract_was_compacted_away() {
+        use crate::goal::steering::continuation_prompt;
+        use crate::goal::types::{ThreadGoal, ThreadGoalStatus};
+
+        let mut goal = ThreadGoal {
+            thread_id: "thread-goal-1".into(),
+            goal_id: "goal-gen-1".into(),
+            objective: "Implement every stage of the pipeline and verify each check.".into(),
+            status: ThreadGoalStatus::Active,
+            token_budget: Some(150_000),
+            tokens_used: 1_200,
+            time_used_seconds: 15,
+            created_at_ms: 1,
+            updated_at_ms: 2,
+        };
+        let profile = test_profile("claude-sonnet-4-6");
+
+        // 1. When the unwrapped turn goal prompt is still live in history, zero bytes are injected.
+        let mut live_history = vec![meta_message(
+            "turn-goal-prompt",
+            vec![plain_block(&continuation_prompt(&goal))],
+        )];
+        let skip_section = ActiveGoalSection::new(Some((goal.clone(), true)), &live_history);
+        assert!(skip_section.render_current().is_none());
+        assert!(!reinject_retained_fragments(
+            &mut live_history,
+            &[&skip_section],
+            &|| "goal-skip".to_string(),
+            &profile,
+        ));
+
+        // 2. After mid-turn compaction drops the meta prompt, the full contract is reinjected once.
+        let mut compacted_history = vec![boundary()];
+        let inject_section = ActiveGoalSection::new(Some((goal.clone(), true)), &compacted_history);
+        assert!(inject_section.render_current().is_some());
+        assert!(reinject_retained_fragments(
+            &mut compacted_history,
+            &[&inject_section],
+            &|| "goal-inject-1".to_string(),
+            &profile,
+        ));
+        assert_eq!(class_block_count(&compacted_history, &inject_section), 1);
+
+        // 3. Advancing tokens_used and time_used_seconds keeps the surviving fragment Known (0 bytes).
+        goal.tokens_used = 48_900;
+        goal.time_used_seconds = 640;
+        let later_section = ActiveGoalSection::new(Some((goal.clone(), true)), &compacted_history);
+        assert_eq!(
+            resolve_previous_state(&compacted_history, &later_section),
+            PreviousFragmentState::Known
+        );
+        assert!(!reinject_retained_fragments(
+            &mut compacted_history,
+            &[&later_section],
+            &|| "goal-inject-noop".to_string(),
+            &profile,
+        ));
+
+        // 4. Editing the objective replaces the stale fragment without duplication.
+        goal.objective = "Updated objective: include stage 8 rollback verification.".into();
+        let edited_section = ActiveGoalSection::new(Some((goal, true)), &compacted_history);
+        assert_eq!(
+            resolve_previous_state(&compacted_history, &edited_section),
+            PreviousFragmentState::Unknown
+        );
+        assert!(reinject_retained_fragments(
+            &mut compacted_history,
+            &[&edited_section],
+            &|| "goal-inject-edited".to_string(),
+            &profile,
+        ));
+        assert_eq!(class_block_count(&compacted_history, &edited_section), 1);
     }
 }

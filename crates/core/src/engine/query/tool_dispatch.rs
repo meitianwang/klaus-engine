@@ -311,6 +311,53 @@ pub(super) async fn dispatch_tool_calls(
         shared.config().max_tool_concurrency.max(1) as usize
     ));
     let tools = shared.tools.lock_recover().clone();
+    struct ParallelGoalBatchGuard(Option<Arc<crate::goal::runtime::GoalRuntime>>);
+    impl Drop for ParallelGoalBatchGuard {
+        fn drop(&mut self) {
+            if let Some(goal) = &self.0 {
+                goal.set_parallel_work_in_batch(false);
+            }
+        }
+    }
+    let _goal_batch_guard = if let Some(goal) = &shared.params.goal {
+        let has_update_goal = calls
+            .iter()
+            .any(|call| call.internal_name == crate::goal::tools::UPDATE_GOAL_TOOL_NAME);
+        let has_parallel_work = has_update_goal
+            && calls.iter().any(|call| {
+                let Ok(name) = call.internal_name.try_to_utf8() else {
+                    return true;
+                };
+                if matches!(
+                    name.as_str(),
+                    "get_goal"
+                        | "create_goal"
+                        | "update_goal"
+                        | "update_plan"
+                        | "TaskWrite"
+                        | "TaskCreate"
+                        | "TaskUpdate"
+                        | "TaskGet"
+                        | "TaskList"
+                        | "think"
+                        | "tool_search"
+                        | "mcp_search"
+                        | "plugin_search"
+                        | "skill_search"
+                        | "sleep"
+                ) {
+                    return false;
+                }
+                !tools
+                    .iter()
+                    .find(|tool| tool.name() == call.internal_name)
+                    .is_some_and(|tool| tool.is_goal_state_control())
+            });
+        goal.set_parallel_work_in_batch(has_parallel_work);
+        ParallelGoalBatchGuard(has_parallel_work.then(|| Arc::clone(goal)))
+    } else {
+        ParallelGoalBatchGuard(None)
+    };
     let groups = group_by_concurrency(calls, &tools);
     let mut results: Vec<ToolResultMessage> = Vec::new();
     let mut post_result_notices: Vec<RuntimeString> = Vec::new();
@@ -1530,6 +1577,14 @@ fn execute_tool_call_body(
                     .is_ok_and(|result| !result.serializable.is_error.unwrap_or(false));
                 let execution_tool = call.internal_name == "exec";
                 goal.note_tool_outcome(execution_tool && tool_outcome.is_err(), succeeded);
+                if let Ok(tool_name) = call.internal_name.try_to_utf8() {
+                    goal.note_tool_activity_for_completion_gate(
+                        &tool_name,
+                        tool.is_goal_state_control(),
+                        tool.is_read_only(&call.effective_internal_input),
+                        succeeded,
+                    );
+                }
             }
         }
         match tool_outcome {

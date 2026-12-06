@@ -6,6 +6,7 @@ use super::CompactionRecord;
 use super::QueryParams;
 use crate::context::compact::policy::usable_context_window;
 use crate::context::retained_fragments::reinject_retained_fragments;
+use crate::context::retained_fragments::ActiveGoalSection;
 use crate::context::retained_fragments::InvokedSkillsSection;
 use crate::context::retained_fragments::RecentWorkingFilesSection;
 use crate::context::retained_fragments::RunningTasksSection;
@@ -172,6 +173,14 @@ pub(super) fn reinject_query_retained_fragments(
 ) {
     let config = shared.config();
     let usable_window = usable_context_window(&config);
+    let active_goal = ActiveGoalSection::new(
+        shared
+            .params
+            .goal
+            .as_ref()
+            .and_then(|goal| goal.cached_active_execution_goal()),
+        messages,
+    );
     let running = RunningTasksSection::new(shared.background_tasks.as_ref());
     let surfaced = {
         let surfaced_tools = shared.surfaced.lock_recover();
@@ -200,7 +209,13 @@ pub(super) fn reinject_query_retained_fragments(
     );
     reinject_retained_fragments(
         messages,
-        &[&running, &surfaced, &invoked_skills, &recent_files],
+        &[
+            &active_goal,
+            &running,
+            &surfaced,
+            &invoked_skills,
+            &recent_files,
+        ],
         &|| (shared.deps.uuid)(),
         profile,
     );

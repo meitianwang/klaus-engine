@@ -35,7 +35,10 @@ pub use runtime::{
     GoalContinuation, GoalCreateOutcome, GoalHostUpdate, GoalObserver, GoalRuntime, GoalStopReason,
     GoalUpdateOutcome,
 };
-pub use steering::{budget_limit_prompt, continuation_prompt, objective_updated_prompt};
+pub use steering::{
+    budget_limit_prompt, completion_audit_gate_prompt, continuation_prompt, initial_goal_prompt,
+    objective_updated_prompt, retained_active_goal_prompt,
+};
 pub use tools::{
     create_goal_tools, CREATE_GOAL_TOOL_NAME, GET_GOAL_TOOL_NAME, UPDATE_GOAL_TOOL_NAME,
 };

@@ -1383,6 +1383,10 @@ impl Session {
 
         if let Some(goal) = &goal_runtime {
             goal.set_initial_enabled(init.config.goal && init.config.task_resource_scope.is_none());
+            let planning_for_goal = planning.clone();
+            goal.set_open_progress_reader(Arc::new(move || {
+                planning_for_goal.open_progress_steps()
+            }));
         }
         let meta = SessionMeta {
             id: id.clone(),

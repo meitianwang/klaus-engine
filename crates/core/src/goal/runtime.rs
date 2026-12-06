@@ -79,6 +79,12 @@ struct SafetyState {
     successful_tool: bool,
     empty_turns: u8,
     failed_execution_turns: u8,
+    work_steps: u64,
+    file_edit_steps: u64,
+    audit_challenged_at_file_edit_step: Option<u64>,
+    update_plan_used: bool,
+    task_plan_used: bool,
+    parallel_work_in_batch: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -94,6 +100,14 @@ pub struct GoalRequestIdentity {
 struct GoalPermit<'a> {
     _gate: OwnedMutexGuard<()>,
     _state: SemaphorePermit<'a>,
+}
+struct StatusMutationContext<'a> {
+    expected: Option<&'a RuntimeString>,
+    intent: Option<u64>,
+    durable_intent: Option<i64>,
+    require_safe_json: bool,
+    control_guard: Option<store::GoalControlGuard>,
+    open_task_items: &'a [String],
 }
 pub struct GoalProviderLease {
     _gate: OwnedMutexGuard<()>,
@@ -221,6 +235,8 @@ pub struct GoalRuntime {
     pending_submission_message: Mutex<Option<RuntimeString>>,
     descendants: Mutex<HashMap<String, Option<RuntimeString>>>,
     owned_cache: Mutex<Option<GoalOwnedResourceCache>>,
+    cached_goal: Arc<Mutex<Option<ThreadGoal>>>,
+    open_progress_reader: Mutex<Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>>,
 }
 impl std::fmt::Debug for GoalRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -307,6 +323,8 @@ impl GoalRuntime {
             pending_submission_message: Mutex::new(None),
             descendants: Mutex::new(HashMap::new()),
             owned_cache: Mutex::new(None),
+            cached_goal: Arc::new(Mutex::new(None)),
+            open_progress_reader: Mutex::new(None),
         }
     }
     pub(crate) fn turn_guard(self: &Arc<Self>, epoch: u64) -> GoalTurnGuard {
@@ -845,10 +863,49 @@ impl GoalRuntime {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+    fn cache_goal_snapshot(&self, goal: Option<ThreadGoal>) {
+        *self
+            .cached_goal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = goal;
+    }
+    pub fn set_open_progress_reader(&self, reader: Arc<dyn Fn() -> Vec<String> + Send + Sync>) {
+        *self
+            .open_progress_reader
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reader);
+    }
+    pub(crate) fn open_progress_steps(&self) -> Vec<String> {
+        let reader = self
+            .open_progress_reader
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        reader.map(|f| f()).unwrap_or_default()
+    }
+    pub(crate) fn is_task_plan_used(&self) -> bool {
+        self.safety().task_plan_used
+    }
+    pub(crate) fn cached_active_execution_goal(&self) -> Option<(ThreadGoal, bool)> {
+        if !self.enabled()
+            || !self.execution_enabled.load(Ordering::SeqCst)
+            || self.continuation_suppressed()
+        {
+            return None;
+        }
+        let goal = self
+            .cached_goal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()?;
+        (goal.status == ThreadGoalStatus::Active)
+            .then(|| (goal, self.progress_enabled.load(Ordering::SeqCst)))
+    }
     async fn publish(&self) -> io::Result<GoalSnapshot> {
         let record = store::get_record(&self.thread_key()).await?;
         self.durable_intent
             .store(record.intent_revision, Ordering::SeqCst);
+        self.cache_goal_snapshot(record.goal.clone());
         let snapshot = GoalSnapshot {
             goal: record.goal,
             revision: record.revision,
@@ -861,10 +918,13 @@ impl GoalRuntime {
         Ok(snapshot)
     }
     pub async fn goal(&self) -> io::Result<Option<ThreadGoal>> {
-        store::get_goal(&self.thread_key()).await
+        let goal = store::get_goal(&self.thread_key()).await?;
+        self.cache_goal_snapshot(goal.clone());
+        Ok(goal)
     }
     pub async fn snapshot(&self) -> io::Result<GoalSnapshot> {
         let record = store::get_record(&self.thread_key()).await?;
+        self.cache_goal_snapshot(record.goal.clone());
         Ok(GoalSnapshot {
             goal: record.goal,
             revision: record.revision,
@@ -924,12 +984,15 @@ impl GoalRuntime {
                 ));
             }
         }
+        self.cache_goal_snapshot(record.goal.clone());
         let Some(goal) = record.goal else {
             return Ok(());
         };
         let budget = goal.status == ThreadGoalStatus::BudgetLimited;
         let prompt = if budget {
             budget_limit_prompt(&goal)
+        } else if self.is_submission_turn() {
+            self.initial_goal_prompt(&goal)
         } else {
             self.continuation_prompt(&goal)
         };
@@ -950,6 +1013,12 @@ impl GoalRuntime {
     }
     pub fn set_progress_tool_enabled(&self, enabled: bool) {
         self.progress_enabled.store(enabled, Ordering::SeqCst);
+    }
+    fn initial_goal_prompt(&self, goal: &ThreadGoal) -> String {
+        crate::goal::steering::initial_goal_prompt_with_progress(
+            goal,
+            self.progress_enabled.load(Ordering::SeqCst),
+        )
     }
     fn continuation_prompt(&self, goal: &ThreadGoal) -> String {
         crate::goal::steering::continuation_prompt_with_progress(
@@ -1241,6 +1310,67 @@ impl GoalRuntime {
             safety.executed_failure = true;
         }
     }
+    pub(crate) fn set_parallel_work_in_batch(&self, active: bool) {
+        self.safety().parallel_work_in_batch = active;
+    }
+    pub(crate) fn note_tool_activity_for_completion_gate(
+        &self,
+        tool_name: &str,
+        is_goal_control: bool,
+        is_read_only: bool,
+        succeeded: bool,
+    ) {
+        if is_goal_control {
+            return;
+        }
+        let mut safety = self.safety();
+        if !safety.execution_turn {
+            return;
+        }
+        if tool_name == "update_plan" {
+            if succeeded {
+                safety.update_plan_used = true;
+            }
+            return;
+        }
+        if matches!(tool_name, "TaskWrite" | "TaskCreate" | "TaskUpdate") {
+            if succeeded {
+                safety.task_plan_used = true;
+            }
+            return;
+        }
+        if matches!(
+            tool_name,
+            "TaskGet"
+                | "TaskList"
+                | "think"
+                | "tool_search"
+                | "mcp_search"
+                | "plugin_search"
+                | "skill_search"
+                | "sleep"
+        ) {
+            return;
+        }
+        safety.work_steps = safety.work_steps.saturating_add(1);
+        let is_verification_or_observation_tool = is_read_only
+            || matches!(
+                tool_name,
+                "bash"
+                    | "exec"
+                    | "write_stdin"
+                    | "TaskOutput"
+                    | "Yield"
+                    | "WaitForTeammates"
+                    | "browser"
+                    | "run_preview"
+                    | "web_fetch"
+                    | "web_search"
+            );
+        if !is_verification_or_observation_tool {
+            safety.file_edit_steps = safety.file_edit_steps.saturating_add(1);
+        }
+    }
     pub async fn on_turn_start(&self) -> io::Result<Option<ThreadGoal>> {
         self.on_turn_start_for(false, None, true).await
     }
@@ -1265,6 +1395,7 @@ impl GoalRuntime {
         )
         .await?;
         let record = store::get_record(&self.thread_key()).await?;
+        self.cache_goal_snapshot(record.goal.clone());
         self.durable_intent
             .store(record.intent_revision, Ordering::SeqCst);
         if automatic
@@ -1338,6 +1469,7 @@ impl GoalRuntime {
             safety.empty_final = false;
             safety.executed_failure = false;
             safety.successful_tool = false;
+            safety.parallel_work_in_batch = false;
         }
         self.execution_enabled.store(executing, Ordering::SeqCst);
         if executing && !self.continuation_suppressed() {
@@ -1451,6 +1583,7 @@ impl GoalRuntime {
         let elapsed = self.elapsed_ms();
         let now = self.now_ms();
         let observer = self.observer.clone();
+        let cached_goal = self.cached_goal.clone();
         // The task owns both the database write and its local acknowledgement.
         // Cancelling a caller cannot leave a committed additive write unacknowledged.
         tokio::spawn(async move {
@@ -1529,6 +1662,9 @@ impl GoalRuntime {
             } else {
                 false
             };
+            *cached_goal
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = record.goal.clone();
             if changed {
                 if let Some(observer) = observer {
                     observer(GoalSnapshot {
@@ -1737,10 +1873,18 @@ impl GoalRuntime {
         if !goal.status.is_active() || goal.budget_exhausted() {
             return Ok(GoalContinuation::Stop);
         }
-        Ok(GoalContinuation::Continue {
-            prompt: self.continuation_prompt(&goal),
-            goal,
-        })
+        let is_submission = self
+            .pending_submission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            == Some(&goal.goal_id);
+        let prompt = if is_submission {
+            self.initial_goal_prompt(&goal)
+        } else {
+            self.continuation_prompt(&goal)
+        };
+        Ok(GoalContinuation::Continue { prompt, goal })
     }
     pub async fn on_turn_failed(&self, reason: GoalStopReason) -> io::Result<Option<ThreadGoal>> {
         self.on_turn_failed_bound(reason, self.callback_epoch())
@@ -1866,6 +2010,7 @@ impl GoalRuntime {
         )
         .await?;
         let record = store::get_record(&self.thread_key()).await?;
+        self.cache_goal_snapshot(record.goal.clone());
         if executing && !self.continuation_suppressed() && !record.continuation_deferred {
             if let Some(goal) = record.goal.filter(|goal| goal.status.is_active()) {
                 if was_executing && self.active_generation().as_ref() == Some(&goal.goal_id) {
@@ -2123,6 +2268,12 @@ impl GoalRuntime {
                     safety.generation = Some(created.goal_id.clone());
                     safety.empty_turns = 0;
                     safety.failed_execution_turns = 0;
+                    safety.work_steps = 0;
+                    safety.file_edit_steps = 0;
+                    safety.audit_challenged_at_file_edit_step = None;
+                    safety.update_plan_used = false;
+                    safety.task_plan_used = false;
+                    safety.parallel_work_in_batch = false;
                 }
                 match self.publish().await {
                     Ok(_) => {
@@ -2374,16 +2525,25 @@ impl GoalRuntime {
         } else {
             self.accounting.clear_active_goal_at(self.elapsed_ms());
         }
-        {
-            let mut safety = self.safety();
-            safety.empty_turns = 0;
-            safety.failed_execution_turns = 0;
-        }
-        self.publish().await?;
         let resumed = previous.as_ref().is_none_or(|old| !old.status.is_active());
         let changed = previous
             .as_ref()
             .is_some_and(|old| old.objective != goal.objective);
+        {
+            let mut safety = self.safety();
+            safety.empty_turns = 0;
+            safety.failed_execution_turns = 0;
+            if creating {
+                safety.work_steps = 0;
+                safety.file_edit_steps = 0;
+                safety.audit_challenged_at_file_edit_step = None;
+                safety.update_plan_used = false;
+                safety.task_plan_used = false;
+            } else if resumed || changed {
+                safety.audit_challenged_at_file_edit_step = None;
+            }
+        }
+        self.publish().await?;
         let steer =
             if self.enabled() && !deferred && goal.status.is_active() && (creating || resumed) {
                 Some(self.continuation_prompt(&goal))
@@ -2614,18 +2774,80 @@ impl GoalRuntime {
         identity: Option<&GoalRequestIdentity>,
         signal: &crate::types::abort::AbortSignal,
     ) -> GoalUpdateOutcome {
+        self.update_goal_status_for_tool_with_open_tasks(status, identity, signal, &[])
+            .await
+    }
+    pub async fn update_goal_status_for_tool_with_open_tasks(
+        &self,
+        status: ThreadGoalStatus,
+        identity: Option<&GoalRequestIdentity>,
+        signal: &crate::types::abort::AbortSignal,
+        open_task_items: &[String],
+    ) -> GoalUpdateOutcome {
         if signal.is_cancelled() {
             return GoalUpdateOutcome::Forbidden("The goal request was cancelled".into());
         }
-        self.update_goal_status_with_intent(
+        self.update_goal_status_with_intent_and_tasks(
             status,
-            identity.and_then(|identity| identity.generation.as_ref()),
-            identity.map(|identity| identity.intent),
-            identity.map(|identity| identity.durable_intent),
-            true,
-            Some(self.request_control_guard(signal, identity)),
+            StatusMutationContext {
+                expected: identity.and_then(|identity| identity.generation.as_ref()),
+                intent: identity.map(|identity| identity.intent),
+                durable_intent: identity.map(|identity| identity.durable_intent),
+                require_safe_json: true,
+                control_guard: Some(self.request_control_guard(signal, identity)),
+                open_task_items,
+            },
         )
         .await
+    }
+    fn evaluate_completion_gate(
+        &self,
+        goal: &ThreadGoal,
+        open_task_items: &[String],
+    ) -> Result<(), String> {
+        let open_progress = {
+            let safety = self.safety();
+            if safety.parallel_work_in_batch {
+                return Err(
+                    "Cannot mark the goal complete in the same tool batch as other work or verification calls. Inspect those tool results first, verify every requirement against the objective, and then call update_goal.".into(),
+                );
+            }
+            safety.update_plan_used
+        };
+        let mut unfinished = Vec::new();
+        if open_progress {
+            unfinished.extend(self.open_progress_steps());
+        }
+        let task_used = self.safety().task_plan_used;
+        if task_used {
+            unfinished.extend(open_task_items.iter().cloned());
+        }
+        if !unfinished.is_empty() {
+            let total = unfinished.len();
+            let preview = unfinished
+                .into_iter()
+                .take(6)
+                .map(|item| format!("- {item}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let more = if total > 6 {
+                format!("\n- ... and {} more open item(s)", total - 6)
+            } else {
+                String::new()
+            };
+            return Err(format!(
+                "Cannot mark the goal complete while {total} progress checklist item(s) remain unfinished. Goal status remains \"active\".\n\nOpen checklist items:\n{preview}{more}\n\nFinish and verify the remaining work (or update stale checklist statuses so they accurately reflect verified current state) before calling update_goal with status \"complete\"."
+            ));
+        }
+        let mut safety = self.safety();
+        if safety.work_steps > 0
+            && safety.audit_challenged_at_file_edit_step != Some(safety.file_edit_steps)
+        {
+            safety.audit_challenged_at_file_edit_step = Some(safety.file_edit_steps);
+            drop(safety);
+            return Err(crate::goal::steering::completion_audit_gate_prompt(goal));
+        }
+        Ok(())
     }
     async fn update_goal_status_with_intent(
         &self,
@@ -2636,6 +2858,32 @@ impl GoalRuntime {
         require_safe_json: bool,
         control_guard: Option<store::GoalControlGuard>,
     ) -> GoalUpdateOutcome {
+        self.update_goal_status_with_intent_and_tasks(
+            status,
+            StatusMutationContext {
+                expected,
+                intent,
+                durable_intent,
+                require_safe_json,
+                control_guard,
+                open_task_items: &[],
+            },
+        )
+        .await
+    }
+    async fn update_goal_status_with_intent_and_tasks(
+        &self,
+        status: ThreadGoalStatus,
+        ctx: StatusMutationContext<'_>,
+    ) -> GoalUpdateOutcome {
+        let StatusMutationContext {
+            expected,
+            intent,
+            durable_intent,
+            require_safe_json,
+            control_guard,
+            open_task_items,
+        } = ctx;
         if !matches!(
             status,
             ThreadGoalStatus::Complete | ThreadGoalStatus::Blocked | ThreadGoalStatus::Paused
@@ -2700,6 +2948,11 @@ impl GoalRuntime {
             return GoalUpdateOutcome::Forbidden(
                 "the goal generation changed; read get_goal again".into(),
             );
+        }
+        if require_safe_json && status == ThreadGoalStatus::Complete {
+            if let Err(reason) = self.evaluate_completion_gate(&existing, open_task_items) {
+                return GoalUpdateOutcome::Forbidden(reason);
+            }
         }
         match store::update_goal(
             &self.thread_key(),
@@ -2815,6 +3068,9 @@ impl GoalRuntime {
             let mut safety = self.safety();
             safety.empty_turns = 0;
             safety.failed_execution_turns = 0;
+            if objective_changed || (!previous.status.is_active() && goal.status.is_active()) {
+                safety.audit_challenged_at_file_edit_step = None;
+            }
             safety.in_flight
         };
         let snapshot = self.publish().await?;
