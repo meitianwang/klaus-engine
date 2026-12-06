@@ -1613,23 +1613,28 @@ fn execute_tool_call_body(
                         );
                         hinput.tool_name = Some(call.internal_name.clone());
                         hinput.tool_input = Some(call.effective_internal_input.clone());
-                        hinput.tool_result = Some(to_json_safe(&result.serializable.output));
                         hinput.agent_id = shared.params.agent_id.clone();
-                        let post = bus.dispatch(HookEvent::PostToolUse, &hinput).await;
-                        for m in &post.system_messages {
-                            notify(&shared.q, NotificationLevel::Info, m.clone());
-                        }
-                        if let Some(updated) = &post.updated_tool_output {
-                            model_content = match updated {
-                                Json::String(s) => vec![text_out_exact(s.clone())],
-                                other => vec![text_out_exact(safe_json_text(other))],
-                            };
-                        }
-                        if !post.additional_context.is_empty() {
-                            hook_context.extend(post.additional_context.iter().cloned());
-                        }
-                        if post.aborted {
-                            shared.turn_context.lock_recover().hook_aborted = true;
+                        // Serialize the potentially large tool result only when a
+                        // registered hook's matcher can actually select this call;
+                        // has_match applies the same predicate dispatch uses.
+                        if bus.has_match(HookEvent::PostToolUse, &hinput) {
+                            hinput.tool_result = Some(to_json_safe(&result.serializable.output));
+                            let post = bus.dispatch(HookEvent::PostToolUse, &hinput).await;
+                            for m in &post.system_messages {
+                                notify(&shared.q, NotificationLevel::Info, m.clone());
+                            }
+                            if let Some(updated) = &post.updated_tool_output {
+                                model_content = match updated {
+                                    Json::String(s) => vec![text_out_exact(s.clone())],
+                                    other => vec![text_out_exact(safe_json_text(other))],
+                                };
+                            }
+                            if !post.additional_context.is_empty() {
+                                hook_context.extend(post.additional_context.iter().cloned());
+                            }
+                            if post.aborted {
+                                shared.turn_context.lock_recover().hook_aborted = true;
+                            }
                         }
                     }
                 }

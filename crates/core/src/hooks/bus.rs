@@ -119,6 +119,20 @@ impl HookBus {
         self.hooks.lock().unwrap().iter().any(|h| h.event == event)
     }
 
+    /// Matcher-aware variant of [`HookBus::has`]: true only when at least one
+    /// hook registered for `event` would actually be selected by `dispatch`
+    /// for this input. Callers use it to skip expensive payload fields —
+    /// serializing a large tool result, for example — when no registered hook
+    /// can fire for the call at hand. It applies the same predicate dispatch
+    /// uses, so the gate can never drift from what runs.
+    pub fn has_match(&self, event: HookEvent, input: &HookInput) -> bool {
+        self.hooks
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|h| h.event == event && matches(h, input))
+    }
+
     /// Wire the sink that receives a background hook's outcome when it completes (Session-provided).
     pub fn set_async_sink(&self, sink: AsyncHookSink) {
         *self.async_sink.lock().unwrap() = Some(sink);
@@ -1019,5 +1033,101 @@ mod tests {
     async fn star_and_empty_still_match_every_tool() {
         assert!(fires("*", "Anything", exact_json("{}")).await);
         assert!(fires("", "Anything", exact_json("{}")).await);
+    }
+
+    // ---- has_match (matcher-aware presence gate) ----
+
+    fn post_hook(matcher: Option<&str>) -> Hook {
+        Hook {
+            event: HookEvent::PostToolUse,
+            matcher: matcher.map(str::to_string),
+            handler: fn_handler(|_| HookOutcome::default()),
+            is_async: false,
+        }
+    }
+
+    fn gated(bus: &HookBus, tool_name: &str, tool_input: Json) -> bool {
+        let mut input = base_input(HookEvent::PostToolUse);
+        input.tool_name = Some(RuntimeString::from(tool_name));
+        input.tool_input = Some(tool_input);
+        bus.has_match(HookEvent::PostToolUse, &input)
+    }
+
+    #[test]
+    fn has_match_is_false_when_no_hook_could_be_dispatched() {
+        // No hooks at all.
+        assert!(!gated(&test_bus(vec![]), "Bash", exact_json("{}")));
+        // A hook for another event never gates in a PostToolUse payload.
+        let other = Hook {
+            event: HookEvent::PreToolUse,
+            matcher: None,
+            handler: fn_handler(|_| HookOutcome::default()),
+            is_async: false,
+        };
+        assert!(!gated(&test_bus(vec![other]), "Bash", exact_json("{}")));
+    }
+
+    #[test]
+    fn has_match_follows_every_matcher_flavor() {
+        // No matcher → every tool.
+        let any = test_bus(vec![post_hook(None)]);
+        assert!(gated(&any, "Bash", exact_json("{}")));
+        assert!(gated(&any, "Read", exact_json("{}")));
+        // Pipe-delimited literal list → exact names only.
+        let literal = test_bus(vec![post_hook(Some("Bash|Edit"))]);
+        assert!(gated(&literal, "Bash", exact_json("{}")));
+        assert!(gated(&literal, "Edit", exact_json("{}")));
+        assert!(!gated(&literal, "Read", exact_json("{}")));
+        // Regex → pattern match against the tool name.
+        let regex = test_bus(vec![post_hook(Some("Edit.*"))]);
+        assert!(gated(&regex, "EditNotebook", exact_json("{}")));
+        assert!(!gated(&regex, "Bash", exact_json("{}")));
+        // Rule grammar → tool name plus the command-dependent prefix; the gate
+        // stays conservative only on the command axis, never on the tool axis.
+        let rule = test_bus(vec![post_hook(Some("Bash(git)"))]);
+        assert!(gated(
+            &rule,
+            "Bash",
+            exact_json(r#"{"command":"git status"}"#)
+        ));
+        assert!(!gated(&rule, "Bash", exact_json(r#"{"command":"ls"}"#)));
+        assert!(!gated(
+            &rule,
+            "Read",
+            exact_json(r#"{"command":"git status"}"#)
+        ));
+        // MCP wildcard → tool-name prefix.
+        let mcp = test_bus(vec![post_hook(Some("mcp__github__*"))]);
+        assert!(gated(&mcp, "mcp__github__list_issues", exact_json("{}")));
+        assert!(!gated(&mcp, "Bash", exact_json("{}")));
+    }
+
+    #[tokio::test]
+    async fn has_match_never_drifts_from_what_dispatch_runs() {
+        use std::sync::atomic::AtomicUsize;
+        let ran = Arc::new(AtomicUsize::new(0));
+        let counter = ran.clone();
+        let hook = Hook {
+            event: HookEvent::PostToolUse,
+            matcher: Some("Bash".to_string()),
+            handler: fn_handler(move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                HookOutcome::default()
+            }),
+            is_async: false,
+        };
+        let bus = test_bus(vec![hook]);
+        // A non-matching tool: the gate reports false and dispatch runs nothing.
+        let mut read_input = base_input(HookEvent::PostToolUse);
+        read_input.tool_name = Some(RuntimeString::from("Read"));
+        assert!(!bus.has_match(HookEvent::PostToolUse, &read_input));
+        bus.dispatch(HookEvent::PostToolUse, &read_input).await;
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+        // The matching tool: the gate reports true and dispatch runs the hook.
+        let mut bash_input = base_input(HookEvent::PostToolUse);
+        bash_input.tool_name = Some(RuntimeString::from("Bash"));
+        assert!(bus.has_match(HookEvent::PostToolUse, &bash_input));
+        bus.dispatch(HookEvent::PostToolUse, &bash_input).await;
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
     }
 }
