@@ -43,6 +43,7 @@ pub(super) struct Payload {
     pub message_uuid: Option<String>,
     pub display_uuid: Option<String>,
     pub cursor_epoch: Option<String>,
+    pub phase: Option<String>,
 }
 
 /// A record cannot consume the next line, including when its JSON is corrupt.
@@ -251,7 +252,7 @@ fn object(reader: &mut impl BufRead, scope: &str, out: &mut Vec<u8>) -> io::Resu
             ),
             "payload" => matches!(
                 name.as_str(),
-                "toolUseId" | "messageUuid" | "displayUuid" | "turnId" | "cursorEpoch"
+                "toolUseId" | "messageUuid" | "displayUuid" | "turnId" | "cursorEpoch" | "phase"
             ),
             _ => false,
         };

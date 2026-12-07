@@ -272,6 +272,97 @@ fn signal_name(sig: i32) -> RuntimeString {
     RuntimeString::from_utf8(&format!("SIG{sig}"))
 }
 
+/// Coalesce interval between live progress callbacks once the first chunk has streamed.
+pub const PROGRESS_COALESCE_INTERVAL: Duration = Duration::from_millis(50);
+/// Maximum retained UTF-8 tail bytes emitted in a single coalesced progress callback.
+pub const MAX_PROGRESS_CHUNK_BYTES: usize = 16 * 1024;
+/// Upper bound on live progress callback emissions for a single foreground command.
+pub const MAX_PROGRESS_EVENTS_PER_COMMAND: usize = 2_000;
+
+struct RollingProgressChunk {
+    bytes: Vec<u8>,
+    cap: usize,
+}
+
+impl RollingProgressChunk {
+    fn new(cap: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            cap: cap.max(4),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+    }
+
+    fn push(&mut self, incoming: &[u8]) {
+        if incoming.is_empty() {
+            return;
+        }
+        if incoming.len() >= self.cap {
+            let mut start = incoming.len() - self.cap;
+            while start < incoming.len() && (incoming[start] & 0b1100_0000) == 0b1000_0000 {
+                start += 1;
+            }
+            self.bytes.clear();
+            self.bytes.extend_from_slice(&incoming[start..]);
+            return;
+        }
+        let total = self.bytes.len() + incoming.len();
+        if total > self.cap {
+            let mut drop_len = total - self.cap;
+            if drop_len < self.bytes.len() {
+                while drop_len < self.bytes.len()
+                    && (self.bytes[drop_len] & 0b1100_0000) == 0b1000_0000
+                {
+                    drop_len += 1;
+                }
+                self.bytes.drain(..drop_len);
+            } else {
+                let mut start = drop_len - self.bytes.len();
+                while start < incoming.len() && (incoming[start] & 0b1100_0000) == 0b1000_0000 {
+                    start += 1;
+                }
+                self.bytes.clear();
+                self.bytes.extend_from_slice(&incoming[start..]);
+                return;
+            }
+        }
+        self.bytes.extend_from_slice(incoming);
+    }
+
+    fn take_decodable(&mut self, stream_closed: bool) -> Option<RuntimeString> {
+        if self.bytes.is_empty() {
+            return None;
+        }
+        if stream_closed {
+            let text = NodeChunkUtf8::decode_chunk(&self.bytes);
+            self.bytes.clear();
+            return Some(text);
+        }
+        let check_from = self.bytes.len().saturating_sub(3);
+        let trailing_incomplete = match std::str::from_utf8(&self.bytes[check_from..]) {
+            Ok(_) => 0,
+            Err(err) => match err.error_len() {
+                None => self.bytes.len() - (check_from + err.valid_up_to()),
+                Some(_) => 0,
+            },
+        };
+        let emit_len = self.bytes.len().saturating_sub(trailing_incomplete);
+        if emit_len == 0 {
+            return None;
+        }
+        let text = NodeChunkUtf8::decode_chunk(&self.bytes[..emit_len]);
+        self.bytes.drain(..emit_len);
+        Some(text)
+    }
+}
+
 /// Run a shell command under the sandbox. Uses a detached process group so the
 /// whole tree (including grandchildren) can be killed on abort/timeout.
 pub async fn run_shell(opts: RunShellOptions<'_>) -> RunShellResult {
@@ -353,10 +444,72 @@ pub async fn run_shell(opts: RunShellOptions<'_>) -> RunShellResult {
     let mut sigkill_armed = false;
     let mut sigkill_scheduled = false;
 
+    let coalesce_fut = tokio::time::sleep(PROGRESS_COALESCE_INTERVAL);
+    tokio::pin!(coalesce_fut);
+    let mut coalesce_armed = false;
+    let mut next_emit_at: Option<Instant> = None;
+    let mut emitted_chunks: usize = 0;
+    let mut prefer_err = false;
+    let mut pending_out = RollingProgressChunk::new(MAX_PROGRESS_CHUNK_BYTES);
+    let mut pending_err = RollingProgressChunk::new(MAX_PROGRESS_CHUNK_BYTES);
+
     // Drain both pipes and reap the child. On the deadline or the abort signal,
     // SIGTERM the group and schedule a SIGKILL 2s later, but keep reading until the
     // process actually closes so buffered output (and a graceful exit) is captured.
-    while !(out_done && err_done && exited && progress.is_none()) {
+    while !(out_done
+        && err_done
+        && exited
+        && progress.is_none()
+        && (on_chunk.is_none()
+            || emitted_chunks >= MAX_PROGRESS_EVENTS_PER_COMMAND
+            || (pending_out.is_empty() && pending_err.is_empty())))
+    {
+        if progress.is_none() {
+            coalesce_armed = false;
+            if let Some(cb) = &on_chunk {
+                if emitted_chunks < MAX_PROGRESS_EVENTS_PER_COMMAND
+                    && (!pending_out.is_empty() || !pending_err.is_empty())
+                {
+                    let drain_complete = out_done && err_done && exited;
+                    let now = Instant::now();
+                    if drain_complete || next_emit_at.is_none_or(|deadline| now >= deadline) {
+                        let next_chunk = if prefer_err {
+                            pending_err
+                                .take_decodable(err_done)
+                                .map(|text| (OutputStream::Stderr, text))
+                                .or_else(|| {
+                                    pending_out
+                                        .take_decodable(out_done)
+                                        .map(|text| (OutputStream::Stdout, text))
+                                })
+                        } else {
+                            pending_out
+                                .take_decodable(out_done)
+                                .map(|text| (OutputStream::Stdout, text))
+                                .or_else(|| {
+                                    pending_err
+                                        .take_decodable(err_done)
+                                        .map(|text| (OutputStream::Stderr, text))
+                                })
+                        };
+                        if let Some((stream, text)) = next_chunk {
+                            prefer_err = stream == OutputStream::Stdout;
+                            emitted_chunks += 1;
+                            if emitted_chunks >= MAX_PROGRESS_EVENTS_PER_COMMAND {
+                                pending_out.clear();
+                                pending_err.clear();
+                            }
+                            next_emit_at = Some(now + PROGRESS_COALESCE_INTERVAL);
+                            progress = Some(cb(stream, &text));
+                        }
+                    } else if let Some(deadline) = next_emit_at {
+                        coalesce_fut.as_mut().reset(deadline);
+                        coalesce_armed = true;
+                    }
+                }
+            }
+        }
+
         tokio::select! {
             biased;
             _ = &mut timeout_fut, if !timed_out => {
@@ -384,14 +537,16 @@ pub async fn run_shell(opts: RunShellOptions<'_>) -> RunShellResult {
             _ = async { progress.as_mut().expect("progress branch is enabled").await }, if progress.is_some() => {
                 progress = None;
             }
+            _ = &mut coalesce_fut, if coalesce_armed && progress.is_none() => {
+                coalesce_armed = false;
+            }
             r = out_pipe.read(&mut out_chunk[..]), if !out_done && progress.is_none() => {
                 match r {
                     Ok(0) | Err(_) => out_done = true,
                     Ok(n) => {
                         agg.push(&out_chunk[..n]);
-                        if let Some(cb) = &on_chunk {
-                            let text = NodeChunkUtf8::decode_chunk(&out_chunk[..n]);
-                            progress = Some(cb(OutputStream::Stdout, &text));
+                        if on_chunk.is_some() && emitted_chunks < MAX_PROGRESS_EVENTS_PER_COMMAND {
+                            pending_out.push(&out_chunk[..n]);
                         }
                     }
                 }
@@ -401,9 +556,8 @@ pub async fn run_shell(opts: RunShellOptions<'_>) -> RunShellResult {
                     Ok(0) | Err(_) => err_done = true,
                     Ok(n) => {
                         agg.push(&err_chunk[..n]);
-                        if let Some(cb) = &on_chunk {
-                            let text = NodeChunkUtf8::decode_chunk(&err_chunk[..n]);
-                            progress = Some(cb(OutputStream::Stderr, &text));
+                        if on_chunk.is_some() && emitted_chunks < MAX_PROGRESS_EVENTS_PER_COMMAND {
+                            pending_err.push(&err_chunk[..n]);
                         }
                     }
                 }

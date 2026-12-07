@@ -118,6 +118,7 @@ struct Row {
     len: u64,
     kind: String,
     event: Option<String>,
+    cancelled_tool: bool,
     replacement: bool,
     approval: bool,
     message_id: Option<RuntimeString>,
@@ -281,6 +282,7 @@ fn skip(reader: &mut impl BufRead, depth: usize) -> io::Result<()> {
 struct Header {
     kind: String,
     event: Option<String>,
+    cancelled_tool: bool,
     replacement: bool,
     approval: bool,
     message_id: Option<RuntimeString>,
@@ -348,10 +350,43 @@ fn message_meta(
         }
     }
 }
+fn payload_is_cancelled(reader: &mut impl BufRead) -> io::Result<bool> {
+    if peek(reader)? != b'{' {
+        skip(reader, 0)?;
+        return Ok(false);
+    }
+    expect(reader, b'{')?;
+    if peek(reader)? == b'}' {
+        reader.consume(1);
+        return Ok(false);
+    }
+    let mut cancelled = false;
+    loop {
+        let mut key = Vec::new();
+        string(reader, Some(&mut key))?;
+        expect(reader, b':')?;
+        if key.as_slice() == b"\"phase\"" && peek(reader)? == b'"' {
+            let mut value = Vec::new();
+            string(reader, Some(&mut value))?;
+            cancelled = value.as_slice() == b"\"cancelled\"";
+        } else {
+            skip(reader, 0)?;
+        }
+        let byte = peek(reader)?;
+        reader.consume(1);
+        if byte == b'}' {
+            return Ok(cancelled);
+        }
+        if byte != b',' {
+            return Err(invalid());
+        }
+    }
+}
 fn header(reader: &mut impl BufRead) -> io::Result<Header> {
     expect(reader, b'{')?;
     let mut kind = String::new();
     let mut event = None;
+    let mut cancelled_tool = false;
     let mut replacement = false;
     let mut approval = false;
     let mut uuid = None;
@@ -362,6 +397,7 @@ fn header(reader: &mut impl BufRead) -> io::Result<Header> {
         return Ok(Header {
             kind,
             event,
+            cancelled_tool,
             replacement,
             approval,
             message_id: uuid,
@@ -392,6 +428,8 @@ fn header(reader: &mut impl BufRead) -> io::Result<Header> {
             uuid = parsed_id;
             msg_kind = parsed_kind;
             has_question_answer = parsed_qa;
+        } else if key == "payload" {
+            cancelled_tool = payload_is_cancelled(reader)?;
         } else {
             if key == "replacementHistory" {
                 replacement = peek(reader)? != b'n';
@@ -413,6 +451,7 @@ fn header(reader: &mut impl BufRead) -> io::Result<Header> {
     Ok(Header {
         kind,
         event,
+        cancelled_tool,
         replacement,
         approval,
         message_id: uuid,
@@ -443,6 +482,7 @@ fn rows(source: &File, cancelled: &AtomicBool) -> io::Result<Vec<Row>> {
         let Header {
             kind,
             event,
+            cancelled_tool,
             replacement,
             approval,
             message_id,
@@ -451,6 +491,7 @@ fn rows(source: &File, cancelled: &AtomicBool) -> io::Result<Vec<Row>> {
         } = header.unwrap_or(Header {
             kind: String::new(),
             event: None,
+            cancelled_tool: false,
             replacement: false,
             approval: false,
             message_id: None,
@@ -464,6 +505,7 @@ fn rows(source: &File, cancelled: &AtomicBool) -> io::Result<Vec<Row>> {
             len: line.len,
             kind,
             event,
+            cancelled_tool,
             replacement,
             approval,
             message_id,
@@ -793,6 +835,12 @@ pub(crate) fn load(
         {
             continue;
         }
+        if row.kind == "event"
+            && (row.event.as_deref() == Some("tool_result_output")
+                || (row.event.as_deref() == Some("tool_lifecycle") && !row.cancelled_tool))
+        {
+            continue;
+        }
         if index < model_start && index < evidence_start {
             if row.kind == "message" {
                 if let (Some(id), Some(msg_kind)) = (&row.message_id, row.msg_kind) {
@@ -865,6 +913,11 @@ pub(crate) fn load(
                     (false, false) => {}
                 }
             }
+            RolloutItem::Event(event)
+                if matches!(
+                    event.event.try_to_utf8().ok().as_deref(),
+                    Some("tool_lifecycle" | "tool_result_output")
+                ) => {}
             _ => {
                 // All small runtime state remains chronological. The model
                 // projection also needs retained goal-instruction events.

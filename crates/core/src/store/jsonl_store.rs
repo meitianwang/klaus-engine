@@ -37,7 +37,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot, Mutex};
 
 #[derive(Debug, Clone, Default)]
@@ -1565,24 +1565,22 @@ impl SessionStore for JsonlSessionStore {
                     format!("session {thread_id} not found"),
                 )
             })?;
-            let file = match compression::open_async(&path).await {
-                Ok(file) => file,
+            let cancellation = crate::store::runtime_resume::ReadCancellation::new();
+            let cancelled = cancellation.0.clone();
+            let read_path = path.clone();
+            let read_result = tokio::task::spawn_blocking(move || {
+                load_items_streaming_cancelled(&read_path, &cancelled)
+            })
+            .await
+            .map_err(|error| io::Error::other(format!("thread read task failed: {error}")))?;
+            let (updated_at, raw_items) = match read_result {
+                Ok(pair) => pair,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     last_error = Some(error);
                     continue;
                 }
                 Err(error) => return Err(error),
             };
-            let metadata = file.metadata().await?;
-            let updated_at = metadata
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|time| time.as_millis().min(i64::MAX as u128) as i64)
-                .unwrap_or_default();
-            let mut bytes = Vec::new();
-            file.take(metadata.len()).read_to_end(&mut bytes).await?;
-            let raw_items = parse_items(&bytes);
             let mut meta = raw_items
                 .iter()
                 .find_map(|item| match item {
@@ -1709,22 +1707,29 @@ impl SessionStore for JsonlSessionStore {
             let dir = sub_agent_dir(&path);
             let child = agent_file_path(&dir, agent_id);
             self.recover_pending_path(&child).await?;
-            let raw_items = match compression::open_async(&child).await {
-                Ok(file) => {
-                    let length = file.metadata().await?.len();
-                    let mut bytes = Vec::new();
-                    file.take(length).read_to_end(&mut bytes).await?;
-                    parse_items(&bytes)
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    // A missing child is a valid empty transcript only while
-                    // its parent still exists at this location.
-                    if !tokio::fs::try_exists(&path).await? {
-                        continue;
+            let raw_items = {
+                let cancellation = crate::store::runtime_resume::ReadCancellation::new();
+                let cancelled = cancellation.0.clone();
+                let read_child = child.clone();
+                let child_result = tokio::task::spawn_blocking(move || {
+                    load_items_streaming_cancelled(&read_child, &cancelled)
+                })
+                .await
+                .map_err(|error| {
+                    io::Error::other(format!("sub-agent read task failed: {error}"))
+                })?;
+                match child_result {
+                    Ok((_updated_at, items)) => items,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        // A missing child is a valid empty transcript only while
+                        // its parent still exists at this location.
+                        if !tokio::fs::try_exists(&path).await? {
+                            continue;
+                        }
+                        Vec::new()
                     }
-                    Vec::new()
+                    Err(error) => return Err(error),
                 }
-                Err(error) => return Err(error),
             };
             let meta = read_sub_agent_meta(&agent_meta_path(&dir, agent_id)).await;
             if !tokio::fs::try_exists(&path).await? {
@@ -3837,8 +3842,70 @@ async fn find_thread_header(
 
 /// Parse a whole rollout file into items, tolerating a corrupt/truncated tail.
 async fn load_items(file: &str) -> io::Result<Vec<RolloutItem>> {
-    let bytes = compression::read(file).await?;
-    Ok(parse_items(&bytes))
+    let cancellation = crate::store::runtime_resume::ReadCancellation::new();
+    let cancelled = cancellation.0.clone();
+    let path = file.to_string();
+    let (_updated_at, items) =
+        tokio::task::spawn_blocking(move || load_items_streaming_cancelled(&path, &cancelled))
+            .await
+            .map_err(|error| io::Error::other(format!("rollout load task failed: {error}")))??;
+    Ok(items)
+}
+
+fn load_items_streaming_cancelled(
+    path: &str,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> io::Result<(i64, Vec<RolloutItem>)> {
+    use std::io::{BufRead, Read};
+    use std::sync::atomic::Ordering;
+
+    let file = compression::open_seekable_cancelled(Path::new(path), cancelled)?;
+    let metadata = file.metadata()?;
+    let updated_at = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|time| time.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or_default();
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file.take(metadata.len()));
+    let mut line_buf = Vec::new();
+    let mut items = Vec::new();
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "rollout read cancelled",
+            ));
+        }
+        line_buf.clear();
+        let read = reader.read_until(b'\n', &mut line_buf)?;
+        if read == 0 {
+            break;
+        }
+        let mut raw_line = line_buf.as_slice();
+        if raw_line.ends_with(b"\n") {
+            raw_line = &raw_line[..raw_line.len() - 1];
+        }
+        if raw_line.is_empty() {
+            continue;
+        }
+        if let Some(item) = parse_raw_rollout_line(raw_line) {
+            items.push(item);
+        }
+    }
+    Ok((updated_at, items))
+}
+
+fn parse_raw_rollout_line(raw_line: &[u8]) -> Option<RolloutItem> {
+    match std::str::from_utf8(raw_line) {
+        Ok(line) => parse_rollout_line(line),
+        Err(_) => {
+            let decoded = NodeBufferUtf8::decode(raw_line)
+                .try_to_utf8()
+                .expect("Node UTF-8 decode yields Unicode scalar JSONL text");
+            parse_rollout_line(&decoded)
+        }
+    }
 }
 
 pub(crate) fn file_stamp(metadata: &std::fs::Metadata) -> i64 {
@@ -3850,22 +3917,14 @@ pub(crate) fn file_stamp(metadata: &std::fs::Metadata) -> i64 {
         .unwrap_or_default()
 }
 
+#[cfg(test)]
 pub(crate) fn parse_items(bytes: &[u8]) -> Vec<RolloutItem> {
     let mut items: Vec<RolloutItem> = Vec::new();
     for raw_line in bytes.split(|&byte| byte == b'\n') {
         if raw_line.is_empty() {
             continue;
         }
-        let parsed = match std::str::from_utf8(raw_line) {
-            Ok(line) => parse_rollout_line(line),
-            Err(_) => {
-                let decoded = NodeBufferUtf8::decode(raw_line)
-                    .try_to_utf8()
-                    .expect("Node UTF-8 decode yields Unicode scalar JSONL text");
-                parse_rollout_line(&decoded)
-            }
-        };
-        let Some(item) = parsed else {
+        let Some(item) = parse_raw_rollout_line(raw_line) else {
             continue; // tolerant: skip corrupt/truncated lines
         };
         items.push(item);

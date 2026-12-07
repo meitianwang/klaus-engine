@@ -272,13 +272,18 @@ fn prepare(
             Some(
                 "turn_lifecycle"
                     | "turn_goal_metadata"
-                    | "tool_lifecycle"
                     | "goal_submission_bound"
                     | "agent_notification"
                     | "goal_completed"
                     | "file_change"
             )
         )
+        || (header.event.as_deref() == Some("tool_lifecycle")
+            && header
+                .payload
+                .as_ref()
+                .and_then(|payload| payload.phase.as_deref())
+                == Some("cancelled"))
     {
         let bytes = load::record_raw(source, offset, len)?;
         let item = std::str::from_utf8(&bytes)

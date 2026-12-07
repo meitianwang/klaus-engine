@@ -594,11 +594,51 @@ pub(crate) fn to_store_compaction(rec: &QueryCompactionRecord) -> CompactionReco
     }
 }
 
+fn is_transient_tool_progress_event(event: &crate::runtime_values::RuntimeJson) -> bool {
+    let Some(kind) = event.get("type").and_then(|value| value.as_str()) else {
+        return false;
+    };
+    if *kind == "stdout" || *kind == "stderr" {
+        return true;
+    }
+    if *kind == "agent_progress" || *kind == "orchestrator_stage_progress" {
+        let Some(inner) = event.get("event") else {
+            return false;
+        };
+        let Some(inner_type) = inner.get("type").and_then(|value| value.as_str()) else {
+            return false;
+        };
+        if *inner_type == "text.delta"
+            || *inner_type == "thinking.delta"
+            || *inner_type == "plan.delta"
+        {
+            return true;
+        }
+        if *inner_type == "tool.event" {
+            return inner
+                .get("event")
+                .is_some_and(is_transient_tool_progress_event);
+        }
+    }
+    false
+}
+
 pub(crate) fn tool_lifecycle_rollout_writer(
     rollout: Option<Arc<dyn LiveRollout>>,
 ) -> Option<crate::engine::query::OnToolLifecycle> {
     let sink = rollout?;
     Some(Box::new(move |record| {
+        // Streaming output chunks and nested token/input deltas are transient live
+        // updates; terminal tool outcomes and discrete structured milestones carry
+        // the durable record.
+        if record.phase == crate::types::events::ToolLifecyclePhase::Progress
+            && record
+                .event
+                .as_ref()
+                .is_some_and(is_transient_tool_progress_event)
+        {
+            return Box::pin(async { Ok(()) });
+        }
         let sink = sink.clone();
         Box::pin(async move {
             let turn_id = Some(record.turn_id.clone());

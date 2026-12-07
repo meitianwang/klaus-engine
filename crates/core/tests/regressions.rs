@@ -487,6 +487,9 @@ mod r20260909_windows_acl_overlap;
 #[path = "regressions/r20260907_plain_chat_tools_capability.rs"]
 mod r20260907_plain_chat_tools_capability;
 
+#[path = "regressions/r20261207_tool_progress_flood_and_rollout_bloat.rs"]
+mod r20261207_tool_progress_flood_and_rollout_bloat;
+
 #[path = "regressions/r20260907_stream_total_timeout.rs"]
 mod r20260907_stream_total_timeout;
 
