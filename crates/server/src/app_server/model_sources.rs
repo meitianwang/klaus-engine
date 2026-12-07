@@ -90,7 +90,7 @@ fn codex_auth_host() -> String {
         .trim_end_matches('/')
         .to_string()
 }
-const CODEX_FALLBACK_MODEL: &str = "gpt-5.6-terra";
+const CODEX_FALLBACK_MODEL: &str = "gpt-6.2-sol";
 /// The main-model default for a Codex subscription that has not picked one:
 /// the current generation's mid model. The catalog head is the flagship, and
 /// a DEFAULT that names it prices every unpicked conversation at five times
@@ -109,7 +109,7 @@ const CODEX_LEGACY_MAIN_MODEL: &str = "gpt-6-sol";
 /// which lineup the picker can show at all. Pinned below `0.166.0` the account's
 /// `gpt-6.2-sol` and `gpt-6.2-astra` rows are withheld, so follow the current
 /// service gate rather than waiting for requests to fail.
-const CODEX_CLIENT_VERSION: &str = "0.171.0";
+const CODEX_CLIENT_VERSION: &str = "0.173.0";
 
 /// The client version every Codex call announces: the override when it looks like
 /// a version, else the pinned fallback. One reader, because the session's request
@@ -1555,7 +1555,9 @@ pub(super) async fn codex_main_model(
 ) -> String {
     let guess = match model {
         "" | "auto" | "high" | "medium" | "low" => codex_default_model(config_root).await,
-        other => other.to_string(),
+        other => super::codex_catalog::retired_upgrade_target(config_root, other)
+            .await
+            .unwrap_or_else(|| other.to_string()),
     };
     match model {
         tier @ ("high" | "medium" | "low") => codex_tiers(&guess, tiers, config_root)
@@ -1956,18 +1958,21 @@ async fn codex_tiers(
         else {
             continue;
         };
-        if !listed(pick) {
+        let resolved_pick = super::codex_catalog::retired_upgrade_target(config_root, pick)
+            .await
+            .unwrap_or_else(|| pick.to_string());
+        if !listed(&resolved_pick) {
             continue;
         }
-        tiers.insert(tier.to_string(), json!(pick));
-        if seen.contains(&pick.to_ascii_lowercase()) {
+        tiers.insert(tier.to_string(), json!(resolved_pick));
+        if seen.contains(&resolved_pick.to_ascii_lowercase()) {
             continue;
         }
-        seen.push(pick.to_ascii_lowercase());
+        seen.push(resolved_pick.to_ascii_lowercase());
         by_model.push(json!({
-            "model": pick,
+            "model": resolved_pick,
             "capabilities": codex_capabilities(
-                super::codex_catalog::limits(config_root, pick).await,
+                super::codex_catalog::limits(config_root, &resolved_pick).await,
             ),
         }));
     }
@@ -3006,13 +3011,13 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let resolved = resolve("codex:gpt-5.6-sol", root.path(), &no_tiers())
+        let resolved = resolve("codex:gpt-6.2-sol", root.path(), &no_tiers())
             .await
             .unwrap()
             .expect("a codex selection resolves");
         assert_eq!(resolved.provider["type"], json!("openai"));
         assert_eq!(resolved.provider["api"], json!("responses"));
-        assert_eq!(resolved.provider["model"], json!("gpt-5.6-sol"));
+        assert_eq!(resolved.provider["model"], json!("gpt-6.2-sol"));
         assert_eq!(resolved.provider["baseUrl"], json!(CODEX_BASE_URL));
         assert_eq!(resolved.auth["accessToken"], json!("at-codex"));
         assert_eq!(resolved.auth["idToken"], json!("captured-id-token"));
@@ -3797,7 +3802,7 @@ mod tests {
             }),
         )
         .unwrap();
-        let resolved = resolve("codex:gpt-5.6-sol", root.path(), &no_tiers())
+        let resolved = resolve("codex:gpt-6.2-sol", root.path(), &no_tiers())
             .await
             .unwrap()
             .expect("resolves");
@@ -3812,13 +3817,60 @@ mod tests {
             "the ladder reaches the top rung this generation answers to"
         );
         let pricing = resolved.pricing.expect("the codex wire carries rates");
-        assert_eq!(pricing[0]["model"], json!("gpt-5.6-sol"));
+        assert_eq!(pricing[0]["model"], json!("gpt-6.2-sol"));
         // The published standard short-context rates. A stale table bills every
         // turn wrong, and the usage panel reports whatever is here.
-        assert_eq!(pricing[0]["inputPerMTok"], json!(4.0));
-        assert_eq!(pricing[0]["outputPerMTok"], json!(20.0));
-        assert_eq!(pricing[0]["cacheReadPerMTok"], json!(0.4));
-        assert_eq!(pricing[0]["cacheWritePerMTok"], json!(5.0));
+        assert_eq!(pricing[0]["inputPerMTok"], json!(2.0));
+        assert_eq!(pricing[0]["outputPerMTok"], json!(10.0));
+        assert_eq!(pricing[0]["cacheReadPerMTok"], json!(0.1));
+        assert_eq!(pricing[0]["cacheWritePerMTok"], json!(2.5));
+        // Historical rates for retired 5.6 models stay intact so past sessions
+        // keep accurate cost reporting.
+        let legacy_sol = codex_pricing("gpt-5.6-sol").expect("legacy sol pricing");
+        assert_eq!(legacy_sol[0]["inputPerMTok"], json!(4.0));
+        assert_eq!(legacy_sol[0]["outputPerMTok"], json!(20.0));
+        let legacy_terra = codex_pricing("gpt-5.6-terra").expect("legacy terra pricing");
+        assert_eq!(legacy_terra[0]["inputPerMTok"], json!(2.0));
+        assert_eq!(legacy_terra[0]["outputPerMTok"], json!(12.0));
+    }
+
+    #[tokio::test]
+    async fn retired_codex_models_migrate_for_main_and_tier_selections() {
+        let root = tempfile::tempdir().expect("temp dir");
+        write_codex_login(
+            root.path(),
+            json!({
+                "accountId": "acct-retire-migrate",
+                "accessToken": "at",
+                "refreshToken": "rt",
+                "accessTokenExpiresAt": now_ms() + 3_600_000,
+            }),
+        )
+        .unwrap();
+
+        let sol = resolve("codex:gpt-5.6-sol", root.path(), &no_tiers())
+            .await
+            .unwrap()
+            .expect("retired sol migrates");
+        assert_eq!(sol.provider["model"], json!("gpt-6.2-sol"));
+        assert_eq!(sol.capabilities["contextWindow"], json!(500_000));
+
+        let terra = resolve("codex:gpt-5.6-terra", root.path(), &no_tiers())
+            .await
+            .unwrap()
+            .expect("retired terra migrates");
+        assert_eq!(terra.provider["model"], json!("gpt-6.1-terra"));
+        assert_eq!(terra.capabilities["contextWindow"], json!(500_000));
+
+        let mut tiers = Map::new();
+        tiers.insert("high".into(), json!("gpt-5.6-sol"));
+        tiers.insert("medium".into(), json!("gpt-5.6-terra"));
+        let with_tiers = resolve("codex:auto", root.path(), &tiers)
+            .await
+            .unwrap()
+            .expect("retired tier picks migrate");
+        assert_eq!(with_tiers.model_tiers["high"], json!("gpt-6.2-sol"));
+        assert_eq!(with_tiers.model_tiers["medium"], json!("gpt-6.1-terra"));
     }
 
     /// The GPT-6 generation's rates, checked against the pricing page rather than

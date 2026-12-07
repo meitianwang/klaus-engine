@@ -65,7 +65,9 @@ async fn model_selection_resolve_pins_the_source_without_requiring_credentials()
         (json!({"source":"custom", "selection":"custom:low"}), "custom:low"),
         (json!({"source":"custom", "selection":"custom:auto"}), "custom:auto"),
         (json!({"source":"codex", "selection":"codex:gpt-6-astra"}), "codex:gpt-6-astra"),
-        (json!({"source":"codex", "selection":"auto"}), "codex:gpt-5.6-terra"),
+        (json!({"source":"codex", "selection":"codex:gpt-5.6-sol"}), "codex:gpt-6.2-sol"),
+        (json!({"source":"codex", "selection":"codex:gpt-5.6-terra"}), "codex:gpt-6.1-terra"),
+        (json!({"source":"codex", "selection":"auto"}), "codex:gpt-6.2-sol"),
         // A bare default names the lineup's top tier model; the `high` tier word
         // maps to the same model, and `medium` stays on the mid one.
         (json!({"source":"subscription", "selection":"auto"}), "subscription:opus"),

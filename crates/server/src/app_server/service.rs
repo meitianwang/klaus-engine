@@ -5126,6 +5126,18 @@ async fn resolve_tier_target(
         init.pointer("/provider/model")
             .and_then(Value::as_str)
             .map_or(model_id, str::to_string)
+    } else if source == "codex" {
+        super::codex_catalog::retired_upgrade_target(
+            &model_sources::config_root_of(&state.config_path),
+            &model_id,
+        )
+        .await
+        .filter(|upgraded| {
+            init.pointer("/provider/model")
+                .and_then(Value::as_str)
+                .is_some_and(|model| model.eq_ignore_ascii_case(upgraded))
+        })
+        .unwrap_or(model_id)
     } else {
         model_id
     };

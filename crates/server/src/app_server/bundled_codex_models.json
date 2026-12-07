@@ -220,8 +220,12 @@
   {
     "id": "gpt-5.6-sol",
     "name": "GPT-5.6-Sol",
-    "visibility": "list",
+    "visibility": "hide",
     "description": "Legacy model for coding and everyday work.",
+    "upgrade": {
+      "model": "gpt-6.2-sol",
+      "retirementAt": "2026-12-23T20:00:00Z"
+    },
     "defaultReasoning": "low",
     "defaultReasoningEffort": "low",
     "supportedReasoningLevels": ["low", "medium", "high", "xhigh", "max", "ultra"],
@@ -245,8 +249,12 @@
   {
     "id": "gpt-5.6-terra",
     "name": "GPT-5.6-Terra",
-    "visibility": "list",
+    "visibility": "hide",
     "description": "Legacy balanced model for agentic coding.",
+    "upgrade": {
+      "model": "gpt-6.1-terra",
+      "retirementAt": "2026-12-23T20:00:00Z"
+    },
     "defaultReasoning": "medium",
     "defaultReasoningEffort": "medium",
     "supportedReasoningLevels": ["low", "medium", "high", "xhigh", "max", "ultra"],

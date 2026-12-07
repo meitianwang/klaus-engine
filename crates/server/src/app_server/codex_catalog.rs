@@ -25,7 +25,7 @@ use serde_json::{json, Map, Value};
 use super::model_sources;
 
 const CATALOG_TTL_MS: i64 = 6 * 60 * 60 * 1000;
-const NORMALIZED_CATALOG_VERSION: u64 = 4;
+const NORMALIZED_CATALOG_VERSION: u64 = 5;
 const FETCH_TIMEOUT_MS: u64 = 15_000;
 
 /// Audio MIME types accepted by Codex subscription Responses endpoints for
@@ -253,11 +253,23 @@ fn restore_legacy_review_metadata(models: &mut Vec<Value>) {
                     "nativeDeferredTools",
                     "inputModalities",
                     "mediaInputMimeTypes",
+                    "upgrade",
                 ] {
                     if !fields.contains_key(key) {
                         if let Some(value) = entry.get(key) {
                             fields.insert(key.into(), value.clone());
                         }
+                    }
+                }
+                if entry.get("upgrade").is_some()
+                    && !picker_visible(entry)
+                    && fields
+                        .get("visibility")
+                        .and_then(Value::as_str)
+                        .is_some_and(|v| v != "hide")
+                {
+                    if let Some(visibility) = entry.get("visibility") {
+                        fields.insert("visibility".into(), visibility.clone());
                     }
                 }
             }
@@ -466,6 +478,105 @@ async fn fetch_live(
     });
     write_disk_cache(config_root, &token.account_id, client_version, &models);
     Ok(models)
+}
+
+/// Static successor map for retired Codex models that may no longer appear in
+/// the live `/models` response after their retirement timestamp.
+fn static_retired_upgrade_target(model: &str) -> Option<&'static str> {
+    match model.trim().to_ascii_lowercase().as_str() {
+        "gpt-5.6-sol" => Some("gpt-6.2-sol"),
+        "gpt-5.6-terra" => Some("gpt-6.1-terra"),
+        _ => None,
+    }
+}
+
+fn normalized_upgrade(raw: &Value) -> Option<Value> {
+    let upgrade = raw.as_object()?;
+    let target = first_string(raw, &["model", "target_model", "targetModel"])?;
+    let mut normalized = Map::new();
+    normalized.insert("model".into(), json!(target));
+    if let Some(retirement_at) = first_string(raw, &["retirement_at", "retirementAt"]) {
+        normalized.insert("retirementAt".into(), json!(retirement_at));
+    }
+    if let Some(markdown) = first_string(raw, &["migration_markdown", "migrationMarkdown"]) {
+        normalized.insert("migrationMarkdown".into(), json!(markdown));
+    }
+    let _ = upgrade;
+    Some(Value::Object(normalized))
+}
+
+fn entry_upgrade_target(entry: &Value, now: i64) -> Option<String> {
+    let upgrade = entry.get("upgrade")?.as_object()?;
+    let target = upgrade
+        .get("model")
+        .or_else(|| upgrade.get("target_model"))
+        .or_else(|| upgrade.get("targetModel"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    let retired_by_time = upgrade
+        .get("retirementAt")
+        .or_else(|| upgrade.get("retirement_at"))
+        .and_then(Value::as_str)
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value.trim()).ok())
+        .is_some_and(|dt| now >= dt.timestamp_millis());
+    if !picker_visible(entry) || retired_by_time {
+        Some(target.to_string())
+    } else {
+        None
+    }
+}
+
+fn retired_upgrade_target_in(catalog: Option<&[Value]>, model: &str, now: i64) -> Option<String> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut current = trimmed.to_string();
+    let mut visited = vec![current.to_ascii_lowercase()];
+    for _ in 0..4 {
+        let next = if let Some(entries) = catalog {
+            if let Some(entry) = entries.iter().find(|entry| {
+                entry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&current))
+            }) {
+                entry_upgrade_target(entry, now)
+            } else {
+                static_retired_upgrade_target(&current)
+                    .filter(|target| {
+                        entries.iter().any(|entry| {
+                            entry
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|id| id.eq_ignore_ascii_case(target))
+                        })
+                    })
+                    .map(str::to_string)
+            }
+        } else {
+            static_retired_upgrade_target(&current).map(str::to_string)
+        };
+        let Some(target) = next else {
+            break;
+        };
+        let key = target.to_ascii_lowercase();
+        if visited.contains(&key) {
+            break;
+        }
+        visited.push(key);
+        current = target;
+    }
+    (!current.eq_ignore_ascii_case(trimmed)).then_some(current)
+}
+
+/// Resolve a retired or hidden-with-upgrade Codex model to its declared
+/// replacement model. Active picker-visible models stay untouched unless their
+/// declared retirement timestamp has passed.
+pub(crate) async fn retired_upgrade_target(config_root: &Path, model: &str) -> Option<String> {
+    let catalog = all_models(config_root).await.ok();
+    retired_upgrade_target_in(catalog.as_deref(), model, now_ms())
 }
 
 /// The ids the catalog advertises. `None` = no catalog (signed out, or the fetch
@@ -1011,6 +1122,9 @@ pub(crate) fn parse(body: &Value) -> Vec<Value> {
         }
         if let Some(description) = first_string(item, &["description"]) {
             model.insert("description".into(), json!(description));
+        }
+        if let Some(upgrade) = item.get("upgrade").and_then(normalized_upgrade) {
+            model.insert("upgrade".into(), upgrade);
         }
         if let Some(default) = [
             "default_reasoning_level",
@@ -2007,5 +2121,167 @@ mod tests {
         assert!(all_models_offline(root.path(), "another-account").is_empty());
         store_codex_login(root.path(), "replaced-account");
         assert!(all_models_offline(root.path(), &account).is_empty());
+    }
+
+    #[test]
+    fn parse_preserves_upgrade_metadata_and_bundled_retiring_models_are_hidden() {
+        let parsed = parse(&json!({
+            "models": [{
+                "slug": "gpt-5.6-sol",
+                "display_name": "GPT-5.6 Sol",
+                "visibility": "hide",
+                "upgrade": {
+                    "model": "gpt-6.2-sol",
+                    "retirement_at": "2026-12-23T20:00:00Z",
+                    "migration_markdown": "Switch to GPT-6.2 Sol."
+                }
+            }]
+        }));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["visibility"], json!("hide"));
+        assert!(!picker_visible(&parsed[0]));
+        assert_eq!(parsed[0]["upgrade"]["model"], json!("gpt-6.2-sol"));
+        assert_eq!(
+            parsed[0]["upgrade"]["retirementAt"],
+            json!("2026-12-23T20:00:00Z")
+        );
+        assert_eq!(
+            parsed[0]["upgrade"]["migrationMarkdown"],
+            json!("Switch to GPT-6.2 Sol.")
+        );
+
+        let bundled = bundled_models();
+        for (retired, replacement) in [
+            ("gpt-5.6-sol", "gpt-6.2-sol"),
+            ("gpt-5.6-terra", "gpt-6.1-terra"),
+        ] {
+            let entry = bundled
+                .iter()
+                .find(|entry| entry["id"] == retired)
+                .unwrap_or_else(|| panic!("bundled catalog must retain {retired}"));
+            assert!(
+                !picker_visible(entry),
+                "{retired} must be hidden from picker"
+            );
+            assert_eq!(entry["upgrade"]["model"], json!(replacement));
+        }
+    }
+
+    #[test]
+    fn retired_upgrade_target_migrates_hidden_expired_and_removed_models_only() {
+        let bundled = bundled_models();
+        let before = chrono::DateTime::parse_from_rfc3339("2026-12-03T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let after = chrono::DateTime::parse_from_rfc3339("2026-12-24T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+
+        assert_eq!(
+            retired_upgrade_target_in(Some(&bundled), "gpt-5.6-sol", before).as_deref(),
+            Some("gpt-6.2-sol")
+        );
+        assert_eq!(
+            retired_upgrade_target_in(Some(&bundled), "gpt-5.6-terra", before).as_deref(),
+            Some("gpt-6.1-terra")
+        );
+        assert_eq!(
+            retired_upgrade_target_in(Some(&bundled), "codex-auto-review", after),
+            None
+        );
+        assert_eq!(
+            retired_upgrade_target_in(Some(&bundled), "gpt-reserve", after),
+            None
+        );
+        assert_eq!(
+            retired_upgrade_target_in(Some(&bundled), "gpt-6.2-sol", after),
+            None
+        );
+
+        // A visible model with a future upgrade nudge stays untouched until its
+        // retirement timestamp arrives.
+        let with_future_upgrade = parse(&json!({
+            "models": [
+                {
+                    "slug": "gpt-6-sol",
+                    "visibility": "list",
+                    "upgrade": {
+                        "model": "gpt-6.2-sol",
+                        "retirement_at": "2026-12-23T20:00:00Z"
+                    }
+                },
+                { "slug": "gpt-6.2-sol", "visibility": "list" }
+            ]
+        }));
+        assert_eq!(
+            retired_upgrade_target_in(Some(&with_future_upgrade), "gpt-6-sol", before),
+            None
+        );
+        assert_eq!(
+            retired_upgrade_target_in(Some(&with_future_upgrade), "gpt-6-sol", after).as_deref(),
+            Some("gpt-6.2-sol")
+        );
+
+        // Once the service removes the retired slugs completely, the static map
+        // still routes saved sessions to their successors.
+        let post_retirement = parse(&json!({
+            "models": [
+                { "slug": "gpt-6.2-sol", "visibility": "list" },
+                { "slug": "gpt-6.1-terra", "visibility": "list" }
+            ]
+        }));
+        assert_eq!(
+            retired_upgrade_target_in(Some(&post_retirement), "gpt-5.6-sol", after).as_deref(),
+            Some("gpt-6.2-sol")
+        );
+        assert_eq!(
+            retired_upgrade_target_in(Some(&post_retirement), "gpt-5.6-terra", after).as_deref(),
+            Some("gpt-6.1-terra")
+        );
+        assert_eq!(
+            retired_upgrade_target_in(None, "gpt-5.6-sol", before).as_deref(),
+            Some("gpt-6.2-sol")
+        );
+
+        // Cyclic upgrade metadata must terminate safely.
+        let cyclic = parse(&json!({
+            "models": [
+                { "slug": "a", "visibility": "hide", "upgrade": { "model": "b" } },
+                { "slug": "b", "visibility": "hide", "upgrade": { "model": "a" } }
+            ]
+        }));
+        assert_eq!(
+            retired_upgrade_target_in(Some(&cyclic), "a", after).as_deref(),
+            Some("b")
+        );
+    }
+
+    #[test]
+    fn legacy_schema_v4_disk_cache_hides_retiring_models_and_restores_upgrade() {
+        let root = tempfile::tempdir().unwrap();
+        let account = "acct-legacy-v4";
+        let version = model_sources::codex_client_version();
+        std::fs::write(
+            disk_cache_path(root.path()),
+            json!({
+                "schemaVersion": 4,
+                "accountId": account,
+                "clientVersion": version,
+                "models": [
+                    { "id": "gpt-6.2-sol", "visibility": "list" },
+                    { "id": "gpt-5.6-sol", "visibility": "list" },
+                    { "id": "gpt-5.6-terra", "visibility": "list" }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let models = read_disk_cache(root.path(), account, &version).expect("reads legacy cache");
+        let sol = models.iter().find(|m| m["id"] == "gpt-5.6-sol").unwrap();
+        let terra = models.iter().find(|m| m["id"] == "gpt-5.6-terra").unwrap();
+        assert!(!picker_visible(sol));
+        assert_eq!(sol["upgrade"]["model"], json!("gpt-6.2-sol"));
+        assert!(!picker_visible(terra));
+        assert_eq!(terra["upgrade"]["model"], json!("gpt-6.1-terra"));
     }
 }

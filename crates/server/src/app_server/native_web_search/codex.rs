@@ -33,7 +33,7 @@ const CODEX_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
 const MAX_HITS: usize = 20;
 /// Fallback model when the cached catalog holds no lineup yet. A search-only
 /// request needs any web-search-capable subscription model, not a specific one.
-const FALLBACK_MODEL: &str = "gpt-5.6-terra";
+const FALLBACK_MODEL: &str = "gpt-6.1-terra";
 
 pub(crate) fn backend(
     search_access: klaus_agent_core::schemas::config::WebSearchAccess,
