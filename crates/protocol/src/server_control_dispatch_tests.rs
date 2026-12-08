@@ -595,6 +595,11 @@ async fn a_queued_stop_revokes_an_older_model_create_at_arrival() {
         ".",
         vec![
             tool_use_turn(
+                "load-create-goal",
+                "tool_search",
+                json!({"query":"select:create_goal"}),
+            ),
+            tool_use_turn(
                 "queued-old-create",
                 "create_goal",
                 json!({"objective":"This older request cannot create"}),

@@ -75,8 +75,9 @@ impl ModelProvider for QuestionProvider {
         Box::pin(async_stream::stream! {
             yield ModelStreamEvent::MessageStart {model:"question-model".into()};
             if call == 0 {
-                yield ModelStreamEvent::ToolUseStart {id:"optional-question-call".into(),name:"ask_user_async".into(),thought_signature:None,tool_kind:None,input_format:None};
-                yield ModelStreamEvent::ToolUseInputDelta {id:"optional-question-call".into(),partial_json:questions};
+                let wrapped: RuntimeString = format!("{{\"name\":\"ask_user_async\",\"arguments\":{}}}", questions.try_to_utf8().unwrap()).into();
+                yield ModelStreamEvent::ToolUseStart {id:"optional-question-call".into(),name:"call_mcp_tool".into(),thought_signature:None,tool_kind:None,input_format:None};
+                yield ModelStreamEvent::ToolUseInputDelta {id:"optional-question-call".into(),partial_json:wrapped};
                 yield ModelStreamEvent::ToolUseStop {id:"optional-question-call".into()};
                 yield ModelStreamEvent::MessageStop {stop_reason:ModelStopReason::ToolUse,usage:usage()};
             } else {

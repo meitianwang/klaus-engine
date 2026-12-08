@@ -400,6 +400,18 @@
       }
     },
     {
+      "submissionId": "sub_approval_cancel",
+      "approvalCancelled": {
+        "requestId": "approval-public-1"
+      }
+    },
+    {
+      "submissionId": "sub_elicit_cancel",
+      "elicitationCancelled": {
+        "requestId": "elicit-public-1"
+      }
+    },
+    {
       "submissionId": "",
       "mcpAuthorization": {
         "requestId": "mcp_auth_1",

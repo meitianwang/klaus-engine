@@ -921,8 +921,21 @@ impl ShellSessionManager {
         self.registry.subscribe_events(id)
     }
 
+    pub(crate) fn terminate_all(&self) {
+        let _ = self.registry.terminate_all();
+    }
+
+    pub async fn shutdown_graceful(&self, grace: Duration) {
+        self.registry.shutdown_graceful(grace).await;
+        self.clear_state_maps();
+    }
+
     pub fn dispose_all(&self) {
         self.registry.dispose_all();
+        self.clear_state_maps();
+    }
+
+    fn clear_state_maps(&self) {
         self.commands
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

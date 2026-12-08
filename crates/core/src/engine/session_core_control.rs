@@ -456,7 +456,8 @@ impl Session {
         self.planning.set_preserve_tool_prefix(preserve_mode_prefix);
         let plugin_mcp_clients = self.plugin_mcp_clients_snapshot();
         let plugin_mcp_tools = Session::mcp_tools_from_clients(&plugin_mcp_clients);
-        let late_mcp_expected = !plugin_mcp_clients.is_empty() && plugin_mcp_tools.is_empty();
+        let late_mcp_expected = (!plugin_mcp_clients.is_empty() && plugin_mcp_tools.is_empty())
+            || crate::engine::catalog_notification::has_prior_catalog_notification(&self.history());
         let web_selection = crate::engine::web_search_select::select_web_search(
             crate::tools::builtins::tool_search::ensure_tool_search_with_late_mcp(
                 crate::tools::pool::build_tool_pool(crate::tools::pool::BuildPoolOptions {
@@ -4749,7 +4750,8 @@ impl Session {
 
         let plugin_mcp_clients = self.plugin_mcp_clients_snapshot();
         let plugin_mcp_tools = Session::mcp_tools_from_clients(&plugin_mcp_clients);
-        let late_mcp_expected = !plugin_mcp_clients.is_empty() && plugin_mcp_tools.is_empty();
+        let late_mcp_expected = (!plugin_mcp_clients.is_empty() && plugin_mcp_tools.is_empty())
+            || crate::engine::catalog_notification::has_prior_catalog_notification(&self.history());
         let web_selection = crate::engine::web_search_select::select_web_search(
             crate::tools::builtins::tool_search::ensure_tool_search_with_late_mcp(
                 crate::tools::pool::build_tool_pool(crate::tools::pool::BuildPoolOptions {

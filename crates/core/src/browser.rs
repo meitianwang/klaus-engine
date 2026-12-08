@@ -4076,6 +4076,7 @@ mod tests {
                             r#"{"ok":true,"response":{"url":"https://example.com/","title":"Example"}}"#,
                         )),
                         content: Vec::new(),
+                        extra_user_blocks: None,
                     })
                 })
             }),

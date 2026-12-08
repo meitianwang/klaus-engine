@@ -69,8 +69,9 @@ use klaus_agent_core::types::tool::{McpPromptArgument, ToolExposure};
 use serde_json::{json, Value};
 
 use crate::types::{
-    parse_op, AgentMemorySnapshotDecisionQueryResult, BackgroundAgentSummary, ElicitRequestWire,
-    Elicitation, InstalledPluginMutationResult, McpAuthStatus, McpAuthorizationRequestWire,
+    parse_op, AgentMemorySnapshotDecisionQueryResult, ApprovalCancelledWire,
+    BackgroundAgentSummary, ElicitRequestWire, Elicitation, ElicitationCancelledWire,
+    InstalledPluginMutationResult, McpAuthStatus, McpAuthorizationRequestWire,
     McpAuthorizationResolvedWire, McpAuthorizationRevokedWire, McpAuthorizationStatusWire,
     McpElicitationAction, McpElicitationEvent, McpElicitationRequest, McpElicitationResolvedWire,
     McpPromptRuntimeSnapshot, McpResourceRuntimeSnapshot, McpResourceTemplateDescriptor,
@@ -533,6 +534,20 @@ fn protocol_events() -> Vec<ProtocolEvent> {
             mcp_elicitation_resolved: Some(McpElicitationResolvedWire {
                 request_id: "mcp-elicit-public-1".into(),
                 action: McpElicitationAction::Accept,
+            }),
+            ..Default::default()
+        },
+        ProtocolEvent {
+            submission_id: "sub_approval_cancel".to_string().into(),
+            approval_cancelled: Some(ApprovalCancelledWire {
+                request_id: "approval-public-1".into(),
+            }),
+            ..Default::default()
+        },
+        ProtocolEvent {
+            submission_id: "sub_elicit_cancel".to_string().into(),
+            elicitation_cancelled: Some(ElicitationCancelledWire {
+                request_id: "elicit-public-1".into(),
             }),
             ..Default::default()
         },

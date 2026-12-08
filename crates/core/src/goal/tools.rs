@@ -22,7 +22,7 @@ use crate::runtime_values::{
 use crate::tools::build_tool::text_result;
 use crate::types::errors::ToolError;
 use crate::types::json::{Json, JsonSchema};
-use crate::types::tool::{Tool, ToolContext, ToolProgress, ToolResult};
+use crate::types::tool::{Tool, ToolContext, ToolExposure, ToolProgress, ToolResult};
 
 /// Tool name for reading the current goal.
 pub const GET_GOAL_TOOL_NAME: &str = "get_goal";
@@ -176,6 +176,10 @@ impl Tool for GetGoalTool {
         &self.input_schema
     }
 
+    fn exposure(&self) -> ToolExposure {
+        ToolExposure::Deferred
+    }
+
     fn static_search_hint(&self) -> Option<&str> {
         Some("read the thread's persisted goal")
     }
@@ -285,6 +289,10 @@ impl Tool for CreateGoalTool {
         object_path
             .is_empty()
             .then_some(&["objective", "token_budget"])
+    }
+
+    fn exposure(&self) -> ToolExposure {
+        ToolExposure::Deferred
     }
 
     fn static_search_hint(&self) -> Option<&str> {
@@ -430,6 +438,10 @@ impl Tool for UpdateGoalTool {
 
     fn static_input_schema(&self) -> &JsonSchema {
         &self.input_schema
+    }
+
+    fn exposure(&self) -> ToolExposure {
+        ToolExposure::Deferred
     }
 
     fn static_search_hint(&self) -> Option<&str> {

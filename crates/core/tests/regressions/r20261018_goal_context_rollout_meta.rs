@@ -48,7 +48,9 @@ fn last_user(messages: &[Message]) -> UserMessage {
         .iter()
         .rev()
         .find_map(|message| match message {
-            Message::User(user) => Some(user.clone()),
+            Message::User(user) if !user.uuid.starts_with("deferred-catalog-") => {
+                Some(user.clone())
+            }
             _ => None,
         })
         .expect("the actual input is present")

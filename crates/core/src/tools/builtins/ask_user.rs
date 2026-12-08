@@ -14,7 +14,7 @@ use crate::tools::build_tool::text_result;
 use crate::types::errors::ToolError;
 use crate::types::json::{Json, JsonSchema};
 use crate::types::tool::{
-    ElicitRequest, ElicitResponse, Tool, ToolContext, ToolProgress, ToolResult,
+    ElicitRequest, ElicitResponse, Tool, ToolContext, ToolExposure, ToolProgress, ToolResult,
 };
 
 const INPUT_SCHEMA_PROPERTY_ORDER: &[&str] = &["questions", "answers", "metadata"];
@@ -394,6 +394,14 @@ impl Tool for AskUserTool {
         Ok(parsed)
     }
 
+    fn exposure(&self) -> ToolExposure {
+        ToolExposure::Deferred
+    }
+
+    fn static_search_hint(&self) -> Option<&str> {
+        Some("ask the user blocking clarification or decision questions")
+    }
+
     fn is_enabled(&self) -> bool {
         true
     }
@@ -556,6 +564,13 @@ impl Tool for AskUserTool {
             multi_select,
         };
         let resp = elicit.elicit(req, ctx.signal.clone()).await;
+        if ctx.signal.is_cancelled() {
+            return Ok(text_result(
+                answer_output(false, Vec::new()),
+                "User declined to answer.",
+                false,
+            ));
+        }
 
         match resp {
             ElicitResponse::Answers { .. } | ElicitResponse::UserInput { .. } => Ok(text_result(
@@ -619,6 +634,12 @@ impl Tool for AskUserAsyncTool {
             ));
         }
         self.blocking.parse_input(input)
+    }
+    fn exposure(&self) -> ToolExposure {
+        ToolExposure::Deferred
+    }
+    fn static_search_hint(&self) -> Option<&str> {
+        Some("ask the user optional clarification questions without blocking")
     }
     fn is_enabled(&self) -> bool {
         true

@@ -285,6 +285,14 @@ impl_runtime_struct!(Elicitation, deny_unknown: false, {
     request => "request": required,
 });
 
+impl_runtime_struct!(ApprovalCancelledWire, deny_unknown: false, {
+    request_id => "requestId": required,
+});
+
+impl_runtime_struct!(ElicitationCancelledWire, deny_unknown: false, {
+    request_id => "requestId": required,
+});
+
 impl_runtime_struct!(McpElicitationResolvedWire, deny_unknown: false, {
     request_id => "requestId": required,
     action => "action": required,
@@ -814,6 +822,8 @@ impl_runtime_struct!(ProtocolEvent, deny_unknown: false, {
     goal_submission => "goalSubmission": optional,
     turn_goal_metadata => "turnGoalMetadata": optional,
     elicitation => "elicitation": optional,
+    approval_cancelled => "approvalCancelled": optional,
+    elicitation_cancelled => "elicitationCancelled": optional,
     mcp_elicitation => "mcpElicitation": optional,
     mcp_elicitation_resolved => "mcpElicitationResolved": optional,
     mcp_authorization => "mcpAuthorization": optional,

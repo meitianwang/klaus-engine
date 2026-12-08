@@ -1066,7 +1066,8 @@ impl Session {
         this.planning.set_preserve_tool_prefix(preserve_mode_prefix);
         let plugin_mcp_clients = this.plugin_mcp_clients_snapshot();
         let plugin_mcp_tools = Session::mcp_tools_from_clients(&plugin_mcp_clients);
-        let late_mcp_expected = !plugin_mcp_clients.is_empty() && plugin_mcp_tools.is_empty();
+        let late_mcp_expected = (!plugin_mcp_clients.is_empty() && plugin_mcp_tools.is_empty())
+            || crate::engine::catalog_notification::has_prior_catalog_notification(&this.history());
         let web_selection = select_web_search(
             ensure_tool_search_with_late_mcp(
                 build_tool_pool(BuildPoolOptions {
@@ -1252,8 +1253,11 @@ impl Session {
                     this.prepare_subagent_tool_inventory(&mut base, &bundle.config);
                     let plugin_mcp_clients = this.plugin_mcp_clients_snapshot();
                     let plugin_mcp_tools = Session::mcp_tools_from_clients(&plugin_mcp_clients);
-                    let late_mcp_expected =
-                        !plugin_mcp_clients.is_empty() && plugin_mcp_tools.is_empty();
+                    let late_mcp_expected = (!plugin_mcp_clients.is_empty()
+                        && plugin_mcp_tools.is_empty())
+                        || crate::engine::catalog_notification::has_prior_catalog_notification(
+                            &this.history(),
+                        );
                     let mut tools = select_web_search(
                         ensure_tool_search_with_late_mcp(
                             build_tool_pool(BuildPoolOptions {
@@ -2357,7 +2361,10 @@ impl Session {
                     .planning
                     .set_preserve_tool_prefix(reconcile_preserve_prefix);
                 let plugin_mcp_tools = Session::mcp_tools_from_clients(&plugin_mcp_clients);
-                let late_mcp_expected = plugin_mcp_tools.is_empty();
+                let late_mcp_expected = plugin_mcp_tools.is_empty()
+                    || crate::engine::catalog_notification::has_prior_catalog_notification(
+                        &this2.history(),
+                    );
                 let selected = select_web_search(
                     ensure_tool_search_with_late_mcp(
                         build_tool_pool(BuildPoolOptions {

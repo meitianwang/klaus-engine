@@ -4182,3 +4182,316 @@ async fn session_update_title_delivers_ack_event_while_session_is_unsubscribed()
 
     client.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn withdrawn_approval_and_elicitation_clear_reverse_requests_and_ignore_late_replies() {
+    use klaus_agent_core::runtime_values::{runtime_json, RuntimeString};
+    use klaus_agent_core::store::jsonl_store::{JsonlSessionStore, JsonlSessionStoreOptions};
+    use klaus_agent_core::store::session_store::SessionStore;
+
+    let root = tempfile::tempdir().unwrap();
+    let root_cwd = RuntimeString::from(root.path().to_string_lossy().into_owned());
+    let target = root.path().join("gated-write.txt");
+
+    let write_input = runtime_json::parse(&RuntimeString::from(
+        json!({ "path": target.to_string_lossy(), "content": "blocked" }).to_string(),
+    ))
+    .unwrap();
+    let mut write_turn = vec![ev::message_start(None)];
+    write_turn.extend(ev::tool_use("approve-call-1", "write", &write_input));
+    write_turn.push(ev::stop(Some(ModelStopReason::ToolUse), None));
+
+    let unlock_input =
+        runtime_json::parse(&RuntimeString::from(r#"{"query":"select:ask_user"}"#)).unwrap();
+    let mut unlock_turn = vec![ev::message_start(None)];
+    unlock_turn.extend(ev::tool_use("unlock-ask-1", "tool_search", &unlock_input));
+    unlock_turn.push(ev::stop(Some(ModelStopReason::ToolUse), None));
+
+    let ask_input = runtime_json::parse(&RuntimeString::from(
+        json!({
+            "questions": [{
+                "question": "Which option?",
+                "header": "Choice",
+                "options": [
+                    { "label": "Alpha", "description": "First" },
+                    { "label": "Beta", "description": "Second" }
+                ],
+                "multiSelect": false
+            }]
+        })
+        .to_string(),
+    ))
+    .unwrap();
+    let mut ask_turn = vec![ev::message_start(None)];
+    ask_turn.extend(ev::tool_use("ask-call-1", "ask_user", &ask_input));
+    ask_turn.push(ev::stop(Some(ModelStopReason::ToolUse), None));
+
+    let scripts = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
+        vec![write_turn, unlock_turn, ask_turn, text_turn("complete")],
+    )));
+    let source = scripts.clone();
+    let agent = make_agent_with_call_model_and_config(
+        Box::new(move |_, _| {
+            Box::pin(futures::stream::iter(
+                source.lock().unwrap().pop_front().expect("scripted turn"),
+            ))
+        }),
+        Some(json!({
+            "prewarm": false,
+            "goal": false,
+            "autoMemory": false,
+            "autoDream": false,
+            "memoryRecall": false,
+            "memory": { "enabled": false },
+            "approval_policy": "on-request",
+            "sandbox_mode": "read-only",
+            "approvals_reviewer": "user"
+        })),
+    );
+    let store: Arc<dyn SessionStore> = Arc::new(JsonlSessionStore::new(JsonlSessionStoreOptions {
+        dir: Some(root.path().join("sessions").to_string_lossy().into_owned()),
+        archive_dir: None,
+    }));
+    let factory: CreateSession = {
+        let agent = agent.clone();
+        let store = store.clone();
+        let root_cwd = root_cwd.clone();
+        Arc::new(move |ctx| {
+            let agent = agent.clone();
+            let store = store.clone();
+            let root_cwd = root_cwd.clone();
+            Box::pin(async move {
+                agent
+                    .open_session(
+                        store,
+                        StartSessionOptions {
+                            id: ctx.init.thread_id,
+                            cwd: Some(
+                                ctx.init
+                                    .cwd
+                                    .clone()
+                                    .unwrap_or_else(|| root_cwd.clone())
+                                    .into(),
+                            ),
+                            user_config_dir: Some(root_cwd.into()),
+                            permission_mode: Some(ExternalPermissionMode::Default),
+                            durable_permissions: Some(ctx.durable_permissions),
+                            approval_handler: Some(ctx.approval_handler),
+                            elicit_handler: Some(ctx.elicit_handler),
+                            mcp_elicitation_presenter: Some(ctx.mcp_elicitation_presenter),
+                            config: Some(json!({
+                                "prewarm": false,
+                                "goal": false,
+                                "autoMemory": false,
+                                "autoDream": false,
+                                "memoryRecall": false,
+                                "memory": { "enabled": false },
+                                "sandbox_mode": "read-only",
+                                "approval_policy": "on-request",
+                                "approvals_reviewer": "user"
+                            })),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .map_err(|error| Box::new(error) as BoxError)
+            })
+        })
+    };
+
+    let lifecycle = crate::lifecycle::protocol_lifecycle(agent, Some(store.clone()));
+    let mut client = TestClient::start_with(factory, Some(lifecycle));
+    client.initialize().await;
+    client
+        .send(json!({
+            "id": 2,
+            "method": "session/start",
+            "params": { "init": { "threadId": "withdrawn-reverse-thread", "cwd": root.path().to_string_lossy() } }
+        }))
+        .await;
+    let (started, _) = client.response_for(2).await;
+    let session_id = started["result"]["sessionId"].as_str().unwrap().to_owned();
+    client
+        .send(json!({ "id": 3, "method": "session/subscribe", "params": { "sessionId": session_id } }))
+        .await;
+    let _ = client.response_for(3).await;
+
+    // Phase 1: parked `approval/request` withdrawn by `turn/interrupt`.
+    client
+        .send(json!({
+            "id": 4,
+            "method": "turn/start",
+            "params": { "sessionId": session_id, "input": "try gated write" }
+        }))
+        .await;
+    let (_, mut pending) = client.response_for(4).await;
+    let approval_req = loop {
+        let msg = if pending.is_empty() {
+            client.next_message().await
+        } else {
+            pending.remove(0)
+        };
+        if msg["method"] == "approval/request" {
+            break msg;
+        }
+    };
+    let approval_rpc_id = approval_req["id"].clone();
+    let approval_wire_id = approval_req["params"]["request"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    client
+        .send(json!({
+            "id": 5,
+            "method": "engine/readThread",
+            "params": { "threadId": "withdrawn-reverse-thread" }
+        }))
+        .await;
+    let (while_parked, mut extra) = client.response_for(5).await;
+    pending.append(&mut extra);
+    assert!(
+        while_parked["result"]["thread"]["status"]["activeFlags"]
+            .as_array()
+            .is_some_and(|flags| flags.iter().any(|f| f == "waitingOnApproval")),
+        "thread must report waitingOnApproval while approval/request is parked: {while_parked}"
+    );
+
+    client
+        .send(json!({
+            "id": 6,
+            "method": "turn/interrupt",
+            "params": { "sessionId": session_id, "origin": "user-stop" }
+        }))
+        .await;
+    let (_, mut extra) = client.response_for(6).await;
+    pending.append(&mut extra);
+
+    let mut saw_approval_cancelled = false;
+    let mut saw_turn_completed = false;
+    while !(saw_approval_cancelled && saw_turn_completed) {
+        let msg = if pending.is_empty() {
+            client.next_message().await
+        } else {
+            pending.remove(0)
+        };
+        if (msg["method"] == "session/rawEvent" || msg["method"] == "session/event")
+            && msg["params"]["event"]["approvalCancelled"]["requestId"] == json!(approval_wire_id)
+        {
+            saw_approval_cancelled = true;
+        }
+        if msg["method"] == "turn/completed" {
+            saw_turn_completed = true;
+        }
+    }
+
+    // Send a late JSON-RPC reverse reply after cancellation; it must be safely discarded.
+    client
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": approval_rpc_id,
+            "result": { "decision": "allow" }
+        }))
+        .await;
+    client
+        .send(json!({
+            "id": 7,
+            "method": "engine/readThread",
+            "params": { "threadId": "withdrawn-reverse-thread" }
+        }))
+        .await;
+    let (after_cancel, mut extra) = client.response_for(7).await;
+    pending.append(&mut extra);
+    assert_eq!(
+        after_cancel["result"]["thread"]["status"]["type"],
+        json!("idle"),
+        "withdrawn approval must clear waitingOnApproval and leave the thread idle: {after_cancel}"
+    );
+    assert!(
+        !target.exists(),
+        "late reverse approval reply must never execute the cancelled write"
+    );
+
+    // Phase 2: parked `elicitation/request` withdrawn by `turn/interrupt`.
+    client
+        .send(json!({
+            "id": 8,
+            "method": "turn/start",
+            "params": { "sessionId": session_id, "input": "ask structured question" }
+        }))
+        .await;
+    let (_, mut extra) = client.response_for(8).await;
+    pending.append(&mut extra);
+    let elicit_req = loop {
+        let msg = if pending.is_empty() {
+            client.next_message().await
+        } else {
+            pending.remove(0)
+        };
+        if msg["method"] == "elicitation/request" {
+            break msg;
+        }
+    };
+    let elicit_rpc_id = elicit_req["id"].clone();
+    let elicit_wire_id = elicit_req["params"]["elicitation"]["requestId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    client
+        .send(json!({
+            "id": 9,
+            "method": "turn/interrupt",
+            "params": { "sessionId": session_id, "origin": "user-stop" }
+        }))
+        .await;
+    let (_, mut extra) = client.response_for(9).await;
+    pending.append(&mut extra);
+
+    let mut saw_elicit_cancelled = false;
+    let mut saw_second_completed = false;
+    while !(saw_elicit_cancelled && saw_second_completed) {
+        let msg = if pending.is_empty() {
+            client.next_message().await
+        } else {
+            pending.remove(0)
+        };
+        if (msg["method"] == "session/rawEvent" || msg["method"] == "session/event")
+            && msg["params"]["event"]["elicitationCancelled"]["requestId"] == json!(elicit_wire_id)
+        {
+            saw_elicit_cancelled = true;
+        }
+        if msg["method"] == "turn/completed" {
+            saw_second_completed = true;
+        }
+    }
+
+    // Late reverse elicitation reply must also be discarded cleanly.
+    client
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": elicit_rpc_id,
+            "result": {
+                "response": {
+                    "kind": "answers",
+                    "answers": { "Which option?": "Alpha" }
+                }
+            }
+        }))
+        .await;
+    client
+        .send(json!({
+            "id": 10,
+            "method": "engine/readThread",
+            "params": { "threadId": "withdrawn-reverse-thread" }
+        }))
+        .await;
+    let (final_thread, _) = client.response_for(10).await;
+    assert_eq!(
+        final_thread["result"]["thread"]["status"]["type"],
+        json!("idle"),
+        "withdrawn elicitation must clear waitingOnUserInput and leave the thread idle: {final_thread}"
+    );
+
+    client.close().await;
+}

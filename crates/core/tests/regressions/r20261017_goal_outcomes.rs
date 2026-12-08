@@ -156,6 +156,10 @@ impl ModelProvider for Provider {
         }
     }
 
+    fn native_deferred_loading_active(&self, _model: &RuntimeString) -> bool {
+        true
+    }
+
     fn stream(&self, request: ModelRequest, signal: AbortSignal) -> ModelStream {
         let index = {
             let mut requests = self.requests.lock().unwrap();
@@ -204,6 +208,13 @@ impl ModelProvider for Provider {
                 }
                 Reply::Tool(name, input) => {
                     let id = RuntimeString::from(format!("goal-outcome-call-{index}"));
+                    yield ModelStreamEvent::ServerToolSearchOutput {
+                        id: format!("search-{index}").into(),
+                        payload: runtime_json::parse(
+                            &json!({ "tools": [{ "name": name }] }).to_string().into(),
+                        )
+                        .unwrap(),
+                    };
                     yield ModelStreamEvent::ToolUseStart {
                         id: id.clone(), name: name.into(), thought_signature: None,
                         tool_kind: None, input_format: None,
@@ -857,10 +868,16 @@ async fn live_goal_feature_changes_tools_eligibility_and_idle_admission_together
         .iter()
         .map(|tool| tool.name.try_to_utf8().unwrap())
         .collect::<Vec<_>>();
+    let disabled_deferred = disabled_request
+        .deferred_tools
+        .iter()
+        .map(|tool| tool.name.try_to_utf8().unwrap())
+        .collect::<Vec<_>>();
     for goal_tool in ["get_goal", "create_goal", "update_goal"] {
         assert!(
-            !disabled_tools.iter().any(|name| name == goal_tool),
-            "{disabled_tools:?}"
+            !disabled_tools.iter().any(|name| name == goal_tool)
+                && !disabled_deferred.iter().any(|name| name == goal_tool),
+            "direct={disabled_tools:?}, deferred={disabled_deferred:?}"
         );
     }
     let thread_id = String::from_utf8(harness.session.id.to_node_utf8()).unwrap();
@@ -909,10 +926,16 @@ async fn live_goal_feature_changes_tools_eligibility_and_idle_admission_together
         .iter()
         .map(|tool| tool.name.try_to_utf8().unwrap())
         .collect::<Vec<_>>();
+    let enabled_deferred = enabled_request
+        .deferred_tools
+        .iter()
+        .map(|tool| tool.name.try_to_utf8().unwrap())
+        .collect::<Vec<_>>();
     for goal_tool in ["get_goal", "create_goal", "update_goal"] {
         assert!(
-            enabled_tools.iter().any(|name| name == goal_tool),
-            "{enabled_tools:?}"
+            !enabled_tools.iter().any(|name| name == goal_tool)
+                && enabled_deferred.iter().any(|name| name == goal_tool),
+            "direct={enabled_tools:?}, deferred={enabled_deferred:?}"
         );
     }
     assert_eq!(
@@ -985,7 +1008,11 @@ async fn persistent_session_created_with_goal_feature_off_can_enable_it_without_
         .clone();
     for goal_tool in ["get_goal", "create_goal", "update_goal"] {
         assert!(
-            request.tools.iter().any(|tool| tool.name == goal_tool),
+            !request.tools.iter().any(|tool| tool.name == goal_tool)
+                && request
+                    .deferred_tools
+                    .iter()
+                    .any(|tool| tool.name == goal_tool),
             "{request:?}"
         );
     }
@@ -1181,7 +1208,11 @@ async fn model_get_goal_without_a_saved_goal_returns_success_and_explicit_null()
         2,
         "the real tool result must reach a second model request"
     );
-    assert!(captured[0].tools.iter().any(|tool| tool.name == "get_goal"));
+    assert!(!captured[0].tools.iter().any(|tool| tool.name == "get_goal"));
+    assert!(captured[0]
+        .deferred_tools
+        .iter()
+        .any(|tool| tool.name == "get_goal"));
     let results = captured[1]
         .messages
         .iter()

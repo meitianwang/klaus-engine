@@ -2124,6 +2124,7 @@ yield_control();"#
                         message_id: None,
                         phase: None,
                     })],
+                    extra_user_blocks: None,
                 })
             })
         }));
@@ -2180,6 +2181,7 @@ yield_control();"#
                         message_id: None,
                         phase: None,
                     })],
+                    extra_user_blocks: None,
                 })
             })
         }));
@@ -2415,6 +2417,7 @@ yield_control();"#
                             message_id: None,
                             phase: None,
                         })],
+                        extra_user_blocks: None,
                     })
                 })
             },
@@ -2465,6 +2468,7 @@ yield_control();"#
                             message_id: None,
                             phase: None,
                         })],
+                        extra_user_blocks: None,
                     })
                 })
             },
@@ -2531,6 +2535,7 @@ yield_control();"#
                         message_id: None,
                         phase: None,
                     })],
+                    extra_user_blocks: None,
                 })
             })
         }));
@@ -2554,6 +2559,7 @@ yield_control();"#
                         message_id: None,
                         phase: None,
                     })],
+                    extra_user_blocks: None,
                 })
             })
         }));

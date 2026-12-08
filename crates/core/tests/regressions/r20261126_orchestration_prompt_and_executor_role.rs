@@ -961,11 +961,16 @@ async fn cross_mode_switches_preserve_prefix_bytes_and_enforce_runtime_gates() {
                 .expect("reconfigure execution mode must succeed");
         };
 
-        // Turn 1: Start in Default mode. Verify inactive-mode tools (`orchestrate_execution`
-        // and `request_user_input`) stay in the stable schema table but refuse at runtime.
+        // Turn 1: Start in Default mode. Verify `orchestrate_execution` stays direct while
+        // `request_user_input` stays deferred across modes and both refuse in Default mode.
         reconfigure_mode(false, false);
         {
             let mut steps = main.steps.lock().unwrap();
+            steps.push_back(ScriptStep::Immediate(tool_call_reply(
+                "t1-load-rui",
+                "tool_search",
+                json!({ "query": "select:request_user_input" }),
+            )));
             steps.push_back(ScriptStep::Immediate(tool_call_reply(
                 "t1-orch",
                 "orchestrate_execution",
@@ -1002,10 +1007,18 @@ async fn cross_mode_switches_preserve_prefix_bytes_and_enforce_runtime_gates() {
         let reqs_t1 = main.captured_requests();
         assert_eq!(
             reqs_t1.len(),
-            3,
-            "{source_name} expected 3 requests in turn 1"
+            4,
+            "{source_name} expected 4 requests in turn 1"
         );
-        let t1_final_msgs = flatten_message_texts(&reqs_t1[2]);
+        assert!(
+            !reqs_t1[0].tools.iter().any(|t| {
+                t.name
+                    .try_to_utf8()
+                    .is_ok_and(|name| name.eq_ignore_ascii_case("request_user_input"))
+            }),
+            "{source_name} request_user_input must remain deferred before tool_search"
+        );
+        let t1_final_msgs = flatten_message_texts(&reqs_t1[3]);
         assert!(
             t1_final_msgs.contains("orchestrate_execution is only active when Orchestration mode is enabled"),
             "{source_name} Turn 1 must refuse orchestrate_execution in Default mode:\n{t1_final_msgs}"
@@ -1015,11 +1028,11 @@ async fn cross_mode_switches_preserve_prefix_bytes_and_enforce_runtime_gates() {
             "{source_name} Turn 1 must refuse request_user_input in Default mode:\n{t1_final_msgs}"
         );
 
-        let baseline_tools = reqs_t1[0].tools.clone();
+        let baseline_tools = reqs_t1[3].tools.clone();
         let baseline_system = reqs_t1[0].system.clone();
         for tool_name in [
             "orchestrate_execution",
-            "request_user_input",
+            "tool_search",
             "update_plan",
             "write",
             "edit",
@@ -1067,8 +1080,8 @@ async fn cross_mode_switches_preserve_prefix_bytes_and_enforce_runtime_gates() {
             res2.error
         );
         let reqs_t2 = main.captured_requests();
-        let t2_first = &reqs_t2[3];
-        let t2_last = &reqs_t2[5];
+        let t2_first = &reqs_t2[4];
+        let t2_last = &reqs_t2[6];
         assert_eq!(
             t2_first.tools, baseline_tools,
             "{source_name} Default -> Orchestrate tools drifted"
@@ -1078,8 +1091,8 @@ async fn cross_mode_switches_preserve_prefix_bytes_and_enforce_runtime_gates() {
             "{source_name} Default -> Orchestrate system drifted"
         );
         assert_eq!(
-            &t2_first.messages[..reqs_t1[2].messages.len()],
-            reqs_t1[2].messages.as_slice(),
+            &t2_first.messages[..reqs_t1[3].messages.len()],
+            reqs_t1[3].messages.as_slice(),
             "{source_name} Default -> Orchestrate mutated Turn 1 message prefix"
         );
         let t2_msgs = flatten_message_texts(t2_last);
@@ -1107,7 +1120,7 @@ async fn cross_mode_switches_preserve_prefix_bytes_and_enforce_runtime_gates() {
             res3.error
         );
         let reqs_t3 = main.captured_requests();
-        let t3_req = &reqs_t3[6];
+        let t3_req = &reqs_t3[7];
         assert_eq!(
             t3_req.tools, baseline_tools,
             "{source_name} Orchestrate -> Parallel tools drifted"
@@ -1169,8 +1182,8 @@ async fn cross_mode_switches_preserve_prefix_bytes_and_enforce_runtime_gates() {
             res4.error
         );
         let reqs_t4 = main.captured_requests();
-        let t4_first = &reqs_t4[7];
-        let t4_last = &reqs_t4[10];
+        let t4_first = &reqs_t4[8];
+        let t4_last = &reqs_t4[11];
         assert_eq!(
             t4_first.tools, baseline_tools,
             "{source_name} Parallel -> Plan tools drifted"
@@ -1228,8 +1241,8 @@ async fn cross_mode_switches_preserve_prefix_bytes_and_enforce_runtime_gates() {
             res5.error
         );
         let reqs_t5 = main.captured_requests();
-        let t5_first = &reqs_t5[11];
-        let t5_last = &reqs_t5[12];
+        let t5_first = &reqs_t5[12];
+        let t5_last = &reqs_t5[13];
         assert_eq!(
             t5_first.tools, baseline_tools,
             "{source_name} Plan -> Default tools drifted"

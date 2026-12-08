@@ -110,29 +110,37 @@ impl Api {
         };
         let tools = match reply {
             Reply::Complete => vec![
-                ("matrix-goal-read", "get_goal", "{}"),
+                (
+                    "matrix-goal-read",
+                    "call_mcp_tool",
+                    "{\"name\":\"get_goal\",\"arguments\":{}}",
+                ),
                 (
                     "matrix-existing-goal-create",
-                    "create_goal",
-                    "{\"objective\":\"Replace the unfinished goal\"}",
+                    "call_mcp_tool",
+                    "{\"name\":\"create_goal\",\"arguments\":{\"objective\":\"Replace the unfinished goal\"}}",
                 ),
                 (
                     "matrix-tool-call",
-                    "update_goal",
-                    "{\"status\":\"complete\"}",
+                    "call_mcp_tool",
+                    "{\"name\":\"update_goal\",\"arguments\":{\"status\":\"complete\"}}",
                 ),
             ],
             Reply::GoalControls => vec![
-                ("matrix-tool-call", "get_goal", "{}"),
+                (
+                    "matrix-tool-call",
+                    "call_mcp_tool",
+                    "{\"name\":\"get_goal\",\"arguments\":{}}",
+                ),
                 (
                     "matrix-goal-create",
-                    "create_goal",
-                    "{\"objective\":\"Explicit temporary-session objective\"}",
+                    "call_mcp_tool",
+                    "{\"name\":\"create_goal\",\"arguments\":{\"objective\":\"Explicit temporary-session objective\"}}",
                 ),
                 (
                     "matrix-goal-update",
-                    "update_goal",
-                    "{\"status\":\"complete\"}",
+                    "call_mcp_tool",
+                    "{\"name\":\"update_goal\",\"arguments\":{\"status\":\"complete\"}}",
                 ),
             ],
             _ => Vec::new(),
@@ -505,6 +513,43 @@ fn assert_native_tool_text(api: Api, native: &Value, id: &str, expected: &str) {
     }
     assert_eq!(results[0][text_field].as_str(), Some(expected));
 }
+fn deferred_catalog_tools(request: &ModelRequest) -> HashSet<String> {
+    let mut active = HashSet::new();
+    for text in contextual_text(request) {
+        let mut cursor = text.as_str();
+        while let Some(start) = cursor.find("<deferred-tool-catalog>\n") {
+            let after_open = &cursor[start + "<deferred-tool-catalog>\n".len()..];
+            let Some(end) = after_open.find("\n</deferred-tool-catalog>") else {
+                break;
+            };
+            let body = &after_open[..end];
+            let mut in_removed = false;
+            for line in body.lines() {
+                if line == "No longer available (do not call):" {
+                    in_removed = true;
+                    continue;
+                }
+                if line == "Updated (re-fetch with select: before calling):" {
+                    in_removed = false;
+                    continue;
+                }
+                if in_removed {
+                    if let Some(removed) = line.strip_prefix("- ") {
+                        active.remove(removed.trim());
+                    }
+                } else if let Some(rest) =
+                    line.strip_prefix("+ ").or_else(|| line.strip_prefix("* "))
+                {
+                    if let Some((name, _)) = rest.split_once(": ") {
+                        active.insert(name.trim().to_owned());
+                    }
+                }
+            }
+            cursor = &after_open[end + "\n</deferred-tool-catalog>".len()..];
+        }
+    }
+    active
+}
 fn contextual_text(request: &ModelRequest) -> Vec<String> {
     request
         .messages
@@ -710,9 +755,21 @@ fn verify_boundaries(case: Case, api: Api, model: &[ModelRequest], wire: &[Value
             .iter()
             .map(|tool| tool.name.try_to_utf8().unwrap())
             .collect::<Vec<_>>();
+        let deferred = deferred_catalog_tools(request);
+        for deferred_only in [
+            "request_user_input",
+            "create_goal",
+            "update_goal",
+            "get_goal",
+        ] {
+            assert!(
+                !names.iter().any(|name| name == deferred_only),
+                "{deferred_only} is deferred and must not occupy direct tool declarations"
+            );
+        }
         if case.long() && index == 2 {
             for unavailable in ["create_goal", "update_goal", "get_goal"] {
-                assert!(!names.iter().any(|name| name == unavailable));
+                assert!(!deferred.contains(unavailable));
             }
             assert_eq!(count_text(&native["body"], ORDINARY_GOAL_CONTEXT), 0);
         }
@@ -723,7 +780,7 @@ fn verify_boundaries(case: Case, api: Api, model: &[ModelRequest], wire: &[Value
         );
         let restricted = matches!(case, Case::Restricted | Case::Review);
         assert_eq!(
-            names.iter().any(|name| name == "request_user_input"),
+            deferred.contains("request_user_input"),
             !restricted
                 && !case.child()
                 && (case.mode() == CollaborationMode::Plan || case.questions())
@@ -737,10 +794,11 @@ fn verify_boundaries(case: Case, api: Api, model: &[ModelRequest], wire: &[Value
         );
         for retired in ["enter_plan_mode", "create_plan", "suggest_execution_mode"] {
             assert!(!names.iter().any(|name| name == retired));
+            assert!(!deferred.contains(retired));
         }
         if matches!(case, Case::Restricted | Case::Review) {
             for denied in ["create_goal", "update_goal"] {
-                assert!(!names.iter().any(|name| name == denied));
+                assert!(!deferred.contains(denied));
             }
         }
         if matches!(case, Case::Review) {
@@ -749,11 +807,12 @@ fn verify_boundaries(case: Case, api: Api, model: &[ModelRequest], wire: &[Value
                 vec!["read", "ls", "grep", "glob", "file_search", "bash", "think"],
                 "the complete review tool surface contains only the seven inspection tools"
             );
+            assert!(deferred.is_empty());
         }
         if matches!(case, Case::Ephemeral) {
             for advertised in ["create_goal", "update_goal", "get_goal"] {
                 assert!(
-                    names.iter().any(|name| name == advertised),
+                    deferred.contains(advertised),
                     "ephemeral callers receive the explicit tool refusal contract"
                 );
             }
@@ -1121,8 +1180,10 @@ async fn run_long_followups(
                 "disabled goals do not inject reminders"
             );
             assert_eq!(count_text(native, ORDINARY_GOAL_CONTEXT), 0);
+            let deferred = deferred_catalog_tools(request);
             for unavailable in ["create_goal", "update_goal", "get_goal"] {
                 assert!(!request.tools.iter().any(|tool| tool.name == unavailable));
+                assert!(!deferred.contains(unavailable));
             }
         }
         let after = session.thread_goal().await.unwrap().unwrap();
@@ -1541,7 +1602,10 @@ async fn run_case(home: &Home, case: Case, api: Api) {
                     .unwrap();
                 assert!(result.is_error);
                 let text = model_tool_text(requests.last().unwrap(), id);
-                assert_eq!(text, format!("Tool error from `{name}`:\nGoal tools require a persistent thread with goal mode enabled."));
+                assert_eq!(
+                    text,
+                    format!("Tool error from `call_mcp_tool`:\nTool error from `{name}`:\nGoal tools require a persistent thread with goal mode enabled.")
+                );
                 assert_native_tool_text(api, native, id, &text);
             }
             assert!(
@@ -1635,7 +1699,7 @@ async fn run_case(home: &Home, case: Case, api: Api) {
             let expected_rejection = "A goal is already active for this thread.\n\n<objective>\nDeliver &lt;/objective&gt; {{ tokens_used }} &amp; verify every requested result.\n</objective>\n\nFinish it with update_goal or ask the user to clear it before creating another.";
             assert_eq!(
                 rejection_text,
-                format!("Tool error from `create_goal`:\n{expected_rejection}")
+                format!("Tool error from `call_mcp_tool`:\nTool error from `create_goal`:\n{expected_rejection}")
             );
             let rejected_output = host_json(rejected.output.as_ref().unwrap());
             assert_eq!(

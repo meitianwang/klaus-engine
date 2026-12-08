@@ -14,7 +14,7 @@ use crate::types::errors::ToolError;
 use crate::types::events::ToolDomainEvent;
 use crate::types::json::{Json, JsonSchema};
 use crate::types::tool::{
-    ElicitRequest, ElicitResponse, Tool, ToolContext, ToolProgress, ToolResult,
+    ElicitRequest, ElicitResponse, Tool, ToolContext, ToolExposure, ToolProgress, ToolResult,
 };
 
 pub const REQUEST_USER_INPUT_TOOL_NAME: &str = "request_user_input";
@@ -391,6 +391,14 @@ impl Tool for RequestUserInputTool {
 
     fn parse_input(&self, input: &Json) -> Result<Json, ToolError> {
         parse_question_input(&self.input_schema(), input)
+    }
+
+    fn exposure(&self) -> ToolExposure {
+        ToolExposure::Deferred
+    }
+
+    fn static_search_hint(&self) -> Option<&str> {
+        Some("ask the user structured plan mode questions")
     }
 
     fn is_enabled(&self) -> bool {

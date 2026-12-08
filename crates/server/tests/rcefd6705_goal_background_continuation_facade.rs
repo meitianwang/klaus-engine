@@ -36,8 +36,9 @@ async fn named_goal_submission_automatically_reaches_blocked_with_a_running_shel
                     ));
                     None
                 }
-                3 => Some(("update_goal", json!({"status":"blocked"}))),
-                4 => {
+                3 => Some(("tool_search", json!({"query":"select:update_goal"}))),
+                4 => Some(("update_goal", json!({"status":"blocked"}))),
+                5 => {
                     events.push(ev::text(
                         "Authorization remains blocked after three goal turns.",
                     ));
@@ -152,7 +153,7 @@ async fn named_goal_submission_automatically_reaches_blocked_with_a_running_shel
     client.close().await;
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        5,
+        6,
         "blocked goals must not auto-resume"
     );
 }

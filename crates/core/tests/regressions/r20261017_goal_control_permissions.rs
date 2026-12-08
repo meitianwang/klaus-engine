@@ -110,6 +110,9 @@ impl ModelProvider for Provider {
             max_media_blocks: None,
         }
     }
+    fn native_deferred_loading_active(&self, _model: &RuntimeString) -> bool {
+        true
+    }
     fn stream(&self, request: ModelRequest, _signal: AbortSignal) -> ModelStream {
         let index = {
             let mut requests = self.requests.lock().unwrap();
@@ -134,6 +137,13 @@ impl ModelProvider for Provider {
             Reply::Tool(name, input) => {
                 let id = RuntimeString::from(format!("goal-policy-call-{index}"));
                 events.extend([
+                    ModelStreamEvent::ServerToolSearchOutput {
+                        id: format!("search-{index}").into(),
+                        payload: runtime_json::parse(
+                            &json!({ "tools": [{ "name": name }] }).to_string().into(),
+                        )
+                        .unwrap(),
+                    },
                     ModelStreamEvent::ToolUseStart {
                         id: id.clone(),
                         name: name.into(),
@@ -1289,6 +1299,14 @@ mod external_mcp_transport {
                     assert_eq!(
                         requests[0]
                             .tools
+                            .iter()
+                            .filter(|tool| tool.name == builtin)
+                            .count(),
+                        0
+                    );
+                    assert_eq!(
+                        requests[0]
+                            .deferred_tools
                             .iter()
                             .filter(|tool| tool.name == builtin)
                             .count(),

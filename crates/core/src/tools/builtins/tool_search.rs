@@ -1532,7 +1532,7 @@ impl Tool for CallMcpTool {
                 model_content: invoked.content,
                 is_error: Some(invoked.is_error),
                 mcp_meta: None,
-                extra_user_blocks: None,
+                extra_user_blocks: invoked.extra_user_blocks,
             },
             side_effects: None,
         })
@@ -3557,6 +3557,123 @@ mod tests {
         assert_eq!(
             resolve_indirect_catalog_target(&rs("ping"), None, &catalog_entries),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn interactive_goal_and_install_builtins_default_to_deferred_and_preserve_bridge_outputs()
+    {
+        let planning_runtime = Arc::new(crate::planning::runtime::PlanningRuntime::new(
+            rs("deferred-builtins-test"),
+            None,
+            true,
+            true,
+        ));
+        let request_user_input = crate::planning::tools::create_planning_tools(planning_runtime)
+            .into_iter()
+            .find(|tool| tool.name() == "request_user_input")
+            .expect("request_user_input builtin");
+        let builtins: Vec<Arc<dyn Tool>> = vec![
+            crate::tools::builtins::ask_user::create_ask_user_tool(),
+            crate::tools::builtins::ask_user::create_ask_user_async_tool(),
+            request_user_input,
+            crate::goal::tools::create_create_goal_tool(),
+            crate::goal::tools::create_update_goal_tool(),
+            crate::goal::tools::create_get_goal_tool(),
+            crate::tools::builtins::request_plugin_install::create_request_plugin_install_tool(
+                Default::default(),
+            ),
+            crate::tools::builtins::request_mcp_install::create_request_mcp_install_tool(
+                Default::default(),
+            ),
+            crate::tools::builtins::request_skill_install::create_request_skill_install_tool(
+                Default::default(),
+            ),
+        ];
+        let expected_names = [
+            "ask_user",
+            "ask_user_async",
+            "request_user_input",
+            "create_goal",
+            "update_goal",
+            "get_goal",
+            "request_plugin_install",
+            "request_mcp_install",
+            "request_skill_install",
+        ];
+        for (tool, expected_name) in builtins.iter().zip(expected_names) {
+            assert_eq!(tool.name(), expected_name);
+            assert_eq!(
+                tool.exposure(),
+                ToolExposure::Deferred,
+                "{expected_name} must load on demand"
+            );
+        }
+
+        let catalog: Vec<ToolCatalogEntry> = builtins
+            .iter()
+            .map(|tool| ToolCatalogEntry {
+                name: tool.name(),
+                description: tool.description(),
+                search_hint: tool.search_hint(),
+                exposure: tool.exposure(),
+                spec: Some(crate::tools::pool::to_tool_spec(tool.as_ref())),
+            })
+            .collect();
+        let search = create_tool_search_tool(None);
+        let mut ctx = mk_ctx();
+        let surfaced = with_catalog(&mut ctx, catalog);
+        let query = format!("select:{}", expected_names.join(","));
+        let discovered = call_search(&search, &ctx, rjson!({ "query": query, "limit": 9 })).await;
+        assert_eq!(
+            discovered.serializable.output.get("matched"),
+            Some(&rjson!(expected_names))
+        );
+        assert_eq!(surfaced.lock().unwrap().len(), expected_names.len());
+
+        let attachment =
+            crate::schemas::content::ContentBlock::Text(crate::schemas::content::TextBlock {
+                text: rs("attached answer metadata"),
+                citations: None,
+                harness_envelope: None,
+                message_id: None,
+                phase: None,
+            });
+        let attachment_expected = attachment.clone();
+        ctx.invoke_tool = Some(Arc::new(move |name, args| {
+            let attachment = attachment.clone();
+            Box::pin(async move {
+                assert_eq!(name, "ask_user");
+                assert_eq!(args.get("questions"), Some(&rjson!([])));
+                Ok(crate::types::tool::InvokeToolResult {
+                    content: vec![crate::schemas::content::OutputBlock::Text(
+                        crate::schemas::content::TextBlock {
+                            text: rs("{\"answers\":{}}"),
+                            citations: None,
+                            harness_envelope: None,
+                            message_id: None,
+                            phase: None,
+                        },
+                    )],
+                    is_error: false,
+                    output: Some(rjson!({"answers": {}})),
+                    extra_user_blocks: Some(vec![attachment]),
+                })
+            })
+        }));
+        let bridge = create_call_mcp_tool();
+        let bridged = bridge
+            .call(
+                rjson!({ "name": "ask_user", "arguments": { "questions": [] } }),
+                &ctx,
+                None,
+            )
+            .await
+            .expect("call_mcp_tool forwards deferred interactive calls");
+        assert_eq!(bridged.serializable.output, rjson!({"answers": {}}));
+        assert_eq!(
+            bridged.serializable.extra_user_blocks,
+            Some(vec![attachment_expected])
         );
     }
 }

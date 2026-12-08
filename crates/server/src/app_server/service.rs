@@ -10541,6 +10541,38 @@ async fn pump_session_events(
                 continue;
             }
         }
+        if let Some(cancelled) = event.get("approvalCancelled") {
+            if let Some(request_id) = exact_text(exact_field(cancelled, "requestId")) {
+                let removed = {
+                    let mut pending = state.pending_reverse.lock().unwrap();
+                    let before = pending.len();
+                    pending.retain(|_, entry| {
+                        !(entry.session_id == session_id
+                            && matches!(&entry.kind, ReverseKind::Approval { request_id: id } if *id == request_id))
+                    });
+                    pending.len() != before
+                };
+                if removed {
+                    session_unload::refresh_status(&state, &session_id).await;
+                }
+            }
+        }
+        if let Some(cancelled) = event.get("elicitationCancelled") {
+            if let Some(request_id) = exact_text(exact_field(cancelled, "requestId")) {
+                let removed = {
+                    let mut pending = state.pending_reverse.lock().unwrap();
+                    let before = pending.len();
+                    pending.retain(|_, entry| {
+                        !(entry.session_id == session_id
+                            && matches!(&entry.kind, ReverseKind::Elicitation { request_id: id } if *id == request_id))
+                    });
+                    pending.len() != before
+                };
+                if removed {
+                    session_unload::refresh_status(&state, &session_id).await;
+                }
+            }
+        }
         let (stream_id, stream_revision) = {
             let mut stream = handle.stream.lock().unwrap();
             let revision = stream.record(&event);

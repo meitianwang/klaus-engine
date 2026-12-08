@@ -45,11 +45,16 @@ async fn structured_question_roundtrip(stable_ids: bool) {
         input["questions"][0]["id"] = json!("framework");
         input["questions"][1]["id"] = json!("features");
     }
+    let load_exact =
+        runtime_json::parse(&RuntimeString::from(r#"{"query":"select:ask_user"}"#)).unwrap();
+    let mut load_turn = vec![ev::message_start(None)];
+    load_turn.extend(ev::tool_use("question-0", "tool_search", &load_exact));
+    load_turn.push(ev::stop(Some(ModelStopReason::ToolUse), None));
     let exact = runtime_json::parse(&RuntimeString::from(input.to_string())).unwrap();
     let mut first_turn = vec![ev::message_start(None)];
     first_turn.extend(ev::tool_use("question-1", "ask_user", &exact));
     first_turn.push(ev::stop(Some(ModelStopReason::ToolUse), None));
-    let agent = make_agent_for_tests(vec![first_turn, text_turn("answers received")]);
+    let agent = make_agent_for_tests(vec![load_turn, first_turn, text_turn("answers received")]);
     // The shared helper deliberately starts the session with BypassPermissions.
     let mut client = TestClient::start(create_session_for_agent_tests(agent));
     client.initialize().await;

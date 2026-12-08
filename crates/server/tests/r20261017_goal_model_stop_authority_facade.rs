@@ -130,7 +130,7 @@ async fn fresh_model_create_after_stop(had_completed_goal: bool) {
     let seed_entered = Arc::new(tokio::sync::Notify::new());
     let seed_release = Arc::new(tokio::sync::Semaphore::new(0));
     let _seed_release_on_drop = ReleaseGateOnDrop(seed_release.clone());
-    let mut steps = Vec::new();
+    let mut steps = vec![unlock_goal_tools("unlock-goal-tools")];
     if had_completed_goal {
         steps.extend([
             create("pre-stop-create", "The previously completed objective"),
@@ -263,7 +263,7 @@ async fn fresh_model_create_after_stop(had_completed_goal: bool) {
     );
     assert_eq!(
         requests.lock().unwrap().len(),
-        if had_completed_goal { 6 } else { 3 }
+        if had_completed_goal { 7 } else { 4 }
     );
     trace.note("client.close.begin");
     client.close().await;
@@ -340,6 +340,29 @@ async fn an_executing_model_create_cannot_cross_a_newer_stop_epoch_or_clear_its_
                 signals.lock().unwrap().push(signal.clone());
                 if index == 0 {
                     let input = runtime_json::parse(&RuntimeString::from(
+                        r#"{"query":"select:create_goal"}"#,
+                    ))
+                    .unwrap();
+                    let mut events = vec![ev::message_start(None)];
+                    events.extend(ev::tool_use(
+                        "load-create-across-stop",
+                        "tool_search",
+                        &input,
+                    ));
+                    events.push(ev::stop(
+                        Some(ModelStopReason::ToolUse),
+                        Some(Usage {
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            cache_read_input_tokens: 0,
+                            cache_creation_input_tokens: 0,
+                            total_tokens: None,
+                        }),
+                    ));
+                    return Box::pin(futures::stream::iter(events));
+                }
+                if index == 1 {
+                    let input = runtime_json::parse(&RuntimeString::from(
                         r#"{"objective":"The old request must not create after Stop"}"#,
                     ))
                     .unwrap();
@@ -358,7 +381,7 @@ async fn an_executing_model_create_cannot_cross_a_newer_stop_epoch_or_clear_its_
                     return Box::pin(futures::stream::iter(events));
                 }
                 assert_eq!(
-                    index, 1,
+                    index, 2,
                     "only the failed tool's ordinary follow-up may run"
                 );
                 second.notify_one();
@@ -425,8 +448,8 @@ async fn an_executing_model_create_cannot_cross_a_newer_stop_epoch_or_clear_its_
         .await
         .expect("the real create_goal handler must hold its captured provider identity");
     trace.note("model.create.hook.observed");
-    assert_eq!(requests.lock().unwrap().len(), 1);
-    assert!(!provider_signals.lock().unwrap()[0].is_cancelled());
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    assert!(!provider_signals.lock().unwrap()[1].is_cancelled());
     let clock = ControlClock::new();
     trace.note("clock.frozen");
     trace.note("new.stop.submit");
@@ -437,7 +460,7 @@ async fn an_executing_model_create_cannot_cross_a_newer_stop_epoch_or_clear_its_
     stop_entered.notified().await;
     trace.note("new.stop.hook.observed");
     assert!(
-        !provider_signals.lock().unwrap()[0].is_cancelled(),
+        !provider_signals.lock().unwrap()[1].is_cancelled(),
         "the stale mutation is rejected by pursuit epoch before physical provider cancellation"
     );
     runtime.testing_before_model_create(None);
@@ -446,7 +469,7 @@ async fn an_executing_model_create_cannot_cross_a_newer_stop_epoch_or_clear_its_
     trace.note("second.provider.await");
     second_provider.notified().await;
     trace.note("second.provider.observed");
-    assert!(!provider_signals.lock().unwrap()[1].is_cancelled());
+    assert!(!provider_signals.lock().unwrap()[2].is_cancelled());
     session.flush_rollout().await.unwrap();
     let saved = store
         .read_thread("model-stop-authority-thread")
@@ -521,7 +544,7 @@ async fn an_executing_model_create_cannot_cross_a_newer_stop_epoch_or_clear_its_
             .unwrap(),
         before
     );
-    assert_eq!(requests.lock().unwrap().len(), 2);
+    assert_eq!(requests.lock().unwrap().len(), 3);
     drop(cleanup);
     trace.note("client.close.begin");
     client.close().await;

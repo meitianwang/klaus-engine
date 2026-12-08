@@ -517,6 +517,12 @@ async fn pending_resume_preserves_standard_goal_creation_accounting_and_continua
     let scripted = scripted_call_model(vec![
         text_turn("initial"),
         goal_tool(
+            "load-goal-tools",
+            "tool_search",
+            "query",
+            "select:create_goal,update_goal",
+        ),
+        goal_tool(
             "create",
             "create_goal",
             "objective",
@@ -531,7 +537,7 @@ async fn pending_resume_preserves_standard_goal_creation_accounting_and_continua
             let calls = calls.clone();
             Box::new(move |request, signal| {
                 let index = calls.fetch_add(1, Ordering::SeqCst);
-                assert!(index < 5, "initial plus four goal provider requests");
+                assert!(index < 6, "initial plus five goal provider requests");
                 scripted(request, signal)
             })
         },
@@ -628,7 +634,7 @@ async fn pending_resume_preserves_standard_goal_creation_accounting_and_continua
             "{seen:?}"
         );
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 5);
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
     client
         .send(json!({"id":6,"method":"session/goal","params":{"sessionId":session}}))
         .await;

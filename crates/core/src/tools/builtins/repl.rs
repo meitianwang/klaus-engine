@@ -427,6 +427,7 @@ mod tests {
                             message_id: None,
                             phase: None,
                         })],
+                        extra_user_blocks: None,
                     });
                 }
                 let mut output = RuntimeObject::new();
@@ -442,6 +443,7 @@ mod tests {
                         message_id: None,
                         phase: None,
                     })],
+                    extra_user_blocks: None,
                 })
             }) as BoxFuture<'static, Result<InvokeToolResult, ToolError>>
         })
@@ -529,6 +531,7 @@ mod tests {
                         block(body),
                         block("Structured content:\n{\"ignored\":true}"),
                     ],
+                    extra_user_blocks: None,
                 })
             })
         }));
@@ -1282,6 +1285,7 @@ mod tests {
                             source_path: None,
                         }),
                     ],
+                    extra_user_blocks: None,
                 })
             }) as BoxFuture<'static, Result<InvokeToolResult, ToolError>>
         }));
@@ -1353,6 +1357,7 @@ mod tests {
                         message_id: None,
                         phase: None,
                     })],
+                    extra_user_blocks: None,
                 })
             }) as BoxFuture<'static, Result<InvokeToolResult, ToolError>>
         })
@@ -1770,6 +1775,7 @@ mod tests {
                         message_id: None,
                         phase: None,
                     })],
+                    extra_user_blocks: None,
                 })
             }) as BoxFuture<'static, Result<InvokeToolResult, ToolError>>
         }));

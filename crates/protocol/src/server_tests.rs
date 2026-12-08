@@ -5015,6 +5015,7 @@ async fn surfaces_ask_user_as_elicitation_and_resumes() {
     let agent = make_agent(
         ".",
         vec![
+            tool_use_turn("t0", "tool_search", json!({ "query": "select:ask_user" })),
             tool_use_turn(
                 "t1",
                 "ask_user",
@@ -8581,6 +8582,7 @@ async fn checked_pdf_steer_resolves_only_after_real_tool_continuation_delivery()
     let agent = make_agent(
         ".",
         vec![
+            tool_use_turn("t0", "tool_search", json!({ "query": "select:ask_user" })),
             tool_use_turn(
                 "t1",
                 "ask_user",
@@ -14352,4 +14354,289 @@ fn openai_model_default_effort_is_opt_in_and_round_trips() {
         ))
         .is_err()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn withdrawn_approvals_emit_cancellation_on_interrupt_and_timeout_and_reject_late_responses()
+{
+    // 1. Interrupt withdrawal emits `approval_cancelled` and rejects late approvals.
+    let root = unique_temp_dir("withdrawn-approval-interrupt");
+    let target = root.join("interrupted-write.txt");
+    let agent = make_agent(
+        root.to_str().unwrap(),
+        vec![
+            tool_use_turn(
+                "t-write-int",
+                "write",
+                json!({ "path": target.to_string_lossy(), "content": "never-written" }),
+            ),
+            text_turn("after interrupt"),
+        ],
+        None,
+    );
+    let ((sr, sw), (cr, cw)) = duplex_pair();
+    let (server, done) = start_server(make_create_session(agent, None), sr, sw);
+    let client = ProtocolClient::new(ProtocolClientOptions {
+        input: cr,
+        output: cw,
+    });
+
+    timeout(CROSS_TASK_LIVENESS_TIMEOUT, async {
+        let mut events = client.events();
+        client
+            .run(Input::Text("write gated file".into()), None)
+            .await;
+        let mut requested_id: Option<String> = None;
+        let mut cancelled_id: Option<String> = None;
+        while let Some(evt) = events.next().await {
+            if let Some(EngineEvent::ApprovalRequested { request }) = &evt.event {
+                let id = request
+                    .id
+                    .try_to_utf8()
+                    .expect("scalar approval request id")
+                    .to_owned();
+                requested_id = Some(id);
+                client.interrupt().await;
+            }
+            if let Some(cancelled) = &evt.approval_cancelled {
+                cancelled_id = Some(
+                    cancelled
+                        .request_id
+                        .try_to_utf8()
+                        .expect("scalar cancelled approval id")
+                        .to_owned(),
+                );
+            }
+            if is_terminal(&evt) {
+                break;
+            }
+        }
+        let req_id = requested_id.expect("approval request surfaced");
+        assert_eq!(
+            cancelled_id.as_deref(),
+            Some(req_id.as_str()),
+            "interrupt withdrawal must emit approval_cancelled for the parked request"
+        );
+        assert!(
+            !target.exists(),
+            "interrupted approval must never execute the gated write"
+        );
+
+        client
+            .approve(
+                req_id,
+                klaus_agent_core::types::permission::ApprovalResponse::Allow {
+                    updated_input: None,
+                    updated_permissions: None,
+                },
+            )
+            .await;
+        loop {
+            let evt = events.next().await.expect("late approval warning");
+            if let Some(EngineEvent::Notification { message, .. }) = &evt.event {
+                if message
+                    .try_to_utf8()
+                    .is_ok_and(|msg| msg.contains("no pending approval for requestId"))
+                {
+                    break;
+                }
+            }
+        }
+        assert!(
+            !target.exists(),
+            "late approval after interrupt must remain inert"
+        );
+    })
+    .await
+    .expect("interrupt approval withdrawal timed out");
+
+    server.stop();
+    done.await.ok();
+    std::fs::remove_dir_all(&root).ok();
+
+    // 2. Timeout withdrawal (`approvalTimeoutMs`) drops the future, emits `approval_cancelled`,
+    // and rejects late approvals.
+    let root = unique_temp_dir("withdrawn-approval-timeout");
+    let target = root.join("timed-out-write.txt");
+    let agent = make_agent(
+        root.to_str().unwrap(),
+        vec![
+            tool_use_turn(
+                "t-write-timeout",
+                "write",
+                json!({ "path": target.to_string_lossy(), "content": "never-written" }),
+            ),
+            text_turn("after timeout denial"),
+        ],
+        Some(json!({ "approvalTimeoutMs": 40 })),
+    );
+    let ((sr, sw), (cr, cw)) = duplex_pair();
+    let (server, done) = start_server(make_create_session(agent, None), sr, sw);
+    let client = ProtocolClient::new(ProtocolClientOptions {
+        input: cr,
+        output: cw,
+    });
+
+    timeout(CROSS_TASK_LIVENESS_TIMEOUT, async {
+        let mut events = client.events();
+        client
+            .run(Input::Text("write timed-out file".into()), None)
+            .await;
+        let mut requested_id: Option<String> = None;
+        let mut cancelled_id: Option<String> = None;
+        while let Some(evt) = events.next().await {
+            if let Some(EngineEvent::ApprovalRequested { request }) = &evt.event {
+                requested_id = Some(
+                    request
+                        .id
+                        .try_to_utf8()
+                        .expect("scalar approval request id")
+                        .to_owned(),
+                );
+            }
+            if let Some(cancelled) = &evt.approval_cancelled {
+                cancelled_id = Some(
+                    cancelled
+                        .request_id
+                        .try_to_utf8()
+                        .expect("scalar cancelled approval id")
+                        .to_owned(),
+                );
+            }
+            if is_terminal(&evt) {
+                break;
+            }
+        }
+        let req_id = requested_id.expect("approval request surfaced before timeout");
+        assert_eq!(
+            cancelled_id.as_deref(),
+            Some(req_id.as_str()),
+            "approval timeout drop must emit approval_cancelled for the parked request"
+        );
+        assert!(
+            !target.exists(),
+            "timed-out approval must deny the gated write"
+        );
+
+        client
+            .approve(
+                req_id,
+                klaus_agent_core::types::permission::ApprovalResponse::Allow {
+                    updated_input: None,
+                    updated_permissions: None,
+                },
+            )
+            .await;
+        loop {
+            let evt = events.next().await.expect("late timeout approval warning");
+            if let Some(EngineEvent::Notification { message, .. }) = &evt.event {
+                if message
+                    .try_to_utf8()
+                    .is_ok_and(|msg| msg.contains("no pending approval for requestId"))
+                {
+                    break;
+                }
+            }
+        }
+        assert!(
+            !target.exists(),
+            "late approval after timeout must remain inert"
+        );
+    })
+    .await
+    .expect("timeout approval withdrawal timed out");
+
+    server.stop();
+    done.await.ok();
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn withdrawn_elicitation_emits_cancellation_and_rejects_late_answers() {
+    let agent = make_agent(
+        ".",
+        vec![
+            tool_use_turn("t0", "tool_search", json!({ "query": "select:ask_user" })),
+            tool_use_turn(
+                "t1",
+                "ask_user",
+                json!({ "question": "pick one", "options": ["a", "b"] }),
+            ),
+            text_turn("unreachable after interrupt"),
+        ],
+        None,
+    );
+    let ((sr, sw), (cr, cw)) = duplex_pair();
+    let (server, done) = start_server(
+        make_create_session(agent, Some(ExternalPermissionMode::BypassPermissions)),
+        sr,
+        sw,
+    );
+    let client = ProtocolClient::new(ProtocolClientOptions {
+        input: cr,
+        output: cw,
+    });
+
+    timeout(CROSS_TASK_LIVENESS_TIMEOUT, async {
+        let mut events = client.events();
+        client
+            .run(Input::Text("ask then cancel".into()), None)
+            .await;
+        let mut requested_id: Option<String> = None;
+        let mut cancelled_id: Option<String> = None;
+        while let Some(evt) = events.next().await {
+            if let Some(el) = &evt.elicitation {
+                let id = el
+                    .request_id
+                    .try_to_utf8()
+                    .expect("scalar elicitation request id")
+                    .to_owned();
+                requested_id = Some(id);
+                client.interrupt().await;
+            }
+            if let Some(cancelled) = &evt.elicitation_cancelled {
+                cancelled_id = Some(
+                    cancelled
+                        .request_id
+                        .try_to_utf8()
+                        .expect("scalar cancelled elicitation id")
+                        .to_owned(),
+                );
+            }
+            if is_terminal(&evt) {
+                break;
+            }
+        }
+        let req_id = requested_id.expect("elicitation request surfaced");
+        assert_eq!(
+            cancelled_id.as_deref(),
+            Some(req_id.as_str()),
+            "interrupt withdrawal must emit elicitation_cancelled for the parked prompt"
+        );
+
+        client
+            .resolve_elicitation(
+                req_id.clone(),
+                crate::types::ElicitResponseWire::Accept {
+                    values: vec!["a".into()],
+                },
+            )
+            .await;
+        loop {
+            let evt = events.next().await.expect("late elicitation warning");
+            if let Some(EngineEvent::Notification { message, .. }) = &evt.event {
+                if message
+                    .try_to_utf8()
+                    .is_ok_and(|msg| msg.contains(&format!("no pending elicitation for {req_id}")))
+                {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("elicitation withdrawal timed out");
+
+    server.stop();
+    done.await.ok();
 }

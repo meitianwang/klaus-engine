@@ -217,8 +217,8 @@ async fn checklist_and_parallel_batch_gates_prevent_unfinished_goal_completion()
                         ),
                         (
                             "call-complete-parallel",
-                            "update_goal",
-                            json!({"status": "complete"}),
+                            "call_mcp_tool",
+                            json!({"name": "update_goal", "arguments": {"status": "complete"}}),
                         ),
                     ],
                     usage(20, 10),
@@ -239,8 +239,8 @@ async fn checklist_and_parallel_batch_gates_prevent_unfinished_goal_completion()
                 2 => tool_batch_events(
                     &[(
                         "call-complete-open-plan",
-                        "update_goal",
-                        json!({"status": "complete"}),
+                        "call_mcp_tool",
+                        json!({"name": "update_goal", "arguments": {"status": "complete"}}),
                     )],
                     usage(20, 10),
                 ),
@@ -271,8 +271,8 @@ async fn checklist_and_parallel_batch_gates_prevent_unfinished_goal_completion()
                 4 => tool_batch_events(
                     &[(
                         "call-complete-open-task",
-                        "update_goal",
-                        json!({"status": "complete"}),
+                        "call_mcp_tool",
+                        json!({"name": "update_goal", "arguments": {"status": "complete"}}),
                     )],
                     usage(20, 10),
                 ),
@@ -356,8 +356,8 @@ async fn post_work_completion_audit_requires_verification_and_rearms_after_edits
                 1 => tool_batch_events(
                     &[(
                         "call-complete-1",
-                        "update_goal",
-                        json!({"status": "complete"}),
+                        "call_mcp_tool",
+                        json!({"name": "update_goal", "arguments": {"status": "complete"}}),
                     )],
                     usage(15, 8),
                 ),
@@ -372,8 +372,8 @@ async fn post_work_completion_audit_requires_verification_and_rearms_after_edits
                 3 => tool_batch_events(
                     &[(
                         "call-complete-after-edit",
-                        "update_goal",
-                        json!({"status": "complete"}),
+                        "call_mcp_tool",
+                        json!({"name": "update_goal", "arguments": {"status": "complete"}}),
                     )],
                     usage(15, 8),
                 ),
@@ -384,8 +384,8 @@ async fn post_work_completion_audit_requires_verification_and_rearms_after_edits
                 5 => tool_batch_events(
                     &[(
                         "call-complete-verified",
-                        "update_goal",
-                        json!({"status": "complete"}),
+                        "call_mcp_tool",
+                        json!({"name": "update_goal", "arguments": {"status": "complete"}}),
                     )],
                     usage(15, 8),
                 ),

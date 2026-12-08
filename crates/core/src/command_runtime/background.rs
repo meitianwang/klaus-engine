@@ -49,6 +49,8 @@ fn decode_provider_unit_enum<T: Copy>(
 }
 
 const KILL_FALLBACK_DELAY_SECS: u64 = 5;
+const SHUTDOWN_KILL_FALLBACK_DELAY: Duration = Duration::from_millis(200);
+const SHUTDOWN_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const DEFAULT_HOST_READ_BYTES: usize = 64 * 1024;
 const MAX_HOST_READ_BYTES: usize = 1024 * 1024;
 pub const MIN_BACKGROUND_POLL_MS: u64 = 5_000;
@@ -1148,7 +1150,7 @@ impl BackgroundCommandRegistry {
     }
 
     pub fn kill_all(&self) {
-        self.close_admission_and_kill_all();
+        self.close_admission_and_terminate_all_with_os_fallback();
     }
 
     pub fn kill_by_owner(&self, owner_agent_id: &RuntimeString) -> usize {
@@ -1177,6 +1179,103 @@ impl BackgroundCommandRegistry {
             }
         }
         stopped
+    }
+
+    /// Close admission and deliver `SIGTERM` to every tracked background task
+    /// and interactive shell session so children can run cleanup traps before
+    /// the bounded `SIGKILL` escalation fires.
+    pub fn close_admission_and_terminate_all(&self) {
+        let monitors = {
+            let mut lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            lifecycle.admission_closed = true;
+            lifecycle.tasks.clone()
+        };
+        for monitor in monitors {
+            if let Some(shared) = monitor.shared.upgrade() {
+                request_stop_with_fallback(
+                    &shared,
+                    Signal::Term,
+                    SHUTDOWN_KILL_FALLBACK_DELAY,
+                    &self.now,
+                );
+            }
+        }
+        self.shell_sessions.terminate_all();
+    }
+
+    fn close_admission_and_terminate_all_with_os_fallback(&self) {
+        let monitors = {
+            let mut lifecycle = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            lifecycle.admission_closed = true;
+            lifecycle.tasks.clone()
+        };
+        let mut watch_targets = Vec::new();
+        for monitor in monitors {
+            if let Some(shared) = monitor.shared.upgrade() {
+                request_stop_with_fallback(
+                    &shared,
+                    Signal::Term,
+                    SHUTDOWN_KILL_FALLBACK_DELAY,
+                    &self.now,
+                );
+                if monitor.completion.borrow().is_none() {
+                    let (controller, external_stop, shell_id) = {
+                        let state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        (
+                            state.controller.clone(),
+                            state.external_stop.clone(),
+                            state.record.shell_id.clone(),
+                        )
+                    };
+                    if controller.is_some() || external_stop.is_some() {
+                        watch_targets.push((
+                            monitor.completion.clone(),
+                            controller,
+                            external_stop,
+                            shell_id,
+                        ));
+                    }
+                }
+            }
+        }
+        self.shell_sessions.dispose_all();
+        if watch_targets.is_empty() {
+            return;
+        }
+        let fallback_targets = watch_targets.clone();
+        let spawn_result = std::thread::Builder::new()
+            .name("klaus-bg-kill-fallback".into())
+            .spawn(move || {
+                let deadline = std::time::Instant::now() + SHUTDOWN_KILL_FALLBACK_DELAY;
+                while std::time::Instant::now() < deadline {
+                    if watch_targets
+                        .iter()
+                        .all(|(completion, _, _, _)| completion.borrow().is_some())
+                    {
+                        return;
+                    }
+                    std::thread::sleep(SHUTDOWN_EXIT_POLL_INTERVAL);
+                }
+                for (completion, controller, external_stop, shell_id) in watch_targets {
+                    if completion.borrow().is_some() {
+                        continue;
+                    }
+                    if let Some(controller) = controller {
+                        controller.signal(RuntimeSignal::Kill);
+                    } else if let Some(stop) = external_stop {
+                        stop(&shell_id, Signal::Kill);
+                    }
+                }
+            });
+        if spawn_result.is_err() {
+            for (_, controller, external_stop, shell_id) in fallback_targets {
+                if let Some(controller) = controller {
+                    controller.signal(RuntimeSignal::Kill);
+                } else if let Some(stop) = external_stop {
+                    stop(&shell_id, Signal::Kill);
+                }
+            }
+        }
     }
 
     pub fn close_admission_and_kill_all(&self) {
@@ -1256,25 +1355,52 @@ impl BackgroundCommandRegistry {
         &self,
         deadline: tokio::time::Instant,
     ) -> Result<(), RuntimeString> {
-        self.close_admission_and_kill_all();
+        self.close_admission_and_terminate_all();
         let tasks = self
             .lifecycle
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .tasks
             .clone();
+        let grace = SHUTDOWN_KILL_FALLBACK_DELAY
+            .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
         tokio::time::timeout_at(deadline, async {
-            let mut failure = None;
-            for monitor in tasks {
-                let mut task = monitor.task.lock().await;
-                if let Some(handle) = task.as_mut() {
-                    // Await by reference so cancellation retains the join handle.
-                    if let Err(error) = handle.await {
-                        failure.get_or_insert_with(|| RuntimeString::from(error.to_string()));
+            let escalation_tasks = tasks.clone();
+            let all_joined = CancellationToken::new();
+            let all_joined_done = all_joined.clone();
+            let join_monitors = async {
+                let mut failure = None;
+                for monitor in tasks {
+                    let mut task = monitor.task.lock().await;
+                    if let Some(handle) = task.as_mut() {
+                        // Await by reference so cancellation retains the join handle.
+                        if let Err(error) = handle.await {
+                            failure.get_or_insert_with(|| RuntimeString::from(error.to_string()));
+                        }
+                        *task = None;
                     }
-                    *task = None;
                 }
-            }
+                all_joined_done.cancel();
+                failure
+            };
+            let escalate_survivors = async {
+                tokio::select! {
+                    biased;
+                    _ = all_joined.cancelled() => {}
+                    _ = tokio::time::sleep(grace) => {
+                        for monitor in escalation_tasks {
+                            if let Some(shared) = monitor.shared.upgrade() {
+                                request_stop(&shared, Signal::Kill, &self.now);
+                            }
+                        }
+                    }
+                }
+            };
+            let (failure, (), ()) = tokio::join!(
+                join_monitors,
+                escalate_survivors,
+                self.shell_sessions.shutdown_graceful(grace),
+            );
             let flushed = self.flush().await;
             failure.map_or(flushed, Err)
         })
@@ -2034,6 +2160,20 @@ fn request_stop(
     signal: Signal,
     now: &BackgroundProcessNow,
 ) -> BackgroundProcessStopResult {
+    request_stop_with_fallback(
+        shared,
+        signal,
+        Duration::from_secs(KILL_FALLBACK_DELAY_SECS),
+        now,
+    )
+}
+
+fn request_stop_with_fallback(
+    shared: &Arc<Mutex<SharedState>>,
+    signal: Signal,
+    fallback_delay: Duration,
+    now: &BackgroundProcessNow,
+) -> BackgroundProcessStopResult {
     let (accepted, record, controller, external_stop, notify) = {
         let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
         let accepted = !state.record.status.is_terminal();
@@ -2050,10 +2190,15 @@ fn request_stop(
             state.stop_receipt = Some(receipt);
             state.stop_requested.cancel();
             if signal != Signal::Kill {
-                state.fallback_at = Some(
-                    tokio::time::Instant::now() + Duration::from_secs(KILL_FALLBACK_DELAY_SECS),
-                );
+                state.fallback_at = Some(tokio::time::Instant::now() + fallback_delay);
             }
+        } else if state.record.stop_requested && signal != Signal::Kill {
+            let candidate = tokio::time::Instant::now() + fallback_delay;
+            state.fallback_at = Some(
+                state
+                    .fallback_at
+                    .map_or(candidate, |existing| existing.min(candidate)),
+            );
         }
         let signal_again = accepted || (state.record.stop_requested && signal == Signal::Kill);
         (
@@ -2861,6 +3006,92 @@ mod tests {
         registry.kill_all();
         let _ = wait_for_terminal(&registry, &parent_id).await;
         let _ = wait_for_terminal(&registry, &child_b_id).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn close_and_wait_delivers_sigterm_before_escalating_stubborn_processes_to_sigkill() {
+        let registry = BackgroundCommandRegistry::new();
+        let dir = tempfile::tempdir().unwrap();
+        let lock_file = dir.path().join("server.lock");
+        let cleaned_file = dir.path().join("cleaned.marker");
+        let stubborn_pid_file = dir.path().join("stubborn.pid");
+        std::fs::write(&lock_file, b"locked").unwrap();
+
+        let graceful_cmd = format!(
+            "trap 'rm -f \"{}\"; printf cleaned > \"{}\"; exit 0' TERM; \
+             printf graceful-ready; while :; do sleep 0.02; done",
+            lock_file.display(),
+            cleaned_file.display(),
+        );
+        let stubborn_cmd = format!(
+            "trap '' TERM; printf '%s\\n' \"$$\" > \"{}\"; \
+             printf stubborn-ready; while :; do sleep 0.05; done",
+            stubborn_pid_file.display(),
+        );
+
+        let graceful_id = registry
+            .start(
+                crate::runtime_process::test_runtime_process_context(),
+                start_options(&graceful_cmd, None),
+            )
+            .await
+            .unwrap();
+        let stubborn_id = registry
+            .start(
+                crate::runtime_process::test_runtime_process_context(),
+                start_options(&stubborn_cmd, None),
+            )
+            .await
+            .unwrap();
+
+        let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !registry
+            .read_new(&graceful_id)
+            .output
+            .contains("graceful-ready")
+        {
+            assert!(std::time::Instant::now() < ready_deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        while !stubborn_pid_file.exists() {
+            assert!(std::time::Instant::now() < ready_deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = registry.read_new(&stubborn_id);
+
+        registry
+            .close_and_wait(tokio::time::Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        assert!(
+            !lock_file.exists(),
+            "graceful background task should remove its lock file on SIGTERM"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cleaned_file).ok().as_deref(),
+            Some("cleaned"),
+            "graceful background task should complete its SIGTERM trap before SIGKILL"
+        );
+
+        let stubborn_pid: i32 = std::fs::read_to_string(&stubborn_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut dead = false;
+        for _ in 0..50 {
+            if unsafe { libc::kill(stubborn_pid, 0) != 0 } {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            dead,
+            "stubborn background process {stubborn_pid} ignoring SIGTERM must be reaped via SIGKILL"
+        );
     }
 }
 

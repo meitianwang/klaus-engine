@@ -299,16 +299,66 @@ fn assert_request(request: &ModelRequest, mode: CollaborationMode) {
         .iter()
         .map(|tool| tool.name.try_to_utf8().unwrap())
         .collect::<Vec<_>>();
-    let mut expected = vec!["create_goal", "get_goal", "read", "update_goal"];
+    let mut expected = vec![
+        "call_mcp_tool".to_string(),
+        "read".to_string(),
+        "tool_search".to_string(),
+    ];
+    let mut announced = std::collections::BTreeSet::new();
+    for message in &request.messages {
+        let klaus_agent_core::schemas::message::Message::User(user) = message else {
+            continue;
+        };
+        if user.is_meta != Some(true) || user.content.len() != 1 {
+            continue;
+        }
+        let klaus_agent_core::schemas::content::ContentBlock::Text(text) = &user.content[0] else {
+            continue;
+        };
+        if text
+            .phase
+            .as_ref()
+            .is_none_or(|p| p != "deferred-tool-catalog")
+        {
+            continue;
+        }
+        let body = text.text.try_to_utf8().unwrap();
+        for line in body.lines() {
+            if let Some(name) = line.strip_prefix("- ") {
+                announced.remove(name.trim());
+            }
+        }
+        for line in body.lines() {
+            if let Some(entry) = line.strip_prefix("+ ").or_else(|| line.strip_prefix("* ")) {
+                if let Some((name, _)) = entry.split_once(':') {
+                    announced.insert(name.trim().to_owned());
+                }
+            }
+        }
+    }
+    let mut deferred_names = announced.into_iter().collect::<Vec<_>>();
+    let mut expected_deferred = vec![
+        "create_goal".to_string(),
+        "get_goal".to_string(),
+        "update_goal".to_string(),
+    ];
     match mode {
-        CollaborationMode::Default => expected.extend(["update_plan", "write"]),
-        CollaborationMode::Plan => expected.push("request_user_input"),
+        CollaborationMode::Default => {
+            expected.extend(["update_plan".to_string(), "write".to_string()])
+        }
+        CollaborationMode::Plan => expected_deferred.push("request_user_input".to_string()),
     }
     names.sort();
     expected.sort();
+    deferred_names.sort();
+    expected_deferred.sort();
     assert_eq!(
         names, expected,
-        "the complete actual provider inventory uses the captured mode"
+        "the immediate provider inventory uses the captured mode"
+    );
+    assert_eq!(
+        deferred_names, expected_deferred,
+        "the deferred provider inventory uses the captured mode"
     );
 }
 

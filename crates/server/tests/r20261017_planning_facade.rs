@@ -401,7 +401,11 @@ async fn named_answers_validate_ids_and_binding_before_resolving_the_pending_req
         factory(
             root.path(),
             probe.clone(),
-            vec![planning_question_turn(), text_turn("Answers received.")],
+            vec![
+                tool_turn("tool_search", json!({"query":"select:request_user_input"})),
+                planning_question_turn(),
+                text_turn("Answers received."),
+            ],
         ),
     )
     .await;
@@ -479,7 +483,7 @@ async fn named_answers_validate_ids_and_binding_before_resolving_the_pending_req
         let pending = &result(&pending)["planning"]["questions"][0];
         assert_eq!(pending["requestId"], question["requestId"]);
         assert_eq!(pending["status"], "pending");
-        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
     }
     let answers = json!({"primary_store":{"answers":["Local (Recommended)"]},"backup_store":{"answers":["Remote","Keep commas, and\nnewlines intact"]}});
     let mut correct = base.clone();
@@ -510,11 +514,11 @@ async fn named_answers_validate_ids_and_binding_before_resolving_the_pending_req
         runtime_error(&stale),
         "Structured input request expired or belongs to another turn"
     );
-    assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 3);
     assert_eq!(probe.creates.load(Ordering::SeqCst), 1);
     {
         let requests = probe.requests.lock().unwrap();
-        let response = requests[1]
+        let response = requests[2]
             .messages
             .iter()
             .rev()

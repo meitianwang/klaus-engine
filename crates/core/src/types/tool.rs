@@ -1272,11 +1272,12 @@ pub struct RunHookResult {
 }
 
 /// The model-visible result of a `ToolContext::invoke_tool` reentrant call.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct InvokeToolResult {
     pub is_error: bool,
     pub output: Option<Json>,
     pub content: Vec<OutputBlock>,
+    pub extra_user_blocks: Option<Vec<ContentBlock>>,
 }
 
 // ---- callback type aliases used by ToolContext ----

@@ -45,17 +45,69 @@
               "text": "Perform the explicitly requested task."
             }
           ]
+        },
+        {
+          "type": "user",
+          "uuid": "deferred-catalog-d861695f0eea2ac4",
+          "content": [
+            {
+              "type": "text",
+              "text": "<deferred-tool-catalog>\nDeferred tools are available via tool_search; their schemas are not loaded. To use one, load it with query \"select:<name>[,<name>...]\" — the result carries its full input schema — then call it through call_mcp_tool with {\"name\": \"<tool name>\", \"arguments\": {...}}.\n\nNow available:\n+ get_goal: Get the current goal for this thread, including status, budgets, token and elapsed-time usage, and remaining token budget.\n</deferred-tool-catalog>",
+              "phase": "deferred-tool-catalog"
+            }
+          ],
+          "isMeta": true
         }
       ],
       "tools": [
         {
-          "name": "get_goal",
-          "description": "Get the current goal for this thread, including status, budgets, token and elapsed-time usage, and remaining token budget.",
+          "name": "call_mcp_tool",
+          "description": "Invoke a deferred tool discovered via tool_search by passing its exact name and arguments object.",
           "inputSchema": {
             "type": "object",
-            "properties": {},
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "Exact deferred tool name returned by tool_search (for example mcp__server__tool)."
+              },
+              "arguments": {
+                "type": "object",
+                "description": "Arguments object matching the target tool's inputSchema. Defaults to {} when omitted."
+              },
+              "server": {
+                "type": "string",
+                "description": "Optional MCP server name when passing a bare tool name in `name`."
+              }
+            },
+            "required": [
+              "name"
+            ],
             "additionalProperties": false
           }
+        },
+        {
+          "name": "tool_search",
+          "description": "Search for additional (deferred) tools by capability keywords, or load exact deferred tools with select:<tool_name>.\n\n# Tool discovery\nSearch deferred tool metadata by capability keywords when the needed capability is not currently visible. If you know the exact tool name, query `select:<tool_name>` or a comma-separated list such as `select:Read,Edit`. Use `tool_search` before falling back to generic resource-listing tools; call the newly surfaced tool on a later model request.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "query": {
+                "type": "string",
+                "description": "Use select:<tool_name>[,<tool_name>] to load exact deferred tools, or keywords describing the capability you need."
+              },
+              "limit": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "description": "Optional maximum number of matching tools to surface."
+              }
+            },
+            "required": [
+              "query"
+            ],
+            "additionalProperties": false
+          },
+          "kind": "tool_search"
         }
       ],
       "toolChoice": {
@@ -89,6 +141,10 @@
             "content": "Perform the explicitly requested task."
           },
           {
+            "role": "user",
+            "content": "<deferred-tool-catalog>\nDeferred tools are available via tool_search; their schemas are not loaded. To use one, load it with query \"select:<name>[,<name>...]\" — the result carries its full input schema — then call it through call_mcp_tool with {\"name\": \"<tool name>\", \"arguments\": {...}}.\n\nNow available:\n+ get_goal: Get the current goal for this thread, including status, budgets, token and elapsed-time usage, and remaining token budget.\n</deferred-tool-catalog>"
+          },
+          {
             "role": "system",
             "content": "# System Reminder\n\nHarness runtime guidance for the active task, not a new user request. Continue working toward the user's goal under these instructions. Guidance about final replies applies when you are ready to finish the task.\n\n# Current permissions\n\nFilesystem policy: danger-full-access. Filesystem access is unrestricted. File targets within this policy do not need path-based approval. Explicit deny and ask rules, security checks, task scope, and the user's requested scope remain active.\n\nActive shell sandbox backend: process. Shell network access is allowed by the shell policy. These facts describe shell execution; other tools retain their own network and permission checks. Approval policy: never. Approval requests and sandbox escalation are disabled; a blocked action remains blocked. Approval reviewer: user. The process backend does not provide filesystem or network isolation; permission checks and any task scope remain independent.\n\nCurrent working directory: <workspace>\n\nNo interactive approval flow is available for this request. A denied action remains denied; continue any unaffected work and explain a relevant limitation. Sandbox-denial retries outside the sandbox are disabled. Do not invent escalation parameters or try another tool to evade the denial.\n\nYou are the primary agent coordinating the user's requested outcome. Delegate independent, bounded work through the native collaboration tools declared for this request, continue complementary work yourself, and integrate the returned evidence into your final answer. Messages sent to other agents may be read by the user, so make them legible. Always put proper spaces between words and/or numbers. Agents may delegate further only through capabilities actually available to them. A child owns its assigned scope. Reuse an existing child when it already owns useful context. Do not duplicate an unresolved assignment or redo completed child work without a concrete unresolved risk. Review evidence when that risk warrants it; additional reviewers or review rounds are not a completion requirement.\n\nAny earlier instruction enabling proactive multi-agent delegation no longer applies. Do not spawn sub-agents unless the user or applicable AGENTS.md/skill instructions explicitly ask for sub-agents, delegation, or parallel agent work."
           },
@@ -101,11 +157,53 @@
           {
             "type": "function",
             "function": {
-              "name": "get_goal",
-              "description": "Get the current goal for this thread, including status, budgets, token and elapsed-time usage, and remaining token budget.",
+              "name": "call_mcp_tool",
+              "description": "Invoke a deferred tool discovered via tool_search by passing its exact name and arguments object.",
               "parameters": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "description": "Exact deferred tool name returned by tool_search (for example mcp__server__tool)."
+                  },
+                  "arguments": {
+                    "type": "object",
+                    "description": "Arguments object matching the target tool's inputSchema. Defaults to {} when omitted."
+                  },
+                  "server": {
+                    "type": "string",
+                    "description": "Optional MCP server name when passing a bare tool name in `name`."
+                  }
+                },
+                "required": [
+                  "name"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          {
+            "type": "function",
+            "function": {
+              "name": "tool_search",
+              "description": "Search for additional (deferred) tools by capability keywords, or load exact deferred tools with select:<tool_name>.\n\n# Tool discovery\nSearch deferred tool metadata by capability keywords when the needed capability is not currently visible. If you know the exact tool name, query `select:<tool_name>` or a comma-separated list such as `select:Read,Edit`. Use `tool_search` before falling back to generic resource-listing tools; call the newly surfaced tool on a later model request.",
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "query": {
+                    "type": "string",
+                    "description": "Use select:<tool_name>[,<tool_name>] to load exact deferred tools, or keywords describing the capability you need."
+                  },
+                  "limit": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991,
+                    "description": "Optional maximum number of matching tools to surface."
+                  }
+                },
+                "required": [
+                  "query"
+                ],
                 "additionalProperties": false
               }
             }

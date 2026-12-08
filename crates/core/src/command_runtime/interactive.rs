@@ -20,7 +20,7 @@
 use crate::sync_ext::MutexExt;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -31,7 +31,7 @@ use crate::network_proxy::ManagedNetworkSandboxContext;
 use crate::runtime_process::{
     RuntimeChildPtyReader, RuntimeChildPtyWriter, RuntimeChildStderr, RuntimeChildStdin,
     RuntimeChildStdout, RuntimeEnv, RuntimeProcessContext, RuntimeProcessController,
-    RuntimeProcessSurface, RuntimeSignal, RuntimeSpawnError, RuntimeSpawnRequest,
+    RuntimeProcessSurface, RuntimeSignal, RuntimeSpawnError, RuntimeSpawnRequest, SignalDelivery,
     SpawnedRuntimeProcess,
 };
 use crate::runtime_values::{
@@ -66,6 +66,8 @@ const DEFAULT_TERMINAL_COLS: u16 = 80;
 const DEFAULT_TERMINAL_ROWS: u16 = 24;
 const MAX_TERMINAL_DIMENSION: u16 = 10_000;
 const KILL_FALLBACK_DELAY_SECS: u64 = 5;
+const SHUTDOWN_KILL_FALLBACK_DELAY: Duration = Duration::from_millis(200);
+const SHUTDOWN_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 fn overlay_session_environment(environment: &mut RuntimeEnv, terminal: bool) {
     let overlay = if terminal {
@@ -131,28 +133,60 @@ impl SessionTerminator {
         Self { controller }
     }
 
-    fn signal(&mut self, signal: Signal) {
-        if let Some(controller) = &self.controller {
-            controller.signal(runtime_signal(signal));
-        }
+    fn signal(&mut self, signal: Signal) -> bool {
+        self.controller.as_ref().is_some_and(|controller| {
+            controller.signal(runtime_signal(signal)) == SignalDelivery::Delivered
+        })
     }
 }
 
 type SharedTerminator = Arc<Mutex<SessionTerminator>>;
 
-fn signal_session(terminator: &SharedTerminator, signal: Signal) {
-    if let Ok(mut terminator) = terminator.lock() {
-        terminator.signal(signal);
-    }
+fn signal_session(terminator: &SharedTerminator, signal: Signal) -> bool {
+    terminator
+        .lock()
+        .map(|mut terminator| terminator.signal(signal))
+        .unwrap_or(false)
 }
 
 fn signal_session_with_escalation(terminator: SharedTerminator, signal: Signal) {
-    signal_session(&terminator, signal);
-    if signal != Signal::Kill {
+    let delivered = signal_session(&terminator, signal);
+    if delivered && signal != Signal::Kill {
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(KILL_FALLBACK_DELAY_SECS)).await;
-            signal_session(&terminator, Signal::Kill);
+            let _ = signal_session(&terminator, Signal::Kill);
         });
+    }
+}
+
+fn spawn_session_kill_fallback(targets: Vec<(Weak<SharedState>, SharedTerminator)>) {
+    if targets.is_empty() {
+        return;
+    }
+    let fallback_targets = targets.clone();
+    let spawn_result = std::thread::Builder::new()
+        .name("klaus-pty-kill-fallback".into())
+        .spawn(move || {
+            let deadline = std::time::Instant::now() + SHUTDOWN_KILL_FALLBACK_DELAY;
+            while std::time::Instant::now() < deadline {
+                let all_exited = targets.iter().all(|(shared_weak, _)| {
+                    shared_weak
+                        .upgrade()
+                        .is_some_and(|shared| shared.inner.lock_recover().exited)
+                });
+                if all_exited {
+                    return;
+                }
+                std::thread::sleep(SHUTDOWN_EXIT_POLL_INTERVAL);
+            }
+            for (_, terminator) in targets {
+                let _ = signal_session(&terminator, Signal::Kill);
+            }
+        });
+    if spawn_result.is_err() {
+        for (_, terminator) in fallback_targets {
+            let _ = signal_session(&terminator, Signal::Kill);
+        }
     }
 }
 
@@ -1096,13 +1130,64 @@ impl InteractiveCommandRegistry {
             .collect()
     }
 
-    /// Kill every live session. Idempotent.
+    /// Terminate every live session gracefully (`SIGTERM` followed by a bounded
+    /// `SIGKILL` fallback). Idempotent.
     pub fn dispose_all(&self) {
-        let mut sessions = self.sessions.lock_recover();
-        for s in sessions.iter() {
-            signal_session(&s.terminator, Signal::Kill);
+        let drained = {
+            let mut sessions = self.sessions.lock_recover();
+            std::mem::take(&mut *sessions)
+        };
+        let mut delivered = Vec::new();
+        for s in drained {
+            if let Ok(mut input) = s.input.try_lock() {
+                *input = None;
+            }
+            if !s.shared.inner.lock_recover().exited && signal_session(&s.terminator, Signal::Term)
+            {
+                delivered.push((Arc::downgrade(&s.shared), s.terminator.clone()));
+            }
         }
-        sessions.clear();
+        spawn_session_kill_fallback(delivered);
+    }
+
+    /// Async shutdown counterpart to [`Self::dispose_all`] that awaits cooperative
+    /// `SIGTERM` exit up to `grace` before escalating survivors to `SIGKILL`.
+    pub async fn shutdown_graceful(&self, grace: Duration) {
+        let drained = {
+            let mut sessions = self.sessions.lock_recover();
+            std::mem::take(&mut *sessions)
+        };
+        let mut delivered = Vec::new();
+        for s in drained {
+            *s.input.lock().await = None;
+            if !s.shared.inner.lock_recover().exited && signal_session(&s.terminator, Signal::Term)
+            {
+                delivered.push((s.shared.clone(), s.terminator.clone()));
+            }
+        }
+        if delivered.is_empty() {
+            return;
+        }
+        let wait_all = async {
+            for (shared, _) in &delivered {
+                loop {
+                    let notified = shared.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if shared.inner.lock_recover().exited {
+                        break;
+                    }
+                    notified.await;
+                }
+            }
+        };
+        if tokio::time::timeout(grace, wait_all).await.is_err() {
+            for (shared, terminator) in delivered {
+                if !shared.inner.lock_recover().exited {
+                    let _ = signal_session(&terminator, Signal::Kill);
+                }
+            }
+        }
     }
 
     fn snapshot_exited(&self, shared: &SharedState) -> bool {
@@ -1216,7 +1301,17 @@ impl InteractiveCommandRegistry {
                 }
             };
             let victim = sessions.remove(victim_idx);
-            signal_session(&victim.terminator, Signal::Kill);
+            if let Ok(mut input) = victim.input.try_lock() {
+                *input = None;
+            }
+            if !victim.shared.inner.lock_recover().exited
+                && signal_session(&victim.terminator, Signal::Term)
+            {
+                spawn_session_kill_fallback(vec![(
+                    Arc::downgrade(&victim.shared),
+                    victim.terminator.clone(),
+                )]);
+            }
         }
     }
 
@@ -1226,6 +1321,12 @@ impl InteractiveCommandRegistry {
         // detached process groups, so the OS reaps them when this process
         // exits; callers can also invoke `dispose_all` explicitly. There is no
         // portable in-process exit hook that can reach `&self` here.
+    }
+}
+
+impl Drop for InteractiveCommandRegistry {
+    fn drop(&mut self) {
+        self.dispose_all();
     }
 }
 
@@ -2176,5 +2277,91 @@ mod exact_tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(dead, "cancelled interactive child pid {pid} must be killed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dispose_all_gives_interactive_children_sigterm_grace_and_escalates_survivors() {
+        let registry = InteractiveCommandRegistry::new();
+        let dir = tempfile::tempdir().unwrap();
+        let cleaned_file = dir.path().join("interactive-cleaned");
+        let stubborn_pid_file = dir.path().join("interactive-stubborn.pid");
+
+        let run = |command: String| {
+            let registry = &registry;
+            async move {
+                registry
+                    .exec(
+                        crate::runtime_process::test_runtime_process_context(),
+                        ExecCommandParams {
+                            command: RuntimeString::from(command),
+                            cwd: cwd(),
+                            sandbox: Arc::new(crate::sandbox::process::ProcessSandbox::new()),
+                            env: None,
+                            network_allowed: None,
+                            managed_network: None,
+                            writable_roots: None,
+                            unconfined_writes: false,
+                            yield_ms: Some(100),
+                            max_output_bytes: Some(1024),
+                            signal: None,
+                            terminal: None,
+                        },
+                    )
+                    .await
+            }
+        };
+
+        let graceful = run(format!(
+            "trap 'printf cleaned > \"{}\"; exit 0' TERM; \
+             printf ready-graceful; while :; do sleep 0.02; done",
+            cleaned_file.display()
+        ))
+        .await;
+        assert!(graceful.session_id.is_some());
+
+        let stubborn = run(format!(
+            "trap '' TERM; printf '%s\\n' \"$$\" > \"{}\"; \
+             while :; do sleep 0.05; done",
+            stubborn_pid_file.display()
+        ))
+        .await;
+        assert!(stubborn.session_id.is_some());
+
+        let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !stubborn_pid_file.exists() {
+            assert!(std::time::Instant::now() < ready_deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        registry.dispose_all();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !cleaned_file.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "interactive session did not run its SIGTERM cleanup trap on dispose_all"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&cleaned_file).unwrap(), "cleaned");
+
+        let stubborn_pid: i32 = std::fs::read_to_string(&stubborn_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut dead = false;
+        while std::time::Instant::now() < deadline {
+            if unsafe { libc::kill(stubborn_pid, 0) != 0 } {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            dead,
+            "interactive child {stubborn_pid} ignoring SIGTERM must be escalated to SIGKILL"
+        );
     }
 }

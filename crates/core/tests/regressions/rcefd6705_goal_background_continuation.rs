@@ -78,7 +78,7 @@ async fn running_shell_allows_consecutive_goal_turns_until_model_reports_blocked
             })),
             1 => text_events("External authorization is required: first goal turn.", usage(1, 1)),
             2 => text_events("The same authorization is still required: second goal turn.", usage(1, 1)),
-            3 => tool_events("update_goal", json!({"status":"blocked"})),
+            3 => tool_events("call_mcp_tool", json!({"name":"update_goal","arguments":{"status":"blocked"}})),
             4 => text_events("The same blocker remains after three goal turns.", usage(1, 1)),
             _ => panic!("a blocked goal must not start another provider request"),
         };

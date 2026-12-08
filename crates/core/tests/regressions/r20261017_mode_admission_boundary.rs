@@ -89,6 +89,9 @@ impl ModelProvider for Provider {
             max_media_blocks: None,
         }
     }
+    fn native_deferred_loading_active(&self, _model: &RuntimeString) -> bool {
+        true
+    }
     fn stream(&self, request: ModelRequest, _signal: AbortSignal) -> ModelStream {
         let mut requests = self.requests.lock().unwrap();
         assert!(
@@ -169,15 +172,30 @@ fn assert_request(request: &ModelRequest, mode: CollaborationMode) {
         .map(|tool| tool.name.try_to_utf8().unwrap())
         .collect::<Vec<_>>();
     tools.sort();
-    let mut expected = vec!["create_goal", "get_goal", "read", "update_goal"];
-    match mode {
-        CollaborationMode::Default => expected.extend(["update_plan", "write"]),
-        CollaborationMode::Plan => expected.push("request_user_input"),
+    let mut expected_direct = vec!["read", "tool_search"];
+    if mode == CollaborationMode::Default {
+        expected_direct.extend(["update_plan", "write"]);
     }
-    expected.sort();
+    expected_direct.sort();
     assert_eq!(
-        tools, expected,
-        "the full provider inventory uses the captured turn mode"
+        tools, expected_direct,
+        "direct provider inventory uses the captured turn mode"
+    );
+
+    let mut deferred = request
+        .deferred_tools
+        .iter()
+        .map(|tool| tool.name.try_to_utf8().unwrap())
+        .collect::<Vec<_>>();
+    deferred.sort();
+    let mut expected_deferred = vec!["create_goal", "get_goal", "update_goal"];
+    if mode == CollaborationMode::Plan {
+        expected_deferred.push("request_user_input");
+    }
+    expected_deferred.sort();
+    assert_eq!(
+        deferred, expected_deferred,
+        "deferred provider inventory uses the captured turn mode"
     );
 }
 
@@ -464,6 +482,10 @@ impl ModelProvider for HeldProvider {
 
     fn capabilities(&self, model: &RuntimeString) -> ProviderCapabilities {
         self.inner.capabilities(model)
+    }
+
+    fn native_deferred_loading_active(&self, model: &RuntimeString) -> bool {
+        self.inner.native_deferred_loading_active(model)
     }
 
     fn stream(&self, request: ModelRequest, signal: AbortSignal) -> ModelStream {

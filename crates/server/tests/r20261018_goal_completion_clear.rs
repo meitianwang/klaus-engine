@@ -37,13 +37,21 @@ async fn clear_while_completion_is_held(automatic: bool) {
             let mut events = vec![ev::message_start(None)];
             let stop = match call {
                 0 => {
+                    let input = runtime_json::parse(&RuntimeString::from(
+                        r#"{"query":"select:update_goal"}"#,
+                    ))
+                    .unwrap();
+                    events.extend(ev::tool_use("load-update-goal", "tool_search", &input));
+                    ModelStopReason::ToolUse
+                }
+                1 => {
                     let input =
                         runtime_json::parse(&RuntimeString::from(r#"{"status":"complete"}"#))
                             .unwrap();
                     events.extend(ev::tool_use("finish-before-report", "update_goal", &input));
                     ModelStopReason::ToolUse
                 }
-                1 => {
+                2 => {
                     events.push(ev::text("Final report was delivered."));
                     ModelStopReason::EndTurn
                 }
@@ -136,7 +144,7 @@ async fn clear_while_completion_is_held(automatic: bool) {
         .unwrap();
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        1,
+        2,
         "the actual completion tool holds the final provider request"
     );
     let completed = klaus_agent_core::goal::store::get_record("completion-clear-thread")
@@ -205,7 +213,7 @@ async fn clear_while_completion_is_held(automatic: bool) {
                     && frame["params"]["result"]["finalText"] == "Final report was delivered."),
             "automatic cleanup cannot interrupt the completing turn's final report: {frames:?}"
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
         if clear_reply.is_none() {
             clear_reply = Some(client.response_for(4).await.0);
         }
@@ -237,7 +245,7 @@ async fn clear_while_completion_is_held(automatic: bool) {
     } else {
         assert_eq!(
             calls.load(Ordering::SeqCst),
-            1,
+            2,
             "human revocation forbids the final provider request"
         );
         assert!(

@@ -1596,16 +1596,41 @@ async fn an_old_provider_completion_cannot_complete_a_same_generation_objective_
                 requests.push(request);
                 index
             };
-            let (gate, call_id, text) = match index {
-                0 => {
-                    entered_first.notify_one();
-                    (first_gate.clone(), Some("old-goal-completion"), None)
-                }
+            let (gate, tool_call, text) = match index {
+                0 => (
+                    Arc::new(tokio::sync::Semaphore::new(1)),
+                    Some((
+                        "load-update-goal",
+                        "tool_search",
+                        r#"{"query":"select:update_goal"}"#,
+                    )),
+                    None,
+                ),
                 1 => {
-                    entered_second.notify_one();
-                    (second_gate.clone(), Some("edited-goal-completion"), None)
+                    entered_first.notify_one();
+                    (
+                        first_gate.clone(),
+                        Some((
+                            "old-goal-completion",
+                            "update_goal",
+                            r#"{"status":"complete"}"#,
+                        )),
+                        None,
+                    )
                 }
-                2 => (
+                2 => {
+                    entered_second.notify_one();
+                    (
+                        second_gate.clone(),
+                        Some((
+                            "edited-goal-completion",
+                            "update_goal",
+                            r#"{"status":"complete"}"#,
+                        )),
+                        None,
+                    )
+                }
+                3 => (
                     Arc::new(tokio::sync::Semaphore::new(1)),
                     None,
                     Some("edited objective verified and complete"),
@@ -1617,12 +1642,10 @@ async fn an_old_provider_completion_cannot_complete_a_same_generation_objective_
                     futures::stream::once(async move {
                         gate.acquire().await.unwrap().forget();
                         let mut events = Vec::new();
-                        let reason = if let Some(call_id) = call_id {
-                            let input = runtime_json::parse(&RuntimeString::from(
-                                r#"{"status":"complete"}"#,
-                            ))
-                            .unwrap();
-                            events.extend(ev::tool_use(call_id, "update_goal", &input));
+                        let reason = if let Some((call_id, tool_name, raw_input)) = tool_call {
+                            let input =
+                                runtime_json::parse(&RuntimeString::from(raw_input)).unwrap();
+                            events.extend(ev::tool_use(call_id, tool_name, &input));
                             ModelStopReason::ToolUse
                         } else {
                             events.push(ev::text(text.unwrap()));
@@ -1682,7 +1705,7 @@ async fn an_old_provider_completion_cannot_complete_a_same_generation_objective_
         .expect("a fresh provider request observes the rejected stale completion");
     {
         let requests = requests.lock().unwrap();
-        let stale_result = requests[1]
+        let stale_result = requests[2]
             .messages
             .iter()
             .find_map(|message| match message {
@@ -1710,7 +1733,7 @@ async fn an_old_provider_completion_cannot_complete_a_same_generation_objective_
             "rejection explains why completion did not apply"
         );
         assert!(
-            requests[1].messages.iter().any(|message| match message {
+            requests[2].messages.iter().any(|message| match message {
                 Message::User(user) => user.content.iter().any(|block| match block {
                     ContentBlock::Text(text) => text
                         .text
@@ -1757,7 +1780,7 @@ async fn an_old_provider_completion_cannot_complete_a_same_generation_objective_
         complete["result"]["threadGoal"]["objective"],
         "Edited objective must be finished"
     );
-    let success = requests.lock().unwrap()[2]
+    let success = requests.lock().unwrap()[3]
         .messages
         .iter()
         .any(|message| match message {
@@ -2334,11 +2357,48 @@ async fn goal_runtime_toggle_preserves_saved_state_and_changes_the_next_actual_t
         .await;
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), index + 1);
+        let mut announced = std::collections::BTreeSet::new();
+        for message in &requests[index].messages {
+            let klaus_agent_core::schemas::message::Message::User(user) = message else {
+                continue;
+            };
+            if user.is_meta != Some(true) || user.content.len() != 1 {
+                continue;
+            }
+            let klaus_agent_core::schemas::content::ContentBlock::Text(text) = &user.content[0]
+            else {
+                continue;
+            };
+            if text
+                .phase
+                .as_ref()
+                .is_none_or(|p| p != "deferred-tool-catalog")
+            {
+                continue;
+            }
+            let body = text.text.try_to_utf8().unwrap();
+            for line in body.lines() {
+                if let Some(name) = line.strip_prefix("- ") {
+                    announced.remove(name.trim());
+                }
+            }
+            for line in body.lines() {
+                if let Some(entry) = line.strip_prefix("+ ").or_else(|| line.strip_prefix("* ")) {
+                    if let Some((name, _)) = entry.split_once(':') {
+                        announced.insert(name.trim().to_owned());
+                    }
+                }
+            }
+        }
         for name in ["get_goal", "create_goal", "update_goal"] {
             assert_eq!(
-                requests[index].tools.iter().any(|tool| tool.name == name),
+                announced.contains(name),
                 enabled,
-                "{name} inventory after goal={enabled}"
+                "{name} deferred catalog after goal={enabled}"
+            );
+            assert!(
+                !requests[index].tools.iter().any(|tool| tool.name == name),
+                "{name} stays out of immediate tools before discovery"
             );
         }
     }
@@ -2378,13 +2438,21 @@ async fn actual_goal_turn_provenance_survives_product_events_and_provider_free_h
                     ModelStopReason::EndTurn
                 }
                 1 => {
+                    let input = runtime_json::parse(&RuntimeString::from(
+                        r#"{"query":"select:update_goal"}"#,
+                    ))
+                    .unwrap();
+                    events.extend(ev::tool_use("provenance-load", "tool_search", &input));
+                    ModelStopReason::ToolUse
+                }
+                2 => {
                     let input =
                         runtime_json::parse(&RuntimeString::from(r#"{"status":"complete"}"#))
                             .unwrap();
                     events.extend(ev::tool_use("provenance-complete", "update_goal", &input));
                     ModelStopReason::ToolUse
                 }
-                2 => {
+                3 => {
                     events.push(ev::text("goal provenance verified"));
                     ModelStopReason::EndTurn
                 }
@@ -2573,7 +2641,7 @@ async fn actual_goal_turn_provenance_survives_product_events_and_provider_free_h
             assert_eq!(turn[key], expected[id][key]);
         }
     }
-    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
     reopened.close().await;
 }
 

@@ -19,12 +19,31 @@ async fn async_question_named_facade_accepts_partial_answers_and_projects_user_p
             if index == 0 {
                 Box::pin(futures::stream::iter(vec![
                     ev::message_start(None),
+                    ModelStreamEvent::ToolUseStart {
+                        id: "load-question".into(),
+                        name: "tool_search".into(),
+                        thought_signature: None,
+                        tool_kind: None,
+                        input_format: None,
+                    },
+                    ModelStreamEvent::ToolUseInputDelta {
+                        id: "load-question".into(),
+                        partial_json: r#"{"query":"select:ask_user_async"}"#.into(),
+                    },
+                    ModelStreamEvent::ToolUseStop {
+                        id: "load-question".into(),
+                    },
+                    ev::stop(Some(ModelStopReason::ToolUse), None),
+                ])) as klaus_agent_core::types::provider::ModelStream
+            } else if index == 1 {
+                Box::pin(futures::stream::iter(vec![
+                    ev::message_start(None),
                     ModelStreamEvent::ToolUseStart { id: "question-call".into(), name: "ask_user_async".into(), thought_signature: None, tool_kind: None, input_format: None },
                     ModelStreamEvent::ToolUseInputDelta { id: "question-call".into(), partial_json: r#"{"questions":[{"question":"Layout?","header":"Layout","options":[{"label":"Dense","description":"rows"},{"label":"Spacious","description":"space"}],"multiSelect":false},{"question":"Language?","header":"Language","options":[{"label":"English","description":"en"},{"label":"Chinese","description":"zh"}],"multiSelect":false}]}"#.into() },
                     ModelStreamEvent::ToolUseStop { id: "question-call".into() },
                     ev::stop(Some(ModelStopReason::ToolUse), None),
                 ])) as klaus_agent_core::types::provider::ModelStream
-            } else if index == 1 {
+            } else if index == 2 {
                 let release = release.clone();
                 Box::pin(futures::stream::once(async move {
                     tokio::select! { _ = release.notified() => {}, _ = signal.cancelled() => {} }

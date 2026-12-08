@@ -105,15 +105,16 @@ use crate::activity::{AbortSlot, ActivityGuard, ActivityTracker};
 use crate::new_uuid;
 use crate::types::{
     AgentMemorySnapshotDecisionQueryResult, AgentMemorySnapshotUnavailableReason,
-    ArchiveSessionResult, BackgroundAgentSummary, BoundSession, CompactProgress,
-    CompactProgressPhase, CompactSessionResult, CompactTrigger, DeleteSessionResult, Elicitation,
-    GenerateTitleOpResult, InstalledPluginMutationResult, McpAuthorizationRequestWire,
-    McpAuthorizationResolvedWire, McpAuthorizationResponseWire, McpAuthorizationRevokedWire,
-    McpAuthorizationStatusWire, McpElicitationResolvedWire, McpPromptResultWire,
-    McpPromptsResultWire, McpResourceReadResultWire, McpRuntimeResult, McpRuntimeScope,
-    McpRuntimeSnapshot, McpServerPromptsWire, McpToolCallResultWire, ModelCapabilitiesInit, Op,
-    OpKind, OpenAiCompatibilityInit, PendingResumeResult, PluginActivationScope,
-    ProtocolCommandHook, ProtocolDynamicToolCall, ProtocolDynamicToolCallOutputContentItem,
+    ApprovalCancelledWire, ArchiveSessionResult, BackgroundAgentSummary, BoundSession,
+    CompactProgress, CompactProgressPhase, CompactSessionResult, CompactTrigger,
+    DeleteSessionResult, Elicitation, ElicitationCancelledWire, GenerateTitleOpResult,
+    InstalledPluginMutationResult, McpAuthorizationRequestWire, McpAuthorizationResolvedWire,
+    McpAuthorizationResponseWire, McpAuthorizationRevokedWire, McpAuthorizationStatusWire,
+    McpElicitationResolvedWire, McpPromptResultWire, McpPromptsResultWire,
+    McpResourceReadResultWire, McpRuntimeResult, McpRuntimeScope, McpRuntimeSnapshot,
+    McpServerPromptsWire, McpToolCallResultWire, ModelCapabilitiesInit, Op, OpKind,
+    OpenAiCompatibilityInit, PendingResumeResult, PluginActivationScope, ProtocolCommandHook,
+    ProtocolDynamicToolCall, ProtocolDynamicToolCallOutputContentItem,
     ProtocolDynamicToolFunctionSpec, ProtocolDynamicToolNamespaceTool, ProtocolDynamicToolResolved,
     ProtocolDynamicToolResponse, ProtocolDynamicToolSpec, ProtocolErrorDetail, ProtocolEvent,
     ProtocolHostCapabilitiesInit, ProtocolMcpOAuthOption, ProtocolMcpServerInit,
@@ -1397,12 +1398,17 @@ impl Drop for UnpublishedSessionGuard {
     }
 }
 
+enum PromptResolution<T> {
+    Resolved(T),
+    Cancelled(Option<RuntimeString>),
+}
+
 #[derive(Default)]
 struct PendingPromptState {
     closed: bool,
     next_token: u64,
-    approvals: HashMap<RuntimeString, (u64, oneshot::Sender<ApprovalResponse>)>,
-    elicitations: HashMap<String, (u64, oneshot::Sender<ElicitResponse>)>,
+    approvals: HashMap<RuntimeString, (u64, oneshot::Sender<PromptResolution<ApprovalResponse>>)>,
+    elicitations: HashMap<String, (u64, oneshot::Sender<PromptResolution<ElicitResponse>>)>,
     mcp_authorizations: HashMap<String, (u64, oneshot::Sender<McpAuthorizeResponse>)>,
     dynamic_calls: HashMap<
         RuntimeString,
@@ -3262,7 +3268,7 @@ impl ServerInner {
     fn register_pending_approval(
         &self,
         request_id: RuntimeString,
-        tx: oneshot::Sender<ApprovalResponse>,
+        tx: oneshot::Sender<PromptResolution<ApprovalResponse>>,
     ) -> Result<u64, ()> {
         let mut pending = self
             .pending_prompts
@@ -3281,7 +3287,7 @@ impl ServerInner {
     fn register_pending_elicitation(
         &self,
         request_id: String,
-        tx: oneshot::Sender<ElicitResponse>,
+        tx: oneshot::Sender<PromptResolution<ElicitResponse>>,
     ) -> Result<u64, ()> {
         let mut pending = self
             .pending_prompts
@@ -3399,7 +3405,7 @@ impl ServerInner {
     fn resolve_pending_approval(
         &self,
         request_id: &RuntimeString,
-    ) -> Option<oneshot::Sender<ApprovalResponse>> {
+    ) -> Option<oneshot::Sender<PromptResolution<ApprovalResponse>>> {
         self.pending_prompts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3411,7 +3417,7 @@ impl ServerInner {
     fn resolve_pending_elicitation(
         &self,
         request_id: &str,
-    ) -> Option<oneshot::Sender<ElicitResponse>> {
+    ) -> Option<oneshot::Sender<PromptResolution<ElicitResponse>>> {
         self.pending_prompts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3472,14 +3478,10 @@ impl ServerInner {
             )
         };
         for (_, (_, tx)) in approvals {
-            let _ = tx.send(ApprovalResponse::Deny {
-                message: Some(message.into()),
-            });
+            let _ = tx.send(PromptResolution::Cancelled(Some(message.into())));
         }
         for (_, (_, tx)) in elicits {
-            let _ = tx.send(ElicitResponse::Decline {
-                reason: Some(message.into()),
-            });
+            let _ = tx.send(PromptResolution::Cancelled(Some(message.into())));
         }
         for (_, (_, tx)) in authorizations {
             let _ = tx.send(McpAuthorizeResponse::Decline {
@@ -4249,7 +4251,7 @@ impl ServerInner {
             } => {
                 let tx = self.resolve_pending_approval(&request_id);
                 if let Some(tx) = tx {
-                    let _ = tx.send(response);
+                    let _ = tx.send(PromptResolution::Resolved(response));
                 } else {
                     self.notify(
                         NotificationLevel::Warn,
@@ -4298,7 +4300,7 @@ impl ServerInner {
                             return;
                         }
                     };
-                    let _ = tx.send(response);
+                    let _ = tx.send(PromptResolution::Resolved(response));
                 } else {
                     self.notify(
                         NotificationLevel::Warn,
@@ -6023,12 +6025,15 @@ impl ServerInner {
                             .expect("request exists while prompt lock is held")
                             .1
                     };
-                    tx.send(ElicitResponse::UserInput { answers, status })
-                        .map_err(|_| {
-                            RuntimeString::from(
-                                "Structured input request expired before answer delivery",
-                            )
-                        })?;
+                    tx.send(PromptResolution::Resolved(ElicitResponse::UserInput {
+                        answers,
+                        status,
+                    }))
+                    .map_err(|_| {
+                        RuntimeString::from(
+                            "Structured input request expired before answer delivery",
+                        )
+                    })?;
                     reply.accepted = Some(true);
                 }
                 _ => unreachable!("planning dispatcher owns named planning operations"),
@@ -11689,14 +11694,71 @@ struct ApprovalAdapter {
     inner: Arc<ServerInner>,
 }
 
+struct PendingApprovalLease {
+    inner: Arc<ServerInner>,
+    submission_id: RuntimeString,
+    request_id: RuntimeString,
+    token: u64,
+    needs_cancel_notice: bool,
+}
+
+impl PendingApprovalLease {
+    fn disarm(&mut self) {
+        self.needs_cancel_notice = false;
+    }
+
+    fn take_cancel_event(&mut self) -> Option<ProtocolEvent> {
+        if !self.needs_cancel_notice {
+            return None;
+        }
+        self.needs_cancel_notice = false;
+        self.inner
+            .cancel_pending_approval(&self.request_id, self.token);
+        if self.inner.stopped.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(ProtocolEvent {
+            submission_id: self.submission_id.clone(),
+            approval_cancelled: Some(ApprovalCancelledWire {
+                request_id: self.request_id.clone(),
+            }),
+            ..Default::default()
+        })
+    }
+
+    async fn cancel_now(&mut self) {
+        if let Some(event) = self.take_cancel_event() {
+            self.inner.write(event).await;
+        }
+    }
+}
+
+impl Drop for PendingApprovalLease {
+    fn drop(&mut self) {
+        if let Some(event) = self.take_cancel_event() {
+            let _ = self
+                .inner
+                .enqueue_queue_ordered_write(UnsolicitedWrite::Event(event));
+        }
+    }
+}
+
 #[async_trait]
 impl ApprovalHandler for ApprovalAdapter {
     async fn approve(&self, req: ApprovalRequest, signal: AbortSignal) -> ApprovalResponse {
         // The engine separately emits `approval.requested` on the stream; here we
-        // just park the resolver until an `approve` op lands.
+        // park the resolver until an `approve` op lands or the active turn/timeout
+        // withdraws the prompt.
         if signal.is_cancelled() {
             return ApprovalResponse::Deny { message: None };
         }
+        let submission_id: RuntimeString = self
+            .inner
+            .current_submission_id
+            .lock()
+            .unwrap()
+            .clone()
+            .into();
         let (tx, rx) = oneshot::channel();
         #[cfg(test)]
         self.inner
@@ -11708,14 +11770,32 @@ impl ApprovalHandler for ApprovalAdapter {
                 message: Some("protocol server is stopping".into()),
             };
         };
+        let mut lease = PendingApprovalLease {
+            inner: self.inner.clone(),
+            submission_id,
+            request_id,
+            token,
+            needs_cancel_notice: true,
+        };
         tokio::select! {
             biased;
             _ = signal.cancelled() => {
-                self.inner.cancel_pending_approval(&request_id, token);
+                lease.cancel_now().await;
                 ApprovalResponse::Deny { message: None }
             }
-            response = rx => {
-                response.unwrap_or(ApprovalResponse::Deny { message: None })
+            response = rx => match response {
+                Ok(PromptResolution::Resolved(response)) => {
+                    lease.disarm();
+                    response
+                }
+                Ok(PromptResolution::Cancelled(message)) => {
+                    lease.cancel_now().await;
+                    ApprovalResponse::Deny { message }
+                }
+                Err(_) => {
+                    lease.cancel_now().await;
+                    ApprovalResponse::Deny { message: None }
+                }
             }
         }
     }
@@ -11726,9 +11806,82 @@ struct ElicitAdapter {
     inner: Arc<ServerInner>,
 }
 
+struct PendingElicitationLease {
+    inner: Arc<ServerInner>,
+    submission_id: RuntimeString,
+    request_id: String,
+    token: u64,
+    planning: Option<Arc<klaus_agent_core::planning::runtime::PlanningRuntime>>,
+    needs_cancel_notice: bool,
+}
+
+impl PendingElicitationLease {
+    fn disarm(&mut self) {
+        self.needs_cancel_notice = false;
+    }
+
+    fn take_cancel_event(&mut self) -> Option<ProtocolEvent> {
+        if !self.needs_cancel_notice {
+            return None;
+        }
+        self.needs_cancel_notice = false;
+        self.inner
+            .cancel_pending_elicitation(&self.request_id, self.token);
+        let wire_id = RuntimeString::from(self.request_id.as_str());
+        if let Some(runtime) = &self.planning {
+            let _ = runtime.resolve_question(&wire_id, "cancelled".into(), None);
+        }
+        if self.inner.stopped.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(ProtocolEvent {
+            submission_id: self.submission_id.clone(),
+            elicitation_cancelled: Some(ElicitationCancelledWire {
+                request_id: wire_id,
+            }),
+            ..Default::default()
+        })
+    }
+
+    async fn cancel_now(&mut self) {
+        if let Some(event) = self.take_cancel_event() {
+            self.inner.write(event).await;
+        }
+    }
+}
+
+impl Drop for PendingElicitationLease {
+    fn drop(&mut self) {
+        if let Some(event) = self.take_cancel_event() {
+            let _ = self
+                .inner
+                .enqueue_queue_ordered_write(UnsolicitedWrite::Event(event));
+        }
+    }
+}
+
 #[async_trait]
 impl ElicitHandler for ElicitAdapter {
     async fn elicit(&self, req: ElicitRequest, signal: AbortSignal) -> ElicitResponse {
+        if signal.is_cancelled() {
+            return ElicitResponse::Decline { reason: None };
+        }
+        let submission_id = self.inner.current_submission_id.lock().unwrap().clone();
+        let structured = req
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("kind"))
+            .and_then(RuntimeJson::as_str)
+            .is_some_and(|s| s == "request_user_input");
+        let planning = if structured {
+            self.inner
+                .ensure_session()
+                .await
+                .ok()
+                .map(|s| s.planning_runtime())
+        } else {
+            None
+        };
         if signal.is_cancelled() {
             return ElicitResponse::Decline { reason: None };
         }
@@ -11745,22 +11898,6 @@ impl ElicitHandler for ElicitAdapter {
             return ElicitResponse::Decline {
                 reason: Some("protocol server is stopping".into()),
             };
-        };
-        let submission_id = self.inner.current_submission_id.lock().unwrap().clone();
-        let structured = req
-            .metadata
-            .as_ref()
-            .and_then(|m| m.get("kind"))
-            .and_then(RuntimeJson::as_str)
-            .is_some_and(|s| s == "request_user_input");
-        let planning = if structured {
-            self.inner
-                .ensure_session()
-                .await
-                .ok()
-                .map(|s| s.planning_runtime())
-        } else {
-            None
         };
         if let Some(runtime) = &planning {
             let mut pending = klaus_agent_core::runtime_values::RuntimeObject::new();
@@ -11788,10 +11925,18 @@ impl ElicitHandler for ElicitAdapter {
                 };
             }
         }
-        let write = self.inner.write(ProtocolEvent {
+        let mut lease = PendingElicitationLease {
+            inner: self.inner.clone(),
             submission_id: submission_id.clone().into(),
+            request_id: request_id.clone(),
+            token,
+            planning,
+            needs_cancel_notice: true,
+        };
+        let write = self.inner.write(ProtocolEvent {
+            submission_id: submission_id.into(),
             elicitation: Some(Elicitation {
-                request_id: request_id.clone().into(),
+                request_id: request_id.into(),
                 request: req.into(),
             }),
             ..Default::default()
@@ -11800,22 +11945,46 @@ impl ElicitHandler for ElicitAdapter {
         tokio::select! {
             biased;
             _ = signal.cancelled() => {
-                self.inner.cancel_pending_elicitation(&request_id, token);
+                lease.cancel_now().await;
                 return ElicitResponse::Decline { reason: None };
             }
             response = &mut rx => {
-                return response.unwrap_or(ElicitResponse::Decline { reason: None });
+                return match response {
+                    Ok(PromptResolution::Resolved(response)) => {
+                        lease.disarm();
+                        response
+                    }
+                    Ok(PromptResolution::Cancelled(reason)) => {
+                        lease.cancel_now().await;
+                        ElicitResponse::Decline { reason }
+                    }
+                    Err(_) => {
+                        lease.cancel_now().await;
+                        ElicitResponse::Decline { reason: None }
+                    }
+                };
             }
             _ = &mut write => {}
         }
         tokio::select! {
             biased;
             _ = signal.cancelled() => {
-                self.inner.cancel_pending_elicitation(&request_id, token);
+                lease.cancel_now().await;
                 ElicitResponse::Decline { reason: None }
             }
-            response = rx => {
-                response.unwrap_or(ElicitResponse::Decline { reason: None })
+            response = rx => match response {
+                Ok(PromptResolution::Resolved(response)) => {
+                    lease.disarm();
+                    response
+                }
+                Ok(PromptResolution::Cancelled(reason)) => {
+                    lease.cancel_now().await;
+                    ElicitResponse::Decline { reason }
+                }
+                Err(_) => {
+                    lease.cancel_now().await;
+                    ElicitResponse::Decline { reason: None }
+                }
             }
         }
     }

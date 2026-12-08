@@ -65,19 +65,19 @@
     },
     {
       "name": "ask_user",
-      "exposure": "direct",
+      "exposure": "deferred",
       "inputKind": {
         "type": "jsonSchema"
       },
-      "searchHint": null
+      "searchHint": "ask the user blocking clarification or decision questions"
     },
     {
       "name": "ask_user_async",
-      "exposure": "direct",
+      "exposure": "deferred",
       "inputKind": {
         "type": "jsonSchema"
       },
-      "searchHint": null
+      "searchHint": "ask the user optional clarification questions without blocking"
     },
     {
       "name": "bash",

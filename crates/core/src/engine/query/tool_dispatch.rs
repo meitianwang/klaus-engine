@@ -320,12 +320,30 @@ pub(super) async fn dispatch_tool_calls(
         }
     }
     let _goal_batch_guard = if let Some(goal) = &shared.params.goal {
-        let has_update_goal = calls
-            .iter()
-            .any(|call| call.internal_name == crate::goal::tools::UPDATE_GOAL_TOOL_NAME);
+        let effective_batch_tool_name = |call: &ResolvedToolCall| -> Option<String> {
+            let name = call.internal_name.try_to_utf8().ok()?;
+            if name == crate::tools::builtins::tool_search::CALL_MCP_TOOL_NAME {
+                if let Some(target) = call
+                    .effective_internal_input
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .and_then(|value| value.try_to_utf8().ok())
+                {
+                    let trimmed = target.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_owned());
+                    }
+                }
+            }
+            Some(name)
+        };
+        let has_update_goal = calls.iter().any(|call| {
+            effective_batch_tool_name(call)
+                .is_some_and(|name| name == crate::goal::tools::UPDATE_GOAL_TOOL_NAME)
+        });
         let has_parallel_work = has_update_goal
             && calls.iter().any(|call| {
-                let Ok(name) = call.internal_name.try_to_utf8() else {
+                let Some(name) = effective_batch_tool_name(call) else {
                     return true;
                 };
                 if matches!(
@@ -341,6 +359,7 @@ pub(super) async fn dispatch_tool_calls(
                         | "TaskList"
                         | "think"
                         | "tool_search"
+                        | "call_mcp_tool"
                         | "mcp_search"
                         | "plugin_search"
                         | "skill_search"
@@ -350,7 +369,7 @@ pub(super) async fn dispatch_tool_calls(
                 }
                 !tools
                     .iter()
-                    .find(|tool| tool.name() == call.internal_name)
+                    .find(|tool| tool.name() == name.as_str())
                     .is_some_and(|tool| tool.is_goal_state_control())
             });
         goal.set_parallel_work_in_batch(has_parallel_work);
@@ -940,7 +959,7 @@ fn execute_tool_call_body(
             shared.step_subagent_context.lock_recover().clone(),
         );
         if let Some(question) = &mut ctx.async_question {
-            question.tool_call_id = call.visible.id.clone();
+            question.tool_call_id = call.effective_tool_use_id().clone();
             let q = shared.q.clone();
             question.emit = Some(Arc::new(move |event| q.push(event)));
         }
@@ -1198,6 +1217,7 @@ fn execute_tool_call_body(
                                     is_error: res.message.is_error,
                                     output: res.message.output,
                                     content: res.message.content,
+                                    extra_user_blocks: res.message.extra_user_blocks,
                                 }),
                                 Err(error) => Err(error),
                             }
@@ -1564,7 +1584,7 @@ fn execute_tool_call_body(
         }
         let tool_outcome = tool
             .call_with_id(
-                &call.visible.id,
+                call.effective_tool_use_id(),
                 call.effective_internal_input.clone(),
                 &ctx,
                 Some(on_progress),
@@ -2423,6 +2443,9 @@ async fn resolve_approval_request(
         .await
         .ok(),
     };
+    if shared.params.signal.is_cancelled() {
+        return Err("Approval was cancelled.".into());
+    }
     if permission_stamp
         != RuntimePermissionStamp::capture(
             &(shared.params.tool_context_base)(),

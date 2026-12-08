@@ -277,6 +277,7 @@ fn make_trace_ctx(
                     message_id: None,
                     phase: None,
                 })],
+                extra_user_blocks: None,
             })
         })
     }));

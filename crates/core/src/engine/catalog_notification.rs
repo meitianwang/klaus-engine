@@ -60,6 +60,16 @@ fn history_after_compact_boundary(history: &[Message]) -> &[Message] {
     }
 }
 
+/// Whether post-compaction history already carries a static deferred-tool
+/// catalog announcement. Keeping `tool_search` seeded once an announcement
+/// exists preserves the cached tool prefix and allows later turns to emit
+/// explicit removal deltas even when the last deferred tool is disabled.
+pub(crate) fn has_prior_catalog_notification(history: &[Message]) -> bool {
+    history_after_compact_boundary(history)
+        .iter()
+        .any(is_catalog_notification)
+}
+
 /// Build the catalog notification for this turn, when the session runs the
 /// static fallback protocol and the folded pool drifted from the announced
 /// ledger. `None` keeps the history untouched.

@@ -210,17 +210,18 @@ async fn accepted_answer_survives_checkpoint_followed_by_provider_failure() {
         let call = seen.fetch_add(1, Ordering::SeqCst);
         let mut events = Vec::new();
         if call == 0 {
+            let wrapped = format!("{{\"name\":\"ask_user_async\",\"arguments\":{QUESTION}}}");
             events.extend([
                 ModelStreamEvent::ToolUseStart {
                     id: "optional-question-call".into(),
-                    name: "ask_user_async".into(),
+                    name: "call_mcp_tool".into(),
                     thought_signature: None,
                     tool_kind: None,
                     input_format: None,
                 },
                 ModelStreamEvent::ToolUseInputDelta {
                     id: "optional-question-call".into(),
-                    partial_json: QUESTION.into(),
+                    partial_json: wrapped.into(),
                 },
                 ModelStreamEvent::ToolUseStop {
                     id: "optional-question-call".into(),

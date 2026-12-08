@@ -546,7 +546,17 @@ async fn pending_human_input_runs_once_with_goal_controls_and_an_optional_active
             assert!(requests[0].messages.iter().any(|message| matches!(message,
                 Message::User(user) if user.uuid == human_uuid && user.is_meta != Some(true))));
             for name in ["get_goal", "create_goal", "update_goal"] {
-                assert!(requests[0].tools.iter().any(|tool| tool.name == name));
+                assert!(!requests[0].tools.iter().any(|tool| tool.name == name));
+                assert!(requests[0].messages.iter().any(|message| matches!(
+                    message,
+                    Message::User(user)
+                        if user.is_meta == Some(true)
+                            && user.content.iter().any(|block| matches!(
+                                block,
+                                klaus_agent_core::schemas::content::ContentBlock::Text(text)
+                                    if text.text.contains(&format!("+ {name}:"))
+                            ))
+                )));
             }
         }
         let metadata = session.turn_index_snapshot().turn_goal_metadata;

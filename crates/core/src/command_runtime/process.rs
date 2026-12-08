@@ -3,7 +3,7 @@ use crate::runtime_process::{
     ParentEnvSnapshot, RuntimeChildPtyReader, RuntimeChildPtyWriter, RuntimeChildStderr,
     RuntimeChildStdin, RuntimeChildStdout, RuntimeEnv, RuntimeProcessContext,
     RuntimeProcessController, RuntimeProcessSurface, RuntimeSignal, RuntimeSpawnRequest,
-    SpawnedRuntimeProcess,
+    SignalDelivery, SpawnedRuntimeProcess,
 };
 use crate::runtime_values::runtime_codec::{RuntimeEnumVariant, RuntimeExternalVariant};
 use crate::runtime_values::{
@@ -38,6 +38,10 @@ const PRUNE_PROTECT_RECENT: usize = 8;
 const DEFAULT_EXITED_PROCESS_RETENTION: Duration = Duration::from_millis(25);
 #[cfg(not(test))]
 const DEFAULT_EXITED_PROCESS_RETENTION: Duration = Duration::from_secs(30);
+/// Bounded grace window given to live child processes on `SIGTERM` during
+/// registry disposal or session shutdown before escalating to `SIGKILL`.
+pub(crate) const SHUTDOWN_KILL_FALLBACK_DELAY: Duration = Duration::from_millis(200);
+const SHUTDOWN_EXIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 fn decode_provider_unit_enum<T: Copy>(
     value: &RuntimeJson,
@@ -926,8 +930,15 @@ impl LocalExecProcessRegistry {
         if let Some((_pruned_id, pruned_controller)) = pruned {
             // An evicted session is torn down, not leaked: its subscribers
             // already saw the terminal transition under the table lock, so
-            // only the child process itself remains to stop.
-            pruned_controller.signal(RuntimeSignal::Kill);
+            // give the child a brief SIGTERM grace window before SIGKILL.
+            if pruned_controller.signal(RuntimeSignal::Terminate) == SignalDelivery::Delivered {
+                let _ = std::thread::Builder::new()
+                    .name("klaus-proc-evict-kill".into())
+                    .spawn(move || {
+                        std::thread::sleep(SHUTDOWN_KILL_FALLBACK_DELAY);
+                        pruned_controller.signal(RuntimeSignal::Kill);
+                    });
+            }
         }
         let mut wake = self.subscribe_wake(&process_id)?;
         let processes = Arc::clone(&self.processes);
@@ -1417,15 +1428,125 @@ impl LocalExecProcessRegistry {
         Some(NodeChunkUtf8::decode_chunk(&bytes))
     }
 
-    pub fn dispose_all(&self) {
-        let ids = self
-            .list()
+    /// Deliver `SIGTERM` (and close writable input) to every live process entry,
+    /// returning the entries that accepted signal delivery for bounded exit
+    /// observation and hard-kill escalation.
+    pub(crate) fn terminate_all(
+        &self,
+    ) -> Vec<(
+        RuntimeString,
+        RuntimeProcessController,
+        watch::Receiver<u64>,
+    )> {
+        let targets = {
+            let mut processes = self.processes();
+            processes
+                .iter_mut()
+                .filter(|(_, entry)| !entry.exited && !entry.closed)
+                .map(|(id, entry)| {
+                    entry.input = None;
+                    (
+                        id.clone(),
+                        entry.controller.clone(),
+                        entry.wake_tx.subscribe(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        targets
             .into_iter()
-            .filter(|info| !info.exited && !info.closed)
-            .map(|info| info.process_id)
+            .filter(|(_, controller, _)| {
+                controller.signal(RuntimeSignal::Terminate) == SignalDelivery::Delivered
+            })
+            .collect()
+    }
+
+    /// Gracefully terminate every live process with `SIGTERM`, waiting up to
+    /// `grace` for cooperative exit before escalating survivors to `SIGKILL`.
+    pub async fn shutdown_graceful(&self, grace: Duration) {
+        let mut delivered = self.terminate_all();
+        if delivered.is_empty() {
+            return;
+        }
+        let wait_all = async {
+            for (id, _, wake_rx) in &mut delivered {
+                loop {
+                    let done = {
+                        let processes = self.processes();
+                        processes
+                            .get(id)
+                            .is_none_or(|entry| entry.exited || entry.closed)
+                    };
+                    if done {
+                        break;
+                    }
+                    if wake_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        };
+        if tokio::time::timeout(grace, wait_all).await.is_err() {
+            let alive_controllers = {
+                let processes = self.processes();
+                delivered
+                    .into_iter()
+                    .filter(|(id, _, _)| {
+                        processes
+                            .get(id)
+                            .is_some_and(|entry| !entry.exited && !entry.closed)
+                    })
+                    .map(|(_, controller, _)| controller)
+                    .collect::<Vec<_>>()
+            };
+            for controller in alive_controllers {
+                controller.signal(RuntimeSignal::Kill);
+            }
+        }
+    }
+
+    pub fn dispose_all(&self) {
+        let delivered = self
+            .terminate_all()
+            .into_iter()
+            .map(|(id, controller, _)| (id, controller))
             .collect::<Vec<_>>();
-        for id in ids {
-            self.kill_with_signal(&id, Signal::Kill);
+        if delivered.is_empty() {
+            return;
+        }
+        let processes_weak = Arc::downgrade(&self.processes);
+        let spawn_result = std::thread::Builder::new()
+            .name("klaus-proc-kill-fallback".into())
+            .spawn(move || {
+                let deadline = std::time::Instant::now() + SHUTDOWN_KILL_FALLBACK_DELAY;
+                while std::time::Instant::now() < deadline {
+                    if let Some(processes) = processes_weak.upgrade() {
+                        let map = processes
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let any_alive = delivered.iter().any(|(id, _)| {
+                            map.get(id)
+                                .is_some_and(|entry| !entry.exited && !entry.closed)
+                        });
+                        if !any_alive {
+                            return;
+                        }
+                    }
+                    std::thread::sleep(SHUTDOWN_EXIT_POLL_INTERVAL);
+                }
+                for (_, controller) in delivered {
+                    controller.signal(RuntimeSignal::Kill);
+                }
+            });
+        if spawn_result.is_err() {
+            // If thread creation is refused by the OS, fall back to immediate
+            // hard kill rather than leaving live child processes behind.
+            let processes = self.processes();
+            for (_, entry) in processes.iter() {
+                if !entry.exited && !entry.closed {
+                    entry.controller.signal(RuntimeSignal::Kill);
+                }
+            }
         }
     }
 
@@ -1548,6 +1669,12 @@ impl LocalExecProcessRegistry {
         self.processes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl Drop for LocalExecProcessRegistry {
+    fn drop(&mut self) {
+        self.dispose_all();
     }
 }
 
@@ -2545,5 +2672,93 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&pid_dir);
         assert!(dead, "cancelled startup child pid {pid} must be killed");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_graceful_runs_sigterm_traps_and_escalates_survivors_to_sigkill() {
+        let registry = LocalExecProcessRegistry::new();
+        let dir = tempfile::tempdir().unwrap();
+        let cleaned_file = dir.path().join("proc-cleaned");
+        let stubborn_pid_file = dir.path().join("proc-stubborn.pid");
+
+        registry
+            .start(
+                crate::runtime_process::test_runtime_process_context(),
+                LocalProcessStartParams {
+                    process_id: Some(runtime("graceful-proc")),
+                    argv: vec![
+                        runtime("/bin/sh"),
+                        runtime("-c"),
+                        runtime(&format!(
+                            "trap 'printf cleaned > \"{}\"; exit 0' TERM; \
+                             printf ready; while :; do sleep 0.02; done",
+                            cleaned_file.display()
+                        )),
+                    ],
+                    cwd: cwd(),
+                    sandbox: sandbox(),
+                    yield_ms: Some(100),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        registry
+            .start(
+                crate::runtime_process::test_runtime_process_context(),
+                LocalProcessStartParams {
+                    process_id: Some(runtime("stubborn-proc")),
+                    argv: vec![
+                        runtime("/bin/sh"),
+                        runtime("-c"),
+                        runtime(&format!(
+                            "trap '' TERM; printf '%s\\n' \"$$\" > \"{}\"; \
+                             while :; do sleep 0.05; done",
+                            stubborn_pid_file.display()
+                        )),
+                    ],
+                    cwd: cwd(),
+                    sandbox: sandbox(),
+                    yield_ms: Some(100),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !stubborn_pid_file.exists() {
+            assert!(std::time::Instant::now() < ready_deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        registry
+            .shutdown_graceful(SHUTDOWN_KILL_FALLBACK_DELAY)
+            .await;
+
+        assert_eq!(
+            std::fs::read_to_string(&cleaned_file).ok().as_deref(),
+            Some("cleaned"),
+            "graceful local process must complete its SIGTERM cleanup handler"
+        );
+        let stubborn_pid: i32 = std::fs::read_to_string(&stubborn_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut dead = false;
+        for _ in 0..100 {
+            if unsafe { libc::kill(stubborn_pid, 0) != 0 } {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            dead,
+            "stubborn local process {stubborn_pid} ignoring SIGTERM must be escalated to SIGKILL"
+        );
     }
 }

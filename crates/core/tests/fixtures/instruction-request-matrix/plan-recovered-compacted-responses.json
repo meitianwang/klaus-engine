@@ -45,141 +45,69 @@
               "text": "Perform the explicitly requested task."
             }
           ]
+        },
+        {
+          "type": "user",
+          "uuid": "deferred-catalog-93c27b8ce0cd178a",
+          "content": [
+            {
+              "type": "text",
+              "text": "<deferred-tool-catalog>\nDeferred tools are available via tool_search; their schemas are not loaded. To use one, load it with query \"select:<name>[,<name>...]\" — the result carries its full input schema — then call it through call_mcp_tool with {\"name\": \"<tool name>\", \"arguments\": {...}}.\n\nNow available:\n+ create_goal: Create a goal only when explicitly requested by the user or system/developer instructions; do not infer goals from ordinary tasks. Set token_budget only when an explicit token budget is requested. Fails if an unfinished goal exists; use update_goal only for status.\n+ get_goal: Get the current goal for this thread, including status, budgets, token and elapsed-time usage, and remaining token budget.\n+ request_user_input: Request user input for one to three short questions and wait for the response. This tool is only available in Plan mode. Questions are blocking in Plan mode. Only the root thread may use this tool. Never use it for runtime permission requests or permission-related escalations.\n+ update_goal: Update the existing goal. Use this tool to mark the goal achieved, genuinely blocked, or paused at the user's explicit request. Set status to `paused` only at the user's explicit request to pause this goal, never on your own initiative. Ask if unclear; a later resume revokes that request. Report the returned status and stop goal work. Budget limits take precedence over pausing. Set status to `complete` only when the objective has actually been achieved and no required work remains. Set status to `blocked` only when the same blocking condition has repeated for at least three consecutive goal turns, counting the original/user-triggered turn and any automatic continuations, and the agent cannot make meaningful progress without user input or an external-state change. If the user resumes a goal that was previously marked `blocked`, treat the resumed run as a fresh blocked audit. If the same blocking condition then repeats for at least three consecutive resumed goal turns, set status to `blocked` again. Once the blocked threshold is satisfied, do not keep reporting that you are still blocked while leaving the goal active; set status to `blocked`. Do not use `blocked` merely because the work is hard, slow, uncertain, incomplete, or would benefit from clarification. Do not mark a goal complete merely because its budget is nearly exhausted or because you are stopping work. You cannot use this tool to resume, budget-limit, or usage-limit a goal; those status changes are controlled by the user or system. When marking a budgeted goal achieved with status `complete`, report the successful tool result's actual goal.tokensUsed, goal.tokenBudget, and goal.timeUsedSeconds to the user. Describe positive elapsed time in a human-friendly form. Do not estimate final usage from the budget ceiling.\n</deferred-tool-catalog>",
+              "phase": "deferred-tool-catalog"
+            }
+          ],
+          "isMeta": true
         }
       ],
       "tools": [
         {
-          "name": "create_goal",
-          "description": "Create a goal only when explicitly requested by the user or system/developer instructions; do not infer goals from ordinary tasks.\nSet token_budget only when an explicit token budget is requested. Fails if an unfinished goal exists; use update_goal only for status.",
+          "name": "call_mcp_tool",
+          "description": "Invoke a deferred tool discovered via tool_search by passing its exact name and arguments object.",
           "inputSchema": {
             "type": "object",
             "properties": {
-              "objective": {
+              "name": {
                 "type": "string",
-                "description": "Required. The concrete objective to start pursuing. This starts a new active goal when no goal exists or replaces the current goal when it is complete."
+                "description": "Exact deferred tool name returned by tool_search (for example mcp__server__tool)."
               },
-              "token_budget": {
-                "type": "integer",
-                "description": "Positive token budget for the new goal. Omit unless explicitly requested."
-              }
-            },
-            "required": [
-              "objective"
-            ],
-            "additionalProperties": false
-          }
-        },
-        {
-          "name": "get_goal",
-          "description": "Get the current goal for this thread, including status, budgets, token and elapsed-time usage, and remaining token budget.",
-          "inputSchema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
-        {
-          "name": "request_user_input",
-          "description": "Request user input for one to three short questions and wait for the response. This tool is only available in Plan mode. Questions are blocking in Plan mode. Only the root thread may use this tool. Never use it for runtime permission requests or permission-related escalations.",
-          "inputSchema": {
-            "type": "object",
-            "properties": {
-              "questions": {
-                "type": "array",
-                "minItems": 1,
-                "maxItems": 3,
-                "description": "Questions to show the user. Prefer 1 and do not exceed 3.",
-                "items": {
-                  "type": "object",
-                  "properties": {
-                    "id": {
-                      "type": "string",
-                      "minLength": 1,
-                      "description": "Stable identifier for mapping answers (snake_case). Preserve this identifier when the question wording changes."
-                    },
-                    "header": {
-                      "type": "string",
-                      "minLength": 1,
-                      "maxLength": 12,
-                      "description": "Short header label shown in the UI (12 or fewer characters)."
-                    },
-                    "question": {
-                      "type": "string",
-                      "minLength": 1,
-                      "description": "The complete single-sentence prompt shown to the user."
-                    },
-                    "options": {
-                      "type": "array",
-                      "minItems": 2,
-                      "maxItems": 3,
-                      "description": "Provide 2-3 meaningful, mutually exclusive choices. Put the recommended option first and suffix its label with \"(Recommended)\". Do not include an \"Other\" option; the client adds free-form Other input automatically.",
-                      "items": {
-                        "type": "object",
-                        "properties": {
-                          "label": {
-                            "type": "string",
-                            "minLength": 1,
-                            "description": "User-facing label (1-5 words)."
-                          },
-                          "description": {
-                            "type": "string",
-                            "minLength": 1,
-                            "description": "One short sentence explaining the impact or tradeoff if selected."
-                          }
-                        },
-                        "required": [
-                          "label",
-                          "description"
-                        ],
-                        "additionalProperties": false
-                      }
-                    },
-                    "isSecret": {
-                      "type": "boolean",
-                      "description": "Whether the client should conceal typed input for this question."
-                    },
-                    "isOther": {
-                      "type": "boolean",
-                      "description": "Protocol metadata. The client always provides free-form Other input for this tool."
-                    }
-                  },
-                  "required": [
-                    "id",
-                    "header",
-                    "question",
-                    "options"
-                  ],
-                  "additionalProperties": false
-                }
-              }
-            },
-            "required": [
-              "questions"
-            ],
-            "additionalProperties": false
-          }
-        },
-        {
-          "name": "update_goal",
-          "description": "Update the existing goal.\nUse this tool to mark the goal achieved, genuinely blocked, or paused at the user's explicit request.\nSet status to `paused` only at the user's explicit request to pause this goal, never on your own initiative. Ask if unclear; a later resume revokes that request. Report the returned status and stop goal work. Budget limits take precedence over pausing.\nSet status to `complete` only when the objective has actually been achieved and no required work remains.\nSet status to `blocked` only when the same blocking condition has repeated for at least three consecutive goal turns, counting the original/user-triggered turn and any automatic continuations, and the agent cannot make meaningful progress without user input or an external-state change.\nIf the user resumes a goal that was previously marked `blocked`, treat the resumed run as a fresh blocked audit. If the same blocking condition then repeats for at least three consecutive resumed goal turns, set status to `blocked` again.\nOnce the blocked threshold is satisfied, do not keep reporting that you are still blocked while leaving the goal active; set status to `blocked`.\nDo not use `blocked` merely because the work is hard, slow, uncertain, incomplete, or would benefit from clarification.\nDo not mark a goal complete merely because its budget is nearly exhausted or because you are stopping work.\nYou cannot use this tool to resume, budget-limit, or usage-limit a goal; those status changes are controlled by the user or system.\nWhen marking a budgeted goal achieved with status `complete`, report the successful tool result's actual goal.tokensUsed, goal.tokenBudget, and goal.timeUsedSeconds to the user. Describe positive elapsed time in a human-friendly form. Do not estimate final usage from the budget ceiling.",
-          "inputSchema": {
-            "type": "object",
-            "properties": {
-              "status": {
+              "arguments": {
+                "type": "object",
+                "description": "Arguments object matching the target tool's inputSchema. Defaults to {} when omitted."
+              },
+              "server": {
                 "type": "string",
-                "enum": [
-                  "complete",
-                  "blocked",
-                  "paused"
-                ],
-                "description": "Required. Set to `paused` only in response to an explicit user request to pause; a later resume revokes that request. Budget limits take precedence. Set to `complete` only when the objective is achieved and no required work remains. Set to `blocked` only after the same blocking condition has recurred for at least three consecutive goal turns and the agent is at an impasse. After a previously blocked goal is resumed, the resumed run starts a fresh blocked audit."
+                "description": "Optional MCP server name when passing a bare tool name in `name`."
               }
             },
             "required": [
-              "status"
+              "name"
             ],
             "additionalProperties": false
           }
+        },
+        {
+          "name": "tool_search",
+          "description": "Search for additional (deferred) tools by capability keywords, or load exact deferred tools with select:<tool_name>.\n\n# Tool discovery\nSearch deferred tool metadata by capability keywords when the needed capability is not currently visible. If you know the exact tool name, query `select:<tool_name>` or a comma-separated list such as `select:Read,Edit`. Use `tool_search` before falling back to generic resource-listing tools; call the newly surfaced tool on a later model request.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "query": {
+                "type": "string",
+                "description": "Use select:<tool_name>[,<tool_name>] to load exact deferred tools, or keywords describing the capability you need."
+              },
+              "limit": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "description": "Optional maximum number of matching tools to surface."
+              }
+            },
+            "required": [
+              "query"
+            ],
+            "additionalProperties": false
+          },
+          "kind": "tool_search"
         }
       ],
       "toolChoice": {
@@ -229,6 +157,16 @@
       ],
       "messages": [
         {
+          "type": "user",
+          "uuid": "matrix-id-0006",
+          "content": [
+            {
+              "type": "text",
+              "text": "Inspect the recovered conversation context."
+            }
+          ]
+        },
+        {
           "type": "assistant",
           "uuid": "planning-context-<artifact-id>-1",
           "content": [
@@ -241,148 +179,66 @@
         },
         {
           "type": "user",
-          "uuid": "matrix-id-0006",
+          "uuid": "deferred-catalog-93c27b8ce0cd178a",
           "content": [
             {
               "type": "text",
-              "text": "Inspect the recovered conversation context."
+              "text": "<deferred-tool-catalog>\nDeferred tools are available via tool_search; their schemas are not loaded. To use one, load it with query \"select:<name>[,<name>...]\" — the result carries its full input schema — then call it through call_mcp_tool with {\"name\": \"<tool name>\", \"arguments\": {...}}.\n\nNow available:\n+ create_goal: Create a goal only when explicitly requested by the user or system/developer instructions; do not infer goals from ordinary tasks. Set token_budget only when an explicit token budget is requested. Fails if an unfinished goal exists; use update_goal only for status.\n+ get_goal: Get the current goal for this thread, including status, budgets, token and elapsed-time usage, and remaining token budget.\n+ request_user_input: Request user input for one to three short questions and wait for the response. This tool is only available in Plan mode. Questions are blocking in Plan mode. Only the root thread may use this tool. Never use it for runtime permission requests or permission-related escalations.\n+ update_goal: Update the existing goal. Use this tool to mark the goal achieved, genuinely blocked, or paused at the user's explicit request. Set status to `paused` only at the user's explicit request to pause this goal, never on your own initiative. Ask if unclear; a later resume revokes that request. Report the returned status and stop goal work. Budget limits take precedence over pausing. Set status to `complete` only when the objective has actually been achieved and no required work remains. Set status to `blocked` only when the same blocking condition has repeated for at least three consecutive goal turns, counting the original/user-triggered turn and any automatic continuations, and the agent cannot make meaningful progress without user input or an external-state change. If the user resumes a goal that was previously marked `blocked`, treat the resumed run as a fresh blocked audit. If the same blocking condition then repeats for at least three consecutive resumed goal turns, set status to `blocked` again. Once the blocked threshold is satisfied, do not keep reporting that you are still blocked while leaving the goal active; set status to `blocked`. Do not use `blocked` merely because the work is hard, slow, uncertain, incomplete, or would benefit from clarification. Do not mark a goal complete merely because its budget is nearly exhausted or because you are stopping work. You cannot use this tool to resume, budget-limit, or usage-limit a goal; those status changes are controlled by the user or system. When marking a budgeted goal achieved with status `complete`, report the successful tool result's actual goal.tokensUsed, goal.tokenBudget, and goal.timeUsedSeconds to the user. Describe positive elapsed time in a human-friendly form. Do not estimate final usage from the budget ceiling.\n</deferred-tool-catalog>",
+              "phase": "deferred-tool-catalog"
             }
-          ]
+          ],
+          "isMeta": true
         }
       ],
       "tools": [
         {
-          "name": "create_goal",
-          "description": "Create a goal only when explicitly requested by the user or system/developer instructions; do not infer goals from ordinary tasks.\nSet token_budget only when an explicit token budget is requested. Fails if an unfinished goal exists; use update_goal only for status.",
+          "name": "call_mcp_tool",
+          "description": "Invoke a deferred tool discovered via tool_search by passing its exact name and arguments object.",
           "inputSchema": {
             "type": "object",
             "properties": {
-              "objective": {
+              "name": {
                 "type": "string",
-                "description": "Required. The concrete objective to start pursuing. This starts a new active goal when no goal exists or replaces the current goal when it is complete."
+                "description": "Exact deferred tool name returned by tool_search (for example mcp__server__tool)."
               },
-              "token_budget": {
-                "type": "integer",
-                "description": "Positive token budget for the new goal. Omit unless explicitly requested."
-              }
-            },
-            "required": [
-              "objective"
-            ],
-            "additionalProperties": false
-          }
-        },
-        {
-          "name": "get_goal",
-          "description": "Get the current goal for this thread, including status, budgets, token and elapsed-time usage, and remaining token budget.",
-          "inputSchema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": false
-          }
-        },
-        {
-          "name": "request_user_input",
-          "description": "Request user input for one to three short questions and wait for the response. This tool is only available in Plan mode. Questions are blocking in Plan mode. Only the root thread may use this tool. Never use it for runtime permission requests or permission-related escalations.",
-          "inputSchema": {
-            "type": "object",
-            "properties": {
-              "questions": {
-                "type": "array",
-                "minItems": 1,
-                "maxItems": 3,
-                "description": "Questions to show the user. Prefer 1 and do not exceed 3.",
-                "items": {
-                  "type": "object",
-                  "properties": {
-                    "id": {
-                      "type": "string",
-                      "minLength": 1,
-                      "description": "Stable identifier for mapping answers (snake_case). Preserve this identifier when the question wording changes."
-                    },
-                    "header": {
-                      "type": "string",
-                      "minLength": 1,
-                      "maxLength": 12,
-                      "description": "Short header label shown in the UI (12 or fewer characters)."
-                    },
-                    "question": {
-                      "type": "string",
-                      "minLength": 1,
-                      "description": "The complete single-sentence prompt shown to the user."
-                    },
-                    "options": {
-                      "type": "array",
-                      "minItems": 2,
-                      "maxItems": 3,
-                      "description": "Provide 2-3 meaningful, mutually exclusive choices. Put the recommended option first and suffix its label with \"(Recommended)\". Do not include an \"Other\" option; the client adds free-form Other input automatically.",
-                      "items": {
-                        "type": "object",
-                        "properties": {
-                          "label": {
-                            "type": "string",
-                            "minLength": 1,
-                            "description": "User-facing label (1-5 words)."
-                          },
-                          "description": {
-                            "type": "string",
-                            "minLength": 1,
-                            "description": "One short sentence explaining the impact or tradeoff if selected."
-                          }
-                        },
-                        "required": [
-                          "label",
-                          "description"
-                        ],
-                        "additionalProperties": false
-                      }
-                    },
-                    "isSecret": {
-                      "type": "boolean",
-                      "description": "Whether the client should conceal typed input for this question."
-                    },
-                    "isOther": {
-                      "type": "boolean",
-                      "description": "Protocol metadata. The client always provides free-form Other input for this tool."
-                    }
-                  },
-                  "required": [
-                    "id",
-                    "header",
-                    "question",
-                    "options"
-                  ],
-                  "additionalProperties": false
-                }
-              }
-            },
-            "required": [
-              "questions"
-            ],
-            "additionalProperties": false
-          }
-        },
-        {
-          "name": "update_goal",
-          "description": "Update the existing goal.\nUse this tool to mark the goal achieved, genuinely blocked, or paused at the user's explicit request.\nSet status to `paused` only at the user's explicit request to pause this goal, never on your own initiative. Ask if unclear; a later resume revokes that request. Report the returned status and stop goal work. Budget limits take precedence over pausing.\nSet status to `complete` only when the objective has actually been achieved and no required work remains.\nSet status to `blocked` only when the same blocking condition has repeated for at least three consecutive goal turns, counting the original/user-triggered turn and any automatic continuations, and the agent cannot make meaningful progress without user input or an external-state change.\nIf the user resumes a goal that was previously marked `blocked`, treat the resumed run as a fresh blocked audit. If the same blocking condition then repeats for at least three consecutive resumed goal turns, set status to `blocked` again.\nOnce the blocked threshold is satisfied, do not keep reporting that you are still blocked while leaving the goal active; set status to `blocked`.\nDo not use `blocked` merely because the work is hard, slow, uncertain, incomplete, or would benefit from clarification.\nDo not mark a goal complete merely because its budget is nearly exhausted or because you are stopping work.\nYou cannot use this tool to resume, budget-limit, or usage-limit a goal; those status changes are controlled by the user or system.\nWhen marking a budgeted goal achieved with status `complete`, report the successful tool result's actual goal.tokensUsed, goal.tokenBudget, and goal.timeUsedSeconds to the user. Describe positive elapsed time in a human-friendly form. Do not estimate final usage from the budget ceiling.",
-          "inputSchema": {
-            "type": "object",
-            "properties": {
-              "status": {
+              "arguments": {
+                "type": "object",
+                "description": "Arguments object matching the target tool's inputSchema. Defaults to {} when omitted."
+              },
+              "server": {
                 "type": "string",
-                "enum": [
-                  "complete",
-                  "blocked",
-                  "paused"
-                ],
-                "description": "Required. Set to `paused` only in response to an explicit user request to pause; a later resume revokes that request. Budget limits take precedence. Set to `complete` only when the objective is achieved and no required work remains. Set to `blocked` only after the same blocking condition has recurred for at least three consecutive goal turns and the agent is at an impasse. After a previously blocked goal is resumed, the resumed run starts a fresh blocked audit."
+                "description": "Optional MCP server name when passing a bare tool name in `name`."
               }
             },
             "required": [
-              "status"
+              "name"
             ],
             "additionalProperties": false
           }
+        },
+        {
+          "name": "tool_search",
+          "description": "Search for additional (deferred) tools by capability keywords, or load exact deferred tools with select:<tool_name>.\n\n# Tool discovery\nSearch deferred tool metadata by capability keywords when the needed capability is not currently visible. If you know the exact tool name, query `select:<tool_name>` or a comma-separated list such as `select:Read,Edit`. Use `tool_search` before falling back to generic resource-listing tools; call the newly surfaced tool on a later model request.",
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "query": {
+                "type": "string",
+                "description": "Use select:<tool_name>[,<tool_name>] to load exact deferred tools, or keywords describing the capability you need."
+              },
+              "limit": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "maximum": 9007199254740991,
+                "description": "Optional maximum number of matching tools to surface."
+              }
+            },
+            "required": [
+              "query"
+            ],
+            "additionalProperties": false
+          },
+          "kind": "tool_search"
         }
       ],
       "toolChoice": {
@@ -421,6 +277,10 @@
             "content": "Perform the explicitly requested task."
           },
           {
+            "role": "user",
+            "content": "<deferred-tool-catalog>\nDeferred tools are available via tool_search; their schemas are not loaded. To use one, load it with query \"select:<name>[,<name>...]\" — the result carries its full input schema — then call it through call_mcp_tool with {\"name\": \"<tool name>\", \"arguments\": {...}}.\n\nNow available:\n+ create_goal: Create a goal only when explicitly requested by the user or system/developer instructions; do not infer goals from ordinary tasks. Set token_budget only when an explicit token budget is requested. Fails if an unfinished goal exists; use update_goal only for status.\n+ get_goal: Get the current goal for this thread, including status, budgets, token and elapsed-time usage, and remaining token budget.\n+ request_user_input: Request user input for one to three short questions and wait for the response. This tool is only available in Plan mode. Questions are blocking in Plan mode. Only the root thread may use this tool. Never use it for runtime permission requests or permission-related escalations.\n+ update_goal: Update the existing goal. Use this tool to mark the goal achieved, genuinely blocked, or paused at the user's explicit request. Set status to `paused` only at the user's explicit request to pause this goal, never on your own initiative. Ask if unclear; a later resume revokes that request. Report the returned status and stop goal work. Budget limits take precedence over pausing. Set status to `complete` only when the objective has actually been achieved and no required work remains. Set status to `blocked` only when the same blocking condition has repeated for at least three consecutive goal turns, counting the original/user-triggered turn and any automatic continuations, and the agent cannot make meaningful progress without user input or an external-state change. If the user resumes a goal that was previously marked `blocked`, treat the resumed run as a fresh blocked audit. If the same blocking condition then repeats for at least three consecutive resumed goal turns, set status to `blocked` again. Once the blocked threshold is satisfied, do not keep reporting that you are still blocked while leaving the goal active; set status to `blocked`. Do not use `blocked` merely because the work is hard, slow, uncertain, incomplete, or would benefit from clarification. Do not mark a goal complete merely because its budget is nearly exhausted or because you are stopping work. You cannot use this tool to resume, budget-limit, or usage-limit a goal; those status changes are controlled by the user or system. When marking a budgeted goal achieved with status `complete`, report the successful tool result's actual goal.tokensUsed, goal.tokenBudget, and goal.timeUsedSeconds to the user. Describe positive elapsed time in a human-friendly form. Do not estimate final usage from the budget ceiling.\n</deferred-tool-catalog>"
+          },
+          {
             "role": "developer",
             "content": "# System Reminder\n\nHarness runtime guidance for the active task, not a new user request. Continue working toward the user's goal under these instructions. Guidance about final replies applies when you are ready to finish the task.\n\n# Current permissions\n\nFilesystem policy: danger-full-access. Planning is active. Research and read-only actions are allowed; do not implement changes. The bound plan document and engine-owned planning state follow their declared tool contracts.\n\nActive shell sandbox backend: process. Shell network access is allowed by the shell policy. These facts describe shell execution; other tools retain their own network and permission checks. Approval policy: never. Approval requests and sandbox escalation are disabled; a blocked action remains blocked. Approval reviewer: user. The process backend does not provide filesystem or network isolation; permission checks and any task scope remain independent.\n\nCurrent working directory: <workspace>\n\nNo interactive approval flow is available for this request. A denied action remains denied; continue any unaffected work and explain a relevant limitation. Sandbox-denial retries outside the sandbox are disabled. Do not invent escalation parameters or try another tool to evade the denial.\n\nYou are the primary agent coordinating the user's requested outcome. Delegate independent, bounded work through the native collaboration tools declared for this request, continue complementary work yourself, and integrate the returned evidence into your final answer. Messages sent to other agents may be read by the user, so make them legible. Always put proper spaces between words and/or numbers. Agents may delegate further only through capabilities actually available to them. A child owns its assigned scope. Reuse an existing child when it already owns useful context. Do not duplicate an unresolved assignment or redo completed child work without a concrete unresolved risk. Review evidence when that risk warrants it; additional reviewers or review rounds are not a completion requirement.\n\nAny earlier instruction enabling proactive multi-agent delegation no longer applies. Do not spawn sub-agents unless the user or applicable AGENTS.md/skill instructions explicitly ask for sub-agents, delegation, or parallel agent work."
           },
@@ -432,140 +292,51 @@
         "tools": [
           {
             "type": "function",
-            "name": "create_goal",
-            "description": "Create a goal only when explicitly requested by the user or system/developer instructions; do not infer goals from ordinary tasks.\nSet token_budget only when an explicit token budget is requested. Fails if an unfinished goal exists; use update_goal only for status.",
+            "name": "call_mcp_tool",
+            "description": "Invoke a deferred tool discovered via tool_search by passing its exact name and arguments object.",
             "parameters": {
               "type": "object",
               "properties": {
-                "objective": {
+                "name": {
                   "type": "string",
-                  "description": "Required. The concrete objective to start pursuing. This starts a new active goal when no goal exists or replaces the current goal when it is complete."
+                  "description": "Exact deferred tool name returned by tool_search (for example mcp__server__tool)."
                 },
-                "token_budget": {
-                  "type": "integer",
-                  "description": "Positive token budget for the new goal. Omit unless explicitly requested."
-                }
-              },
-              "required": [
-                "objective"
-              ],
-              "additionalProperties": false
-            },
-            "strict": false
-          },
-          {
-            "type": "function",
-            "name": "get_goal",
-            "description": "Get the current goal for this thread, including status, budgets, token and elapsed-time usage, and remaining token budget.",
-            "parameters": {
-              "type": "object",
-              "properties": {},
-              "additionalProperties": false
-            },
-            "strict": false
-          },
-          {
-            "type": "function",
-            "name": "request_user_input",
-            "description": "Request user input for one to three short questions and wait for the response. This tool is only available in Plan mode. Questions are blocking in Plan mode. Only the root thread may use this tool. Never use it for runtime permission requests or permission-related escalations.",
-            "parameters": {
-              "type": "object",
-              "properties": {
-                "questions": {
-                  "type": "array",
-                  "minItems": 1,
-                  "maxItems": 3,
-                  "description": "Questions to show the user. Prefer 1 and do not exceed 3.",
-                  "items": {
-                    "type": "object",
-                    "properties": {
-                      "id": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Stable identifier for mapping answers (snake_case). Preserve this identifier when the question wording changes."
-                      },
-                      "header": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 12,
-                        "description": "Short header label shown in the UI (12 or fewer characters)."
-                      },
-                      "question": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "The complete single-sentence prompt shown to the user."
-                      },
-                      "options": {
-                        "type": "array",
-                        "minItems": 2,
-                        "maxItems": 3,
-                        "description": "Provide 2-3 meaningful, mutually exclusive choices. Put the recommended option first and suffix its label with \"(Recommended)\". Do not include an \"Other\" option; the client adds free-form Other input automatically.",
-                        "items": {
-                          "type": "object",
-                          "properties": {
-                            "label": {
-                              "type": "string",
-                              "minLength": 1,
-                              "description": "User-facing label (1-5 words)."
-                            },
-                            "description": {
-                              "type": "string",
-                              "minLength": 1,
-                              "description": "One short sentence explaining the impact or tradeoff if selected."
-                            }
-                          },
-                          "required": [
-                            "label",
-                            "description"
-                          ],
-                          "additionalProperties": false
-                        }
-                      },
-                      "isSecret": {
-                        "type": "boolean",
-                        "description": "Whether the client should conceal typed input for this question."
-                      },
-                      "isOther": {
-                        "type": "boolean",
-                        "description": "Protocol metadata. The client always provides free-form Other input for this tool."
-                      }
-                    },
-                    "required": [
-                      "id",
-                      "header",
-                      "question",
-                      "options"
-                    ],
-                    "additionalProperties": false
-                  }
-                }
-              },
-              "required": [
-                "questions"
-              ],
-              "additionalProperties": false
-            },
-            "strict": false
-          },
-          {
-            "type": "function",
-            "name": "update_goal",
-            "description": "Update the existing goal.\nUse this tool to mark the goal achieved, genuinely blocked, or paused at the user's explicit request.\nSet status to `paused` only at the user's explicit request to pause this goal, never on your own initiative. Ask if unclear; a later resume revokes that request. Report the returned status and stop goal work. Budget limits take precedence over pausing.\nSet status to `complete` only when the objective has actually been achieved and no required work remains.\nSet status to `blocked` only when the same blocking condition has repeated for at least three consecutive goal turns, counting the original/user-triggered turn and any automatic continuations, and the agent cannot make meaningful progress without user input or an external-state change.\nIf the user resumes a goal that was previously marked `blocked`, treat the resumed run as a fresh blocked audit. If the same blocking condition then repeats for at least three consecutive resumed goal turns, set status to `blocked` again.\nOnce the blocked threshold is satisfied, do not keep reporting that you are still blocked while leaving the goal active; set status to `blocked`.\nDo not use `blocked` merely because the work is hard, slow, uncertain, incomplete, or would benefit from clarification.\nDo not mark a goal complete merely because its budget is nearly exhausted or because you are stopping work.\nYou cannot use this tool to resume, budget-limit, or usage-limit a goal; those status changes are controlled by the user or system.\nWhen marking a budgeted goal achieved with status `complete`, report the successful tool result's actual goal.tokensUsed, goal.tokenBudget, and goal.timeUsedSeconds to the user. Describe positive elapsed time in a human-friendly form. Do not estimate final usage from the budget ceiling.",
-            "parameters": {
-              "type": "object",
-              "properties": {
-                "status": {
+                "arguments": {
+                  "type": "object",
+                  "description": "Arguments object matching the target tool's inputSchema. Defaults to {} when omitted."
+                },
+                "server": {
                   "type": "string",
-                  "enum": [
-                    "complete",
-                    "blocked",
-                    "paused"
-                  ],
-                  "description": "Required. Set to `paused` only in response to an explicit user request to pause; a later resume revokes that request. Budget limits take precedence. Set to `complete` only when the objective is achieved and no required work remains. Set to `blocked` only after the same blocking condition has recurred for at least three consecutive goal turns and the agent is at an impasse. After a previously blocked goal is resumed, the resumed run starts a fresh blocked audit."
+                  "description": "Optional MCP server name when passing a bare tool name in `name`."
                 }
               },
               "required": [
-                "status"
+                "name"
+              ],
+              "additionalProperties": false
+            },
+            "strict": false
+          },
+          {
+            "type": "function",
+            "name": "tool_search",
+            "description": "Search for additional (deferred) tools by capability keywords, or load exact deferred tools with select:<tool_name>.\n\n# Tool discovery\nSearch deferred tool metadata by capability keywords when the needed capability is not currently visible. If you know the exact tool name, query `select:<tool_name>` or a comma-separated list such as `select:Read,Edit`. Use `tool_search` before falling back to generic resource-listing tools; call the newly surfaced tool on a later model request.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string",
+                  "description": "Use select:<tool_name>[,<tool_name>] to load exact deferred tools, or keywords describing the capability you need."
+                },
+                "limit": {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991,
+                  "description": "Optional maximum number of matching tools to surface."
+                }
+              },
+              "required": [
+                "query"
               ],
               "additionalProperties": false
             },
@@ -596,12 +367,16 @@
             ]
           },
           {
+            "role": "user",
+            "content": "Inspect the recovered conversation context."
+          },
+          {
             "role": "assistant",
             "content": "<proposed_plan>\n# Persisted plan\n\nInspect, implement and verify the explicit result.\n</proposed_plan>"
           },
           {
             "role": "user",
-            "content": "Inspect the recovered conversation context."
+            "content": "<deferred-tool-catalog>\nDeferred tools are available via tool_search; their schemas are not loaded. To use one, load it with query \"select:<name>[,<name>...]\" — the result carries its full input schema — then call it through call_mcp_tool with {\"name\": \"<tool name>\", \"arguments\": {...}}.\n\nNow available:\n+ create_goal: Create a goal only when explicitly requested by the user or system/developer instructions; do not infer goals from ordinary tasks. Set token_budget only when an explicit token budget is requested. Fails if an unfinished goal exists; use update_goal only for status.\n+ get_goal: Get the current goal for this thread, including status, budgets, token and elapsed-time usage, and remaining token budget.\n+ request_user_input: Request user input for one to three short questions and wait for the response. This tool is only available in Plan mode. Questions are blocking in Plan mode. Only the root thread may use this tool. Never use it for runtime permission requests or permission-related escalations.\n+ update_goal: Update the existing goal. Use this tool to mark the goal achieved, genuinely blocked, or paused at the user's explicit request. Set status to `paused` only at the user's explicit request to pause this goal, never on your own initiative. Ask if unclear; a later resume revokes that request. Report the returned status and stop goal work. Budget limits take precedence over pausing. Set status to `complete` only when the objective has actually been achieved and no required work remains. Set status to `blocked` only when the same blocking condition has repeated for at least three consecutive goal turns, counting the original/user-triggered turn and any automatic continuations, and the agent cannot make meaningful progress without user input or an external-state change. If the user resumes a goal that was previously marked `blocked`, treat the resumed run as a fresh blocked audit. If the same blocking condition then repeats for at least three consecutive resumed goal turns, set status to `blocked` again. Once the blocked threshold is satisfied, do not keep reporting that you are still blocked while leaving the goal active; set status to `blocked`. Do not use `blocked` merely because the work is hard, slow, uncertain, incomplete, or would benefit from clarification. Do not mark a goal complete merely because its budget is nearly exhausted or because you are stopping work. You cannot use this tool to resume, budget-limit, or usage-limit a goal; those status changes are controlled by the user or system. When marking a budgeted goal achieved with status `complete`, report the successful tool result's actual goal.tokensUsed, goal.tokenBudget, and goal.timeUsedSeconds to the user. Describe positive elapsed time in a human-friendly form. Do not estimate final usage from the budget ceiling.\n</deferred-tool-catalog>"
           },
           {
             "role": "developer",
@@ -615,140 +390,51 @@
         "tools": [
           {
             "type": "function",
-            "name": "create_goal",
-            "description": "Create a goal only when explicitly requested by the user or system/developer instructions; do not infer goals from ordinary tasks.\nSet token_budget only when an explicit token budget is requested. Fails if an unfinished goal exists; use update_goal only for status.",
+            "name": "call_mcp_tool",
+            "description": "Invoke a deferred tool discovered via tool_search by passing its exact name and arguments object.",
             "parameters": {
               "type": "object",
               "properties": {
-                "objective": {
+                "name": {
                   "type": "string",
-                  "description": "Required. The concrete objective to start pursuing. This starts a new active goal when no goal exists or replaces the current goal when it is complete."
+                  "description": "Exact deferred tool name returned by tool_search (for example mcp__server__tool)."
                 },
-                "token_budget": {
-                  "type": "integer",
-                  "description": "Positive token budget for the new goal. Omit unless explicitly requested."
-                }
-              },
-              "required": [
-                "objective"
-              ],
-              "additionalProperties": false
-            },
-            "strict": false
-          },
-          {
-            "type": "function",
-            "name": "get_goal",
-            "description": "Get the current goal for this thread, including status, budgets, token and elapsed-time usage, and remaining token budget.",
-            "parameters": {
-              "type": "object",
-              "properties": {},
-              "additionalProperties": false
-            },
-            "strict": false
-          },
-          {
-            "type": "function",
-            "name": "request_user_input",
-            "description": "Request user input for one to three short questions and wait for the response. This tool is only available in Plan mode. Questions are blocking in Plan mode. Only the root thread may use this tool. Never use it for runtime permission requests or permission-related escalations.",
-            "parameters": {
-              "type": "object",
-              "properties": {
-                "questions": {
-                  "type": "array",
-                  "minItems": 1,
-                  "maxItems": 3,
-                  "description": "Questions to show the user. Prefer 1 and do not exceed 3.",
-                  "items": {
-                    "type": "object",
-                    "properties": {
-                      "id": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "Stable identifier for mapping answers (snake_case). Preserve this identifier when the question wording changes."
-                      },
-                      "header": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 12,
-                        "description": "Short header label shown in the UI (12 or fewer characters)."
-                      },
-                      "question": {
-                        "type": "string",
-                        "minLength": 1,
-                        "description": "The complete single-sentence prompt shown to the user."
-                      },
-                      "options": {
-                        "type": "array",
-                        "minItems": 2,
-                        "maxItems": 3,
-                        "description": "Provide 2-3 meaningful, mutually exclusive choices. Put the recommended option first and suffix its label with \"(Recommended)\". Do not include an \"Other\" option; the client adds free-form Other input automatically.",
-                        "items": {
-                          "type": "object",
-                          "properties": {
-                            "label": {
-                              "type": "string",
-                              "minLength": 1,
-                              "description": "User-facing label (1-5 words)."
-                            },
-                            "description": {
-                              "type": "string",
-                              "minLength": 1,
-                              "description": "One short sentence explaining the impact or tradeoff if selected."
-                            }
-                          },
-                          "required": [
-                            "label",
-                            "description"
-                          ],
-                          "additionalProperties": false
-                        }
-                      },
-                      "isSecret": {
-                        "type": "boolean",
-                        "description": "Whether the client should conceal typed input for this question."
-                      },
-                      "isOther": {
-                        "type": "boolean",
-                        "description": "Protocol metadata. The client always provides free-form Other input for this tool."
-                      }
-                    },
-                    "required": [
-                      "id",
-                      "header",
-                      "question",
-                      "options"
-                    ],
-                    "additionalProperties": false
-                  }
-                }
-              },
-              "required": [
-                "questions"
-              ],
-              "additionalProperties": false
-            },
-            "strict": false
-          },
-          {
-            "type": "function",
-            "name": "update_goal",
-            "description": "Update the existing goal.\nUse this tool to mark the goal achieved, genuinely blocked, or paused at the user's explicit request.\nSet status to `paused` only at the user's explicit request to pause this goal, never on your own initiative. Ask if unclear; a later resume revokes that request. Report the returned status and stop goal work. Budget limits take precedence over pausing.\nSet status to `complete` only when the objective has actually been achieved and no required work remains.\nSet status to `blocked` only when the same blocking condition has repeated for at least three consecutive goal turns, counting the original/user-triggered turn and any automatic continuations, and the agent cannot make meaningful progress without user input or an external-state change.\nIf the user resumes a goal that was previously marked `blocked`, treat the resumed run as a fresh blocked audit. If the same blocking condition then repeats for at least three consecutive resumed goal turns, set status to `blocked` again.\nOnce the blocked threshold is satisfied, do not keep reporting that you are still blocked while leaving the goal active; set status to `blocked`.\nDo not use `blocked` merely because the work is hard, slow, uncertain, incomplete, or would benefit from clarification.\nDo not mark a goal complete merely because its budget is nearly exhausted or because you are stopping work.\nYou cannot use this tool to resume, budget-limit, or usage-limit a goal; those status changes are controlled by the user or system.\nWhen marking a budgeted goal achieved with status `complete`, report the successful tool result's actual goal.tokensUsed, goal.tokenBudget, and goal.timeUsedSeconds to the user. Describe positive elapsed time in a human-friendly form. Do not estimate final usage from the budget ceiling.",
-            "parameters": {
-              "type": "object",
-              "properties": {
-                "status": {
+                "arguments": {
+                  "type": "object",
+                  "description": "Arguments object matching the target tool's inputSchema. Defaults to {} when omitted."
+                },
+                "server": {
                   "type": "string",
-                  "enum": [
-                    "complete",
-                    "blocked",
-                    "paused"
-                  ],
-                  "description": "Required. Set to `paused` only in response to an explicit user request to pause; a later resume revokes that request. Budget limits take precedence. Set to `complete` only when the objective is achieved and no required work remains. Set to `blocked` only after the same blocking condition has recurred for at least three consecutive goal turns and the agent is at an impasse. After a previously blocked goal is resumed, the resumed run starts a fresh blocked audit."
+                  "description": "Optional MCP server name when passing a bare tool name in `name`."
                 }
               },
               "required": [
-                "status"
+                "name"
+              ],
+              "additionalProperties": false
+            },
+            "strict": false
+          },
+          {
+            "type": "function",
+            "name": "tool_search",
+            "description": "Search for additional (deferred) tools by capability keywords, or load exact deferred tools with select:<tool_name>.\n\n# Tool discovery\nSearch deferred tool metadata by capability keywords when the needed capability is not currently visible. If you know the exact tool name, query `select:<tool_name>` or a comma-separated list such as `select:Read,Edit`. Use `tool_search` before falling back to generic resource-listing tools; call the newly surfaced tool on a later model request.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string",
+                  "description": "Use select:<tool_name>[,<tool_name>] to load exact deferred tools, or keywords describing the capability you need."
+                },
+                "limit": {
+                  "type": "number",
+                  "exclusiveMinimum": 0,
+                  "maximum": 9007199254740991,
+                  "description": "Optional maximum number of matching tools to surface."
+                }
+              },
+              "required": [
+                "query"
               ],
               "additionalProperties": false
             },

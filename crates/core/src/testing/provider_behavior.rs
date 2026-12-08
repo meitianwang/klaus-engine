@@ -6393,25 +6393,24 @@ fn canonicalize_signed_reference_requests(
                 )
             });
         }
-        if task.tools.is_empty()
-            && request.tools.iter().any(|tool| tool.name == "ask_user")
-            && !request
-                .tools
-                .iter()
-                .any(|tool| tool.name == "ask_user_async")
-        {
+        if task.tools.is_empty() && request.tools.iter().any(|tool| tool.name == "ask_user") {
             let optional = canonical_specs
                 .get(&RuntimeString::from("ask_user_async"))
                 .ok_or_else(|| {
                     "default builtin catalog must contain optional questions".to_owned()
                 })?;
             optional_question_catalog_spec(optional, profile.prompt_style)?;
-            request.tools.push(optional.clone());
-            request.tools.sort_by(|left, right| {
-                runtime_ascii_lowercase(&resolve_internal_tool_name(&left.name, profile)).cmp(
-                    &runtime_ascii_lowercase(&resolve_internal_tool_name(&right.name, profile)),
-                )
-            });
+            request
+                .tools
+                .retain(|tool| tool.name != "ask_user" && tool.name != "ask_user_async");
+            if !request.tools.iter().any(|tool| tool.name == "tool_search") {
+                request.tools.push(rendered_tool_search.clone());
+                request.tools.sort_by(|left, right| {
+                    runtime_ascii_lowercase(&resolve_internal_tool_name(&left.name, profile)).cmp(
+                        &runtime_ascii_lowercase(&resolve_internal_tool_name(&right.name, profile)),
+                    )
+                });
+            }
         }
         migrate_baseline_collaboration_policy(
             &mut request,
@@ -23176,27 +23175,39 @@ mod tests {
             })
             .filter(|tool| runtime_json_field_eq(tool, "name", "ask_user_async"))
             .count();
+        let migrated_ask_user = traces
+            .values()
+            .flat_map(|trace| &trace.model_requests)
+            .flat_map(|request| {
+                request
+                    .get("tools")
+                    .and_then(RuntimeJson::as_array)
+                    .into_iter()
+                    .flatten()
+            })
+            .filter(|tool| runtime_json_field_eq(tool, "name", "ask_user"))
+            .count();
         // The refreshed source rows already carry the live deferred surface:
         // no TeamCreate remains and each former slot is tool_search. The raw
         // migration stays exercised by its focused legacy-shape tests above.
-        // Each pinned current-plan catalog gains TaskWrite, and each eligible
-        // default catalog also gains exactly one optional question tool. Retired
+        // Each pinned current-plan catalog gains TaskWrite, while ask_user and
+        // ask_user_async are now deferred behind tool_search so each recorded
+        // ask_user slot leaves the standing direct tools list. Retired
         // descriptors leave only their recorded slots; each Default root request
         // gains the fixed progress descriptor and children never gain it.
         // Native message descriptors retain their direct slots regardless of
         // historical search activation.
         assert_eq!(
             migrated_tools,
-            source_tool_count + source_task_create_count + optional_question_insertions
+            source_tool_count + source_task_create_count
+                - optional_question_insertions
                 - retired_counts.values().sum::<usize>()
                 + source_main_requests
                 - background_retirements
                 + background_yield_insertions
         );
-        assert_eq!(
-            migrated_async_questions,
-            source_async_question_count + optional_question_insertions
-        );
+        assert_eq!(migrated_ask_user, 0);
+        assert_eq!(migrated_async_questions, source_async_question_count);
         assert_eq!(migrated_team_create, 0);
         assert_eq!(migrated_tool_search, source_tool_search_count);
     }
@@ -23205,13 +23216,13 @@ mod tests {
     fn fixed_default_planning_contracts_pin_complete_parts_and_profile_rendering() {
         for (fixture, digest) in [
             (include_str!("../../tests/fixtures/instruction-request-matrix/default-questions-off-chat.json"),
-             "64d21dc90f9ac6ffdcb5ce33b86c763a5904bf4c6ce73a2400e87f1cb435a5a8"),
+             "09ccfbe89b3d107e7a45012b6a77b1075c077cc6a7de16132edfa70771301718"),
             (include_str!("../../tests/fixtures/instruction-request-matrix/default-questions-off-responses.json"),
-             "745d0bd0ce03bfb702ae720f595f32ce1ac090cb6235214c3cdcd22cf51f2bb6"),
+             "1e3a391d9ef2d930cb1ef457b9804af39e8e15fb50c9a65daae06e1baa8e97c2"),
         ] {
             assert_eq!(sha256_hex(fixture.as_bytes()), digest);
             let fixture = runtime_json::parse(&RuntimeString::from(fixture)).unwrap();
-            assert_eq!(fixed_default_update_plan_raw_spec(), fixture["modelRequests"][0]["tools"][3]);
+            assert_eq!(fixed_default_update_plan_raw_spec(), fixture["modelRequests"][0]["tools"][2]);
             let parts = fixture["modelRequests"][0]["system"].as_array().unwrap().iter()
                 .filter(|part| runtime_json_field_eq(part, "name", "collaboration-mode")).collect::<Vec<_>>();
             assert_eq!(parts.len(), 1);

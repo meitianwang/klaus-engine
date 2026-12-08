@@ -792,6 +792,16 @@ impl TryFrom<ElicitResponseWire> for ElicitResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalCancelledWire {
+    pub request_id: RuntimeString,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElicitationCancelledWire {
+    pub request_id: RuntimeString,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpElicitationResolvedWire {
     pub request_id: RuntimeString,
     pub action: McpElicitationAction,
@@ -2089,6 +2099,10 @@ pub struct ProtocolEvent {
         Option<BTreeMap<RuntimeString, klaus_agent_core::engine::session::TurnGoalMetadata>>,
     /// An ask_user request the host answers with a `resolve_elicitation` op.
     pub elicitation: Option<Elicitation>,
+    /// Notification that a pending approval prompt was withdrawn before resolution.
+    pub approval_cancelled: Option<ApprovalCancelledWire>,
+    /// Notification that a pending elicitation prompt was withdrawn before resolution.
+    pub elicitation_cancelled: Option<ElicitationCancelledWire>,
     /// A structured MCP server request answered with `resolve_mcp_elicitation`.
     pub mcp_elicitation: Option<McpElicitationEvent>,
     /// Ack for a successful MCP elicitation resolution.

@@ -82,6 +82,10 @@ impl ModelProvider for RecordingProvider {
         }
     }
 
+    fn native_deferred_loading_active(&self, _model: &RuntimeString) -> bool {
+        true
+    }
+
     fn stream(&self, request: ModelRequest, signal: AbortSignal) -> ModelStream {
         for message in &request.messages {
             if let Message::ToolResult(result) = message {
@@ -116,6 +120,13 @@ impl ModelProvider for RecordingProvider {
             Reply::Events(events) => (events, ModelStopReason::EndTurn),
             Reply::Tool(name, input) => (
                 vec![
+                    ModelStreamEvent::ServerToolSearchOutput {
+                        id: format!("search-{index}").into(),
+                        payload: runtime_json::parse(
+                            &json!({ "tools": [{ "name": name }] }).to_string().into(),
+                        )
+                        .unwrap(),
+                    },
                     ModelStreamEvent::ToolUseStart {
                         id: id.clone(),
                         name: name.into(),
@@ -342,9 +353,26 @@ fn tool_names(request: &ModelRequest) -> HashSet<String> {
         .collect()
 }
 
+fn deferred_tool_names(request: &ModelRequest) -> HashSet<String> {
+    request
+        .deferred_tools
+        .iter()
+        .map(|tool| scalar(&tool.name))
+        .collect()
+}
+
 fn assert_inventory(request: &ModelRequest, mode: CollaborationMode, questions: bool) {
     let names = tool_names(request);
-    assert_eq!(names.contains("request_user_input"), questions, "{names:?}");
+    let deferred = deferred_tool_names(request);
+    assert_eq!(
+        names.contains("request_user_input") ^ deferred.contains("request_user_input"),
+        questions,
+        "direct={names:?}, deferred={deferred:?}"
+    );
+    assert!(
+        !(names.contains("request_user_input") && deferred.contains("request_user_input")),
+        "direct={names:?}, deferred={deferred:?}"
+    );
     assert_eq!(
         names.contains("update_plan"),
         mode == CollaborationMode::Default,
@@ -756,7 +784,8 @@ async fn disabled_progress_and_complete_template_overrides_follow_actual_request
         assert_eq!(scalar(&parts[0].text), expected);
         assert_eq!(parts[0].cacheable, Some(false));
         assert!(!tool_names(request).contains("update_plan"));
-        assert!(tool_names(request).contains("request_user_input"));
+        assert!(!tool_names(request).contains("request_user_input"));
+        assert!(deferred_tool_names(request).contains("request_user_input"));
     }
     harness.shutdown().await;
 }

@@ -33,6 +33,15 @@ impl Drop for ReleaseGateOnDrop {
     }
 }
 
+fn unlock_goal_tools(id: &'static str) -> Step {
+    Step::Tool(ToolStep {
+        id,
+        name: "tool_search",
+        input: json!({"query":"select:create_goal,update_goal"}),
+        held: None,
+    })
+}
+
 fn create(id: &'static str, objective: &'static str) -> Step {
     Step::Tool(ToolStep {
         id,
@@ -194,7 +203,7 @@ async fn stale_create_after_human_control(had_completed_goal: bool) {
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Semaphore::new(0));
     let _release_on_failure = ReleaseGateOnDrop(release.clone());
-    let mut steps = Vec::new();
+    let mut steps = vec![unlock_goal_tools("unlock-goal-tools")];
     if had_completed_goal {
         steps.extend([
             create("seed-create", "The original objective"),
@@ -274,7 +283,7 @@ async fn stale_create_after_human_control(had_completed_goal: bool) {
         .join("\n");
     assert!(error.contains("intent changed"), "{error}");
     let actual = requests.lock().unwrap().len();
-    assert!(actual <= if had_completed_goal { 5 } else { 2 });
+    assert!(actual <= if had_completed_goal { 6 } else { 3 });
     client.close().await;
 }
 
@@ -296,6 +305,7 @@ async fn a_model_created_goal_after_completion_binds_later_tool_requests_to_its_
     let requests = Arc::new(Mutex::new(Vec::new()));
     let agent = scripted_goal_agent(
         vec![
+            unlock_goal_tools("unlock-goal-tools"),
             create("original-create", "The completed original objective"),
             complete("original-complete"),
             Step::Final("Original objective complete"),
@@ -358,7 +368,7 @@ async fn a_model_created_goal_after_completion_binds_later_tool_requests_to_its_
         created_turn, completed_turn,
         "both tool calls must belong to the same actual core turn"
     );
-    assert_eq!(requests.lock().unwrap().len(), 6);
+    assert_eq!(requests.lock().unwrap().len(), 7);
     client.close().await;
 }
 

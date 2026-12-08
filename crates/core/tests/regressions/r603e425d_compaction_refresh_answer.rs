@@ -16,6 +16,7 @@ use klaus_agent_core::store::jsonl_store::{JsonlSessionStore, JsonlSessionStoreO
 use klaus_agent_core::store::projection::project_for_prompt;
 use klaus_agent_core::store::session_store::SessionStore;
 use klaus_agent_core::tools::builtins::ask_user::create_ask_user_async_tool;
+use klaus_agent_core::tools::builtins::tool_search::create_tool_search_tool;
 use klaus_agent_core::types::abort::AbortSignal;
 use klaus_agent_core::types::events::EngineEvent;
 use klaus_agent_core::types::permission::ExternalPermissionMode;
@@ -114,6 +115,23 @@ impl ModelProvider for Provider {
         match self.gates.old_requests.fetch_add(1, Ordering::SeqCst) {
             0 => Box::pin(futures::stream::iter([
                 ModelStreamEvent::ToolUseStart {
+                    id: "load-optional-question".into(),
+                    name: "tool_search".into(),
+                    thought_signature: None,
+                    tool_kind: None,
+                    input_format: None,
+                },
+                ModelStreamEvent::ToolUseInputDelta {
+                    id: "load-optional-question".into(),
+                    partial_json: r#"{"query":"select:ask_user_async"}"#.into(),
+                },
+                ModelStreamEvent::ToolUseStop {
+                    id: "load-optional-question".into(),
+                },
+                stopped(ModelStopReason::ToolUse, 1_000),
+            ])),
+            1 => Box::pin(futures::stream::iter([
+                ModelStreamEvent::ToolUseStart {
                     id: "optional-layout-question".into(),
                     name: "ask_user_async".into(),
                     thought_signature: None,
@@ -129,7 +147,7 @@ impl ModelProvider for Provider {
                 },
                 stopped(ModelStopReason::ToolUse, 1_000),
             ])),
-            1 => {
+            2 => {
                 let gates = self.gates.clone();
                 Box::pin(
                     futures::stream::iter([ModelStreamEvent::TextDelta {
@@ -248,7 +266,10 @@ async fn exercise_refresh_answer(continue_target: bool) {
         super::r7c876d49_spec_restores_latest_permission_policy::agent_options(process.clone());
     options.provider = provider(false, &gates);
     options.compactor = Some(Arc::new(Summary(gates.clone())));
-    options.tools = Some(vec![create_ask_user_async_tool()]);
+    options.tools = Some(vec![
+        create_tool_search_tool(None),
+        create_ask_user_async_tool(),
+    ]);
     options.include_default_agents = Some(false);
     options.cwd = Some(root.to_string_lossy().into_owned());
     options.config = Some(serde_json::json!({

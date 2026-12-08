@@ -1345,10 +1345,14 @@ impl GoalRuntime {
                 | "TaskList"
                 | "think"
                 | "tool_search"
+                | "call_mcp_tool"
                 | "mcp_search"
                 | "plugin_search"
                 | "skill_search"
                 | "sleep"
+                | "ask_user"
+                | "ask_user_async"
+                | "request_user_input"
         ) {
             return;
         }

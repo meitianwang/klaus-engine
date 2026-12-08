@@ -3776,7 +3776,8 @@ impl Session {
         // Cancellation remains unconditional when goal persistence is unavailable.
         self.close_turn_admission_and_interrupt();
         self.approval_review.tasks.cancellation.cancel();
-        self.background_processes.close_admission_and_kill_all();
+        self.background_processes
+            .close_admission_and_terminate_all();
         self.maintenance_admission.close();
         self.close_task_list_subscriptions();
 

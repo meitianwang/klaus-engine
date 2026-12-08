@@ -13,7 +13,7 @@ use crate::tools::build_tool::text_result;
 use crate::types::errors::ToolError;
 use crate::types::json::{Json, JsonSchema};
 use crate::types::tool::{
-    ElicitRequest, ElicitResponse, Tool, ToolContext, ToolProgress, ToolResult,
+    ElicitRequest, ElicitResponse, Tool, ToolContext, ToolExposure, ToolProgress, ToolResult,
 };
 
 #[derive(Default)]
@@ -97,6 +97,14 @@ impl Tool for RequestPluginInstallTool {
 
     fn static_input_schema(&self) -> &JsonSchema {
         &self.input_schema
+    }
+
+    fn exposure(&self) -> ToolExposure {
+        ToolExposure::Deferred
+    }
+
+    fn static_search_hint(&self) -> Option<&str> {
+        Some("request user approval to install a catalog plugin")
     }
 
     fn is_enabled(&self) -> bool {
