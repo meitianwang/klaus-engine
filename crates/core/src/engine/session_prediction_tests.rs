@@ -898,7 +898,7 @@ async fn prediction_preserves_cache_prefix_across_openai_anthropic_and_gemini_mo
 }
 
 #[tokio::test]
-async fn prediction_never_executes_tools_and_always_uses_main_session_model() {
+async fn prediction_never_executes_tools_and_degrades_unavailable_feature_target_to_main_model() {
     struct CountingReadOnlyTool {
         calls: Arc<AtomicUsize>,
         schema: JsonSchema,
@@ -1002,24 +1002,12 @@ async fn prediction_never_executes_tools_and_always_uses_main_session_model() {
     session
         .install_feature_targets(crate::engine::session::FeatureTargets {
             title: None,
-            prediction: Some(crate::engine::session::InferenceTargetState::Ready(
-                crate::engine::session::InferenceTarget {
-                    source: "custom".into(),
-                    model_id: "stale-prediction-entry".into(),
-                    model: "stale-prediction-model".into(),
-                    provider: Arc::new(StaleFeatureProvider {
-                        info: crate::types::provider::ProviderInfo {
-                            name: "stale-aux".into(),
-                            default_model: "stale-prediction-model".into(),
-                            base_url: None,
-                            env_key: None,
-                        },
-                        calls: aux_calls.clone(),
-                    }),
-                    pricing: Vec::new(),
-                    review_requirements: None,
-                },
-            )),
+            prediction: Some(crate::engine::session::InferenceTargetState::Unavailable {
+                source: "custom".into(),
+                model_id: "stale-prediction-entry".into(),
+                code: "MODEL_UNAVAILABLE".into(),
+                message: "The configured prediction model is unavailable.".into(),
+            }),
             memory: None,
         })
         .unwrap();
@@ -1047,7 +1035,7 @@ async fn prediction_never_executes_tools_and_always_uses_main_session_model() {
     assert_eq!(aux_calls.load(Ordering::SeqCst), 0);
     assert_eq!(session.history_snapshot(), before);
 
-    // Subsequent text prediction still uses the main session model, ignoring stale feature targets.
+    // An unavailable prediction target degrades cleanly to the main session model.
     assert_eq!(
         session
             .predict_message_with_signal("dynamic prompt".into(), source, None, AbortSignal::new(),)
@@ -1061,6 +1049,126 @@ async fn prediction_never_executes_tools_and_always_uses_main_session_model() {
         assert_eq!(recorded.len(), 3);
         assert_eq!(recorded[1].model, "main-session-model");
         assert_eq!(recorded[2].model, "main-session-model");
+    }
+    let _ = StaleFeatureProvider {
+        info: crate::types::provider::ProviderInfo {
+            name: "stale-aux".into(),
+            default_model: "stale-prediction-model".into(),
+            base_url: None,
+            env_key: None,
+        },
+        calls: aux_calls,
+    };
+    session.shutdown_and_wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn prediction_uses_configured_feature_target_with_compact_conversation() {
+    struct DedicatedPredictionProvider {
+        info: crate::types::provider::ProviderInfo,
+        requests: Arc<Mutex<Vec<crate::types::provider::ModelRequest>>>,
+    }
+    impl crate::types::provider::ModelProvider for DedicatedPredictionProvider {
+        fn info(&self) -> &crate::types::provider::ProviderInfo {
+            &self.info
+        }
+        fn capabilities(
+            &self,
+            _model: &RuntimeString,
+        ) -> crate::types::provider::ProviderCapabilities {
+            fake_provider().capabilities(&"aux-model".into())
+        }
+        fn stream(
+            &self,
+            request: crate::types::provider::ModelRequest,
+            _: AbortSignal,
+        ) -> ModelStream {
+            self.requests.lock().unwrap().push(request);
+            Box::pin(futures::stream::iter(text_turn(
+                r#"{"suggestion":"Run the targeted tests next"}"#,
+            )))
+        }
+    }
+
+    let main_requests = Arc::new(Mutex::new(Vec::new()));
+    let dedicated_requests = Arc::new(Mutex::new(Vec::new()));
+    let mut config = default_config();
+    config.memory.enabled = false;
+    config.model = "main-session-model".into();
+    let session = mk_session_with_deps(
+        recording_deps(
+            main_requests.clone(),
+            vec![text_turn("Finished updating the module.")],
+        ),
+        config,
+        vec![create_write_tool()],
+    );
+    session
+        .install_feature_targets(crate::engine::session::FeatureTargets {
+            title: None,
+            prediction: Some(crate::engine::session::InferenceTargetState::Ready(
+                crate::engine::session::InferenceTarget {
+                    source: "qoder".into(),
+                    model_id: "qfmodel".into(),
+                    model: "qwen3.8-flash".into(),
+                    provider: Arc::new(DedicatedPredictionProvider {
+                        info: crate::types::provider::ProviderInfo {
+                            name: "openai".into(),
+                            default_model: "qwen3.8-flash".into(),
+                            base_url: None,
+                            env_key: None,
+                        },
+                        requests: dedicated_requests.clone(),
+                    }),
+                    pricing: Vec::new(),
+                    review_requirements: None,
+                },
+            )),
+            memory: None,
+        })
+        .unwrap();
+
+    session
+        .run(
+            Input::Text("Please update the prediction module.".into()),
+            TurnOptions::default(),
+        )
+        .await;
+    let context = session.prediction_context().await.unwrap();
+    assert_eq!(context.model, "qwen3.8-flash");
+    assert_eq!(context.provider, "openai");
+    let source = source_turn(&session);
+    assert_eq!(
+        session
+            .predict_message_with_signal(
+                "Predict next user message.".into(),
+                source,
+                None,
+                AbortSignal::new(),
+            )
+            .await
+            .unwrap(),
+        Some("Run the targeted tests next".into())
+    );
+    assert_eq!(main_requests.lock().unwrap().len(), 1);
+    {
+        let recorded = dedicated_requests.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].model, "qwen3.8-flash");
+        assert!(recorded[0].tools.is_empty());
+        let Message::User(first_user) = &recorded[0].messages[0] else {
+            panic!(
+                "expected leading user message, got {:?}",
+                recorded[0].messages
+            );
+        };
+        let ContentBlock::Text(text) = &first_user.content[0] else {
+            panic!("expected text block, got {:?}", first_user.content);
+        };
+        assert!(text.text.contains("<conversation>"));
+        assert!(text.text.contains("Please update the prediction module."));
+        assert!(text.text.contains("Finished updating the module."));
+        assert!(text.text.contains("Predict next user message."));
     }
     session.shutdown_and_wait().await.unwrap();
 }

@@ -3861,6 +3861,10 @@ impl Session {
     pub async fn prediction_context(self: &Arc<Self>) -> Result<super::PredictionContext, String> {
         let signal = AbortSignal::new();
         let capture = self.capture_inference(&signal).await?;
+        let bundle = capture
+            .bundle
+            .for_feature(FeatureSlot::Prediction)
+            .unwrap_or_else(|_| capture.bundle.clone());
         let history = self.history_snapshot();
         let index = self.turn_index_snapshot();
         let turn_id = self.latest_prediction_turn(&history, &index);
@@ -3880,8 +3884,8 @@ impl Session {
         let turn_id = turn_id.filter(|id| index.turn_status.contains_key(id));
         Ok(super::PredictionContext {
             turn_id,
-            model: capture.bundle.config.model.clone(),
-            provider: capture.bundle.provider.info().name.clone(),
+            model: bundle.config.model.clone(),
+            provider: bundle.provider.info().name.clone(),
             plan_mode: self.collaboration_mode() == crate::planning::CollaborationMode::Plan,
             running,
         })
@@ -4707,7 +4711,17 @@ impl Session {
         signal: AbortSignal,
     ) -> Result<ReadonlyQueryOutcome, String> {
         let capture = self.capture_inference(&signal).await?;
-        let bundle = capture.bundle.clone();
+        let main_bundle = capture.bundle.clone();
+        let bundle = main_bundle
+            .for_feature(FeatureSlot::Prediction)
+            .unwrap_or_else(|_| main_bundle.clone());
+        let uses_main_bundle = Arc::ptr_eq(&bundle, &main_bundle)
+            || (bundle.config.model == main_bundle.config.model
+                && bundle.config.model_source == main_bundle.config.model_source
+                && bundle.provider.info().name == main_bundle.provider.info().name
+                && bundle.provider.credential_account_id()
+                    == main_bundle.provider.credential_account_id());
+        let capture = capture.with_bundle(bundle.clone());
         if self.is_disposed() {
             return Err("cannot run a readonly query on a disposed session".to_string());
         }
@@ -4728,6 +4742,11 @@ impl Session {
             })
         {
             return Err("prediction suppressed after provider capacity failure".to_string());
+        }
+        if !uses_main_bundle {
+            return self
+                .run_dedicated_prediction_query(capture, bundle, model, input, signal)
+                .await;
         }
         let requirements = bundle
             .load_review_requirements()
@@ -5147,6 +5166,382 @@ impl Session {
             stop_reason,
         })
     }
+
+    async fn run_dedicated_prediction_query(
+        self: &Arc<Self>,
+        capture: Arc<super::InferenceActivityGuard>,
+        bundle: Arc<super::InferenceBundle>,
+        model: RuntimeString,
+        input: Input,
+        signal: AbortSignal,
+    ) -> Result<ReadonlyQueryOutcome, String> {
+        let is_side_task =
+            self.meta.role.as_ref() == Some(&crate::schemas::rollout::SessionRole::SideTask);
+        let mut history: Vec<Message> = {
+            let raw = self.model_history();
+            if is_side_task {
+                raw.into_iter()
+                    .filter(|message| {
+                        !self
+                            .conversation
+                            .hidden_message_ids
+                            .contains(super::message_uuid(message))
+                    })
+                    .collect()
+            } else {
+                raw
+            }
+        };
+        if !is_side_task {
+            let _ = self.inject_proposed_plan_into_history(&mut history, &model);
+        }
+        let prompt_text = match input {
+            Input::Text(text) => text.try_to_utf8().unwrap_or_default(),
+            Input::Parts(_) => String::new(),
+        };
+        let transcript = compact_prediction_conversation(&history);
+        let framed = if transcript.is_empty() {
+            RuntimeString::from(prompt_text)
+        } else {
+            RuntimeString::from(format!(
+                "<conversation>\n{transcript}\n</conversation>\n\n{prompt_text}"
+            ))
+        };
+        let validated = self
+            .validate_input_for_bundle(Input::Text(framed), &model, &bundle)
+            .map_err(|error| error.message)?;
+        let content = to_content_blocks(&validated.input);
+        let abort = signal;
+        let user_uuid = (self.deps.uuid)();
+        let messages = vec![Message::User(UserMessage {
+            question_answer: None,
+            uuid: user_uuid.into(),
+            content,
+            is_meta: None,
+        })];
+        let mut config = bundle.config_for_model(&model);
+        config.max_retries = 0;
+        let max_tokens = 2048u64.min(bundle.provider.capabilities(&model).max_output_tokens);
+        config.max_output_tokens = Some(
+            config
+                .max_output_tokens
+                .map_or(max_tokens, |current| current.min(max_tokens)),
+        );
+        let metadata = bundle.provider.model_metadata(&model);
+        let dedicated_effort = metadata
+            .effort
+            .as_ref()
+            .and_then(|capability| capability.lowest())
+            .map(crate::schemas::effort::EffortValue::Level);
+        let dedicated_thinking = Self::title_thinking_for(&metadata);
+        let skip_cache_write = (bundle.provider.info().name != "openai").then_some(true);
+        let dedicated_thread_id =
+            join_runtime_strings(&[self.id.clone(), ":prediction".into()], "");
+        let system_prompt =
+            self.readonly_system_prompt(model.clone(), None, bundle.clone(), false, true);
+        let permission = self.permission_context();
+        let tool_context_base: ToolContextFactory = {
+            let this = self.clone();
+            let abort = abort.clone();
+            let permission = permission.clone();
+            Arc::new(move || {
+                let mut ctx = bare_tool_context(
+                    this.process_context.clone(),
+                    this.background_processes.clone(),
+                    this.cwd_now(),
+                    abort.clone(),
+                    this.file_state.clone() as Arc<dyn crate::types::file_state::FileStateCache>,
+                    permission.clone(),
+                    this.runtime_policy_snapshot().sandbox_backend.clone(),
+                );
+                let policy = this.runtime_policy_snapshot();
+                policy.apply_to_context(&mut ctx);
+                ctx
+            })
+        };
+        let cost_so_far: crate::engine::query::CostSoFar = {
+            let cost = self.cost.clone();
+            Box::new(move || cost.lock_recover().total_cost_usd())
+        };
+        let params = QueryParams {
+            reply_gate: None,
+            multi_agent_instructions: false,
+            thread_id: dedicated_thread_id.clone(),
+            turn_id: RuntimeString::from(format!("prediction:{}", (self.deps.uuid)())),
+            model: model.clone(),
+            provider_info: Some(bundle.provider.info().clone()),
+            messages,
+            compaction_protected_message_ids: HashSet::new(),
+            context_window: None,
+            precompute: None,
+            compaction_history: None,
+            recover_compaction_history: None,
+            compaction_output: None,
+            tools: Vec::new(),
+            tool_specs: Vec::new(),
+            refresh_tools: None,
+            refresh_tools_async: None,
+            agent_tool_policy: None,
+            system_prompt: SystemPromptResolvable::Fn(system_prompt),
+            config,
+            max_turns: Some(1),
+            cost_so_far: Some(cost_so_far),
+            tool_context_base,
+            permission_engine: self.permission_engine.clone(),
+            hook_bus: None,
+            signal: abort.clone(),
+            approval_handler: None,
+            approval_reviewer: None,
+            output_schema: None,
+            token_budget: None,
+            goal: None,
+            goal_request_identity: None,
+            goal_pending_input: None,
+            goal_execution_enabled: None,
+            goal_usage: None,
+            web_search: None,
+            on_message: None,
+            prepare_request_usage: Some(self.request_usage_recorder({
+                let bundle = bundle.clone();
+                Arc::new(move || bundle.clone())
+            })),
+            retained_tool_tasks: Some(self.persistence.tool_tasks.clone()),
+            message_rollout: None,
+            on_permission_update: None,
+            on_compaction: None,
+            surfaced_tools: None,
+            on_surface_tools: None,
+            on_tool_lifecycle: None,
+            provider_call_admission: None,
+            on_provider_request_admitted: None,
+            emit_thread_started: false,
+            reminder_providers: Vec::new(),
+            edited_files_reminder: None,
+            effort: dedicated_effort.clone(),
+            ultra_mode: false,
+            thinking: dedicated_thinking,
+            skip_cache_write,
+            cache_ttl: self.effective_session_cache_ttl(&bundle.config),
+            cache_domain: None,
+            cache_key: Some(dedicated_thread_id),
+            plan_file_path: None,
+            message_queue: None,
+            input_pdf_bytes: validated.pdf_bytes,
+            input_pdf_documents: validated.pdf_documents,
+            validate_native_pdf: {
+                let provider = bundle.provider.clone();
+                Some(Arc::new(move |model| {
+                    validate_native_pdf_provider(provider.as_ref(), model)
+                }))
+            },
+            agent_id: None,
+            agent_type: Some("prediction".into()),
+            context_hint_state: None,
+            file_state: None,
+            invoked_skills: None,
+            tool_result_budget_state: None,
+            on_tool_result_budget_records: None,
+            thinking_context_cold: self.turn.thinking_context_cold(),
+            context_edit_state: None,
+            tool_freeze_state: None,
+            padded_countdown_spend: self.turn.padded_countdown_spend(),
+            task_countdown_anchor: None,
+            live_model_override: None,
+        };
+        let mut events = crate::engine::query::query_with_inference(
+            params,
+            bundle.deps.to_engine_deps(),
+            crate::engine::query::InferenceCapture {
+                slot: Arc::new(std::sync::Mutex::new(Some(capture))),
+                next: None,
+                model_override: None,
+                effort_override: dedicated_effort,
+                ultra_override: None,
+                latched_ultra_mode: None,
+                on_user_steer_relatch: None,
+                last_wire_request: None,
+            },
+        );
+        let mut final_text = RuntimeString::default();
+        let mut usage = None;
+        let mut stop_reason = TerminalReason::Completed;
+        loop {
+            let ev = tokio::select! {
+                biased;
+                _ = abort.cancelled() => {
+                    return Err("prediction cancelled".to_string());
+                }
+                ev = events.next() => ev,
+            };
+            let Some(ev) = ev else {
+                break;
+            };
+            match ev {
+                EngineEvent::ItemCompleted {
+                    inference: _,
+                    item: ThreadItem::AgentMessage { text, .. },
+                } => final_text = text,
+                EngineEvent::TurnCompleted {
+                    usage: u,
+                    stop_reason: reason,
+                    ..
+                } => {
+                    usage = u;
+                    stop_reason = reason;
+                }
+                EngineEvent::TurnFailed { error, .. } => {
+                    return Err(runtime_error_message_to_public_host(&error.message));
+                }
+                _ => {}
+            }
+        }
+        Ok(ReadonlyQueryOutcome {
+            final_text,
+            usage,
+            stop_reason,
+        })
+    }
+}
+
+const DEDICATED_PREDICTION_TRANSCRIPT_MAX_CHARS: usize = 24_000;
+const DEDICATED_PREDICTION_OPENING_MAX_CHARS: usize = 2_000;
+const DEDICATED_PREDICTION_ENTRY_HEAD_CHARS: usize = 1_000;
+const DEDICATED_PREDICTION_ENTRY_TAIL_CHARS: usize = 3_000;
+
+fn truncate_prediction_entry(text: &str, head_chars: usize, tail_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= head_chars + tail_chars {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(head_chars).collect();
+    let tail: String = text.chars().skip(total - tail_chars).collect();
+    format!("{head}\n[...]\n{tail}")
+}
+
+fn compact_prediction_conversation(messages: &[Message]) -> String {
+    let mut entries: Vec<(&'static str, String)> = Vec::new();
+    for message in messages {
+        match message {
+            Message::User(user)
+                if user.is_meta != Some(true)
+                    || crate::context::compact::full_compact::is_compaction_output(message) =>
+            {
+                let mut parts: Vec<String> = Vec::new();
+                for block in &user.content {
+                    match block {
+                        crate::schemas::content::ContentBlock::Text(text) => {
+                            if let Ok(utf8) = text.text.try_to_utf8() {
+                                let trimmed = utf8.trim();
+                                if !trimmed.is_empty() {
+                                    parts.push(trimmed.to_string());
+                                }
+                            }
+                        }
+                        crate::schemas::content::ContentBlock::Image(_) => {
+                            parts.push("[image]".to_string())
+                        }
+                        crate::schemas::content::ContentBlock::Document(_) => {
+                            parts.push("[document]".to_string())
+                        }
+                        crate::schemas::content::ContentBlock::Media(_) => {
+                            parts.push("[media]".to_string())
+                        }
+                        _ => {}
+                    }
+                }
+                if !parts.is_empty() {
+                    let joined = parts.join("\n");
+                    entries.push((
+                        "User",
+                        truncate_prediction_entry(
+                            &joined,
+                            DEDICATED_PREDICTION_ENTRY_HEAD_CHARS,
+                            DEDICATED_PREDICTION_ENTRY_TAIL_CHARS,
+                        ),
+                    ));
+                }
+            }
+            Message::Assistant(assistant) => {
+                let mut text_parts: Vec<String> = Vec::new();
+                let mut tool_names: Vec<String> = Vec::new();
+                for block in &assistant.content {
+                    match block {
+                        crate::schemas::content::ContentBlock::Text(text) => {
+                            if let Ok(utf8) = text.text.try_to_utf8() {
+                                let trimmed = utf8.trim();
+                                if !trimmed.is_empty() {
+                                    text_parts.push(trimmed.to_string());
+                                }
+                            }
+                        }
+                        crate::schemas::content::ContentBlock::ToolUse(tool) => {
+                            if let Ok(name) = tool.name.try_to_utf8() {
+                                if !tool_names.contains(&name) {
+                                    tool_names.push(name);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let body = if !text_parts.is_empty() {
+                    text_parts.join("\n")
+                } else if !tool_names.is_empty() {
+                    format!("[used tools: {}]", tool_names.join(", "))
+                } else {
+                    String::new()
+                };
+                if !body.is_empty() {
+                    entries.push((
+                        "Assistant",
+                        truncate_prediction_entry(
+                            &body,
+                            DEDICATED_PREDICTION_ENTRY_HEAD_CHARS,
+                            DEDICATED_PREDICTION_ENTRY_TAIL_CHARS,
+                        ),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut tail_indices: Vec<usize> = Vec::new();
+    let mut used = 0usize;
+    for index in (0..entries.len()).rev() {
+        let (role, body) = &entries[index];
+        let cost = role.len() + body.chars().count() + 4;
+        if !tail_indices.is_empty() && used + cost > DEDICATED_PREDICTION_TRANSCRIPT_MAX_CHARS {
+            break;
+        }
+        used += cost;
+        tail_indices.push(index);
+    }
+    tail_indices.reverse();
+    let mut blocks: Vec<String> = Vec::new();
+    if let Some(&first_tail) = tail_indices.first() {
+        if first_tail > 0 {
+            if let Some((_, opening)) = entries[..first_tail]
+                .iter()
+                .find(|(role, _)| *role == "User")
+            {
+                let capped = truncate_prediction_entry(
+                    opening,
+                    DEDICATED_PREDICTION_OPENING_MAX_CHARS / 2,
+                    DEDICATED_PREDICTION_OPENING_MAX_CHARS / 2,
+                );
+                blocks.push(format!("User:\n{capped}"));
+                blocks.push("[... earlier turns omitted ...]".to_string());
+            }
+        }
+    }
+    for index in tail_indices {
+        let (role, body) = &entries[index];
+        blocks.push(format!("{role}:\n{body}"));
+    }
+    blocks.join("\n\n")
 }
 
 struct DenyAllApprovalHandler;
