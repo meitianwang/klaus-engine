@@ -9,7 +9,8 @@
 use super::CommandSpawnRequest;
 use crate::network_proxy::ManagedNetworkSandboxContext;
 use crate::runtime_process::{
-    RuntimeEnv, RuntimeProcessContext, RuntimeProcessSurface, RuntimeSignal, RuntimeSpawnRequest,
+    RuntimeEnv, RuntimeProcessContext, RuntimeProcessController, RuntimeProcessSurface,
+    RuntimeSignal, RuntimeSpawnRequest, SignalDelivery,
 };
 use crate::runtime_values::{NodeChunkUtf8, RuntimePath, RuntimeString};
 use crate::types::abort::AbortSignal;
@@ -18,6 +19,47 @@ use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::time::Instant;
+
+/// Grace window to drain buffered stdout/stderr after the shell leader exits
+/// before sweeping surviving members of the foreground process group that may
+/// still hold inherited stdio descriptors open.
+const POST_EXIT_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(100);
+
+/// Upper bound to wait for pipe EOF after sweeping the foreground process group,
+/// so an explicitly detached (`setsid`) daemon that inherited stdio cannot stall
+/// a completed foreground command until `timeout_ms`.
+const POST_SWEEP_PIPE_CLOSE_CAP: Duration = Duration::from_millis(50);
+
+struct ForegroundCleanupGuard {
+    controller: RuntimeProcessController,
+    completed: bool,
+}
+
+impl ForegroundCleanupGuard {
+    fn new(controller: RuntimeProcessController) -> Self {
+        Self {
+            controller,
+            completed: false,
+        }
+    }
+
+    fn finish(&mut self) {
+        if !self.completed {
+            self.completed = true;
+            let _ = self.controller.kill_process_group_survivors();
+        }
+    }
+}
+
+impl Drop for ForegroundCleanupGuard {
+    fn drop(&mut self) {
+        if !self.completed
+            && self.controller.signal(RuntimeSignal::Kill) == SignalDelivery::NotDelivered
+        {
+            let _ = self.controller.kill_process_group_survivors();
+        }
+    }
+}
 
 /// Bounded output aggregator: keep the head and a rolling tail, collapsing the
 /// middle. This caps memory regardless of how much a command prints.
@@ -422,6 +464,7 @@ pub async fn run_shell(opts: RunShellOptions<'_>) -> RunShellResult {
         }
     };
     let controller = child.controller();
+    let mut cleanup_guard = ForegroundCleanupGuard::new(child.controller());
     let mut out_pipe = child.take_stdout().expect("foreground stdout piped");
     let mut err_pipe = child.take_stderr().expect("foreground stderr piped");
 
@@ -443,6 +486,10 @@ pub async fn run_shell(opts: RunShellOptions<'_>) -> RunShellResult {
     tokio::pin!(sigkill_fut);
     let mut sigkill_armed = false;
     let mut sigkill_scheduled = false;
+
+    let post_exit_drain_fut = tokio::time::sleep(POST_EXIT_PIPE_DRAIN_GRACE);
+    tokio::pin!(post_exit_drain_fut);
+    let mut post_exit_drain_stage: u8 = 0;
 
     let coalesce_fut = tokio::time::sleep(PROGRESS_COALESCE_INTERVAL);
     tokio::pin!(coalesce_fut);
@@ -565,6 +612,29 @@ pub async fn run_shell(opts: RunShellOptions<'_>) -> RunShellResult {
             s = child.wait_terminal(), if !exited => {
                 exited = true;
                 final_status = s.ok();
+                sigkill_armed = false;
+                if (!out_done || !err_done) && post_exit_drain_stage == 0 {
+                    post_exit_drain_fut
+                        .as_mut()
+                        .reset(Instant::now() + POST_EXIT_PIPE_DRAIN_GRACE);
+                    post_exit_drain_stage = 1;
+                }
+            }
+            _ = &mut post_exit_drain_fut, if post_exit_drain_stage > 0 && (!out_done || !err_done) => {
+                if post_exit_drain_stage == 1 {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    let _ = controller.kill_process_group_survivors();
+                    #[cfg(windows)]
+                    let _ = controller.signal(RuntimeSignal::Kill);
+                    post_exit_drain_fut
+                        .as_mut()
+                        .reset(Instant::now() + POST_SWEEP_PIPE_CLOSE_CAP);
+                    post_exit_drain_stage = 2;
+                } else {
+                    out_done = true;
+                    err_done = true;
+                    post_exit_drain_stage = 0;
+                }
             }
         }
     }
@@ -582,6 +652,7 @@ pub async fn run_shell(opts: RunShellOptions<'_>) -> RunShellResult {
         None => (None, None),
     };
 
+    cleanup_guard.finish();
     child.disarm();
     RunShellResult {
         output: agg.render(),
@@ -969,6 +1040,287 @@ mod tests {
             vec![RuntimeString::from("/x"), RuntimeString::from("/y")]
         );
         assert!(policy.network_allowed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    struct KillPidOnDrop(libc::pid_t);
+
+    #[cfg(unix)]
+    impl Drop for KillPidOnDrop {
+        fn drop(&mut self) {
+            if self.0 > 1 {
+                unsafe {
+                    let _ = libc::kill(self.0, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn pid_is_alive(pid: libc::pid_t) -> bool {
+        if pid <= 1 {
+            return false;
+        }
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_pid_exit(pid: libc::pid_t, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if !pid_is_alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        !pid_is_alive(pid)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reaps_same_process_group_descendants_when_foreground_command_exits_zero() {
+        let dir = temp_dir();
+        let d = dir.to_string_lossy().into_owned();
+        let pid_file = dir.join("descendant.pid");
+        let cmd = format!(
+            "(sleep 30 </dev/null >/dev/null 2>&1 & echo $! > '{}') && exit 0",
+            pid_file.display()
+        );
+        let (_cap, sb) = passthrough();
+        let res = run_shell(opts(&cmd, &d, &sb, AbortSignal::new())).await;
+        assert_eq!(res.exit_code, Some(0));
+        assert!(!res.timed_out);
+
+        let spawned_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .expect("pid file written")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        let _guard = KillPidOnDrop(spawned_pid);
+        assert!(
+            wait_for_pid_exit(spawned_pid, Duration::from_secs(2)).await,
+            "same-group descendant {spawned_pid} should be reaped when foreground command exits"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reaps_same_process_group_descendant_tree_when_foreground_command_crashes_nonzero() {
+        let dir = temp_dir();
+        let d = dir.to_string_lossy().into_owned();
+        let child_pid_file = dir.join("child.pid");
+        let helper_pid_file = dir.join("helper.pid");
+        let cmd = format!(
+            "bash -c 'sleep 30 </dev/null >/dev/null 2>&1 & echo $! > \"{}\"; exec sleep 30' </dev/null >/dev/null 2>&1 & \
+             child=$!; echo \"$child\" > '{}'; \
+             while [ ! -s '{}' ]; do sleep 0.01; done; \
+             exit 1",
+            helper_pid_file.display(),
+            child_pid_file.display(),
+            helper_pid_file.display()
+        );
+        let (_cap, sb) = passthrough();
+        let res = run_shell(opts(&cmd, &d, &sb, AbortSignal::new())).await;
+        assert_eq!(res.exit_code, Some(1));
+        assert!(!res.timed_out);
+
+        let child_pid: libc::pid_t = std::fs::read_to_string(&child_pid_file)
+            .expect("child pid written")
+            .trim()
+            .parse()
+            .expect("valid child pid");
+        let helper_pid: libc::pid_t = std::fs::read_to_string(&helper_pid_file)
+            .expect("helper pid written")
+            .trim()
+            .parse()
+            .expect("valid helper pid");
+        let _g1 = KillPidOnDrop(child_pid);
+        let _g2 = KillPidOnDrop(helper_pid);
+        assert!(
+            wait_for_pid_exit(child_pid, Duration::from_secs(2)).await,
+            "same-group child {child_pid} should be reaped after nonzero crash"
+        );
+        assert!(
+            wait_for_pid_exit(helper_pid, Duration::from_secs(2)).await,
+            "same-group nested helper {helper_pid} should be reaped after nonzero crash"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn does_not_hang_when_same_group_descendant_holds_inherited_stdio_open() {
+        let dir = temp_dir();
+        let d = dir.to_string_lossy().into_owned();
+        let pid_file = dir.join("holder.pid");
+        let cmd = format!(
+            "sleep 30 & echo $! > '{}'; printf 'leader-finished\\n'; exit 0",
+            pid_file.display()
+        );
+        let (_cap, sb) = passthrough();
+        let mut o = opts(&cmd, &d, &sb, AbortSignal::new());
+        o.timeout_ms = 10_000;
+        let started = Instant::now();
+        let res = run_shell(o).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(res.output, "leader-finished\n");
+        assert_eq!(res.exit_code, Some(0));
+        assert!(!res.timed_out);
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "foreground command took {elapsed:?} instead of draining promptly after leader exit"
+        );
+
+        let holder_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .expect("holder pid written")
+            .trim()
+            .parse()
+            .expect("valid holder pid");
+        let _guard = KillPidOnDrop(holder_pid);
+        assert!(
+            wait_for_pid_exit(holder_pid, Duration::from_secs(2)).await,
+            "stdio-holding descendant {holder_pid} should be terminated"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn preserves_explicitly_detached_new_session_daemon_without_negative_impact() {
+        let dir = temp_dir();
+        let d = dir.to_string_lossy().into_owned();
+        let cmd = "perl -MPOSIX=setsid -e 'defined(my $p = fork) or die; if ($p == 0) { setsid() or die; open STDIN, \"</dev/null\"; open STDOUT, \">/dev/null\"; open STDERR, \">/dev/null\"; exec \"sleep\", \"30\"; } print \"$p\\n\";'";
+        let (_cap, sb) = passthrough();
+        let res = run_shell(opts(cmd, &d, &sb, AbortSignal::new())).await;
+        assert_eq!(res.exit_code, Some(0));
+        assert!(!res.timed_out);
+
+        let daemon_pid: libc::pid_t = String::from_utf8_lossy(&res.output.to_node_utf8())
+            .trim()
+            .parse()
+            .expect("detached daemon pid printed");
+        let _guard = KillPidOnDrop(daemon_pid);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            pid_is_alive(daemon_pid),
+            "explicitly setsid-detached daemon {daemon_pid} must remain alive after foreground command exits"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn returns_promptly_and_preserves_detached_new_session_daemon_with_inherited_stdio() {
+        let dir = temp_dir();
+        let d = dir.to_string_lossy().into_owned();
+        let pid_file = dir.join("detached-stdio.pid");
+        let cmd = format!(
+            "perl -MPOSIX=setsid -e 'defined(my $p = fork) or die; if ($p == 0) {{ setsid() or die; exec \"sleep\", \"30\"; }} open my $fh, \">\", $ARGV[0] or die; print $fh \"$p\\n\"; close $fh;' '{}' && printf 'detached-started\\n'",
+            pid_file.display()
+        );
+        let (_cap, sb) = passthrough();
+        let mut o = opts(&cmd, &d, &sb, AbortSignal::new());
+        o.timeout_ms = 10_000;
+        let started = Instant::now();
+        let res = run_shell(o).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(res.output, "detached-started\n");
+        assert_eq!(res.exit_code, Some(0));
+        assert!(!res.timed_out);
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "foreground command hung {elapsed:?} on inherited stdio of detached daemon"
+        );
+
+        let daemon_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .expect("detached pid written")
+            .trim()
+            .parse()
+            .expect("valid detached pid");
+        let _guard = KillPidOnDrop(daemon_pid);
+        assert!(
+            pid_is_alive(daemon_pid),
+            "explicitly setsid-detached daemon {daemon_pid} must stay alive even if stdio was inherited"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn reaps_real_headless_browser_and_helpers_when_automation_script_crashes() {
+        let chrome =
+            std::path::Path::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+        if !chrome.exists() {
+            return;
+        }
+        let dir = temp_dir();
+        let d = dir.to_string_lossy().into_owned();
+        let profile_dir = dir.join("headless-chrome-prof");
+        std::fs::create_dir_all(&profile_dir).unwrap();
+        let port_file = profile_dir.join("DevToolsActivePort");
+        let pid_file = dir.join("chrome.pid");
+
+        let cmd = format!(
+            "'{}' --headless=new --no-first-run --no-default-browser-check \
+             --remote-debugging-port=0 --user-data-dir='{}' about:blank </dev/null >/dev/null 2>&1 & \
+             cpid=$!; echo \"$cpid\" > '{}'; \
+             deadline=$((SECONDS + 10)); \
+             while [ ! -s '{}' ] && [ $SECONDS -lt $deadline ]; do sleep 0.05; done; \
+             exit 1",
+            chrome.display(),
+            profile_dir.display(),
+            pid_file.display(),
+            port_file.display(),
+        );
+        let (_cap, sb) = passthrough();
+        let res = run_shell(opts(&cmd, &d, &sb, AbortSignal::new())).await;
+        assert_eq!(res.exit_code, Some(1));
+        assert!(!res.timed_out);
+        assert!(
+            port_file.exists(),
+            "headless browser should have finished booting DevToolsActivePort before script crash"
+        );
+
+        let chrome_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .expect("chrome pid written")
+            .trim()
+            .parse()
+            .expect("valid chrome pid");
+        let _guard = KillPidOnDrop(chrome_pid);
+        assert!(
+            wait_for_pid_exit(chrome_pid, Duration::from_secs(3)).await,
+            "headless browser main process {chrome_pid} should be reaped on script crash"
+        );
+
+        let marker = profile_dir.to_string_lossy().into_owned();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut remaining = String::new();
+        while Instant::now() < deadline {
+            let ps_out = std::process::Command::new("ps")
+                .args(["-ax", "-o", "pid=,command="])
+                .output()
+                .expect("ps output");
+            let text = String::from_utf8_lossy(&ps_out.stdout);
+            let matched: Vec<&str> = text.lines().filter(|line| line.contains(&marker)).collect();
+            if matched.is_empty() {
+                remaining.clear();
+                break;
+            }
+            remaining = matched.join("\n");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(
+            remaining.is_empty(),
+            "all headless browser helper/crashpad processes should exit after foreground crash, left:\n{remaining}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

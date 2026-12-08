@@ -4597,6 +4597,24 @@ impl RuntimeProcessController {
         SignalDelivery::NotDelivered
     }
 
+    /// Terminate surviving members that remained in the child's process group
+    /// (`pgid == leader_pid`) after the foreground leader exits, leaving any
+    /// descendant that explicitly created its own session (`setsid`) untouched.
+    pub(crate) fn kill_process_group_survivors(&self) -> SignalDelivery {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            if self.inner.kill_process_group_survivors() {
+                SignalDelivery::Delivered
+            } else {
+                SignalDelivery::NotDelivered
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            SignalDelivery::NotDelivered
+        }
+    }
+
     fn try_wait_terminal(
         &self,
     ) -> Result<Option<RuntimeProcessStatus>, RuntimeProcessShutdownError> {

@@ -440,6 +440,10 @@ impl UnixChildKernel for LibcUnixChildKernel {
             if errno == libc::EINTR {
                 continue;
             }
+            #[cfg(target_os = "macos")]
+            if errno == libc::EPERM {
+                return macos_signal_process_group_members(identity.pid, signal);
+            }
             return if errno == libc::ESRCH {
                 KernelSignalObservation::AlreadyGone
             } else {
@@ -3038,6 +3042,58 @@ impl RuntimeChildController {
         }
         result
     }
+
+    pub(super) fn kill_process_group_survivors(&self) -> bool {
+        if self.registration.cleanup_target != KillTarget::UnixProcessGroup {
+            return false;
+        }
+        let mut lifecycle = self
+            .registration
+            .lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let kernel = self.supervisor.kernel.as_ref();
+        if lifecycle.terminal.is_some() {
+            if !lifecycle.session_may_have_survivors {
+                return false;
+            }
+            if !kernel.pid_is_absent(self.registration.identity) {
+                lifecycle.session_may_have_survivors = false;
+                return false;
+            }
+            let mut delivered = false;
+            for _ in 0..2 {
+                match kernel.signal_process_group(self.registration.identity, libc::SIGKILL) {
+                    KernelSignalObservation::Delivered => {
+                        delivered = true;
+                    }
+                    KernelSignalObservation::AlreadyGone => {
+                        lifecycle.session_may_have_survivors = false;
+                        break;
+                    }
+                    KernelSignalObservation::Error(_) => break,
+                }
+            }
+            return delivered;
+        }
+        matches!(
+            self.registration.perform_hard_action(
+                kernel,
+                KillTarget::UnixProcessGroup,
+                libc::SIGKILL,
+                false,
+            ),
+            DirectChildActionResult::Delivered
+                | DirectChildActionResult::ProcessGroup {
+                    group: SignalActionResult::Delivered,
+                    ..
+                }
+                | DirectChildActionResult::ProcessGroup {
+                    direct_child_fallback: Some(SignalActionResult::Delivered),
+                    ..
+                }
+        )
+    }
 }
 
 impl Drop for RuntimeChild {
@@ -3134,6 +3190,68 @@ fn has_exited_without_reap(pid: pid_t) -> bool {
             continue;
         }
         return false;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_signal_process_group_members(pgid: pid_t, signal: c_int) -> KernelSignalObservation {
+    extern "C" {
+        fn proc_listpgrppids(pgrpid: pid_t, buffer: *mut libc::c_void, buffersize: c_int) -> c_int;
+    }
+
+    if !valid_owned_session_id(pgid) {
+        return KernelSignalObservation::AlreadyGone;
+    }
+    let estimate = unsafe { proc_listpgrppids(pgid, std::ptr::null_mut(), 0) };
+    let capacity = (estimate.max(16) as usize).saturating_add(64);
+    let mut raw = vec![0 as pid_t; capacity];
+    let byte_len =
+        i32::try_from(capacity.saturating_mul(std::mem::size_of::<pid_t>())).unwrap_or(i32::MAX);
+    let filled =
+        unsafe { proc_listpgrppids(pgid, raw.as_mut_ptr().cast::<libc::c_void>(), byte_len) };
+    if filled <= 0 {
+        return KernelSignalObservation::AlreadyGone;
+    }
+    raw.truncate((filled as usize).min(capacity));
+    let mut members: Vec<pid_t> = raw
+        .into_iter()
+        .filter(|&pid| pid > 1 && unsafe { libc::getpgid(pid) } == pgid)
+        .collect();
+    members.sort_unstable();
+    members.dedup();
+    members.sort_by_key(|&pid| (pid == pgid, pid));
+    if members.is_empty() {
+        return KernelSignalObservation::AlreadyGone;
+    }
+
+    let mut delivered = false;
+    let mut first_error = None;
+    for member in members {
+        if unsafe { libc::getpgid(member) } != pgid {
+            continue;
+        }
+        loop {
+            let rc = unsafe { libc::kill(member, signal) };
+            if rc == 0 {
+                delivered = true;
+                break;
+            }
+            let errno = last_errno();
+            if errno == libc::EINTR {
+                continue;
+            }
+            if errno != libc::ESRCH && first_error.is_none() {
+                first_error = Some(errno);
+            }
+            break;
+        }
+    }
+    if delivered {
+        KernelSignalObservation::Delivered
+    } else if let Some(errno) = first_error {
+        KernelSignalObservation::Error(errno)
+    } else {
+        KernelSignalObservation::AlreadyGone
     }
 }
 
