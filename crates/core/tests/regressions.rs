@@ -10,6 +10,9 @@
 //! - The file header records what broke, the one-line root cause, and the
 //!   fixing commit / work item for traceability.
 
+#[path = "regressions/r20261209_user_prompt_submit_hook_notices.rs"]
+mod r20261209_user_prompt_submit_hook_notices;
+
 #[path = "regressions/r20261206_goal_premature_completion_guard.rs"]
 mod r20261206_goal_premature_completion_guard;
 

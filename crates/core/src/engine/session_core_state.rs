@@ -5420,7 +5420,7 @@ impl Session {
             .into_iter()
             .filter(|message| {
                 !matches!(message, Message::System(system)
-                    if system.subtype == crate::schemas::message::SystemSubtype::UserDisplay)
+                    if system.subtype.is_transcript_only())
             })
             .collect()
     }

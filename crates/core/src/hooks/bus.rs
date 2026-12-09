@@ -2,7 +2,8 @@
 
 use crate::extensions::failure::{ExtensionFailure, ExtensionFailureKind, ExtensionFailureSink};
 use crate::hooks::command_handler::{
-    bound_hook_outcome, run_command_hook, truncate_hook_text, MAX_HOOK_ADDITIONAL_CONTEXT_CHARS,
+    bound_hook_outcome, run_command_hook, trim_hook_text, truncate_hook_text,
+    MAX_HOOK_ADDITIONAL_CONTEXT_CHARS,
 };
 use crate::hooks::types::{
     CombinedHookOutcome, Hook, HookDecision, HookEvent, HookHandler, HookInput, HookOutcome,
@@ -182,8 +183,14 @@ impl HookBus {
             .filter(|h| h.event == event && matches(h, input))
             .cloned()
             .collect();
+        enum PendingNotice {
+            SystemMessage(RuntimeString),
+            AllowReason(RuntimeString),
+        }
+
         let matching_hooks = matching.len();
         let mut combined = CombinedHookOutcome::default();
+        let mut pending_notices: Vec<PendingNotice> = Vec::new();
         let mut context_remaining = MAX_HOOK_ADDITIONAL_CONTEXT_CHARS;
         let mut failed_hooks = 0;
         for hook in matching {
@@ -241,7 +248,18 @@ impl HookBus {
             }
             if let Some(system_message) = outcome.system_message {
                 if !system_message.is_empty() {
-                    combined.system_messages.push(system_message);
+                    pending_notices.push(PendingNotice::SystemMessage(system_message));
+                }
+            }
+            if event == HookEvent::UserPromptSubmit
+                && outcome.decision != Some(HookDecision::Block)
+                && outcome.result != Some(HookResult::FailedAbort)
+            {
+                if let Some(continue_reason) = outcome
+                    .continue_reason
+                    .filter(|reason| !trim_hook_text(reason).is_empty())
+                {
+                    pending_notices.push(PendingNotice::AllowReason(continue_reason));
                 }
             }
             if let Some(additional_context) = outcome.additional_context {
@@ -261,6 +279,15 @@ impl HookBus {
             }
             if let Some(worktree_path) = outcome.worktree_path {
                 combined.worktree_path = Some(worktree_path);
+            }
+        }
+        for notice in pending_notices {
+            match notice {
+                PendingNotice::SystemMessage(message) => combined.system_messages.push(message),
+                PendingNotice::AllowReason(reason) if !combined.blocked && !combined.aborted => {
+                    combined.system_messages.push(reason);
+                }
+                PendingNotice::AllowReason(_) => {}
             }
         }
         HookDispatchReport {
@@ -1129,5 +1156,93 @@ mod tests {
         assert!(bus.has_match(HookEvent::PostToolUse, &bash_input));
         bus.dispatch(HookEvent::PostToolUse, &bash_input).await;
         assert_eq!(ran.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn user_prompt_submit_surfaces_continue_reason_only_to_user_messages() {
+        let hook = fn_hook(HookEvent::UserPromptSubmit, |_| HookOutcome {
+            system_message: Some(RuntimeString::from("First system note")),
+            continue_reason: Some(RuntimeString::from("Second allow reason")),
+            additional_context: Some(RuntimeString::from("Model-only context")),
+            ..HookOutcome::default()
+        });
+        let bus = test_bus(vec![hook]);
+        let mut input = base_input(HookEvent::UserPromptSubmit);
+        input.prompt = Some(RuntimeString::from("hello"));
+        let out = bus.dispatch(HookEvent::UserPromptSubmit, &input).await;
+        assert!(!out.blocked);
+        assert_eq!(
+            out.system_messages,
+            vec![
+                RuntimeString::from("First system note"),
+                RuntimeString::from("Second allow reason"),
+            ]
+        );
+        assert_eq!(
+            out.additional_context,
+            vec![RuntimeString::from("Model-only context")]
+        );
+    }
+
+    #[tokio::test]
+    async fn user_prompt_submit_drops_earlier_allow_reason_when_later_hook_blocks() {
+        let allow = fn_hook(HookEvent::UserPromptSubmit, |_| HookOutcome {
+            system_message: Some(RuntimeString::from("Audit trail note")),
+            continue_reason: Some(RuntimeString::from("Should not show as allowed")),
+            ..HookOutcome::default()
+        });
+        let block = fn_hook(HookEvent::UserPromptSubmit, |_| HookOutcome {
+            decision: Some(HookDecision::Block),
+            permission_reason: Some(RuntimeString::from("Blocked due to policy")),
+            ..HookOutcome::default()
+        });
+        let bus = test_bus(vec![allow, block]);
+        let out = bus
+            .dispatch(
+                HookEvent::UserPromptSubmit,
+                &base_input(HookEvent::UserPromptSubmit),
+            )
+            .await;
+        assert!(out.blocked);
+        assert_eq!(
+            out.block_reason,
+            Some(RuntimeString::from("Blocked due to policy"))
+        );
+        assert_eq!(
+            out.system_messages,
+            vec![RuntimeString::from("Audit trail note")]
+        );
+    }
+
+    #[tokio::test]
+    async fn non_prompt_submit_events_ignore_continue_reason() {
+        for event in [
+            HookEvent::PreToolUse,
+            HookEvent::PostToolUse,
+            HookEvent::Stop,
+            HookEvent::SessionStart,
+        ] {
+            let hook = fn_hook(event, |_| HookOutcome {
+                continue_reason: Some(RuntimeString::from("Ignored outside prompt submit")),
+                ..HookOutcome::default()
+            });
+            let bus = test_bus(vec![hook]);
+            let mut input = base_input(event);
+            if matches!(event, HookEvent::PreToolUse | HookEvent::PostToolUse) {
+                input.tool_name = Some(RuntimeString::from("Read"));
+            }
+            if event == HookEvent::SessionStart {
+                input.trigger = Some(HookTrigger::Init);
+            }
+            let out = bus.dispatch(event, &input).await;
+            assert!(
+                out.system_messages.is_empty(),
+                "unexpected notice for {event:?}"
+            );
+            assert!(
+                out.additional_context.is_empty(),
+                "unexpected context for {event:?}"
+            );
+        }
     }
 }

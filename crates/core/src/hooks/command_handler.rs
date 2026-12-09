@@ -66,6 +66,23 @@ pub(crate) fn truncate_hook_text(text: &RuntimeString, max_chars: usize) -> Runt
     }
 }
 
+fn is_utf16_whitespace(unit: u16) -> bool {
+    char::from_u32(u32::from(unit)).is_some_and(char::is_whitespace)
+}
+
+pub(crate) fn trim_hook_text(text: &RuntimeString) -> RuntimeString {
+    let units = text.as_utf16();
+    let Some(start) = units.iter().position(|unit| !is_utf16_whitespace(*unit)) else {
+        return RuntimeString::default();
+    };
+    let end = units
+        .iter()
+        .rposition(|unit| !is_utf16_whitespace(*unit))
+        .expect("start exists so at least one non-whitespace code unit exists")
+        + 1;
+    text.slice_utf16(start..end)
+}
+
 pub(crate) fn bound_hook_outcome(mut outcome: HookOutcome) -> HookOutcome {
     for (field, limit) in [
         (
@@ -73,6 +90,7 @@ pub(crate) fn bound_hook_outcome(mut outcome: HookOutcome) -> HookOutcome {
             MAX_HOOK_ADDITIONAL_CONTEXT_CHARS,
         ),
         (&mut outcome.permission_reason, MAX_HOOK_MESSAGE_CHARS),
+        (&mut outcome.continue_reason, MAX_HOOK_MESSAGE_CHARS),
         (&mut outcome.system_message, MAX_HOOK_MESSAGE_CHARS),
     ] {
         if let Some(text) = field.as_mut().filter(|text| text.len_utf16() > limit) {
@@ -287,6 +305,20 @@ pub fn translate_hook_wire_output(parsed: &RuntimeObject) -> HookOutcome {
         first_string(&[hso.get("permissionDecisionReason"), parsed.get("reason")])
     {
         out.permission_reason = Some(permission_reason);
+    }
+
+    // An explicit `continue: true` paired with a non-whitespace top-level `reason` carries
+    // user-only feedback for `UserPromptSubmit` when the hook does not block.
+    let continue_true = parsed.get("continue") == Some(&Json::Bool(true));
+    if !continue_false && out.decision != Some(HookDecision::Block) {
+        let candidate = if continue_true {
+            parsed.get("reason").and_then(Json::as_str)
+        } else {
+            parsed.get("continueReason").and_then(Json::as_str)
+        };
+        if let Some(reason) = candidate.filter(|reason| !trim_hook_text(reason).is_empty()) {
+            out.continue_reason = Some(reason.clone());
+        }
     }
 
     // systemMessage: top-level; `stopReason` (the halt explanation) is surfaced here too.
@@ -507,6 +539,70 @@ mod tests {
             translate_hook_wire_output(&RuntimeObject::new()),
             HookOutcome::default()
         );
+    }
+
+    #[test]
+    fn extracts_continue_true_reason_into_user_only_continue_reason_channel() {
+        let outcome = translate_hook_wire_output(&exact_object(
+            r#"{"continue":true,"reason":"Reminder: check logs","systemMessage":"Hook active"}"#,
+        ));
+        assert_eq!(
+            outcome,
+            HookOutcome {
+                continue_reason: Some(RuntimeString::from("Reminder: check logs")),
+                permission_reason: Some(RuntimeString::from("Reminder: check logs")),
+                system_message: Some(RuntimeString::from("Hook active")),
+                additional_context: None,
+                ..HookOutcome::default()
+            }
+        );
+    }
+
+    #[test]
+    fn ignores_allow_reason_without_explicit_continue_true_or_when_whitespace_only() {
+        assert_eq!(
+            translate_hook_wire_output(&exact_object(r#"{"reason":"missing continue"}"#))
+                .continue_reason,
+            None
+        );
+        assert_eq!(
+            translate_hook_wire_output(&exact_object(r#"{"continue":true}"#)).continue_reason,
+            None
+        );
+        assert_eq!(
+            translate_hook_wire_output(&exact_object(r#"{"continue":true,"reason":"   \t\n"}"#))
+                .continue_reason,
+            None
+        );
+        assert_eq!(
+            translate_hook_wire_output(&exact_object(r#"{"continue":"true","reason":"not bool"}"#))
+                .continue_reason,
+            None
+        );
+    }
+
+    #[test]
+    fn block_decision_supersedes_continue_true_reason() {
+        let outcome = translate_hook_wire_output(&exact_object(
+            r#"{"continue":true,"decision":"block","reason":"slow down"}"#,
+        ));
+        assert_eq!(outcome.decision, Some(HookDecision::Block));
+        assert_eq!(
+            outcome.permission_reason,
+            Some(RuntimeString::from("slow down"))
+        );
+        assert_eq!(outcome.continue_reason, None);
+    }
+
+    #[test]
+    fn bounds_oversized_continue_reason_to_hook_message_limit() {
+        let text = format!("head{}tail", "x".repeat(50_000));
+        let outcome = translate_hook_wire_output(&exact_object(&format!(
+            r#"{{"continue":true,"reason":"{text}"}}"#
+        )));
+        let bounded = outcome.continue_reason.expect("bounded continue_reason");
+        assert!(bounded.len_utf16() <= MAX_HOOK_MESSAGE_CHARS);
+        assert!(bounded.contains(" chars truncated]"));
     }
 
     fn input() -> HookInput {

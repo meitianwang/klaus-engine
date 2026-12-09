@@ -1353,7 +1353,7 @@ fn is_user_display_system_message(message: &Message) -> bool {
     matches!(
         message,
         Message::System(system)
-            if system.subtype == crate::schemas::message::SystemSubtype::UserDisplay
+            if system.subtype.is_transcript_only()
     )
 }
 

@@ -99,9 +99,20 @@ pub enum SystemSubtype {
     /// Host-owned user-turn rendering metadata. Providers ignore all system
     /// messages; history projections pair this record to its user by uuid.
     UserDisplay,
+    /// User-visible hook notice persisted for transcript display only and
+    /// excluded from model requests and compaction summaries.
+    HookNotice,
     /// Records one model-driven history removal: the note the model reads plus
     /// the uuid ledger that keeps the removal applied after a resume.
     SnipBoundary,
+}
+
+impl SystemSubtype {
+    /// Whether a system record exists solely for transcript persistence and
+    /// must never be projected into model context or token estimates.
+    pub const fn is_transcript_only(self) -> bool {
+        matches!(self, Self::UserDisplay | Self::HookNotice)
+    }
 }
 
 impl RuntimeEncode for SystemSubtype {
@@ -112,6 +123,7 @@ impl RuntimeEncode for SystemSubtype {
             Self::CompactNotice => "compact_notice",
             Self::LocalCommand => "local_command",
             Self::UserDisplay => "user_display",
+            Self::HookNotice => "hook_notice",
             Self::SnipBoundary => "snip_boundary",
         };
         runtime_codec::encode_external_unit(out, tag)
@@ -128,6 +140,7 @@ impl RuntimeDecode for SystemSubtype {
                 RuntimeEnumVariant::new("compact_notice", &[]),
                 RuntimeEnumVariant::new("local_command", &[]),
                 RuntimeEnumVariant::new("user_display", &[]),
+                RuntimeEnumVariant::new("hook_notice", &[]),
                 RuntimeEnumVariant::new("snip_boundary", &[]),
             ],
             &[
@@ -136,6 +149,7 @@ impl RuntimeDecode for SystemSubtype {
                 Self::CompactNotice,
                 Self::LocalCommand,
                 Self::UserDisplay,
+                Self::HookNotice,
                 Self::SnipBoundary,
             ],
         )

@@ -121,7 +121,7 @@ pub fn estimate_message_tokens(m: &Message) -> u64 {
                 .sum();
             body + extra
         }
-        Message::System(s) if s.subtype == crate::schemas::message::SystemSubtype::UserDisplay => 0,
+        Message::System(s) if s.subtype.is_transcript_only() => 0,
         Message::System(s) => estimate_text(&s.text),
         Message::CompactBoundary(c) => c
             .native_compaction

@@ -372,6 +372,9 @@ pub struct HookOutcome {
     pub additional_context: Option<RuntimeString>,
     /// A PreToolUse `ask`/`block` reason.
     pub permission_reason: Option<RuntimeString>,
+    /// User-only reason emitted alongside an explicit `continue: true` wire
+    /// outcome. Consumed on `UserPromptSubmit` without entering model context.
+    pub continue_reason: Option<RuntimeString>,
     /// For `WorktreeCreate`: the path a host-managed (non-git) worktree was
     /// created at.
     pub worktree_path: Option<RuntimeString>,
@@ -401,6 +404,9 @@ impl RuntimeEncode for HookOutcome {
         if let Some(value) = &self.permission_reason {
             object.field("permissionReason", value)?;
         }
+        if let Some(value) = &self.continue_reason {
+            object.field("continueReason", value)?;
+        }
         if let Some(value) = &self.worktree_path {
             object.field("worktreePath", value)?;
         }
@@ -419,6 +425,7 @@ impl RuntimeDecode for HookOutcome {
                 system_message: object.optional("systemMessage", &[])?,
                 additional_context: object.optional("additionalContext", &[])?,
                 permission_reason: object.optional("permissionReason", &[])?,
+                continue_reason: object.optional("continueReason", &[])?,
                 worktree_path: object.optional("worktreePath", &[])?,
             })
         })

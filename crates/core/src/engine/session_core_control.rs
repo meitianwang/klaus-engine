@@ -690,7 +690,7 @@ impl Session {
             !crate::context::instruction_policy::is_workspace_instruction_projection(message)
                 && !crate::context::runtime_reminders::is_step(message)
                 && !matches!(message, Message::System(system)
-                    if system.subtype == crate::schemas::message::SystemSubtype::UserDisplay)
+                    if system.subtype.is_transcript_only())
         };
         let live = self.turn.last_completed_wire_request.lock_recover().clone();
         let live = live

@@ -92,6 +92,7 @@ use crate::engine::message_queue::QueuePriority;
 use crate::engine::message_queue::QueueTerminalState;
 use crate::engine::message_queue::QueuedMessage;
 use crate::engine::message_queue::SteerDelivery;
+use crate::hooks::command_handler::trim_hook_text;
 use crate::hooks::types::HookEvent;
 use crate::hooks::types::HookTrigger;
 use crate::provider::behavior::ProviderBehaviorProfile;
@@ -104,6 +105,8 @@ use crate::runtime_values::RuntimePath;
 use crate::runtime_values::RuntimeString;
 use crate::schemas::content::{ContentBlock, HarnessEnvelope, TextBlock};
 use crate::schemas::message::Message;
+use crate::schemas::message::SystemMessage;
+use crate::schemas::message::SystemSubtype;
 use crate::schemas::message::ToolResultMessage;
 use crate::schemas::message::Usage;
 use crate::schemas::message::UserMessage;
@@ -2485,6 +2488,22 @@ async fn refresh_captured_system_prompt(
     true
 }
 
+async fn persist_hook_notice(shared: &Shared, text: RuntimeString) -> bool {
+    let Some(on_message) = &shared.params.on_message else {
+        return true;
+    };
+    let notice = Message::System(SystemMessage {
+        uuid: (shared.deps.uuid)().into(),
+        text,
+        subtype: SystemSubtype::HookNotice,
+    });
+    if on_message(notice).await.is_err() {
+        emit_preparation_aborted(shared, None);
+        return false;
+    }
+    true
+}
+
 /// Turn-entry SessionStart/UserPromptSubmit hook collection: their context is
 /// folded into the system prompt to keep role alternation intact. Returns
 /// `false` when a hook blocked the prompt — the turn has already been
@@ -2512,14 +2531,25 @@ async fn run_turn_entry_hooks(
             input.prompt = last_user_text(messages);
             let u = bus.dispatch(HookEvent::UserPromptSubmit, &input).await;
             for m in u.system_messages {
+                if !persist_hook_notice(shared, m.clone()).await {
+                    return false;
+                }
                 notify(&shared.q, NotificationLevel::Info, m);
             }
             if u.blocked || u.aborted {
-                notify(
-                    &shared.q,
-                    NotificationLevel::Warn,
-                    "Prompt blocked by hook.".to_string(),
-                );
+                let block_notice = match u
+                    .block_reason
+                    .as_ref()
+                    .map(trim_hook_text)
+                    .filter(|reason| !reason.is_empty())
+                {
+                    Some(reason) => RuntimeString::from("Prompt blocked by hook: ").concat(&reason),
+                    None => RuntimeString::from("Prompt blocked by hook."),
+                };
+                if !persist_hook_notice(shared, block_notice.clone()).await {
+                    return false;
+                }
+                notify(&shared.q, NotificationLevel::Warn, block_notice);
                 shared.q.push(EngineEvent::TurnCompleted {
                     turn_id: shared.turn_state.turn_id.clone(),
                     usage: None,

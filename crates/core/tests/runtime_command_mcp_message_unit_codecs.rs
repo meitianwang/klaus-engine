@@ -74,5 +74,6 @@ fn command_mcp_message_unit_runtime_codecs_cover_the_complete_families() {
         SystemSubtype::Warning => "warning",
         SystemSubtype::CompactNotice => "compact_notice",
         SystemSubtype::LocalCommand => "local_command",
+        SystemSubtype::HookNotice => "hook_notice",
     );
 }
