@@ -359,6 +359,11 @@ pub struct StartSessionOptions {
     /// Forks intentionally start with an empty decision registry.
     #[doc(hidden)]
     pub initial_agent_memory_snapshot_decisions: Option<Vec<AgentMemorySnapshotDecisionAudit>>,
+    /// Persisted runtime permission policy inherited from the source thread on
+    /// `resume` and `fork` when the caller did not specify explicit permission
+    /// overrides.
+    #[doc(hidden)]
+    pub restored_policy: Option<super::session::RestoredSessionPolicy>,
 }
 
 /// Cut specification for [`Agent::fork_session_with_cut`].
@@ -416,6 +421,74 @@ pub(crate) fn fold_retained_rollout_items<'a>(
         }
     }
     retained
+}
+
+fn latest_retained_turn_context(
+    items: &[crate::schemas::rollout::RolloutItem],
+    is_side_task: bool,
+    fallback: Option<&crate::schemas::rollout::TurnContextSnapshot>,
+) -> Option<crate::schemas::rollout::TurnContextSnapshot> {
+    use crate::schemas::rollout::RolloutItem;
+    let has_rollback = items
+        .iter()
+        .any(|item| matches!(item, RolloutItem::Rollback(_)));
+    if has_rollback {
+        let retained = fold_retained_rollout_items(items, is_side_task);
+        return retained.into_iter().rev().find_map(|(_, item)| match item {
+            RolloutItem::TurnContext { ctx } => Some(ctx.clone()),
+            _ => None,
+        });
+    }
+    items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            RolloutItem::TurnContext { ctx } => Some(ctx.clone()),
+            _ => None,
+        })
+        .or_else(|| fallback.cloned())
+}
+
+async fn resolve_ancestor_turn_context(
+    store: &Arc<dyn SessionStore>,
+    mut next_parent: Option<RuntimeString>,
+    mut cut_after_uuid: Option<String>,
+) -> Option<crate::schemas::rollout::TurnContextSnapshot> {
+    let mut visited = std::collections::HashSet::new();
+    for _ in 0..8 {
+        let parent_id = next_parent?.try_to_utf8().ok()?;
+        if parent_id.is_empty() || !visited.insert(parent_id.clone()) {
+            return None;
+        }
+        let parent = store.resume(&parent_id).await.ok()?;
+        let is_side_task = parent.meta.role == Some(SessionRole::SideTask);
+        let slice = if let Some(ref uuid) = cut_after_uuid {
+            match resolve_fork_history(
+                &parent,
+                Some(&ForkCut::AfterMessage(uuid.clone())),
+                &parent_id,
+            ) {
+                Ok((_, cut_len, _)) => &parent.raw_items[..cut_len.min(parent.raw_items.len())],
+                Err(_) => &parent.raw_items[..],
+            }
+        } else {
+            &parent.raw_items[..]
+        };
+        let fallback = if slice.len() == parent.raw_items.len() {
+            parent.last_turn_context.as_ref()
+        } else {
+            None
+        };
+        if let Some(ctx) = latest_retained_turn_context(slice, is_side_task, fallback) {
+            return Some(ctx);
+        }
+        cut_after_uuid = parent
+            .messages
+            .last()
+            .and_then(|msg| message_uuid(msg).try_to_utf8().ok());
+        next_parent = parent.meta.forked_from_id;
+    }
+    None
 }
 
 fn resolve_fork_history(
@@ -2193,17 +2266,24 @@ impl Agent {
     /// `~/.klaus/config.toml` (e.g. autoMemory), making the suite depend on
     /// the machine it runs on.
     fn stored_config_layers(&self, sopts: &StartSessionOptions) -> Vec<ConfigGovernanceLayer> {
+        let session_user_config_path = sopts
+            .user_config_dir
+            .as_ref()
+            .and_then(|dir| dir.as_runtime_string().try_to_utf8().ok())
+            .map(|dir| Path::new(&dir).join(config_store::CONFIG_FILE));
         #[cfg(test)]
         {
-            let redirected = std::env::var("KLAUS_CONFIG_DIR")
-                .map(|value| !value.is_empty())
-                .unwrap_or(false);
+            let redirected = session_user_config_path.is_some()
+                || std::env::var("KLAUS_CONFIG_DIR")
+                    .map(|value| !value.is_empty())
+                    .unwrap_or(false);
             if !redirected {
                 return Vec::new();
             }
         }
+        let user_path = session_user_config_path.unwrap_or_else(config_store::user_config_path);
         let mut layers = vec![Self::stored_config_layer(
-            &config_store::user_config_path(),
+            &user_path,
             ConfigGovernanceSource::User,
         )];
         // A cwd that is not valid UTF-8 cannot name a file on disk, so there is
@@ -2221,17 +2301,30 @@ impl Agent {
         layers
     }
 
+    fn resolve_session_config(&self, sopts: &StartSessionOptions) -> ResolvedConfig {
+        self.resolve_session_config_and_policy_origin(sopts).0
+    }
+
     /// Resolve the session config and default the MODEL from the provider when the
     /// host didn't pin one — so the default is coherent per provider instead of
     /// the schema's constant.
     ///
     /// The layers, lowest first: the engine's own `config.toml` (User), the
-    /// project's `<cwd>/.klaus/config.toml`, then the host's per-session flags.
+    /// project's `<cwd>/.klaus/config.toml`, the endpoint's `AgentOptions.config`,
+    /// any persisted policy restored from a resumed/forked thread, then the
+    /// caller's explicit per-session flags.
     /// The stored files are read HERE rather than handed in by the host, because
     /// a host that re-derives them owns the same fact twice: its idea of a gate
     /// and the engine's schema drift with nothing to catch it, and a settings
     /// change only lands on the next session.
-    fn resolve_session_config(&self, sopts: &StartSessionOptions) -> ResolvedConfig {
+    fn resolve_session_config_and_policy_origin(
+        &self,
+        sopts: &StartSessionOptions,
+    ) -> (
+        ResolvedConfig,
+        super::session::RestoredPolicyFields,
+        Option<bool>,
+    ) {
         let provider = sopts.provider.as_ref().unwrap_or(&self.opts.provider);
         let mut layers = self.stored_config_layers(sopts);
         let config_base = sopts
@@ -2261,19 +2354,37 @@ impl Agent {
             .unwrap_or_else(|e| panic!("invalid engine config: {e}")),
         );
 
-        if let Some(partial) = &sopts.config {
-            let layer = crate::engine::session_config::config_layer_from_value_with_base(
+        let session_layer = sopts.config.as_ref().map(|partial| {
+            crate::engine::session_config::config_layer_from_value_with_base(
                 ConfigGovernanceSource::SessionFlags,
                 partial.clone(),
                 config_base.as_deref(),
             )
-            .unwrap_or_else(|e| panic!("invalid session engine config: {e}"));
-            layers.push(layer);
-        }
+            .unwrap_or_else(|e| panic!("invalid session engine config: {e}"))
+        });
+        let session_explicit_approval = session_layer
+            .as_ref()
+            .is_some_and(|layer| layer.values.contains_key("approval_policy"));
+        let session_explicit_sandbox = session_layer
+            .as_ref()
+            .is_some_and(|layer| layer.values.contains_key("sandbox_mode"));
+        let session_explicit_reviewer = session_layer
+            .as_ref()
+            .is_some_and(|layer| layer.values.contains_key("approvals_reviewer"));
+        let session_has_canonical_policy =
+            session_explicit_approval || session_explicit_sandbox || session_explicit_reviewer;
+        let session_explicit_network_access = session_layer
+            .as_ref()
+            .and_then(|layer| layer.values.get("sandbox_workspace_write"))
+            .and_then(Value::as_object)
+            .is_some_and(|table| table.contains_key("network_access"));
+
         // Decode retired session fields before defaults obscure key presence.
-        // Any explicit canonical policy owns permission selection.
+        // On a fresh session, any explicit canonical policy owns permission selection.
+        // On a resumed/forked session, an explicit `sopts.permission_mode` acts as a
+        // caller override unless `sopts.config` itself set canonical policy keys.
         let legacy_plan = sopts.permission_mode == Some(ExternalPermissionMode::Plan);
-        let explicit_policy = layers.iter().any(|layer| {
+        let base_has_canonical_policy = layers.iter().any(|layer| {
             ["approval_policy", "sandbox_mode", "approvals_reviewer"]
                 .iter()
                 .any(|key| layer.values.contains_key(*key))
@@ -2283,10 +2394,63 @@ impl Agent {
         } else {
             sopts.permission_mode
         };
-        if !explicit_policy {
-            if let Some((approval, sandbox, reviewer)) =
-                legacy_preset.and_then(crate::schemas::config::legacy_permission_policy)
-            {
+        let legacy_preset_policy =
+            legacy_preset.and_then(crate::schemas::config::legacy_permission_policy);
+        let apply_legacy_preset = if sopts.restored_policy.is_some() {
+            !session_has_canonical_policy && legacy_preset_policy.is_some()
+        } else {
+            !base_has_canonical_policy
+                && !session_has_canonical_policy
+                && legacy_preset_policy.is_some()
+        };
+
+        let mut restored_fields = super::session::RestoredPolicyFields::default();
+        if let Some(restored) = sopts.restored_policy {
+            let mut restored_map = serde_json::Map::new();
+            if let Some(policy) = restored.approval_policy {
+                restored_map.insert(
+                    "approval_policy".into(),
+                    serde_json::to_value(policy).expect("ApprovalPolicy serializes"),
+                );
+                if !session_explicit_approval && !apply_legacy_preset {
+                    restored_fields.approval_policy = true;
+                }
+            }
+            if let Some(mode) = restored.sandbox_mode {
+                restored_map.insert(
+                    "sandbox_mode".into(),
+                    serde_json::to_value(mode).expect("SandboxMode serializes"),
+                );
+                if !session_explicit_sandbox && !apply_legacy_preset {
+                    restored_fields.sandbox_mode = true;
+                }
+            }
+            if let Some(reviewer) = restored.approvals_reviewer {
+                restored_map.insert(
+                    "approvals_reviewer".into(),
+                    serde_json::to_value(reviewer).expect("ApprovalsReviewer serializes"),
+                );
+                if !session_explicit_reviewer && !apply_legacy_preset {
+                    restored_fields.approvals_reviewer = true;
+                }
+            }
+            if !restored_map.is_empty() {
+                layers.push(
+                    crate::engine::session_config::config_layer_from_value_with_base(
+                        ConfigGovernanceSource::SessionFlags,
+                        Value::Object(restored_map),
+                        config_base.as_deref(),
+                    )
+                    .unwrap_or_else(|e| panic!("invalid restored session policy: {e}")),
+                );
+            }
+        }
+
+        if let Some(layer) = session_layer {
+            layers.push(layer);
+        }
+        if apply_legacy_preset {
+            if let Some((approval, sandbox, reviewer)) = legacy_preset_policy {
                 layers.push(
                     crate::engine::session_config::config_layer_from_value(
                         ConfigGovernanceSource::SessionFlags,
@@ -2326,14 +2490,27 @@ impl Agent {
             .and_then(|v| v.get("model"))
             .map(|m| !m.is_null())
             .unwrap_or(false);
-        if agent_pinned_model || session_pinned_model {
+        let resolved = if agent_pinned_model || session_pinned_model {
             config
         } else {
             ResolvedConfig {
                 model: provider.info().default_model.clone(),
                 ..config
             }
-        }
+        };
+        let effective_network_allowed = if sopts.network_allowed.is_some() {
+            sopts.network_allowed
+        } else if !session_explicit_sandbox
+            && !session_explicit_network_access
+            && !apply_legacy_preset
+        {
+            sopts
+                .restored_policy
+                .and_then(|restored| restored.network_allowed)
+        } else {
+            None
+        };
+        (resolved, restored_fields, effective_network_allowed)
     }
 
     /// Start a session from these options.
@@ -2358,6 +2535,14 @@ impl Agent {
     }
 
     async fn try_start_session_with_queue_async(
+        &self,
+        sopts: StartSessionOptions,
+        initial_queue: Option<(MessageQueue, bool)>,
+    ) -> Result<Arc<Session>, SessionInitError> {
+        Box::pin(self.try_start_session_with_queue_async_inner(sopts, initial_queue)).await
+    }
+
+    async fn try_start_session_with_queue_async_inner(
         &self,
         sopts: StartSessionOptions,
         initial_queue: Option<(MessageQueue, bool)>,
@@ -2464,7 +2649,8 @@ impl Agent {
             .provider
             .clone()
             .unwrap_or_else(|| self.opts.provider.clone());
-        let mut config = self.resolve_session_config(&sopts);
+        let (mut config, restored_policy_fields, effective_network_allowed) =
+            self.resolve_session_config_and_policy_origin(&sopts);
         let task_scoped = config.task_resource_scope.is_some();
         let isolated_sources = AgentExtensionSources::default();
         let sources = if task_scoped {
@@ -3041,7 +3227,7 @@ impl Agent {
                 provider,
                 deps,
                 config,
-                network_allowed: sopts.network_allowed,
+                network_allowed: effective_network_allowed,
                 durable_permissions: sopts.durable_permissions,
                 trusted_windows_sandbox_context: sopts.trusted_windows_sandbox_context,
                 context_window_override,
@@ -3121,6 +3307,7 @@ impl Agent {
             },
             initial_queue,
             prepared,
+            restored_policy_fields,
         )?;
         session.set_host_supplied_tools(host_supplied_tools);
         session.set_manual_mcp_servers(manual_mcp_servers);
@@ -3433,6 +3620,15 @@ impl Agent {
         &self,
         store: Arc<dyn SessionStore>,
         snapshot: &LiveForkSnapshot,
+        sopts: StartSessionOptions,
+    ) -> std::io::Result<Arc<Session>> {
+        Box::pin(self.fork_live_session_inner(store, snapshot, sopts)).await
+    }
+
+    async fn fork_live_session_inner(
+        &self,
+        store: Arc<dyn SessionStore>,
+        snapshot: &LiveForkSnapshot,
         mut sopts: StartSessionOptions,
     ) -> std::io::Result<Arc<Session>> {
         if sopts.id.as_ref() == Some(&snapshot.source_thread_id) {
@@ -3456,6 +3652,12 @@ impl Agent {
         sopts.parent_thread_id = None;
         sopts.forked_from_id = Some(snapshot.source_thread_id.clone());
         sopts.cwd = sopts.cwd.or_else(|| Some(snapshot.cwd.clone()));
+        if sopts.restored_policy.is_none() {
+            sopts.restored_policy =
+                super::session::RestoredSessionPolicy::from_runtime_policy_state(
+                    &snapshot.runtime_policy,
+                );
+        }
         sopts.initial_usage_ledger = Some(Vec::new());
         sopts.initial_subagent_lifecycle = Some(Vec::new());
         sopts.initial_background_processes = Some(Vec::new());
@@ -3504,6 +3706,16 @@ impl Agent {
 
     /// Fork a persisted session with an optional message or turn boundary cut.
     pub async fn fork_session_with_cut(
+        &self,
+        store: Arc<dyn SessionStore>,
+        thread_id: &str,
+        cut: Option<ForkCut>,
+        sopts: StartSessionOptions,
+    ) -> std::io::Result<Arc<Session>> {
+        Box::pin(self.fork_session_with_cut_inner(store, thread_id, cut, sopts)).await
+    }
+
+    async fn fork_session_with_cut_inner(
         &self,
         store: Arc<dyn SessionStore>,
         thread_id: &str,
@@ -3589,6 +3801,32 @@ impl Agent {
                 )
             });
         }
+        if sopts.restored_policy.is_none() {
+            let is_side_task = resumed.meta.role == Some(SessionRole::SideTask);
+            let fallback = if cut.is_none() {
+                resumed.last_turn_context.as_ref()
+            } else {
+                None
+            };
+            let mut snapshot = latest_retained_turn_context(approval_slice, is_side_task, fallback);
+            if snapshot.is_none() {
+                let cut_last_uuid = history
+                    .last()
+                    .and_then(|msg| message_uuid(msg).try_to_utf8().ok());
+                snapshot = resolve_ancestor_turn_context(
+                    &store,
+                    resumed.meta.forked_from_id.clone(),
+                    cut_last_uuid,
+                )
+                .await;
+            }
+            sopts.restored_policy = snapshot
+                .as_ref()
+                .and_then(super::session::RestoredSessionPolicy::from_turn_context);
+        }
+        if sopts.cwd.is_none() && self.opts.cwd.is_none() {
+            sopts.cwd = Some(RuntimePath::from(resumed.meta.cwd.clone()));
+        }
         sopts.initial_history = Some(history);
         sopts.hidden_context_message_ids = None;
         sopts.session_role = Some(SessionRole::Main);
@@ -3612,6 +3850,15 @@ impl Agent {
     /// continuation keeps persisting to the same rollout. The continuation runs in
     /// the session's RECORDED cwd by default (set `sopts.cwd` to override).
     pub async fn resume_session(
+        &self,
+        store: Arc<dyn SessionStore>,
+        thread_id: &str,
+        sopts: StartSessionOptions,
+    ) -> std::io::Result<Arc<Session>> {
+        Box::pin(self.resume_session_inner(store, thread_id, sopts)).await
+    }
+
+    async fn resume_session_inner(
         &self,
         store: Arc<dyn SessionStore>,
         thread_id: &str,
@@ -3643,6 +3890,7 @@ impl Agent {
                     meta,
                     messages,
                     recovery_items: raw_items,
+                    last_turn_context,
                     persisted_user_uuids,
                     hidden_context_message_ids,
                     usage,
@@ -3710,13 +3958,24 @@ impl Agent {
                     HookEvent::WorktreeCreate | HookEvent::WorktreeRemove
                 )
             });
-        let current_worktree = sopts.current_worktree.clone().or_else(|| {
-            latest_worktree_state(
-                &raw_items,
-                &RuntimePath::from(meta.cwd.clone()),
-                has_worktree_hook,
-            )
-        });
+        let meta_cwd = RuntimePath::from(meta.cwd.clone());
+        let caller_supplied_worktree = sopts.current_worktree.is_some();
+        let mut current_worktree = sopts
+            .current_worktree
+            .clone()
+            .or_else(|| latest_worktree_state(&raw_items, &meta_cwd, has_worktree_hook));
+        if !caller_supplied_worktree {
+            if let (Some(explicit_cwd), Some(wt)) = (sopts.cwd.as_ref(), current_worktree.as_ref())
+            {
+                let explicit_abs = super::session::resolve_abs(explicit_cwd);
+                let matches_recorded = explicit_abs == super::session::resolve_abs(&meta_cwd)
+                    || explicit_abs == super::session::resolve_abs(&wt.original_cwd)
+                    || explicit_abs == super::session::resolve_abs(&wt.worktree_path);
+                if !matches_recorded {
+                    current_worktree = None;
+                }
+            }
+        }
         let prior_workflow_journal = sopts
             .prior_workflow_journal
             .clone()
@@ -3762,16 +4021,31 @@ impl Agent {
             .clone()
             .unwrap_or_else(|| project_checkpoints(&raw_items));
 
+        if sopts.restored_policy.is_none() {
+            let is_side_task = meta.role == Some(SessionRole::SideTask);
+            let mut snapshot =
+                latest_retained_turn_context(&raw_items, is_side_task, last_turn_context.as_ref());
+            if snapshot.is_none() {
+                let last_uuid = messages
+                    .last()
+                    .and_then(|msg| message_uuid(msg).try_to_utf8().ok());
+                snapshot =
+                    resolve_ancestor_turn_context(&store, meta.forked_from_id.clone(), last_uuid)
+                        .await;
+            }
+            sopts.restored_policy = snapshot
+                .as_ref()
+                .and_then(super::session::RestoredSessionPolicy::from_turn_context);
+        }
+
         sopts.id = Some(meta.id.clone());
         sopts.session_role = Some(effective_role);
         sopts.parent_thread_id = meta.parent_thread_id.clone();
-        sopts.cwd = Some(
-            sopts
-                .cwd
-                .clone()
-                .or_else(|| current_worktree.as_ref().map(|w| w.worktree_path.clone()))
-                .unwrap_or_else(|| RuntimePath::from(meta.cwd.clone())),
-        );
+        sopts.cwd = Some(if let Some(wt) = current_worktree.as_ref() {
+            wt.worktree_path.clone()
+        } else {
+            sopts.cwd.clone().unwrap_or(meta_cwd)
+        });
         let mut initial_history = filter_unresolved_tool_uses(&messages);
         if let Some(notice) = code_mode_recovery_notice(&raw_items) {
             initial_history.push(notice);

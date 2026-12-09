@@ -680,7 +680,12 @@ impl Session {
         .map_err(|error| SessionInitError::ApprovalRequirements {
             message: error.to_string(),
         })?;
-        let session = Self::try_new_with_review_requirements(init, None, Some(prepared))?;
+        let session = Self::try_new_with_review_requirements(
+            init,
+            None,
+            Some(prepared),
+            super::RestoredPolicyFields::default(),
+        )?;
         let mut construction = UnpublishedSessionGuard(Some(session.clone()));
         if let Some(rollout) = &session.persistence.ordered_rollout {
             rollout
@@ -696,13 +701,19 @@ impl Session {
         init: SessionInit,
         initial_queue: Option<(MessageQueue, bool)>,
     ) -> Result<Arc<Session>, SessionInitError> {
-        Self::try_new_with_review_requirements(init, initial_queue, None)
+        Self::try_new_with_review_requirements(
+            init,
+            initial_queue,
+            None,
+            super::RestoredPolicyFields::default(),
+        )
     }
 
     pub(crate) fn try_new_with_review_requirements(
         mut init: SessionInit,
         initial_queue: Option<(MessageQueue, bool)>,
         prepared: Option<super::PreparedReviewRequirements>,
+        restored_policy_fields: super::RestoredPolicyFields,
     ) -> Result<Arc<Session>, SessionInitError> {
         let fail_requirements = |error: std::io::Error| SessionInitError::ApprovalRequirements {
             message: error.to_string(),
@@ -729,6 +740,12 @@ impl Session {
             ),
         };
         let requested_sandbox_mode = init.config.sandbox_mode;
+        super::session_core_policy_part::validate_restored_startup_policy(
+            &init.config,
+            restored_policy_fields,
+            &approval_requirements,
+        )
+        .map_err(fail_requirements)?;
         super::session_core_policy_part::apply_startup_review_requirements(
             &mut init.config,
             &approval_requirements,
@@ -5358,6 +5375,7 @@ impl Session {
             planning,
             retained_planning_turns,
             inherited_goal: None,
+            runtime_policy: self.runtime_policy_state(),
             source_thread_id: self.id.clone(),
             cwd: self.cwd_now(),
             history,

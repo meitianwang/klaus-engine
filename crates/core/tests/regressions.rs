@@ -10,6 +10,9 @@
 //! - The file header records what broke, the one-line root cause, and the
 //!   fixing commit / work item for traceability.
 
+#[path = "regressions/r20261209_resume_and_fork_preserve_session_permissions.rs"]
+mod r20261209_resume_and_fork_preserve_session_permissions;
+
 #[path = "regressions/r20261209_user_prompt_submit_hook_notices.rs"]
 mod r20261209_user_prompt_submit_hook_notices;
 

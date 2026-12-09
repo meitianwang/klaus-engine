@@ -436,6 +436,80 @@ pub struct RuntimePolicyCommit {
     pub effective: RuntimePolicyState,
 }
 
+/// Persisted session permission policy inherited across `resume` and `fork`
+/// when the caller did not supply explicit permission overrides.
+///
+/// Workspace writable roots are intentionally excluded so they are always
+/// recomputed from the current runtime working directory and active config.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RestoredSessionPolicy {
+    pub approval_policy: Option<crate::types::permission::ApprovalPolicy>,
+    pub sandbox_mode: Option<crate::types::permission::SandboxMode>,
+    pub approvals_reviewer: Option<crate::types::permission::ApprovalsReviewer>,
+    pub network_allowed: Option<bool>,
+}
+
+impl RestoredSessionPolicy {
+    pub(crate) fn from_turn_context(
+        ctx: &crate::schemas::rollout::TurnContextSnapshot,
+    ) -> Option<Self> {
+        if ctx.approval_policy.is_some()
+            || ctx.sandbox_mode.is_some()
+            || ctx.approvals_reviewer.is_some()
+        {
+            return Some(Self {
+                approval_policy: ctx.approval_policy,
+                sandbox_mode: ctx.sandbox_mode,
+                approvals_reviewer: ctx.approvals_reviewer,
+                network_allowed: ctx.network_allowed,
+            });
+        }
+        if let Some((approval_policy, sandbox_mode, approvals_reviewer)) =
+            crate::schemas::config::legacy_permission_policy(ctx.permission_mode)
+        {
+            return Some(Self {
+                approval_policy: Some(approval_policy),
+                sandbox_mode: Some(sandbox_mode),
+                approvals_reviewer: Some(approvals_reviewer),
+                network_allowed: ctx.network_allowed,
+            });
+        }
+        ctx.network_allowed.map(|network_allowed| Self {
+            approval_policy: None,
+            sandbox_mode: None,
+            approvals_reviewer: None,
+            network_allowed: Some(network_allowed),
+        })
+    }
+
+    pub(crate) fn from_runtime_policy_state(state: &RuntimePolicyState) -> Option<Self> {
+        if state.approval_policy.is_none()
+            && state.sandbox_mode.is_none()
+            && state.approvals_reviewer.is_none()
+        {
+            return None;
+        }
+        Some(Self {
+            approval_policy: state.approval_policy,
+            sandbox_mode: state.sandbox_mode,
+            approvals_reviewer: state.approvals_reviewer,
+            network_allowed: Some(state.network_allowed),
+        })
+    }
+}
+
+/// Tracks which effective startup policy fields originated from a restored
+/// thread snapshot rather than an explicit per-invocation override, so
+/// administrator requirements reject disallowed saved policies instead of
+/// silently coercing or widening them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RestoredPolicyFields {
+    pub approval_policy: bool,
+    pub sandbox_mode: bool,
+    pub approvals_reviewer: bool,
+}
+
 pub(crate) fn runtime_network_allowed(
     mode: Option<crate::types::permission::SandboxMode>,
     explicit: Option<bool>,
@@ -1271,6 +1345,7 @@ pub struct LiveForkSnapshot {
     pub(crate) planning: crate::planning::types::PlanningSnapshot,
     pub(crate) retained_planning_turns: std::collections::HashSet<RuntimeString>,
     pub(crate) inherited_goal: Option<crate::goal::store::GoalForkSnapshot>,
+    pub(crate) runtime_policy: RuntimePolicyState,
     pub(crate) source_thread_id: RuntimeString,
     pub(crate) cwd: RuntimePath,
     pub(crate) history: Vec<Message>,

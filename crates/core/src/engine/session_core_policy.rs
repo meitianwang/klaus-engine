@@ -105,6 +105,65 @@ fn runtime_approval_policy(
     }
 }
 
+pub(super) fn validate_restored_startup_policy(
+    config: &crate::schemas::config::ResolvedConfig,
+    restored: super::RestoredPolicyFields,
+    requirements: &crate::engine::approval_requirements::ManagedReviewRequirements,
+) -> std::io::Result<()> {
+    use crate::types::permission::SandboxMode;
+    if restored.sandbox_mode {
+        if let Some(mode) = config.sandbox_mode {
+            requirements.validate_sandbox_mode(mode).map_err(|error| {
+                std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "saved session sandbox mode is disallowed by administrator requirements ({error}); specify an allowed sandbox mode explicitly"
+                    ),
+                )
+            })?;
+            let model_utf8 =
+                String::from_utf8(config.model.to_node_utf8()).expect("Node text is UTF-8");
+            if mode == SandboxMode::DangerFullAccess
+                && requirements.requires_review_for_model(&model_utf8)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "saved session sandbox mode danger-full-access is disallowed by administrator requirements for the selected model; specify an allowed sandbox mode explicitly",
+                ));
+            }
+        }
+    }
+    if restored.approval_policy {
+        if let Some(policy) = config.approval_policy {
+            requirements
+                .validate_approval_policy(policy)
+                .map_err(|error| {
+                    std::io::Error::new(
+                        error.kind(),
+                        format!(
+                            "saved session approval policy is disallowed by administrator requirements ({error}); specify an allowed approval policy explicitly"
+                        ),
+                    )
+                })?;
+        }
+    }
+    if restored.approvals_reviewer {
+        if let Some(reviewer) = config.approvals_reviewer {
+            requirements
+                .validate_reviewer(managed_reviewer(reviewer))
+                .map_err(|error| {
+                    std::io::Error::new(
+                        error.kind(),
+                        format!(
+                            "saved session approvals reviewer is disallowed by administrator requirements ({error}); specify an allowed approvals reviewer explicitly"
+                        ),
+                    )
+                })?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn apply_startup_review_requirements(
     config: &mut crate::schemas::config::ResolvedConfig,
     requirements: &crate::engine::approval_requirements::ManagedReviewRequirements,
@@ -2845,5 +2904,41 @@ mod managed_requirement_tests {
             &"protected".into()
         )
         .is_err());
+    }
+
+    #[test]
+    fn restored_startup_policy_rejects_silent_widening_and_respects_explicit_overrides() {
+        let requirements = ManagedReviewRequirements {
+            allowed_sandbox_modes: Some(vec![ManagedSandboxMode::WorkspaceWrite]),
+            allowed_approval_policies: Some(vec![ManagedApprovalPolicy::OnRequest]),
+            allowed_reviewers: Some(vec![ManagedReviewer::AutoReview]),
+            ..Default::default()
+        };
+        let mut config = crate::engine::session::resolve_config(serde_json::json!({})).unwrap();
+        config.sandbox_mode = Some(SandboxMode::ReadOnly);
+        config.approval_policy = Some(ApprovalPolicy::Never);
+        config.approvals_reviewer = Some(ApprovalsReviewer::User);
+
+        // A saved read-only policy disallowed by administrator requirements must fail cleanly
+        // rather than silently widening to `workspace-write`.
+        let err = super::validate_restored_startup_policy(
+            &config,
+            super::super::RestoredPolicyFields {
+                sandbox_mode: true,
+                ..Default::default()
+            },
+            &requirements,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("disallowed"));
+
+        // Explicit caller overrides (such as desktop host runtime settings) are not marked as
+        // restored and proceed through ordinary startup requirements enforcement.
+        assert!(super::validate_restored_startup_policy(
+            &config,
+            super::super::RestoredPolicyFields::default(),
+            &requirements,
+        )
+        .is_ok());
     }
 }

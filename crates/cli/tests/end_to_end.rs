@@ -645,3 +645,341 @@ fn a_failed_turn_is_a_failure_not_a_usage_error() {
         "the reason should survive into the message, got {error}"
     );
 }
+
+#[test]
+fn cli_resume_and_fork_preserve_saved_permissions_and_recompute_writable_roots() {
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+
+    fn sse_text_reply(text: &str) -> String {
+        let chunk1 = serde_json::json!({
+            "id": "chatcmpl-test",
+            "choices": [{
+                "index": 0,
+                "delta": { "role": "assistant", "content": text },
+                "finish_reason": serde_json::Value::Null
+            }]
+        });
+        let chunk2 = serde_json::json!({
+            "id": "chatcmpl-test",
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": "stop"
+            }],
+            "usage": { "prompt_tokens": 12, "completion_tokens": 4 }
+        });
+        format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n")
+    }
+
+    fn sse_write_tool_reply(call_id: &str, target: &Path, content: &str) -> String {
+        let args = serde_json::json!({
+            "path": target.to_string_lossy(),
+            "content": content,
+        })
+        .to_string();
+        let chunk1 = serde_json::json!({
+            "id": "chatcmpl-test",
+            "choices": [{
+                "index": 0,
+                "delta": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": "write",
+                            "arguments": args
+                        }
+                    }]
+                },
+                "finish_reason": serde_json::Value::Null
+            }]
+        });
+        let chunk2 = serde_json::json!({
+            "id": "chatcmpl-test",
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": "tool_calls"
+            }],
+            "usage": { "prompt_tokens": 16, "completion_tokens": 10 }
+        });
+        format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n")
+    }
+
+    let home = home();
+    let config_dir = home.join(".klaus");
+    let session_dir = config_dir.join("sessions");
+    let dir_a = home.join("workspace-a");
+    let dir_b = home.join("workspace-b");
+    fs::create_dir_all(&session_dir).unwrap();
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+
+    fs::write(
+        config_dir.join("config.toml"),
+        "sandbox_mode = \"workspace-write\"\napproval_policy = \"on-request\"\n\n[sandbox_workspace_write]\nexclude_tmpdir_env_var = true\nexclude_slash_tmp = true\n",
+    )
+    .unwrap();
+
+    let blocked_in_a = dir_a.join("blocked-on-resume.txt");
+    let allowed_in_a = dir_a.join("allowed-on-override.txt");
+    let stale_in_a = dir_a.join("stale-after-fork.txt");
+    let fresh_in_b = dir_b.join("fresh-in-fork.txt");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock server");
+    let addr = listener.local_addr().unwrap();
+    let stop_server = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = stop_server.clone();
+    let blocked_for_srv = blocked_in_a.clone();
+    let allowed_for_srv = allowed_in_a.clone();
+    let stale_for_srv = stale_in_a.clone();
+    let fresh_for_srv = fresh_in_b.clone();
+    let server_thread = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        while !stop_flag.load(Ordering::Relaxed) {
+            let (mut stream, _) = match listener.accept() {
+                Ok(pair) => pair,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(err) => panic!("accept CLI model request: {err}"),
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let mut header_end = None;
+            while header_end.is_none() {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                header_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+            }
+            let req_body = if let Some(end) = header_end {
+                let headers = String::from_utf8_lossy(&buf[..end]).into_owned();
+                let is_chunked = headers.lines().any(|line| {
+                    line.to_ascii_lowercase().contains("transfer-encoding")
+                        && line.to_ascii_lowercase().contains("chunked")
+                });
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, val) = line.split_once(':')?;
+                        if name.eq_ignore_ascii_case("content-length") {
+                            val.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                if is_chunked {
+                    while !buf[end..].windows(5).any(|w| w == b"0\r\n\r\n") {
+                        let n = stream.read(&mut chunk).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                } else {
+                    while buf.len().saturating_sub(end) < content_len {
+                        let n = stream.read(&mut chunk).unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                }
+                String::from_utf8_lossy(&buf[end..]).into_owned()
+            } else {
+                String::new()
+            };
+
+            let body = if !req_body.contains("\"tools\"") {
+                sse_text_reply("aux")
+            } else if req_body.contains("\"call_fk_2\"") {
+                sse_text_reply("turn complete")
+            } else if req_body.contains("\"call_fk_1\"") {
+                sse_write_tool_reply("call_fk_2", &fresh_for_srv, "written in new root")
+            } else if req_body.contains("fork into workspace-b") {
+                sse_write_tool_reply("call_fk_1", &stale_for_srv, "must reject old root")
+            } else if req_body.contains("\"call_ww_1\"") {
+                sse_text_reply("turn complete")
+            } else if req_body.contains("override to workspace-write") {
+                sse_write_tool_reply("call_ww_1", &allowed_for_srv, "written after override")
+            } else if req_body.contains("\"call_ro_1\"") {
+                sse_text_reply("turn complete")
+            } else if req_body.contains("attempt write on resume") {
+                sse_write_tool_reply("call_ro_1", &blocked_for_srv, "must not write")
+            } else {
+                sse_text_reply("seeded")
+            };
+
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(reply.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let base_url = format!("http://{addr}/v1");
+    let run_cli = |extra_args: &[&str]| {
+        let mut cmd = bare(&home);
+        cmd.env("KLAUS_CONFIG_DIR", &config_dir)
+            .env("OPENAI_API_KEY", "test-key")
+            .env("OPENAI_BASE_URL", &base_url)
+            .env("KLAUS_OPENAI_API", "chat")
+            .args([
+                "--no-plugins",
+                "--provider",
+                "openai",
+                "--model",
+                "gpt-4o-mini",
+                "--session-dir",
+            ])
+            .arg(&session_dir)
+            .args(extra_args);
+        run(&mut cmd)
+    };
+
+    // 1. Create a read-only session explicitly via CLI flags.
+    let seeded = run_cli(&[
+        "--cd",
+        dir_a.to_str().unwrap(),
+        "--sandbox",
+        "read-only",
+        "--ask-for-approval",
+        "never",
+        "--json",
+        "exec",
+        "seed read-only thread",
+    ]);
+    assert_eq!(
+        code(&seeded),
+        0,
+        "seed exec failed:\nstdout: {}\nstderr: {}",
+        stdout(&seeded),
+        String::from_utf8_lossy(&seeded.stderr)
+    );
+
+    let rollout_path = fs::read_dir(&session_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .find(|path| path.extension().and_then(|ext| ext.to_str()) == Some("jsonl"))
+        .expect("seeded exec must persist a rollout jsonl file");
+    let first_line = fs::read_to_string(&rollout_path)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap()
+        .to_string();
+    let meta_json: serde_json::Value =
+        serde_json::from_str(&first_line).expect("parse session_meta line");
+    let thread_id = meta_json["meta"]["id"]
+        .as_str()
+        .expect("session_meta must carry meta.id")
+        .to_string();
+
+    // 2. `--resume` without `--sandbox`: must stay read-only despite config.toml defaulting to workspace-write.
+    let resumed_ro = run_cli(&[
+        "--cd",
+        dir_a.to_str().unwrap(),
+        "--resume",
+        &thread_id,
+        "--json",
+        "exec",
+        "attempt write on resume",
+    ]);
+    assert_eq!(
+        code(&resumed_ro),
+        0,
+        "resumed read-only exec failed:\nstdout: {}\nstderr: {}",
+        stdout(&resumed_ro),
+        String::from_utf8_lossy(&resumed_ro.stderr)
+    );
+    assert!(
+        !blocked_in_a.exists(),
+        "resuming a read-only thread without --sandbox must not silently allow writes"
+    );
+
+    // 3. `--resume --sandbox workspace-write`: explicit CLI flag overrides the saved read-only mode.
+    let resumed_override = run_cli(&[
+        "--cd",
+        dir_a.to_str().unwrap(),
+        "--resume",
+        &thread_id,
+        "--sandbox",
+        "workspace-write",
+        "--json",
+        "exec",
+        "override to workspace-write",
+    ]);
+    assert_eq!(
+        code(&resumed_override),
+        0,
+        "resumed override exec failed:\nstdout: {}\nstderr: {}",
+        stdout(&resumed_override),
+        String::from_utf8_lossy(&resumed_override.stderr)
+    );
+    assert!(
+        allowed_in_a.exists(),
+        "expected allowed_in_a to be written:\nstdout:\n{}\nrollout:\n{}",
+        stdout(&resumed_override),
+        fs::read_to_string(&rollout_path).unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(&allowed_in_a).unwrap(),
+        "written after override"
+    );
+
+    // 4. Switch config.toml default to read-only, then `--fork` into `dir_b` without `--sandbox`:
+    //    the fork inherits `workspace-write` + `never` from the latest turn of `thread_id`,
+    //    rejects writes to old `dir_a`, and allows writes to new `dir_b`.
+    fs::write(
+        config_dir.join("config.toml"),
+        "sandbox_mode = \"read-only\"\napproval_policy = \"on-request\"\n\n[sandbox_workspace_write]\nexclude_tmpdir_env_var = true\nexclude_slash_tmp = true\n",
+    )
+    .unwrap();
+    let forked_new_cwd = run_cli(&[
+        "--cd",
+        dir_b.to_str().unwrap(),
+        "--fork",
+        &thread_id,
+        "--json",
+        "exec",
+        "fork into workspace-b",
+    ]);
+    assert_eq!(
+        code(&forked_new_cwd),
+        0,
+        "forked exec failed:\nstdout: {}\nstderr: {}",
+        stdout(&forked_new_cwd),
+        String::from_utf8_lossy(&forked_new_cwd.stderr)
+    );
+    assert!(
+        !stale_in_a.exists(),
+        "forked thread in workspace-b must not keep stale writable root workspace-a"
+    );
+    assert_eq!(
+        fs::read_to_string(&fresh_in_b).unwrap(),
+        "written in new root"
+    );
+
+    stop_server.store(true, Ordering::Relaxed);
+    server_thread
+        .join()
+        .expect("mock SSE server finished cleanly");
+    let _ = fs::remove_dir_all(&home);
+}
