@@ -49,11 +49,13 @@ fn question_parts() -> Vec<UserContentPart> {
     vec![
         UserContentPart::Text {
             text: "Compare the image with this parsed Office/TXT/HTML text.".into(),
+            harness_envelope: None,
         },
         image_part(),
         pdf_part(b"%PDF-1.4\n%%EOF\n", "APPLICATION/PDF", Some("report.pdf")),
         UserContentPart::Text {
             text: RuntimeString::from_utf16([b'x' as u16, 0xd800]),
+            harness_envelope: None,
         },
     ]
 }
@@ -157,7 +159,10 @@ async fn readonly_side_question_rejects_invalid_payload_before_provider_and_hist
     let invalid = [
         Input::Text(" \n ".into()),
         Input::Parts(vec![]),
-        Input::Parts(vec![UserContentPart::Text { text: " \t".into() }]),
+        Input::Parts(vec![UserContentPart::Text {
+            text: " \t".into(),
+            harness_envelope: None,
+        }]),
         Input::Parts(vec![image_part(); 6]),
         Input::Parts(vec![
             image_part(),

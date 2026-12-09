@@ -1011,6 +1011,7 @@ fn permanently_rejected_media_is_stripped_across_steps_and_turns_without_mutatin
                     },
                     UserContentPart::Text {
                         text: "inspect this image and read note.txt".into(),
+                        harness_envelope: None,
                     },
                 ]),
                 TurnOptions::default(),

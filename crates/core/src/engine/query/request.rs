@@ -1422,10 +1422,13 @@ fn image_omission_note(dropped: usize) -> Option<TextBlock> {
     ];
     let omitted = crate::engine::session::omit_images_for_blind_model(&parts)?;
     omitted.into_iter().find_map(|part| match part {
-        crate::engine::session::UserContentPart::Text { text } => Some(TextBlock {
+        crate::engine::session::UserContentPart::Text {
+            text,
+            harness_envelope,
+        } => Some(TextBlock {
             text,
             citations: None,
-            harness_envelope: None,
+            harness_envelope,
             message_id: None,
             phase: None,
         }),

@@ -286,6 +286,7 @@ async fn read_images(wire: Wire, mixed_output: bool) -> (Value, Vec<String>) {
     let input = Input::Parts(vec![
         UserContentPart::Text {
             text: "Read both local fixture images.".into(),
+            harness_envelope: None,
         },
         UserContentPart::Image {
             mime_type: "image/png".into(),

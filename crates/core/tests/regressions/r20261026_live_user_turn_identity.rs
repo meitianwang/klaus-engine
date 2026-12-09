@@ -17,6 +17,7 @@ async fn live_history_binds_each_structured_opener_and_display_record_to_its_tur
             .run(
                 Input::Parts(vec![UserContentPart::Text {
                     text: "Inspect this selection".into(),
+                    harness_envelope: None,
                 }]),
                 TurnOptions {
                     display_metadata: Some(

@@ -585,7 +585,10 @@ pub(crate) fn side_question_input(input: Input) -> Result<Input, String> {
         Input::Parts(parts) => parts,
     };
     if !parts.iter().any(|part| match part {
-        UserContentPart::Text { text } => !runtime_trim(text).is_empty(),
+        UserContentPart::Text {
+            text,
+            harness_envelope,
+        } => harness_envelope.is_none() && !runtime_trim(text).is_empty(),
         _ => true,
     }) {
         return Err("side question cannot be empty".to_string());
@@ -642,6 +645,7 @@ pub(crate) fn side_question_input(input: Input) -> Result<Input, String> {
     let mut bounded = Vec::with_capacity(parts.len() + 1);
     bounded.push(UserContentPart::Text {
         text: format!("{SIDE_QUESTION_BOUNDARY}\n\nQuestion:").into(),
+        harness_envelope: None,
     });
     bounded.extend(parts);
     Ok(Input::Parts(bounded))
@@ -1007,6 +1011,7 @@ pub(crate) fn omit_images_for_blind_model(
     };
     kept.push(UserContentPart::Text {
         text: RuntimeString::from(note),
+        harness_envelope: None,
     });
     Some(kept)
 }
@@ -1117,10 +1122,13 @@ pub(crate) fn to_content_blocks(input: &Input) -> Vec<ContentBlock> {
         Input::Parts(parts) => parts
             .iter()
             .map(|p| match p {
-                UserContentPart::Text { text } => ContentBlock::Text(TextBlock {
+                UserContentPart::Text {
+                    text,
+                    harness_envelope,
+                } => ContentBlock::Text(TextBlock {
                     text: text.clone(),
                     citations: None,
-                    harness_envelope: None,
+                    harness_envelope: *harness_envelope,
                     message_id: None,
                     phase: None,
                 }),

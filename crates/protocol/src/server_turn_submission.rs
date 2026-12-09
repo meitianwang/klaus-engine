@@ -93,9 +93,15 @@ fn blank(text: &RuntimeString) -> bool {
 fn empty_input(input: &Input) -> bool {
     match input {
         Input::Text(text) => blank(text),
-        Input::Parts(parts) => parts
-            .iter()
-            .all(|part| matches!(part, UserContentPart::Text { text } if blank(text))),
+        Input::Parts(parts) => parts.iter().all(|part| {
+            matches!(
+                part,
+                UserContentPart::Text {
+                    text,
+                    harness_envelope,
+                } if harness_envelope.is_some() || blank(text)
+            )
+        }),
     }
 }
 

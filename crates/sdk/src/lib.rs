@@ -3303,6 +3303,7 @@ mod tests {
             .side_question_input(Input::Parts(vec![
                 UserContentPart::Text {
                     text: "extracted document text".into(),
+                    harness_envelope: None,
                 },
                 UserContentPart::Image {
                     base64: "iVBORw0KGgo=".into(),

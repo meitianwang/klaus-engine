@@ -428,6 +428,7 @@ impl Session {
                         .map(|block| match block {
                             ContentBlock::Text(text) => Ok(UserContentPart::Text {
                                 text: text.text.clone(),
+                                harness_envelope: text.harness_envelope,
                             }),
                             ContentBlock::Image(image) => Ok(UserContentPart::Image {
                                 base64: image.base64.clone(),
@@ -975,8 +976,11 @@ impl Session {
         }
         let input_text = match &input {
             Input::Text(s) => Some(s.clone()),
-            Input::Parts(parts) => parts.first().and_then(|part| match part {
-                UserContentPart::Text { text } => Some(text.clone()),
+            Input::Parts(parts) => parts.iter().find_map(|part| match part {
+                UserContentPart::Text {
+                    text,
+                    harness_envelope: None,
+                } => Some(text.clone()),
                 _ => None,
             }),
         };

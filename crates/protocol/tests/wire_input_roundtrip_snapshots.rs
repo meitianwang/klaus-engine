@@ -50,6 +50,7 @@ fn wire_input_hybrid_roundtrip_snapshots() {
             input: Input::Parts(vec![
                 UserContentPart::Text {
                     text: RuntimeString::from("look at this"),
+                    harness_envelope: None,
                 },
                 UserContentPart::Image {
                     base64: RuntimeString::from("aGk="),

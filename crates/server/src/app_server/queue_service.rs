@@ -763,6 +763,7 @@ async fn start(
         use klaus_agent_core::engine::session::{Input, UserContentPart};
         let marker = UserContentPart::Text {
             text: "<!-- klaus-steered-message -->\n".into(),
+            harness_envelope: None,
         };
         match &mut input {
             Input::Parts(parts) => parts.insert(0, marker),

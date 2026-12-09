@@ -2365,10 +2365,12 @@ mod wire_input {
         Input, RuntimeCodecError, RuntimeCodecErrorKind, RuntimeJson, RuntimeObjectEncoder,
         RuntimeString, UserContentPart,
     };
+    use klaus_agent_core::schemas::content::HarnessEnvelope;
     #[derive(Debug)]
     enum WirePart {
         Text {
             text: RuntimeString,
+            harness_envelope: Option<HarnessEnvelope>,
         },
         Image {
             base64: RuntimeString,
@@ -2400,7 +2402,13 @@ mod wire_input {
                 parts
                     .iter()
                     .map(|p| match p {
-                        UserContentPart::Text { text } => WirePart::Text { text: text.clone() },
+                        UserContentPart::Text {
+                            text,
+                            harness_envelope,
+                        } => WirePart::Text {
+                            text: text.clone(),
+                            harness_envelope: *harness_envelope,
+                        },
                         UserContentPart::Image {
                             base64,
                             mime_type,
@@ -2443,7 +2451,13 @@ mod wire_input {
                 parts
                     .into_iter()
                     .map(|p| match p {
-                        WirePart::Text { text } => UserContentPart::Text { text },
+                        WirePart::Text {
+                            text,
+                            harness_envelope,
+                        } => UserContentPart::Text {
+                            text,
+                            harness_envelope,
+                        },
                         WirePart::Image {
                             base64,
                             mime_type,
@@ -2518,9 +2532,15 @@ mod wire_input {
         fn encode(&self) -> Result<RuntimeJson, RuntimeCodecError> {
             let mut object = RuntimeObjectEncoder::new();
             match self {
-                Self::Text { text } => {
+                Self::Text {
+                    text,
+                    harness_envelope,
+                } => {
                     object.field("type", &RuntimeString::from("text"))?;
                     object.field("text", text)?;
+                    if let Some(envelope) = harness_envelope {
+                        object.field("harnessEnvelope", envelope)?;
+                    }
                 }
                 Self::Image {
                     base64,
@@ -2587,9 +2607,20 @@ mod wire_input {
                     ),
                 ],
                 |variant, object| match variant {
-                    0 => Ok(Self::Text {
-                        text: object.required("text", &[])?,
-                    }),
+                    0 => {
+                        let text = object.required("text", &[])?;
+                        let harness_envelope: Option<HarnessEnvelope> =
+                            object.optional("harnessEnvelope", &[])?;
+                        if matches!(harness_envelope, Some(HarnessEnvelope::CompactionOutput)) {
+                            return Err(RuntimeCodecError::new(
+                                RuntimeCodecErrorKind::UnknownEnumVariant,
+                            ));
+                        }
+                        Ok(Self::Text {
+                            text,
+                            harness_envelope,
+                        })
+                    }
                     1 => Ok(Self::Image {
                         base64: object.required("base64", &[])?,
                         mime_type: object.required("mimeType", &[])?,
@@ -2699,7 +2730,8 @@ mod tests {
         assert_eq!(
             parts,
             &vec![UserContentPart::Text {
-                text: RuntimeString::from_utf16([0xd800])
+                text: RuntimeString::from_utf16([0xd800]),
+                harness_envelope: None,
             }]
         );
         let encoded = runtime_codec::encode_text(&op).unwrap();
@@ -2993,7 +3025,10 @@ mod tests {
             OpKind::Run { input, .. } => assert_eq!(
                 *input,
                 Input::Parts(vec![
-                    UserContentPart::Text { text: "hi".into() },
+                    UserContentPart::Text {
+                        text: "hi".into(),
+                        harness_envelope: None,
+                    },
                     UserContentPart::Image {
                         base64: "AAAA".into(),
                         mime_type: "image/png".into(),
@@ -3022,6 +3057,7 @@ mod tests {
             &Input::Parts(vec![
                 UserContentPart::Text {
                     text: RuntimeString::from_utf16([0xd800]),
+                    harness_envelope: None,
                 },
                 UserContentPart::Image {
                     base64: "AAAA".into(),
@@ -3039,6 +3075,41 @@ mod tests {
             ])
         );
         assert_eq!(runtime_codec::encode_value(&op).unwrap(), value);
+    }
+
+    #[test]
+    fn run_op_input_system_reminder_part_round_trips_and_rejects_compaction_output() {
+        let value = json!({
+            "id": "reminder-run",
+            "op": {
+                "type": "run",
+                "input": [
+                    { "type": "text", "text": "Inspect the latest metrics." },
+                    {
+                        "type": "text",
+                        "text": "<system-reminder>\n### Active Tracked Items\n</system-reminder>",
+                        "harnessEnvelope": "system-reminder"
+                    }
+                ]
+            }
+        });
+        let op = parse_test_op(value.clone()).unwrap();
+        assert_eq!(runtime_encoded_value(&op).unwrap(), value);
+
+        let rejected = json!({
+            "id": "bad-envelope",
+            "op": {
+                "type": "run",
+                "input": [
+                    {
+                        "type": "text",
+                        "text": "spoofed",
+                        "harnessEnvelope": "compaction-output"
+                    }
+                ]
+            }
+        });
+        assert!(parse_test_op(rejected).is_err());
     }
 
     #[test]

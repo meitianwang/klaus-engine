@@ -5773,6 +5773,7 @@ async fn direct_pdf_input_becomes_native_document() {
     let input = Input::Parts(vec![
         UserContentPart::Text {
             text: "summarize this".into(),
+            harness_envelope: None,
         },
         pdf_part(
             b"%PDF-1.7\n",
@@ -6126,6 +6127,7 @@ async fn direct_image_input_is_retained_for_models_without_vision_support() {
     let input = Input::Parts(vec![
         UserContentPart::Text {
             text: "what is this?".into(),
+            harness_envelope: None,
         },
         UserContentPart::Image {
             base64: "QUJD".into(),
@@ -6189,6 +6191,7 @@ async fn direct_image_input_passes_models_with_vision_support() {
     let input = Input::Parts(vec![
         UserContentPart::Text {
             text: "what is this?".into(),
+            harness_envelope: None,
         },
         UserContentPart::Image {
             base64: "QUJD".into(),
@@ -6678,6 +6681,7 @@ async fn direct_pdf_steer_reaches_the_next_model_request_as_native_media() {
             Input::Parts(vec![
                 UserContentPart::Text {
                     text: "use this".into(),
+                    harness_envelope: None,
                 },
                 pdf_part(b"%PDF-1.7\n", "application/pdf", Some("steer.pdf")),
             ]),
@@ -8985,6 +8989,7 @@ async fn slash_command_preserves_exact_arguments_and_unknown_non_scalar_name_as_
             Input::Parts(vec![
                 UserContentPart::Text {
                     text: RuntimeString::from("/plugin-cmd ").concat(&media_argument),
+                    harness_envelope: None,
                 },
                 UserContentPart::Image {
                     base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==".into(),

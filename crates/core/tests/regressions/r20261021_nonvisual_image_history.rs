@@ -35,6 +35,7 @@ async fn nonvisual_user_image_stays_in_history_and_reaches_a_later_visual_model(
         0,
         UserContentPart::Text {
             text: "Inspect this attachment.".into(),
+            harness_envelope: None,
         },
     );
     fixture.run(Input::Parts(parts)).await;

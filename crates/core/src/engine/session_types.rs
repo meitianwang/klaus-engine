@@ -38,6 +38,7 @@ use crate::runtime_values::RuntimeJson;
 use crate::runtime_values::RuntimePath;
 use crate::runtime_values::RuntimeString;
 use crate::schemas::config::ResolvedConfig;
+use crate::schemas::content::HarnessEnvelope;
 use crate::schemas::effort::EffortValue;
 use crate::schemas::message::Message;
 use crate::schemas::message::Usage;
@@ -66,6 +67,7 @@ use std::sync::Mutex;
 pub enum UserContentPart {
     Text {
         text: RuntimeString,
+        harness_envelope: Option<HarnessEnvelope>,
     },
     Image {
         base64: RuntimeString,

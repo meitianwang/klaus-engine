@@ -10971,6 +10971,7 @@ async fn readonly_side_question_protocol_delivers_blocks_and_rejects_invalid_pay
     let parts = vec![
         UserContentPart::Text {
             text: "parsed text".into(),
+            harness_envelope: None,
         },
         UserContentPart::Image {
             base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==".into(),
@@ -11064,6 +11065,7 @@ async fn readonly_helpers_do_not_block_protocol_and_are_independently_cancellabl
                     Input::Parts(vec![
                         klaus_agent_core::engine::session::UserContentPart::Text {
                             text: "what is happening?".into(),
+                            harness_envelope: None,
                         },
                         klaus_agent_core::engine::session::UserContentPart::Image {
                             base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==".into(),

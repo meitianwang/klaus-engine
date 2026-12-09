@@ -2527,6 +2527,19 @@ fn fire(subs: Vec<Subscriber>) {
 /// becomes one text block; content blocks are filtered to the text/image subset an
 /// `OutputBlock` allows (thinking/tool_use/tool_result blocks cannot appear inside a
 /// tool_result and are dropped).
+fn unwrap_system_reminder_tag(text: &RuntimeString) -> RuntimeString {
+    if let Ok(utf8) = text.try_to_utf8() {
+        let trimmed = utf8.trim();
+        if let Some(inner) = trimmed
+            .strip_prefix("<system-reminder>")
+            .and_then(|rest| rest.strip_suffix("</system-reminder>"))
+        {
+            return RuntimeString::from(inner.trim());
+        }
+    }
+    text.clone()
+}
+
 pub fn queued_value_to_output_blocks(value: &QueuedValue) -> Vec<OutputBlock> {
     match value {
         QueuedValue::Text(s) => {
@@ -2547,9 +2560,15 @@ pub fn queued_value_to_output_blocks(value: &QueuedValue) -> Vec<OutputBlock> {
             for b in blocks {
                 match b {
                     ContentBlock::Text(t) => out.push(OutputBlock::Text(TextBlock {
-                        text: t.text.clone(),
+                        text: if t.harness_envelope
+                            == Some(crate::schemas::content::HarnessEnvelope::SystemReminder)
+                        {
+                            unwrap_system_reminder_tag(&t.text)
+                        } else {
+                            t.text.clone()
+                        },
                         citations: None,
-                        harness_envelope: None,
+                        harness_envelope: t.harness_envelope,
                         message_id: None,
                         phase: None,
                     })),
@@ -2636,9 +2655,15 @@ pub fn queued_value_to_tool_result_parts(value: &QueuedValue) -> QueuedValuePart
                 match block {
                     ContentBlock::Text(text) => {
                         parts.output_blocks.push(OutputBlock::Text(TextBlock {
-                            text: text.text.clone(),
+                            text: if text.harness_envelope
+                                == Some(crate::schemas::content::HarnessEnvelope::SystemReminder)
+                            {
+                                unwrap_system_reminder_tag(&text.text)
+                            } else {
+                                text.text.clone()
+                            },
                             citations: None,
-                            harness_envelope: None,
+                            harness_envelope: text.harness_envelope,
                             message_id: None,
                             phase: None,
                         }));
@@ -4074,6 +4099,39 @@ mod tests {
         assert!(matches!(
             &parts.extra_user_blocks[1],
             ContentBlock::Document(_)
+        ));
+    }
+
+    #[test]
+    fn queued_value_to_tool_result_parts_preserves_system_reminder_envelope() {
+        let value = QueuedValue::Blocks(vec![
+            ContentBlock::Text(TextBlock {
+                text: "<klaus-delegation>\n  <input>hello</input>\n</klaus-delegation>".into(),
+                citations: None,
+                harness_envelope: None,
+                message_id: None,
+                phase: None,
+            }),
+            ContentBlock::Text(TextBlock {
+                text: "<system-reminder>\n### Active Tracked Items\n- [working] item-1\n</system-reminder>".into(),
+                citations: None,
+                harness_envelope: Some(crate::schemas::content::HarnessEnvelope::SystemReminder),
+                message_id: None,
+                phase: None,
+            }),
+        ]);
+
+        let parts = queued_value_to_tool_result_parts(&value);
+        assert_eq!(parts.output_blocks.len(), 2);
+        assert!(matches!(
+            &parts.output_blocks[0],
+            OutputBlock::Text(t) if t.harness_envelope.is_none()
+        ));
+        assert!(matches!(
+            &parts.output_blocks[1],
+            OutputBlock::Text(t)
+                if t.harness_envelope == Some(crate::schemas::content::HarnessEnvelope::SystemReminder)
+                    && t.text == "### Active Tracked Items\n- [working] item-1"
         ));
     }
 }
