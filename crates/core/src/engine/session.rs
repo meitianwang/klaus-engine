@@ -1349,6 +1349,7 @@ pub struct LiveForkSnapshot {
     pub(crate) source_thread_id: RuntimeString,
     pub(crate) cwd: RuntimePath,
     pub(crate) history: Vec<Message>,
+    pub(crate) repl_used: bool,
 }
 
 /// The latest completed parent turn captured for an ephemeral side task.
@@ -1359,6 +1360,7 @@ pub struct LiveSideTaskSnapshot {
     pub(crate) source_thread_id: RuntimeString,
     pub(crate) cwd: RuntimePath,
     pub(crate) history: Vec<Message>,
+    pub(crate) repl_used: bool,
 }
 
 /// Session-level execution mode latched at user-message boundaries so changing
@@ -1403,6 +1405,7 @@ pub struct Session {
     // construction-time environment prompt that may need rebuilding.
     config: ResolvedConfig,
     tools: Vec<AnyTool>,
+    pub(crate) repl_runtime: Arc<crate::tools::builtins::repl::ReplRuntimeController>,
     host_supplied_tools: AtomicBool,
     host_refresh_tools: Option<Arc<dyn Fn() -> Vec<AnyTool> + Send + Sync>>,
     /// The session's working-tree cluster (see [`SessionWorkspaceState`]).

@@ -120,6 +120,15 @@ impl Tool for BrowserSearchDependency {
             inner: self.inner.rebind_native_mcp(replacement),
         })
     }
+    fn rebind_repl_scope(
+        &self,
+        runtime: Arc<crate::tools::builtins::repl::ReplRuntimeController>,
+        scope: Option<RuntimeString>,
+    ) -> Option<Arc<dyn Tool>> {
+        self.inner
+            .rebind_repl_scope(runtime, scope)
+            .map(|inner| Arc::new(Self { inner }) as Arc<dyn Tool>)
+    }
     fn approval_metadata(&self) -> Option<crate::types::permission::ApprovalActionMetadata> {
         self.inner.approval_metadata()
     }

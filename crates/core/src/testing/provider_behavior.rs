@@ -3657,11 +3657,14 @@ fn migrate_baseline_workflow_raw_spec(
 
 const PRE_ADAPTIVE_REPL_SHA256: &str =
     "5a01290a211d665bb0117f7f97d5f9544d07e29c0e4d7163bff1985f7fe3e9f7";
-const ADAPTIVE_REPL_SHA256: &str =
+const PREV_ADAPTIVE_REPL_SHA256: &str =
     "0eea5b801a7a0f5ed6a88e37676e3a097066a8659d89220fe1f69ad86ca0e016";
+const ADAPTIVE_REPL_SHA256: &str =
+    "2798dc855fc9c1b70575ab2d1e9921a1703659e4086e07622cd1b242e20e3f24";
 
-/// Migrate the approved batching guidance after whole-catalog source checks.
-/// Both complete contracts are pinned; only the description may change.
+/// Migrate the approved batching and persistence guidance after whole-catalog
+/// source checks. All complete contracts are pinned; only the approved
+/// top-level description and `code` property description may change.
 fn migrate_baseline_repl_raw_spec(
     request: &mut RuntimeJson,
     canonical_specs: &[ToolSpec],
@@ -3696,7 +3699,10 @@ fn migrate_baseline_repl_raw_spec(
     if source_sha == ADAPTIVE_REPL_SHA256 {
         return Ok(());
     }
-    if source_sha != PRE_ADAPTIVE_REPL_SHA256 {
+    if !matches!(
+        source_sha.as_str(),
+        PRE_ADAPTIVE_REPL_SHA256 | PREV_ADAPTIVE_REPL_SHA256
+    ) {
         return Err(format!("{context} REPL predecessor raw contract drifted"));
     }
     let mut migrated = source.clone();
@@ -3705,6 +3711,18 @@ fn migrate_baseline_repl_raw_spec(
         .expect("hash-pinned REPL description") = target
         .get("description")
         .expect("hash-pinned target description")
+        .clone();
+    *migrated
+        .get_mut("inputSchema")
+        .and_then(|schema| schema.get_mut("properties"))
+        .and_then(|props| props.get_mut("code"))
+        .and_then(|code| code.get_mut("description"))
+        .expect("hash-pinned REPL code property description") = target
+        .get("inputSchema")
+        .and_then(|schema| schema.get("properties"))
+        .and_then(|props| props.get("code"))
+        .and_then(|code| code.get("description"))
+        .expect("hash-pinned target code property description")
         .clone();
     if exact_runtime_json_sha256(&migrated) != ADAPTIVE_REPL_SHA256 {
         return Err(format!(
@@ -20284,7 +20302,16 @@ mod tests {
                     .unwrap();
                 assert_eq!(&*migrated, &target);
                 *migrated.get_mut("description").unwrap() = source["description"].clone();
-                assert_eq!(request, before, "only the approved description changes");
+                *migrated
+                    .get_mut("inputSchema")
+                    .and_then(|schema| schema.get_mut("properties"))
+                    .and_then(|props| props.get_mut("code"))
+                    .and_then(|code| code.get_mut("description"))
+                    .unwrap() = source["inputSchema"]["properties"]["code"]["description"].clone();
+                assert_eq!(
+                    request, before,
+                    "only the approved REPL descriptions change"
+                );
             }
         }
     }

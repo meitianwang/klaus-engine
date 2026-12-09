@@ -1773,6 +1773,15 @@ pub trait Tool: Send + Sync {
     fn rebind_native_mcp(&self, replacement: Arc<dyn Tool>) -> Arc<dyn Tool> {
         replacement
     }
+    /// Bind a `REPL` tool instance to a session- or subagent-scoped controller while
+    /// preserving any outer exposure or orchestration wrappers.
+    fn rebind_repl_scope(
+        &self,
+        _runtime: Arc<crate::tools::builtins::repl::ReplRuntimeController>,
+        _scope: Option<RuntimeString>,
+    ) -> Option<Arc<dyn Tool>> {
+        None
+    }
     fn unwrap_orchestration_guard(&self) -> Option<Arc<dyn Tool>> {
         None
     }

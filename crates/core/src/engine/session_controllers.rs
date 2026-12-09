@@ -3424,6 +3424,7 @@ impl Session {
             if let Some(receipts) = self.persistence.usage_receipts() {
                 receipts.close_admission();
             }
+            self.repl_runtime.clear_all();
         }
         self.lifecycle.shutdown_completion.get_or_init(|| {
             let (send, receive) = tokio::sync::watch::channel(None);

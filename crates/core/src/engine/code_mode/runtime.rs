@@ -74,6 +74,13 @@ pub(crate) struct InProcessReplHandle {
     session: ReplSession,
 }
 
+impl InProcessReplHandle {
+    #[cfg(test)]
+    pub(crate) async fn drop_actor_for_test(&self) {
+        self.session.drop_actor_for_test().await;
+    }
+}
+
 impl ReplSessionHandle for InProcessReplHandle {
     fn execute<'a>(
         &'a self,

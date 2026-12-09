@@ -206,6 +206,7 @@ pub struct RuntimeResumeResult {
     pub persisted_user_uuids: std::collections::HashSet<RuntimeString>,
     pub hidden_context_message_ids: Vec<RuntimeString>,
     pub usage: Vec<crate::store::runtime_resume::RuntimeUsage>,
+    pub repl_used: bool,
 }
 
 impl From<ResumeResult> for RuntimeResumeResult {
@@ -214,6 +215,10 @@ impl From<ResumeResult> for RuntimeResumeResult {
             crate::store::runtime_resume::history_metadata(&resume.meta, &resume.raw_items);
         let hidden_context_message_ids =
             crate::store::thread_history::side_task_hidden_message_ids(&resume.raw_items);
+        let is_side_task = resume.meta.role == Some(crate::schemas::rollout::SessionRole::SideTask);
+        let repl_used =
+            crate::tools::builtins::repl::rollout_used_repl(&resume.raw_items, is_side_task)
+                || crate::tools::builtins::repl::messages_used_repl(&resume.messages);
         Self {
             meta: resume.meta,
             messages: resume.messages,
@@ -224,6 +229,7 @@ impl From<ResumeResult> for RuntimeResumeResult {
             persisted_user_uuids,
             hidden_context_message_ids,
             usage,
+            repl_used,
         }
     }
 }

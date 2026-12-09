@@ -7,7 +7,8 @@
 //! engine pipeline (`invoke_tool`), so permissions and hooks still apply to
 //! nested calls.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
 use serde_json::json;
@@ -16,8 +17,11 @@ use crate::engine::code_mode::runtime::repl_session::{
     ReplExecOutcome, ReplExecRequest, ReplToolBinding, REPL_DEFAULT_TIMEOUT_MS, REPL_MAX_TIMEOUT_MS,
 };
 use crate::engine::code_mode::session::{CodeModeSessionProvider, ReplSessionHandle};
-use crate::runtime_values::{RuntimeJson, RuntimeObject, RuntimeString};
-use crate::schemas::content::OutputBlock;
+use crate::runtime_values::{RuntimeJson, RuntimeObject, RuntimePath, RuntimeString};
+use crate::schemas::content::{ContentBlock, OutputBlock};
+use crate::schemas::message::Message;
+use crate::schemas::rollout::RolloutItem;
+use crate::sync_ext::MutexExt;
 use crate::tools::build_tool::text_result;
 use crate::types::errors::ToolError;
 use crate::types::json::{Json, JsonSchema};
@@ -72,7 +76,7 @@ All tools work as async functions: `read`, `write`, `edit`, `glob`, `grep`, `bas
 ## Tips
 - `import`/`require` don't work here — the context is sealed. For filesystem access use `read`/`write`/`glob`; for shell use `bash`.
 - Use `Promise.all()` for parallel operations
-- Variables persist across REPL calls
+- Variables persist across REPL calls within the same active session, and reset on session resume, runtime restart, or worktree switch
 - Last expression is returned as the result
 - `console.log` output is captured as stdout, `console.error` as stderr";
 
@@ -82,7 +86,7 @@ fn repl_input_schema() -> JsonSchema {
         "properties": {
             "code": {
                 "type": "string",
-                "description": "JavaScript code to execute. Supports top-level await. State persists across calls."
+                "description": "JavaScript code to execute. Supports top-level await. State persists across calls within the same active session, and resets on session resume, runtime restart, or worktree switch."
             },
             "description": {
                 "type": "string",
@@ -190,43 +194,329 @@ fn tool_bindings(ctx: &ToolContext) -> Vec<ReplToolBinding> {
         .collect()
 }
 
-pub struct ReplTool {
-    provider: Arc<dyn CodeModeSessionProvider>,
-    handle: tokio::sync::Mutex<Option<Arc<dyn ReplSessionHandle>>>,
-    input_schema: JsonSchema,
+/// One-shot model-facing explanation emitted on the first `REPL` call after
+/// prior in-memory globals were discarded or could not carry over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReplResetNotice {
+    SessionResumed,
+    ForkedContext,
+    RuntimeRecreated,
+    WorkdirChanged { new_cwd: RuntimePath },
 }
 
-impl ReplTool {
-    /// The session's persistent context, created lazily on first use. A
-    /// carrier that cannot serve the session fails here as an infrastructure
-    /// error instead of silently switching carriers.
-    async fn handle(&self) -> Result<Arc<dyn ReplSessionHandle>, String> {
-        let mut slot = self.handle.lock().await;
-        if let Some(handle) = slot.as_ref() {
-            return Ok(handle.clone());
+impl ReplResetNotice {
+    pub(crate) fn render(&self) -> RuntimeString {
+        match self {
+            Self::SessionResumed => RuntimeString::from(
+                "[Note: The REPL environment was reset on session resume; in-memory variables from earlier turns were not preserved.]",
+            ),
+            Self::ForkedContext => RuntimeString::from(
+                "[Note: The REPL environment starts fresh in this forked context; in-memory variables from earlier turns were not preserved, and the parent session's REPL state is unaffected.]",
+            ),
+            Self::RuntimeRecreated => RuntimeString::from(
+                "[Note: The REPL runtime restarted and its environment was reset; in-memory variables from earlier calls were not preserved.]",
+            ),
+            Self::WorkdirChanged { new_cwd } => RuntimeString::from(
+                "[Note: Working directory changed to ",
+            )
+            .concat(new_cwd.as_runtime_string())
+            .concat(&RuntimeString::from(
+                "; persistent REPL state was cleared, and previously cached relative or old-directory paths may be stale.]",
+            )),
         }
-        let handle = self
-            .provider
-            .create_repl_session()
-            .await
-            .map_err(|error| String::from_utf8_lossy(&error.to_node_utf8()).into_owned())?;
-        *slot = Some(handle.clone());
-        Ok(handle)
     }
 }
 
+pub(crate) fn prepend_repl_notice(
+    notice: Option<&ReplResetNotice>,
+    body: RuntimeString,
+) -> RuntimeString {
+    let Some(notice) = notice else {
+        return body;
+    };
+    let header = notice.render();
+    if body.is_empty() {
+        header
+    } else {
+        header.concat(&RuntimeString::from("\n\n")).concat(&body)
+    }
+}
+
+pub(crate) fn message_used_repl(message: &Message) -> bool {
+    match message {
+        Message::Assistant(assistant) => assistant
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolUse(call) if call.name == "REPL")),
+        _ => false,
+    }
+}
+
+pub(crate) fn messages_used_repl(messages: &[Message]) -> bool {
+    messages.iter().any(message_used_repl)
+}
+
+pub(crate) fn rollout_item_used_repl(item: &RolloutItem) -> bool {
+    match item {
+        RolloutItem::Message { message } => message_used_repl(message),
+        RolloutItem::Compacted(compacted) => compacted
+            .replacement_history
+            .as_deref()
+            .is_some_and(messages_used_repl),
+        _ => false,
+    }
+}
+
+pub(crate) fn rollout_used_repl(raw_items: &[RolloutItem], is_side_task: bool) -> bool {
+    crate::engine::agent::fold_retained_rollout_items(raw_items, is_side_task)
+        .into_iter()
+        .any(|(_, item)| rollout_item_used_repl(item))
+}
+
+struct ReplScopeState {
+    handle: Option<Arc<dyn ReplSessionHandle>>,
+    create_lock: Arc<tokio::sync::Mutex<()>>,
+    generation: u64,
+    ever_used: bool,
+    isolated_cwd: bool,
+    pending_notice: Option<(u64, ReplResetNotice)>,
+}
+
+impl ReplScopeState {
+    fn new(isolated_cwd: bool, initial_notice: Option<ReplResetNotice>) -> Self {
+        let ever_used = initial_notice.is_some();
+        Self {
+            handle: None,
+            create_lock: Arc::new(tokio::sync::Mutex::new(())),
+            generation: 0,
+            ever_used,
+            isolated_cwd,
+            pending_notice: initial_notice.map(|notice| (0, notice)),
+        }
+    }
+
+    fn clear_for_workdir_change(&mut self, new_cwd: &RuntimePath) -> bool {
+        let was_active_or_used = self.handle.is_some() || self.ever_used;
+        self.handle = None;
+        self.generation += 1;
+        if was_active_or_used {
+            self.pending_notice = Some((
+                self.generation,
+                ReplResetNotice::WorkdirChanged {
+                    new_cwd: new_cwd.clone(),
+                },
+            ));
+        }
+        was_active_or_used
+    }
+
+    fn clear_handle(&mut self) {
+        self.handle = None;
+        self.generation += 1;
+    }
+}
+
+struct ReplRuntimeState {
+    root: ReplScopeState,
+    subagents: HashMap<RuntimeString, ReplScopeState>,
+}
+
+/// Session-owned registry of persistent `REPL` execution scopes (one root scope
+/// plus isolated per-subagent scopes) so parent/child evaluations never share a
+/// JS global object and worktree switches can deterministically clear state.
+#[doc(hidden)]
+pub struct ReplRuntimeController {
+    state: StdMutex<ReplRuntimeState>,
+}
+
+impl Default for ReplRuntimeController {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl ReplRuntimeController {
+    pub(crate) fn new(initial_root_notice: Option<ReplResetNotice>) -> Self {
+        Self {
+            state: StdMutex::new(ReplRuntimeState {
+                root: ReplScopeState::new(false, initial_root_notice),
+                subagents: HashMap::new(),
+            }),
+        }
+    }
+
+    pub(crate) fn seed_root_notice(&self, notice: ReplResetNotice) {
+        let mut state = self.state.lock_recover();
+        let generation = state.root.generation;
+        state.root.ever_used = true;
+        state.root.pending_notice = Some((generation, notice));
+    }
+
+    pub(crate) fn ensure_subagent_scope(
+        &self,
+        scope: &RuntimeString,
+        isolated_cwd: bool,
+        initial_notice: Option<ReplResetNotice>,
+    ) {
+        let mut state = self.state.lock_recover();
+        state
+            .subagents
+            .entry(scope.clone())
+            .or_insert_with(|| ReplScopeState::new(isolated_cwd, initial_notice));
+    }
+
+    pub(crate) fn scope_ever_used(&self, scope: Option<&RuntimeString>) -> bool {
+        let state = self.state.lock_recover();
+        match scope {
+            None => state.root.ever_used || state.root.handle.is_some(),
+            Some(id) => state
+                .subagents
+                .get(id)
+                .is_some_and(|entry| entry.ever_used || entry.handle.is_some()),
+        }
+    }
+
+    /// Drop active REPL runtime handles for the session root and any non-isolated
+    /// subagent scopes when the session working directory changes, arming a
+    /// one-shot stale-path notice for scopes that had previously used `REPL`.
+    /// Returns `true` when the root session had prior or active `REPL` state.
+    pub(crate) fn on_workdir_changed(&self, new_cwd: &RuntimePath) -> bool {
+        let mut state = self.state.lock_recover();
+        let root_affected = state.root.clear_for_workdir_change(new_cwd);
+        for subagent in state.subagents.values_mut() {
+            if !subagent.isolated_cwd {
+                subagent.clear_for_workdir_change(new_cwd);
+            }
+        }
+        root_affected
+    }
+
+    pub(crate) fn clear_all(&self) {
+        let mut state = self.state.lock_recover();
+        state.root.clear_handle();
+        for subagent in state.subagents.values_mut() {
+            subagent.clear_handle();
+        }
+    }
+
+    async fn acquire_handle(
+        &self,
+        scope: Option<&RuntimeString>,
+        provider: &Arc<dyn CodeModeSessionProvider>,
+    ) -> Result<(Arc<dyn ReplSessionHandle>, u64), String> {
+        loop {
+            let create_lock = {
+                let mut state = self.state.lock_recover();
+                let entry = Self::entry_mut(&mut state, scope);
+                if let Some(handle) = entry.handle.as_ref() {
+                    return Ok((handle.clone(), entry.generation));
+                }
+                entry.create_lock.clone()
+            };
+            let _guard = create_lock.lock().await;
+            let start_generation = {
+                let mut state = self.state.lock_recover();
+                let entry = Self::entry_mut(&mut state, scope);
+                if let Some(handle) = entry.handle.as_ref() {
+                    return Ok((handle.clone(), entry.generation));
+                }
+                entry.generation
+            };
+            let created = provider
+                .create_repl_session()
+                .await
+                .map_err(|error| String::from_utf8_lossy(&error.to_node_utf8()).into_owned())?;
+            let mut state = self.state.lock_recover();
+            let entry = Self::entry_mut(&mut state, scope);
+            if entry.generation == start_generation {
+                entry.handle = Some(created.clone());
+                return Ok((created, start_generation));
+            }
+        }
+    }
+
+    fn finish_exec(
+        &self,
+        scope: Option<&RuntimeString>,
+        exec_generation: u64,
+        context_recreated: bool,
+    ) -> Option<ReplResetNotice> {
+        let mut state = self.state.lock_recover();
+        let entry = Self::entry_mut(&mut state, scope);
+        entry.ever_used = true;
+        if entry
+            .pending_notice
+            .as_ref()
+            .is_some_and(|(armed_generation, _)| *armed_generation <= exec_generation)
+        {
+            return entry.pending_notice.take().map(|(_, notice)| notice);
+        }
+        if context_recreated {
+            return Some(ReplResetNotice::RuntimeRecreated);
+        }
+        None
+    }
+
+    fn entry_mut<'a>(
+        state: &'a mut ReplRuntimeState,
+        scope: Option<&RuntimeString>,
+    ) -> &'a mut ReplScopeState {
+        match scope {
+            None => &mut state.root,
+            Some(id) => state
+                .subagents
+                .entry(id.clone())
+                .or_insert_with(|| ReplScopeState::new(false, None)),
+        }
+    }
+}
+
+pub(crate) fn rebind_tools_repl_scope(
+    tools: &mut [Arc<dyn Tool>],
+    runtime: &Arc<ReplRuntimeController>,
+    scope: Option<RuntimeString>,
+) {
+    for slot in tools.iter_mut() {
+        if let Some(rebound) = slot.rebind_repl_scope(runtime.clone(), scope.clone()) {
+            *slot = rebound;
+        }
+    }
+}
+
+pub struct ReplTool {
+    provider: Arc<dyn CodeModeSessionProvider>,
+    runtime: Arc<ReplRuntimeController>,
+    scope: Option<RuntimeString>,
+    input_schema: JsonSchema,
+}
+
 /// Construct the `REPL` tool (one persistent JS context per tool instance,
-/// i.e. per session toolset) on the carrier the provider selects.
+/// or per session/subagent scope when rebound by a [`Session`]) on the carrier
+/// the provider selects.
 pub fn create_repl_tool(provider: Arc<dyn CodeModeSessionProvider>) -> Arc<dyn Tool> {
     Arc::new(ReplTool {
         provider,
-        handle: tokio::sync::Mutex::new(None),
+        runtime: Arc::new(ReplRuntimeController::default()),
+        scope: None,
         input_schema: repl_input_schema(),
     })
 }
 
 #[async_trait]
 impl Tool for ReplTool {
+    fn rebind_repl_scope(
+        &self,
+        runtime: Arc<ReplRuntimeController>,
+        scope: Option<RuntimeString>,
+    ) -> Option<Arc<dyn Tool>> {
+        Some(Arc::new(ReplTool {
+            provider: self.provider.clone(),
+            runtime,
+            scope,
+            input_schema: self.input_schema.clone(),
+        }))
+    }
+
     fn static_name(&self) -> &str {
         "REPL"
     }
@@ -314,7 +604,11 @@ impl Tool for ReplTool {
                 }
             })
             .unwrap_or(REPL_DEFAULT_TIMEOUT_MS);
-        let handle = self.handle().await.map_err(ToolError::new)?;
+        let (handle, exec_generation) = self
+            .runtime
+            .acquire_handle(self.scope.as_ref(), &self.provider)
+            .await
+            .map_err(ToolError::new)?;
         let images: Arc<std::sync::Mutex<Vec<OutputBlock>>> = Arc::default();
         let invoke_tool = ctx.invoke_tool.clone().map(|inner| {
             let images = Arc::clone(&images);
@@ -354,7 +648,12 @@ impl Tool for ReplTool {
             )
             .await
             .map_err(ToolError::new)?;
-        let text = render_repl_text(&outcome);
+        let notice = self.runtime.finish_exec(
+            self.scope.as_ref(),
+            exec_generation,
+            outcome.context_recreated,
+        );
+        let text = prepend_repl_notice(notice.as_ref(), render_repl_text(&outcome));
         let is_error = outcome.error.is_some();
         let mut result = text_result(repl_output(&code, &outcome), text, is_error);
         if let Ok(mut guard) = images.lock() {
@@ -406,6 +705,7 @@ mod tests {
             stdout: rs(stdout),
             stderr: rs(stderr),
             error: error.map(rs),
+            context_recreated: false,
         }
     }
 
@@ -712,7 +1012,7 @@ mod tests {
                 "properties": {
                     "code": {
                         "type": "string",
-                        "description": "JavaScript code to execute. Supports top-level await. State persists across calls."
+                        "description": "JavaScript code to execute. Supports top-level await. State persists across calls within the same active session, and resets on session resume, runtime restart, or worktree switch."
                     },
                     "description": {
                         "type": "string",
@@ -1798,7 +2098,8 @@ mod tests {
     async fn sync_hang_is_interrupted_and_the_context_survives() {
         let tool = ReplTool {
             provider: Arc::new(crate::engine::code_mode::runtime::InProcessCodeModeSessionProvider),
-            handle: tokio::sync::Mutex::new(None),
+            runtime: Arc::new(ReplRuntimeController::default()),
+            scope: None,
             input_schema: repl_input_schema(),
         };
         let ctx = repl_ctx(Default::default());
@@ -1916,5 +2217,387 @@ mod tests {
             .unwrap();
         let text = String::from_utf8(text_of(&cycle).to_node_utf8()).unwrap();
         assert!(text.contains("[Circular *1]"), "{text}");
+    }
+
+    fn repl_tool_with_runtime(runtime: &Arc<ReplRuntimeController>) -> Arc<dyn Tool> {
+        let mut tools = vec![create_repl_tool(Arc::new(
+            crate::engine::code_mode::runtime::InProcessCodeModeSessionProvider,
+        ))];
+        rebind_tools_repl_scope(&mut tools, runtime, None);
+        tools.pop().unwrap()
+    }
+
+    #[tokio::test]
+    async fn fresh_session_first_and_subsequent_repl_calls_emit_no_reset_notice() {
+        let runtime = Arc::new(ReplRuntimeController::default());
+        let tool = repl_tool_with_runtime(&runtime);
+        let ctx = repl_ctx(Default::default());
+        let first = tool
+            .call(rjson!({ "code": "const saved = 41; saved" }), &ctx, None)
+            .await
+            .unwrap();
+        let first_text = String::from_utf8(text_of(&first).to_node_utf8()).unwrap();
+        assert_eq!(first_text, "41");
+        assert!(!first_text.contains("[Note:"), "{first_text}");
+
+        let second = tool
+            .call(rjson!({ "code": "saved + 1" }), &ctx, None)
+            .await
+            .unwrap();
+        let second_text = String::from_utf8(text_of(&second).to_node_utf8()).unwrap();
+        assert_eq!(second_text, "42");
+        assert!(!second_text.contains("[Note:"), "{second_text}");
+    }
+
+    #[tokio::test]
+    async fn resumed_and_forked_scopes_prepend_reset_notice_once_even_when_reference_error_occurs()
+    {
+        let resumed_runtime = Arc::new(ReplRuntimeController::default());
+        resumed_runtime.seed_root_notice(ReplResetNotice::SessionResumed);
+        let resumed_tool = repl_tool_with_runtime(&resumed_runtime);
+        let ctx = repl_ctx(Default::default());
+        let first_resumed = resumed_tool
+            .call(rjson!({ "code": "saved" }), &ctx, None)
+            .await
+            .unwrap();
+        assert_eq!(first_resumed.serializable.is_error, Some(true));
+        let first_resumed_text = String::from_utf8(text_of(&first_resumed).to_node_utf8()).unwrap();
+        assert!(
+            first_resumed_text.starts_with(
+                "[Note: The REPL environment was reset on session resume; in-memory variables from earlier turns were not preserved.]\n\n"
+            ),
+            "{first_resumed_text}"
+        );
+        assert!(
+            first_resumed_text.contains("ReferenceError: saved is not defined"),
+            "{first_resumed_text}"
+        );
+
+        let second_resumed = resumed_tool
+            .call(rjson!({ "code": "const saved = 99; saved" }), &ctx, None)
+            .await
+            .unwrap();
+        let second_resumed_text =
+            String::from_utf8(text_of(&second_resumed).to_node_utf8()).unwrap();
+        assert_eq!(second_resumed_text, "99");
+
+        let forked_runtime = Arc::new(ReplRuntimeController::default());
+        forked_runtime.seed_root_notice(ReplResetNotice::ForkedContext);
+        let forked_tool = repl_tool_with_runtime(&forked_runtime);
+        let first_forked = forked_tool
+            .call(
+                rjson!({ "code": "const branchVal = 7; branchVal" }),
+                &ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        let first_forked_text = String::from_utf8(text_of(&first_forked).to_node_utf8()).unwrap();
+        assert_eq!(
+            first_forked_text,
+            "[Note: The REPL environment starts fresh in this forked context; in-memory variables from earlier turns were not preserved, and the parent session's REPL state is unaffected.]\n\n7"
+        );
+        let second_forked = forked_tool
+            .call(rjson!({ "code": "branchVal + 1" }), &ctx, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(text_of(&second_forked).to_node_utf8()).unwrap(),
+            "8"
+        );
+    }
+
+    #[tokio::test]
+    async fn workdir_switch_clears_persistent_state_and_emits_stale_path_notice_once() {
+        let unused_runtime = Arc::new(ReplRuntimeController::default());
+        assert!(
+            !unused_runtime
+                .on_workdir_changed(&crate::runtime_values::RuntimePath::from("/repo/wt-unused")),
+            "switching directories before REPL was ever used must not report cleared state"
+        );
+        let unused_tool = repl_tool_with_runtime(&unused_runtime);
+        let ctx = repl_ctx(Default::default());
+        let unused_first = unused_tool
+            .call(rjson!({ "code": "1 + 2" }), &ctx, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(text_of(&unused_first).to_node_utf8()).unwrap(),
+            "3"
+        );
+
+        let runtime = Arc::new(ReplRuntimeController::default());
+        let tool = repl_tool_with_runtime(&runtime);
+        let established = tool
+            .call(
+                rjson!({ "code": "const cachedPath = './src/old.ts'; cachedPath" }),
+                &ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(text_of(&established).to_node_utf8()).unwrap(),
+            "./src/old.ts"
+        );
+
+        assert!(
+            runtime.on_workdir_changed(&crate::runtime_values::RuntimePath::from(
+                "/repo/wt-feature"
+            ))
+        );
+
+        let after_switch = tool
+            .call(rjson!({ "code": "typeof cachedPath" }), &ctx, None)
+            .await
+            .unwrap();
+        let after_switch_text = String::from_utf8(text_of(&after_switch).to_node_utf8()).unwrap();
+        assert_eq!(
+            after_switch_text,
+            "[Note: Working directory changed to /repo/wt-feature; persistent REPL state was cleared, and previously cached relative or old-directory paths may be stale.]\n\nundefined"
+        );
+
+        let follow_up = tool
+            .call(rjson!({ "code": "10 + 5" }), &ctx, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(text_of(&follow_up).to_node_utf8()).unwrap(),
+            "15"
+        );
+    }
+
+    #[tokio::test]
+    async fn unexpected_runtime_actor_exit_recreates_empty_context_and_notifies_once_unlike_timeout(
+    ) {
+        use crate::engine::code_mode::runtime::InProcessReplHandle;
+        use crate::engine::code_mode::session::{
+            CodeModeSession, CodeModeSessionDelegate, CodeModeSessionProviderFuture,
+            CodeModeSessionResultFuture,
+        };
+
+        struct InspectableInProcessProvider {
+            last_handle: Mutex<Option<Arc<InProcessReplHandle>>>,
+        }
+
+        impl CodeModeSessionProvider for InspectableInProcessProvider {
+            fn create_session<'a>(
+                &'a self,
+                delegate: Arc<dyn CodeModeSessionDelegate>,
+            ) -> CodeModeSessionProviderFuture<'a> {
+                Box::pin(async move {
+                    let session: Arc<dyn CodeModeSession> = Arc::new(
+                        crate::engine::code_mode::runtime::InProcessCodeModeSession::with_delegate(
+                            delegate,
+                        ),
+                    );
+                    Ok(session)
+                })
+            }
+
+            fn create_repl_session<'a>(
+                &'a self,
+            ) -> CodeModeSessionResultFuture<'a, Arc<dyn ReplSessionHandle>> {
+                let handle = Arc::new(InProcessReplHandle::default());
+                *self.last_handle.lock().unwrap() = Some(handle.clone());
+                Box::pin(async move {
+                    let out: Arc<dyn ReplSessionHandle> = handle;
+                    Ok(out)
+                })
+            }
+        }
+
+        let provider = Arc::new(InspectableInProcessProvider {
+            last_handle: Mutex::new(None),
+        });
+        let tool = create_repl_tool(provider.clone());
+        let ctx = repl_ctx(Default::default());
+
+        let first = tool
+            .call(
+                rjson!({ "code": "const token = 'alive'; token" }),
+                &ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(text_of(&first).to_node_utf8()).unwrap(),
+            "alive"
+        );
+
+        let handle = provider
+            .last_handle
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("handle created");
+        handle.drop_actor_for_test().await;
+
+        let recreated = tool
+            .call(rjson!({ "code": "typeof token" }), &ctx, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(text_of(&recreated).to_node_utf8()).unwrap(),
+            "[Note: The REPL runtime restarted and its environment was reset; in-memory variables from earlier calls were not preserved.]\n\nundefined"
+        );
+
+        let rebuilt = tool
+            .call(
+                rjson!({ "code": "const token = 'rebuilt'; token" }),
+                &ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(text_of(&rebuilt).to_node_utf8()).unwrap(),
+            "rebuilt"
+        );
+
+        // A script timeout interrupts only the running script; the existing JS
+        // context survives and must not emit a false reset notice afterward.
+        let timed_out = tool
+            .call(rjson!({ "code": "for(;;) {}", "timeout": 120 }), &ctx, None)
+            .await
+            .unwrap();
+        assert_eq!(timed_out.serializable.is_error, Some(true));
+        let after_timeout = tool
+            .call(rjson!({ "code": "token" }), &ctx, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(text_of(&after_timeout).to_node_utf8()).unwrap(),
+            "rebuilt"
+        );
+    }
+
+    #[tokio::test]
+    async fn rebound_subagent_scopes_isolate_globals_and_isolated_cwd_survives_parent_workdir_switch(
+    ) {
+        use crate::tools::builtins::tool_search::ExposureOverrideTool;
+        use crate::types::tool::ToolExposure;
+
+        let runtime = Arc::new(ReplRuntimeController::default());
+        let base = ExposureOverrideTool::wrap(
+            create_repl_tool(Arc::new(
+                crate::engine::code_mode::runtime::InProcessCodeModeSessionProvider,
+            )),
+            ToolExposure::Direct,
+        );
+        let mut root_tools = vec![base];
+        rebind_tools_repl_scope(&mut root_tools, &runtime, None);
+        let root_repl = root_tools[0].clone();
+
+        runtime.ensure_subagent_scope(&rs("child-shared-cwd"), false, None);
+        let mut child_shared_tools = root_tools.clone();
+        rebind_tools_repl_scope(
+            &mut child_shared_tools,
+            &runtime,
+            Some(rs("child-shared-cwd")),
+        );
+        let child_shared_repl = child_shared_tools[0].clone();
+
+        runtime.ensure_subagent_scope(
+            &rs("child-worktree"),
+            true,
+            Some(ReplResetNotice::ForkedContext),
+        );
+        let mut child_isolated_tools = root_tools.clone();
+        rebind_tools_repl_scope(
+            &mut child_isolated_tools,
+            &runtime,
+            Some(rs("child-worktree")),
+        );
+        let child_isolated_repl = child_isolated_tools[0].clone();
+
+        let ctx = repl_ctx(Default::default());
+        let r1 = root_repl
+            .call(
+                rjson!({ "code": "globalThis.scopeOwner = 'root'; globalThis.scopeOwner" }),
+                &ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(text_of(&r1).to_node_utf8()).unwrap(),
+            "root"
+        );
+
+        let c1 = child_shared_repl
+            .call(
+                rjson!({ "code": "const seen = typeof globalThis.scopeOwner; globalThis.scopeOwner = 'child-shared'; seen + ':' + globalThis.scopeOwner" }),
+                &ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(text_of(&c1).to_node_utf8()).unwrap(),
+            "undefined:child-shared"
+        );
+
+        let c2 = child_isolated_repl
+            .call(
+                rjson!({ "code": "const seen = typeof globalThis.scopeOwner; globalThis.scopeOwner = 'child-worktree'; seen + ':' + globalThis.scopeOwner" }),
+                &ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(text_of(&c2).to_node_utf8()).unwrap(),
+            "[Note: The REPL environment starts fresh in this forked context; in-memory variables from earlier turns were not preserved, and the parent session's REPL state is unaffected.]\n\nundefined:child-worktree"
+        );
+
+        // Parent globals stay untouched by both children.
+        let r_check = root_repl
+            .call(rjson!({ "code": "globalThis.scopeOwner" }), &ctx, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(text_of(&r_check).to_node_utf8()).unwrap(),
+            "root"
+        );
+
+        // Switching parent workdir clears root and non-isolated child, but
+        // leaves the isolated-worktree child's persistent state untouched.
+        assert!(runtime
+            .on_workdir_changed(&crate::runtime_values::RuntimePath::from("/repo/wt-parent")));
+
+        let r_after = root_repl
+            .call(
+                rjson!({ "code": "typeof globalThis.scopeOwner" }),
+                &ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(String::from_utf8(text_of(&r_after).to_node_utf8())
+            .unwrap()
+            .ends_with("\n\nundefined"));
+
+        let c_shared_after = child_shared_repl
+            .call(
+                rjson!({ "code": "typeof globalThis.scopeOwner" }),
+                &ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(String::from_utf8(text_of(&c_shared_after).to_node_utf8())
+            .unwrap()
+            .ends_with("\n\nundefined"));
+
+        let c_isolated_after = child_isolated_repl
+            .call(rjson!({ "code": "globalThis.scopeOwner" }), &ctx, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(text_of(&c_isolated_after).to_node_utf8()).unwrap(),
+            "child-worktree"
+        );
     }
 }

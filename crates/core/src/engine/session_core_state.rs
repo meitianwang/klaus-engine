@@ -1446,6 +1446,28 @@ impl Session {
                 message: format!("Initial approval context could not be restored: {error:?}"),
             })?;
 
+        let initial_repl_notice = init
+            .initial_history
+            .as_deref()
+            .is_some_and(crate::tools::builtins::repl::messages_used_repl)
+            .then_some(crate::tools::builtins::repl::ReplResetNotice::SessionResumed);
+        let repl_runtime = Arc::new(crate::tools::builtins::repl::ReplRuntimeController::new(
+            initial_repl_notice,
+        ));
+        crate::tools::builtins::repl::rebind_tools_repl_scope(&mut init.tools, &repl_runtime, None);
+        let host_refresh_tools = init.refresh_tools.take().map(|refresh| {
+            let repl_runtime = repl_runtime.clone();
+            Arc::new(move || {
+                let mut refreshed = refresh();
+                crate::tools::builtins::repl::rebind_tools_repl_scope(
+                    &mut refreshed,
+                    &repl_runtime,
+                    None,
+                );
+                refreshed
+            }) as Arc<dyn Fn() -> Vec<super::AnyTool> + Send + Sync>
+        });
+
         let session = Arc::new(Session {
             id: id.clone(),
             meta,
@@ -1483,8 +1505,9 @@ impl Session {
             precompute: Arc::new(crate::engine::query::PrecomputeRegistry::default()),
             config: init.config.clone(),
             tools: init.tools.clone(),
+            repl_runtime,
             host_supplied_tools: AtomicBool::new(false),
-            host_refresh_tools: init.refresh_tools,
+            host_refresh_tools,
             workspace,
             workflow_journal_log: Mutex::new(init.prior_workflow_journal.unwrap_or_default()),
             has_workflow_tool,
@@ -2002,6 +2025,12 @@ impl Session {
     }
     pub(crate) fn set_cwd(&self, v: RuntimePath) {
         self.workspace.set_cwd(v);
+    }
+    pub(crate) fn seed_repl_reset_notice(
+        &self,
+        notice: crate::tools::builtins::repl::ReplResetNotice,
+    ) {
+        self.repl_runtime.seed_root_notice(notice);
     }
     pub(crate) fn history_snapshot(&self) -> Vec<Message> {
         self.conversation.history_snapshot()
@@ -5294,11 +5323,15 @@ impl Session {
             .lock_recover()
             .prefix_for_messages(&inherited)
             .checkpoint();
+        let repl_used = !inherited.is_empty()
+            && (crate::tools::builtins::repl::messages_used_repl(&inherited)
+                || self.repl_runtime.scope_ever_used(None));
         Ok(LiveSideTaskSnapshot {
             approval_context,
             source_thread_id: self.id.clone(),
             cwd: self.cwd_now(),
             history: inherited,
+            repl_used,
         })
     }
 
@@ -5370,6 +5403,13 @@ impl Session {
                 captured.checkpoint()
             }
         };
+        let has_compaction_boundary = history
+            .iter()
+            .any(|message| matches!(message, Message::CompactBoundary(_)));
+        let repl_used = !history.is_empty()
+            && (crate::tools::builtins::repl::messages_used_repl(&history)
+                || ((before_message_uuid.is_none() || has_compaction_boundary)
+                    && self.repl_runtime.scope_ever_used(None)));
         Ok(LiveForkSnapshot {
             approval_context,
             planning,
@@ -5379,6 +5419,7 @@ impl Session {
             source_thread_id: self.id.clone(),
             cwd: self.cwd_now(),
             history,
+            repl_used,
         })
     }
 

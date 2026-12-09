@@ -792,11 +792,16 @@ impl Session {
 
     /// Switch the live cwd. When using the engine's default (cwd-derived) system
     /// prompt, rebuild it so its env/git context reflects the new directory.
-    pub(crate) fn switch_cwd(&self, to: RuntimePath) {
+    /// Clears any active persistent REPL runtime state pinned to the prior
+    /// working directory and returns `true` when the root session had prior or
+    /// active REPL state.
+    pub(crate) fn switch_cwd(&self, to: RuntimePath) -> bool {
+        let repl_cleared = self.repl_runtime.on_workdir_changed(&to);
         self.set_cwd(to);
         // Drop the checkpoint service pinned to the OLD directory.
         self.persistence.clear_checkpoint_service();
         self.rebuild_default_system_prompt();
+        repl_cleared
     }
 
     pub(crate) fn rebuild_default_system_prompt(&self) {
@@ -904,12 +909,19 @@ impl Session {
                 hook_based: Some(true),
             }));
             self.workspace.set_original_cwd(original);
-            self.switch_cwd(hook_path.clone());
+            let repl_cleared = self.switch_cwd(hook_path.clone());
             self.persist_worktree_state().await;
+            let mut message =
+                RuntimeString::from(format!("Entered host-managed worktree \"{slug}\"."));
+            if repl_cleared {
+                message = message.concat(&RuntimeString::from(
+                    " Persistent REPL state was cleared; previously cached relative or old-directory paths may be stale.",
+                ));
+            }
             return Ok(WorktreeEnterResult {
                 worktree_path: hook_path,
                 worktree_branch: None,
-                message: RuntimeString::from(format!("Entered host-managed worktree \"{slug}\".")),
+                message,
             });
         }
 
@@ -933,20 +945,26 @@ impl Session {
             hook_based: None,
         }));
         self.workspace.set_original_cwd(original);
-        self.switch_cwd(created.worktree_path.clone());
+        let repl_cleared = self.switch_cwd(created.worktree_path.clone());
         self.persist_worktree_state().await;
+        let mut message = if created.existed {
+            RuntimeString::from(format!("Resumed worktree \"{slug}\" on branch "))
+                .concat(&created.worktree_branch)
+                .concat(&RuntimeString::from("."))
+        } else {
+            RuntimeString::from(format!("Created worktree \"{slug}\" on branch "))
+                .concat(&created.worktree_branch)
+                .concat(&RuntimeString::from("."))
+        };
+        if repl_cleared {
+            message = message.concat(&RuntimeString::from(
+                " Persistent REPL state was cleared; previously cached relative or old-directory paths may be stale.",
+            ));
+        }
         Ok(WorktreeEnterResult {
             worktree_path: created.worktree_path,
             worktree_branch: Some(created.worktree_branch.clone()),
-            message: if created.existed {
-                RuntimeString::from(format!("Resumed worktree \"{slug}\" on branch "))
-                    .concat(&created.worktree_branch)
-                    .concat(&RuntimeString::from("."))
-            } else {
-                RuntimeString::from(format!("Created worktree \"{slug}\" on branch "))
-                    .concat(&created.worktree_branch)
-                    .concat(&RuntimeString::from("."))
-            },
+            message,
         })
     }
 
@@ -968,7 +986,7 @@ impl Session {
         // `Keep` and `Remove` exits.
         self.workspace.set_worktree(None);
         // Restore cwd, so we never stand inside a directory we then remove.
-        self.switch_cwd(original_cwd.clone());
+        let repl_cleared = self.switch_cwd(original_cwd.clone());
         self.workspace.set_original_cwd(original_cwd.clone());
 
         let mut action = action;
@@ -998,26 +1016,32 @@ impl Session {
             }
         }
         self.persist_worktree_state().await;
+        let mut message = match action {
+            WorktreeExitAction::Remove => RuntimeString::from("Exited and removed worktree \"")
+                .concat(&wt.worktree_name)
+                .concat(&RuntimeString::from("\".")),
+            WorktreeExitAction::Keep if removal_blocked => {
+                RuntimeString::from("Exited worktree \"")
+                    .concat(&wt.worktree_name)
+                    .concat(&RuntimeString::from(
+                        "\". It was NOT removed: another session is still working in it.",
+                    ))
+            }
+            WorktreeExitAction::Keep => RuntimeString::from("Exited worktree \"")
+                .concat(&wt.worktree_name)
+                .concat(&RuntimeString::from("\" (kept on disk).")),
+        };
+        if repl_cleared {
+            message = message.concat(&RuntimeString::from(
+                " Persistent REPL state was cleared; previously cached relative or old-directory paths may be stale.",
+            ));
+        }
         Ok(WorktreeExitResult {
             action,
             original_cwd,
             worktree_path: wt.worktree_path.clone(),
             worktree_branch: wt.worktree_branch.clone(),
-            message: match action {
-                WorktreeExitAction::Remove => RuntimeString::from("Exited and removed worktree \"")
-                    .concat(&wt.worktree_name)
-                    .concat(&RuntimeString::from("\".")),
-                WorktreeExitAction::Keep if removal_blocked => {
-                    RuntimeString::from("Exited worktree \"")
-                        .concat(&wt.worktree_name)
-                        .concat(&RuntimeString::from(
-                            "\". It was NOT removed: another session is still working in it.",
-                        ))
-                }
-                WorktreeExitAction::Keep => RuntimeString::from("Exited worktree \"")
-                    .concat(&wt.worktree_name)
-                    .concat(&RuntimeString::from("\" (kept on disk).")),
-            },
+            message,
         })
     }
 

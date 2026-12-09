@@ -251,6 +251,15 @@ impl Tool for OrchestrationPlannerGateTool {
             inner: self.inner.rebind_native_mcp(replacement),
         })
     }
+    fn rebind_repl_scope(
+        &self,
+        runtime: Arc<crate::tools::builtins::repl::ReplRuntimeController>,
+        scope: Option<RuntimeString>,
+    ) -> Option<Arc<dyn Tool>> {
+        self.inner
+            .rebind_repl_scope(runtime, scope)
+            .map(|inner| Arc::new(Self { inner }) as Arc<dyn Tool>)
+    }
     fn browser_dependency_persistence(&self) -> Option<BrowserDependencyPersistence> {
         self.inner.browser_dependency_persistence()
     }
@@ -653,6 +662,18 @@ impl Tool for OrchestratedExecutorGuardTool {
         Arc::new(Self {
             inner: self.inner.rebind_native_mcp(replacement),
             guard: self.guard.clone(),
+        })
+    }
+    fn rebind_repl_scope(
+        &self,
+        runtime: Arc<crate::tools::builtins::repl::ReplRuntimeController>,
+        scope: Option<RuntimeString>,
+    ) -> Option<Arc<dyn Tool>> {
+        self.inner.rebind_repl_scope(runtime, scope).map(|inner| {
+            Arc::new(Self {
+                inner,
+                guard: self.guard.clone(),
+            }) as Arc<dyn Tool>
         })
     }
     fn unwrap_orchestration_guard(&self) -> Option<Arc<dyn Tool>> {

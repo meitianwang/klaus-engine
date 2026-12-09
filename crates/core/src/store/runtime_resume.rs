@@ -829,6 +829,7 @@ pub(crate) fn load(
     let mut billable = true;
     let mut billing_meta_seen = false;
     let mut question_slots = Vec::new();
+    let mut pre_window_repl_used = false;
     for (index, row) in rows.iter().enumerate() {
         check(cancelled)?;
         if row.event.as_deref() == Some("approval_parent_history") && Some(index) != approval_start
@@ -885,6 +886,13 @@ pub(crate) fn load(
         }
         state.push(&item);
         collect_history_metadata(&item, &mut billable, &mut users, &mut usage);
+        if !has_rollback
+            && index < evidence_start
+            && !pre_window_repl_used
+            && crate::tools::builtins::repl::rollout_item_used_repl(&item)
+        {
+            pre_window_repl_used = true;
+        }
         if index == model_start && model_start > 0 {
             // These are the original typed answers still present immediately
             // before replacement, in their actual projection order.
@@ -962,6 +970,10 @@ pub(crate) fn load(
         }
     }
     let messages = project_for_prompt(&model_items);
+    let is_side_task = meta.role == Some(crate::schemas::rollout::SessionRole::SideTask);
+    let repl_used = pre_window_repl_used
+        || crate::tools::builtins::repl::rollout_used_repl(&recovery_items, is_side_task)
+        || crate::tools::builtins::repl::messages_used_repl(&messages);
     check(cancelled)?;
     Ok(RuntimeResumeResult {
         meta,
@@ -973,6 +985,7 @@ pub(crate) fn load(
         persisted_user_uuids: users,
         hidden_context_message_ids,
         usage,
+        repl_used,
     })
 }
 

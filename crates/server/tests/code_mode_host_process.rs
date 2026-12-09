@@ -373,6 +373,122 @@ async fn every_session_of_one_provider_shares_the_host_but_not_its_values(host: 
     );
 }
 
+#[cfg(unix)]
+async fn killing_the_host_process_respawns_repl_and_flags_context_recreation_once(
+    host: &ProcessHost,
+) {
+    use klaus_agent_core::engine::code_mode::session::ReplExecRequest;
+    use std::os::unix::fs::PermissionsExt;
+
+    let real_host = host_program();
+    assert!(real_host.exists(), "{real_host:?}");
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let pid_file = scratch.path().join("host.pid");
+    let wrapper = scratch.path().join("host-wrapper.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\necho $$ > \"{}\"\nexec \"{}\" \"$@\"\n",
+            pid_file.display(),
+            real_host.display()
+        ),
+    )
+    .expect("wrapper written");
+    let mut perms = std::fs::metadata(&wrapper)
+        .expect("wrapper metadata")
+        .permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&wrapper, perms).expect("wrapper executable");
+
+    let provider = ProcessOwnedCodeModeSessionProvider::with_host_program(host.context(), wrapper)
+        .without_in_process_fallback();
+    let repl = provider
+        .create_repl_session()
+        .await
+        .expect("host repl session opens");
+    let signal = CancellationToken::new();
+
+    let first = repl
+        .execute(
+            ReplExecRequest {
+                code: rs("const memo = 'before-crash'; memo"),
+                timeout_ms: 10_000,
+                tools: Vec::new(),
+            },
+            None,
+            &signal,
+        )
+        .await
+        .expect("first eval succeeds");
+    assert_eq!(first.result_text, rs("before-crash"));
+    assert!(!first.context_recreated);
+
+    let first_pid = std::fs::read_to_string(&pid_file)
+        .expect("pid file exists")
+        .trim()
+        .to_string();
+    assert!(!first_pid.is_empty());
+    let kill_status = std::process::Command::new("kill")
+        .args(["-9", &first_pid])
+        .status()
+        .expect("kill runs");
+    assert!(kill_status.success(), "kill -9 {first_pid} must succeed");
+
+    // Allow the reader loop to observe EOF on the dead pipe before the next
+    // call so `connection()` deterministically respawns a fresh host process.
+    let mut recreated = None;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        if let Ok(outcome) = repl
+            .execute(
+                ReplExecRequest {
+                    code: rs("typeof memo"),
+                    timeout_ms: 10_000,
+                    tools: Vec::new(),
+                },
+                None,
+                &signal,
+            )
+            .await
+        {
+            recreated = Some(outcome);
+            break;
+        }
+    }
+    let recreated = recreated.expect("host respawns and serves the next REPL call");
+    assert_eq!(recreated.result_text, rs("undefined"));
+    assert!(
+        recreated.context_recreated,
+        "respawning an empty host generation must surface context_recreated once"
+    );
+    let second_pid = std::fs::read_to_string(&pid_file)
+        .expect("pid file updated")
+        .trim()
+        .to_string();
+    assert_ne!(
+        first_pid, second_pid,
+        "a fresh host process must be spawned"
+    );
+
+    let follow_up = repl
+        .execute(
+            ReplExecRequest {
+                code: rs("const memo = 'after-crash'; memo"),
+                timeout_ms: 10_000,
+                tools: Vec::new(),
+            },
+            None,
+            &signal,
+        )
+        .await
+        .expect("follow-up eval succeeds");
+    assert_eq!(follow_up.result_text, rs("after-crash"));
+    assert!(
+        !follow_up.context_recreated,
+        "recreation notice must fire only once per host respawn"
+    );
+}
+
 /// One runtime and one process supervisor serve every case: the supervisor is a
 /// process-level singleton bound to the runtime that initialized it, so the
 /// carrier's cases share a single harness instead of each building their own.
@@ -386,6 +502,8 @@ fn the_code_mode_host_carrier_serves_an_engine_end_to_end() {
         every_session_of_one_provider_shares_the_host_but_not_its_values(&host).await;
         a_missing_host_program_falls_back_to_the_in_process_carrier(&host).await;
         a_missing_host_program_fails_when_isolation_is_required(&host).await;
+        #[cfg(unix)]
+        killing_the_host_process_respawns_repl_and_flags_context_recreation_once(&host).await;
         host.stop();
     });
 }

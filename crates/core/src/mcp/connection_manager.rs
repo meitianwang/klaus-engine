@@ -562,6 +562,18 @@ impl Tool for RenamedTool {
             name: self.name.clone(),
         })
     }
+    fn rebind_repl_scope(
+        &self,
+        runtime: Arc<crate::tools::builtins::repl::ReplRuntimeController>,
+        scope: Option<RuntimeString>,
+    ) -> Option<Arc<dyn Tool>> {
+        self.inner.rebind_repl_scope(runtime, scope).map(|inner| {
+            Arc::new(Self {
+                inner,
+                name: self.name.clone(),
+            }) as Arc<dyn Tool>
+        })
+    }
     fn approval_metadata(&self) -> Option<crate::types::permission::ApprovalActionMetadata> {
         self.inner.approval_metadata().map(|mut metadata| {
             metadata.registered_tool_name = self.name.clone();

@@ -3505,10 +3505,17 @@ impl Agent {
                 })?
                 .prefix_for_messages(&inherited)
                 .checkpoint();
+        let repl_used = !inherited.is_empty()
+            && (crate::tools::builtins::repl::messages_used_repl(&inherited)
+                || crate::tools::builtins::repl::rollout_used_repl(
+                    &resumed.raw_items,
+                    resumed.meta.role == Some(SessionRole::SideTask),
+                ));
         self.start_side_task(
             resumed.meta.id,
             inherited,
             approval_context,
+            repl_used,
             sopts,
             Some(store),
         )
@@ -3528,6 +3535,7 @@ impl Agent {
             snapshot.source_thread_id.clone(),
             snapshot.history.clone(),
             snapshot.approval_context.clone(),
+            snapshot.repl_used,
             sopts,
             store,
         )
@@ -3539,6 +3547,7 @@ impl Agent {
         parent_thread_id: RuntimeString,
         inherited: Vec<Message>,
         approval_context: super::approval_capture::ReviewParentCheckpoint,
+        repl_used: bool,
         mut sopts: StartSessionOptions,
         store: Option<Arc<dyn SessionStore>>,
     ) -> std::io::Result<Arc<Session>> {
@@ -3581,14 +3590,14 @@ impl Agent {
                     .unwrap_or_else(default_cwd),
             );
         }
-        match store {
+        let session = match store {
             Some(store) => {
                 // Persisted side task: its own rollout under the side thread id.
                 // The side-task role keeps it out of the default listing while
                 // close/resume and crash recovery rebuild it like any thread.
                 self.mint_new_thread_rollout(store, &mut sopts, SessionRole::SideTask)
                     .await?;
-                self.start_persisted_session(sopts).await
+                self.start_persisted_session(sopts).await?
             }
             None => {
                 // No session store: the ephemeral variant persists nothing.
@@ -3596,9 +3605,15 @@ impl Agent {
                 sopts.store = None;
                 self.try_start_session_async(sopts)
                     .await
-                    .map_err(SessionInitError::into_io_error)
+                    .map_err(SessionInitError::into_io_error)?
             }
+        };
+        if repl_used {
+            session.seed_repl_reset_notice(
+                crate::tools::builtins::repl::ReplResetNotice::ForkedContext,
+            );
         }
+        Ok(session)
     }
 
     /// Fork a persisted session into a new rollout while retaining the source
@@ -3665,6 +3680,11 @@ impl Agent {
         sopts.initial_setup_lifecycle = Some(SetupLifecycleSnapshot::default());
         sopts.initial_agent_memory_snapshot_decisions = Some(Vec::new());
         let session = self.open_session(store, sopts).await?;
+        if snapshot.repl_used {
+            session.seed_repl_reset_notice(
+                crate::tools::builtins::repl::ReplResetNotice::ForkedContext,
+            );
+        }
         session
             .planning_runtime()
             .inherit_from(&snapshot.planning, &snapshot.retained_planning_turns)
@@ -3827,6 +3847,12 @@ impl Agent {
         if sopts.cwd.is_none() && self.opts.cwd.is_none() {
             sopts.cwd = Some(RuntimePath::from(resumed.meta.cwd.clone()));
         }
+        let repl_used = !history.is_empty()
+            && (crate::tools::builtins::repl::messages_used_repl(&history)
+                || crate::tools::builtins::repl::rollout_used_repl(
+                    approval_slice,
+                    resumed.meta.role == Some(SessionRole::SideTask),
+                ));
         sopts.initial_history = Some(history);
         sopts.hidden_context_message_ids = None;
         sopts.session_role = Some(SessionRole::Main);
@@ -3839,6 +3865,11 @@ impl Agent {
         sopts.initial_setup_lifecycle = Some(SetupLifecycleSnapshot::default());
         sopts.initial_agent_memory_snapshot_decisions = Some(Vec::new());
         let session = self.open_session(store, sopts).await?;
+        if repl_used {
+            session.seed_repl_reset_notice(
+                crate::tools::builtins::repl::ReplResetNotice::ForkedContext,
+            );
+        }
         session
             .planning_runtime()
             .inherit_from(&planning_source, &retained_planning_turns)
@@ -3896,6 +3927,7 @@ impl Agent {
                     usage,
                     file_changes,
                     turn_index,
+                    repl_used,
                     ..
                 },
             rollout,
@@ -4098,6 +4130,11 @@ impl Agent {
             Ok(session) => session,
             Err(error) => return Err(rollout_guard.fail(error.into_io_error()).await),
         };
+        if repl_used {
+            session.seed_repl_reset_notice(
+                crate::tools::builtins::repl::ReplResetNotice::SessionResumed,
+            );
+        }
         session.restore_ordinary_parent_seed(&raw_items);
         if let Err(error) = session.restore_retained_goal_instructions(&raw_items).await {
             session.dispose().await;

@@ -246,6 +246,8 @@ pub struct ProcessOwnedReplSession {
     inner: Arc<SessionInner>,
     bridge: Arc<ReplBridgeDelegate>,
     next_exec_id: AtomicU64,
+    established_generation: AtomicU64,
+    pending_recreation_notice: AtomicBool,
 }
 
 impl ProcessOwnedReplSession {
@@ -262,6 +264,8 @@ impl ProcessOwnedReplSession {
             }),
             bridge,
             next_exec_id: AtomicU64::new(1),
+            established_generation: AtomicU64::new(0),
+            pending_recreation_notice: AtomicBool::new(false),
         }
     }
 
@@ -275,6 +279,12 @@ impl ProcessOwnedReplSession {
             .connection()
             .await
             .map_err(|error| String::from_utf8_lossy(&error.to_node_utf8()).into_owned())?;
+        let generation = binding.remote.generation;
+        let prior_generation = self.established_generation.load(Ordering::Acquire);
+        if prior_generation != 0 && prior_generation != generation {
+            self.pending_recreation_notice
+                .store(true, Ordering::Release);
+        }
         let exec_id = RuntimeString::from(format!(
             "repl-{}",
             self.next_exec_id.fetch_add(1, Ordering::Relaxed)
@@ -316,6 +326,9 @@ impl ProcessOwnedReplSession {
         let outcome = outcome.map_err(|error: RuntimeString| {
             String::from_utf8_lossy(&error.to_node_utf8()).into_owned()
         })?;
+        self.established_generation
+            .store(generation, Ordering::Release);
+        let context_recreated = self.pending_recreation_notice.swap(false, Ordering::AcqRel);
         Ok(ReplExecOutcome {
             result: outcome.result,
             result_defined: outcome.result_defined,
@@ -323,6 +336,7 @@ impl ProcessOwnedReplSession {
             stdout: outcome.stdout,
             stderr: outcome.stderr,
             error: outcome.error,
+            context_recreated,
         })
     }
 }

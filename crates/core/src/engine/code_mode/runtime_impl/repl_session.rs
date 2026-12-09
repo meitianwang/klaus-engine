@@ -282,6 +282,10 @@ pub struct ReplExecOutcome {
     pub stdout: RuntimeString,
     pub stderr: RuntimeString,
     pub error: Option<RuntimeString>,
+    /// True once when an already-established REPL runtime had to be recreated
+    /// after an unexpected runtime or host-process exit, dropping prior
+    /// in-memory globals.
+    pub context_recreated: bool,
 }
 
 enum ReplCommand {
@@ -1419,17 +1423,24 @@ struct ReplActor {
     events: TokioMutex<tokio_mpsc::UnboundedReceiver<ReplEvent>>,
 }
 
+#[derive(Default)]
+struct ReplActorSlot {
+    actor: Option<ReplActor>,
+    ever_established: bool,
+    pending_recreation_notice: bool,
+}
+
 /// A persistent per-session REPL runtime. Execs are serialized by the session
 /// (the tool is not concurrency-safe).
 pub(crate) struct ReplSession {
-    actor: TokioMutex<Option<ReplActor>>,
+    actor: TokioMutex<ReplActorSlot>,
     next_exec_id: AtomicU64,
 }
 
 impl Default for ReplSession {
     fn default() -> Self {
         Self {
-            actor: TokioMutex::new(None),
+            actor: TokioMutex::new(ReplActorSlot::default()),
             next_exec_id: AtomicU64::new(1),
         }
     }
@@ -1614,10 +1625,13 @@ impl ReplSession {
         signal: &CancellationToken,
     ) -> Result<ReplExecOutcome, String> {
         let mut slot = self.actor.lock().await;
-        let actor = match slot.take() {
-            Some(actor) => actor,
-            None => spawn_actor()?,
+        let (actor, spawned_fresh) = match slot.actor.take() {
+            Some(actor) => (actor, false),
+            None => (spawn_actor()?, true),
         };
+        if spawned_fresh && slot.ever_established {
+            slot.pending_recreation_notice = true;
+        }
         let budget_ms = request.timeout_ms;
         let tools = request
             .tools
@@ -1643,10 +1657,23 @@ impl ReplSession {
         } else {
             run_exec_loop(&actor, invoke, signal, budget_ms, exec_id).await
         };
-        if result.is_ok() {
-            *slot = Some(actor);
+        match result {
+            Ok(mut outcome) => {
+                slot.ever_established = true;
+                if slot.pending_recreation_notice {
+                    outcome.context_recreated = true;
+                    slot.pending_recreation_notice = false;
+                }
+                slot.actor = Some(actor);
+                Ok(outcome)
+            }
+            Err(error) => Err(error),
         }
-        result
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn drop_actor_for_test(&self) {
+        self.actor.lock().await.actor = None;
     }
 }
 
@@ -1755,5 +1782,6 @@ fn compose_outcome(
         stdout: done.stdout,
         stderr: done.stderr,
         error,
+        context_recreated: false,
     }
 }

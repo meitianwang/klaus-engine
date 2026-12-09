@@ -1698,6 +1698,12 @@ impl Session {
                     return;
                 }
             };
+            let child_repl_scope = RuntimeString::from(effective_agent_id.clone());
+            crate::tools::builtins::repl::rebind_tools_repl_scope(
+                &mut child_tools,
+                &this.repl_runtime,
+                Some(child_repl_scope.clone()),
+            );
             let available_dependencies: Vec<AnyTool> = match mcp_runtime.rebind_available(
                 base_tools.clone(), &child_tools, browser_capabilities.browser_tool_mapping.as_ref(),
             ) {
@@ -1910,6 +1916,33 @@ impl Session {
             } else {
                 Vec::new()
             };
+            let initial_subagent_repl_notice = if fork_path {
+                let parent_repl_scope = run_opts
+                    .parent_agent_id
+                    .as_deref()
+                    .map(RuntimeString::from);
+                (crate::tools::builtins::repl::messages_used_repl(&fork_seed)
+                    || this.repl_runtime.scope_ever_used(parent_repl_scope.as_ref()))
+                .then_some(crate::tools::builtins::repl::ReplResetNotice::ForkedContext)
+            } else if opts.resume.is_some()
+                && crate::tools::builtins::repl::messages_used_repl(&resume_history)
+            {
+                Some(crate::tools::builtins::repl::ReplResetNotice::SessionResumed)
+            } else if opts.resume.is_some()
+                && creation_snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot.in_fork_child
+                        && crate::tools::builtins::repl::messages_used_repl(&snapshot.fork_seed)
+                })
+            {
+                Some(crate::tools::builtins::repl::ReplResetNotice::ForkedContext)
+            } else {
+                None
+            };
+            this.repl_runtime.ensure_subagent_scope(
+                &child_repl_scope,
+                run_opts.cwd_override.is_some(),
+                initial_subagent_repl_notice,
+            );
 
             // Only the new directive belongs to this run. A continuation starts
             // with old history and publishes its received input after handoff.
