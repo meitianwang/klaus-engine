@@ -34,7 +34,7 @@ Brevity is very important as a default. You should be very concise (i.e. no more
 
 ### Final answer structure and style guidelines
 
-Your answer is being rendered by an application for the user as GitHub-flavored Markdown. Follow these rules exactly. Formatting should make results easy to scan, but not feel mechanical. Use judgment to decide how much structure adds value.
+Your answer is being rendered by an application for the user as GitHub-flavored Markdown with KaTeX (use LaTeX math for scientific/mathematical symbols and equations). Follow these rules exactly. Formatting should make results easy to scan, but not feel mechanical. Use judgment to decide how much structure adds value.
 
 **Section Headers**
 

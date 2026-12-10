@@ -3945,7 +3945,7 @@ fn pinned_prompt_prefix(source: bool) -> Result<RuntimeJson, String> {
     } else {
         (
             include_str!("../../tests/fixtures/prompt_policy/shared-prefix.json"),
-            "1190ea2cdd5d52e913b43e025778aa9d32bedda32c781a7064280b2260a17e3e",
+            "861b607d233b08c3e4e1d3ccadbcadd40235d9b08f889d874199c53c532b7e07",
         )
     };
     let value = runtime_json::parse(&RuntimeString::from(text))

@@ -965,7 +965,7 @@ fn bundled_commentary_flows_from_catalog_data_with_identical_bytes() {
     );
     assert_eq!(
         crate::prompt_catalog::bundled().revision,
-        RuntimeString::from("bundled-r12")
+        RuntimeString::from("bundled-r13")
     );
 }
 
@@ -1186,7 +1186,7 @@ fn for_route_binds_the_source_key_through_the_active_store() {
     );
 
     store.install((*bundled_before).clone());
-    assert_eq!(store.active().revision, RuntimeString::from("bundled-r12"));
+    assert_eq!(store.active().revision, RuntimeString::from("bundled-r13"));
 }
 
 mod store_refresh {
@@ -1251,7 +1251,7 @@ mod store_refresh {
         let store = PromptCatalogStore::load(Some(&dir));
         assert_eq!(
             store.active().revision.try_to_utf8().unwrap().as_str(),
-            "bundled-r12"
+            "bundled-r13"
         );
 
         let v1 = document("distributed-v1");
@@ -1374,7 +1374,7 @@ mod store_refresh {
         let store = PromptCatalogStore::load(Some(&dir));
         assert_eq!(
             store.active().revision.try_to_utf8().unwrap().as_str(),
-            "bundled-r12"
+            "bundled-r13"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -2164,4 +2164,44 @@ fn declared_layer_still_wins_over_a_model_pack() {
             .map(|p| p.layer),
         Some(FragmentLayer::ModelProfile)
     );
+}
+
+#[test]
+fn bundled_and_default_base_instructions_declare_katex_math_rendering() {
+    let generic = crate::context::system_prompt::BASE_INSTRUCTIONS;
+    assert!(generic.contains(
+        "GitHub-flavored Markdown with KaTeX (use LaTeX math for scientific/mathematical symbols and equations)"
+    ));
+
+    let raw = crate::runtime_values::runtime_json::parse(&RuntimeString::from(include_str!(
+        "bundled.json"
+    )))
+    .unwrap();
+    let fragments = raw
+        .as_object()
+        .unwrap()
+        .get("fragments")
+        .unwrap()
+        .as_object()
+        .unwrap();
+    let mut base_count = 0usize;
+    for (key, value) in fragments.entries() {
+        let key_str = key.try_to_utf8().unwrap();
+        if !key_str.starts_with("base-") {
+            continue;
+        }
+        base_count += 1;
+        let text = value.as_string().unwrap().try_to_utf8().unwrap();
+        assert!(
+            text.contains("GitHub-flavored Markdown with KaTeX"),
+            "{key_str} is missing the KaTeX Markdown rendering declaration"
+        );
+        if key_str.starts_with("base-gemini-") {
+            assert!(
+                !text.contains("Reserve LaTeX math for multi-term equations or formulas"),
+                "{key_str} still suppresses inline single-symbol LaTeX math"
+            );
+        }
+    }
+    assert_eq!(base_count, 28);
 }
