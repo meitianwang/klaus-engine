@@ -1,16 +1,18 @@
-//! Fast, low-overhead quota and plan reads for the active Antigravity account.
+//! Fast, low-overhead quota and plan reads across the Antigravity account pool.
 //!
-//! Usage queries touch only the single active head account (`entries[0]`) so
-//! standby accounts in the pool remain silent. For the active account, tier
-//! metadata (`loadCodeAssist`) is cached per credential generation, cold or
-//! forced reads issue `retrieveUserQuotaSummary` and `loadCodeAssist`
-//! concurrently, and the legacy per-model `retrieveUserQuota` request is
-//! skipped whenever the grouped summary already supplies percentage pools.
+//! Usage queries read every stored account in queue order concurrently so the
+//! popover displays each account's shared-pool allowance while isolating
+//! per-account failures. For each account, tier metadata (`loadCodeAssist`) is
+//! cached per credential generation, cold or forced reads issue
+//! `retrieveUserQuotaSummary` and `loadCodeAssist` concurrently, and the legacy
+//! per-model `retrieveUserQuota` request is skipped whenever the grouped
+//! summary already supplies percentage pools.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use futures::future::join_all;
 use klaus_agent_core::types::abort::AbortSignal;
 use serde_json::{json, Value};
 
@@ -168,6 +170,9 @@ fn is_terminal_credential_error(error: &str) -> bool {
 
 async fn fetch_account_usage(entry: &auth::StoredAccount, force: bool) -> Result<Value, String> {
     let generation = entry.generation.as_str();
+    if !force && auth::is_generation_disabled(generation) {
+        return Err("antigravity_account_disabled".into());
+    }
     let signal = AbortSignal::new();
     let project = super::project(Some(generation), &signal).await?;
     let cached_meta = if force {
@@ -293,38 +298,45 @@ pub(super) async fn usage(force: bool) -> Result<Value, String> {
             .await
             .unwrap_or_else(|_| Err("antigravity_catalog_timeout".into()));
     }
-    let label = current
-        .credential
-        .account
-        .as_deref()
-        .filter(|account| !account.is_empty())
-        .unwrap_or("Antigravity")
-        .to_string();
-    let outcome = tokio::time::timeout(ACCOUNT_USAGE_TIMEOUT, fetch_account_usage(current, force))
-        .await
-        .unwrap_or_else(|_| Err("antigravity_catalog_timeout".into()));
-    let row = match outcome {
-        Ok(mut row) => {
-            if let Some(obj) = row.as_object_mut() {
-                obj.insert("id".into(), json!(current.id));
-                obj.insert("label".into(), json!(label));
-                obj.insert("isCurrent".into(), json!(true));
-                obj.insert("state".into(), json!("ok"));
+    let rows: Vec<Value> = join_all(entries.into_iter().enumerate().map(
+        |(index, entry)| async move {
+            let label = entry
+                .credential
+                .account
+                .as_deref()
+                .filter(|account| !account.is_empty())
+                .unwrap_or("Antigravity")
+                .to_string();
+            let is_current = index == 0;
+            let outcome =
+                tokio::time::timeout(ACCOUNT_USAGE_TIMEOUT, fetch_account_usage(&entry, force))
+                    .await
+                    .unwrap_or_else(|_| Err("antigravity_catalog_timeout".into()));
+            match outcome {
+                Ok(mut row) => {
+                    if let Some(obj) = row.as_object_mut() {
+                        obj.insert("id".into(), json!(entry.id));
+                        obj.insert("label".into(), json!(label));
+                        obj.insert("isCurrent".into(), json!(is_current));
+                        obj.insert("state".into(), json!("ok"));
+                    }
+                    row
+                }
+                Err(error) => json!({
+                    "id": entry.id,
+                    "label": label,
+                    "isCurrent": is_current,
+                    "state": "error",
+                    "error": error,
+                }),
             }
-            row
-        }
-        Err(error) => json!({
-            "id": current.id,
-            "label": label,
-            "isCurrent": true,
-            "state": "error",
-            "error": error,
-        }),
-    };
-    let mut top = row.clone();
+        },
+    ))
+    .await;
+    let mut top = rows[0].clone();
     if let Some(obj) = top.as_object_mut() {
         obj.insert("signedIn".into(), json!(true));
-        obj.insert("accounts".into(), json!([row]));
+        obj.insert("accounts".into(), Value::Array(rows));
     }
     Ok(top)
 }
@@ -611,7 +623,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn multi_account_pool_queries_only_active_head_and_reuses_tier_cache() {
+    async fn multi_account_pool_queries_every_account_and_reuses_tier_cache() {
         let server = spawn_usage_server(40).await;
         let root = tempfile::tempdir().unwrap();
         super::super::set_config_root(root.path());
@@ -638,45 +650,77 @@ mod tests {
         server.calls.lock().unwrap().clear();
         let snap = usage(false).await.unwrap();
         let rows = snap["accounts"].as_array().unwrap();
-        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.len(), 3);
         assert_eq!(rows[0]["label"], "head@example.invalid");
         assert_eq!(rows[0]["isCurrent"], true);
         assert_eq!(rows[0]["state"], "ok");
+        assert_eq!(rows[1]["label"], "standby-1@example.invalid");
+        assert_eq!(rows[1]["isCurrent"], false);
+        assert_eq!(rows[1]["state"], "ok");
+        assert_eq!(rows[2]["label"], "standby-2@example.invalid");
+        assert_eq!(rows[2]["isCurrent"], false);
+        assert_eq!(rows[2]["state"], "ok");
         {
             let calls = server.calls.lock().unwrap();
-            assert!(
-                calls.iter().all(|(tok, _)| tok == "tok-head"),
-                "standby accounts must never be polled during usage reads: {calls:?}"
-            );
-            assert_eq!(
-                calls.len(),
-                2,
-                "cold head read runs summary + loadCodeAssist in parallel"
-            );
+            for token in ["tok-head", "tok-sb1", "tok-sb2"] {
+                let per_account = calls.iter().filter(|(tok, _)| tok == token).count();
+                assert_eq!(
+                    per_account, 2,
+                    "cold read runs summary + loadCodeAssist in parallel for {token}: {calls:?}"
+                );
+            }
+            assert_eq!(calls.len(), 6);
         }
 
-        // Warm read on the same head account sends only 1 RPC (`retrieveUserQuotaSummary`).
+        // Warm read across the pool sends only 1 RPC (`retrieveUserQuotaSummary`) per account.
         server.calls.lock().unwrap().clear();
         let warm = usage(false).await.unwrap();
+        assert_eq!(warm["accounts"].as_array().unwrap().len(), 3);
         assert_eq!(warm["accounts"][0]["label"], "head@example.invalid");
         {
             let calls = server.calls.lock().unwrap();
-            assert_eq!(calls.len(), 1);
-            assert!(calls[0].1.ends_with(":retrieveUserQuotaSummary"));
+            assert_eq!(calls.len(), 3);
+            assert!(calls
+                .iter()
+                .all(|(_, path)| path.ends_with(":retrieveUserQuotaSummary")));
         }
 
-        // Switching the active account switches usage queries to the newly promoted head only.
+        // Disabled standby generations report their disabled state without issuing upstream RPCs.
+        let disabled_gen = auth::accounts()
+            .into_iter()
+            .find(|entry| entry.credential.account.as_deref() == Some("standby-2@example.invalid"))
+            .unwrap()
+            .generation;
+        auth::mark_generation_disabled(&disabled_gen);
+        server.calls.lock().unwrap().clear();
+        let with_disabled = usage(false).await.unwrap();
+        let disabled_rows = with_disabled["accounts"].as_array().unwrap();
+        assert_eq!(disabled_rows.len(), 3);
+        assert_eq!(disabled_rows[0]["state"], "ok");
+        assert_eq!(disabled_rows[1]["state"], "ok");
+        assert_eq!(disabled_rows[2]["state"], "error");
+        assert_eq!(disabled_rows[2]["error"], "antigravity_account_disabled");
+        {
+            let calls = server.calls.lock().unwrap();
+            assert!(
+                calls.iter().all(|(tok, _)| tok != "tok-sb2"),
+                "non-forced reads should not re-poll a disabled generation: {calls:?}"
+            );
+        }
+        auth::clear_generation_disabled(&disabled_gen);
+
+        // Switching the active account reorders the queue and marks the new head current.
         auth::switch_account(&standby_id).await.unwrap();
         server.calls.lock().unwrap().clear();
         let switched = usage(false).await.unwrap();
-        assert_eq!(
-            switched["accounts"][0]["label"],
-            "standby-1@example.invalid"
-        );
-        {
-            let calls = server.calls.lock().unwrap();
-            assert!(calls.iter().all(|(tok, _)| tok == "tok-sb1"));
-        }
+        let switched_rows = switched["accounts"].as_array().unwrap();
+        assert_eq!(switched_rows.len(), 3);
+        assert_eq!(switched_rows[0]["label"], "standby-1@example.invalid");
+        assert_eq!(switched_rows[0]["isCurrent"], true);
+        assert_eq!(switched_rows[1]["label"], "head@example.invalid");
+        assert_eq!(switched_rows[1]["isCurrent"], false);
+        assert_eq!(switched_rows[2]["label"], "standby-2@example.invalid");
+        assert_eq!(switched_rows[2]["isCurrent"], false);
 
         auth::logout().await.unwrap();
         remove_process_environment_var("KLAUS_ANTIGRAVITY_API_URL");

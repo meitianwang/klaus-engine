@@ -2202,14 +2202,20 @@ async fn multi_account_usage_isolates_failures_and_native_media_search_rotate_on
     .await
     .unwrap();
 
-    // Multi-account usage queries only the active head account (`limited@`), never polling standby accounts.
+    // Multi-account usage queries every stored account in queue order, isolating failures without rotating.
     let quota = usage(false).await.unwrap();
     assert_eq!(quota["signedIn"], true);
     let rows = quota["accounts"].as_array().unwrap();
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.len(), 3);
     assert_eq!(rows[0]["label"], "limited@example.invalid");
     assert_eq!(rows[0]["isCurrent"], true);
     assert_eq!(rows[0]["state"], "ok");
+    assert_eq!(rows[1]["label"], "broken@example.invalid");
+    assert_eq!(rows[1]["isCurrent"], false);
+    assert_eq!(rows[1]["state"], "error");
+    assert_eq!(rows[2]["label"], "healthy@example.invalid");
+    assert_eq!(rows[2]["isCurrent"], false);
+    assert_eq!(rows[2]["state"], "ok");
     assert_eq!(
         auth::status()["account"],
         "limited@example.invalid",
