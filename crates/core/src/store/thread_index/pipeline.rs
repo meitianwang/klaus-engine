@@ -1,6 +1,7 @@
 //! Complete-record projection batches with bounded producer backpressure.
 use super::*;
 use crate::runtime_values::{runtime_codec, runtime_json, RuntimeJson};
+use sha2::Digest as _;
 use std::io::Write;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -24,6 +25,13 @@ pub(super) struct Step {
     /// still advances the checkpoint so one unprojectable record cannot wedge
     /// the whole history behind it.
     pub skip_item: bool,
+    /// SHA-256 of this record's raw rollout line bytes (the complete durable
+    /// line, before any display projection). History content is append-only and
+    /// lines are newline-delimited, so the raw bytes identify the stored item
+    /// exactly: an equal-length in-place rewrite changes this digest while a
+    /// size/mtime watermark cannot see it. Records with no persisted bytes
+    /// (undecodable, skipped) carry none and leave the revision unchanged.
+    pub source_digest: Option<[u8; 32]>,
 }
 
 pub(super) enum Payload {
@@ -152,10 +160,34 @@ fn prepare(
         summary: None,
         control: None,
         skip_item: false,
+        source_digest: None,
     };
     let Some(header) = step.header.as_ref() else {
         return Ok(step);
     };
+    // The durable line is the identity of one history record. Hashing the raw
+    // bytes here is O(line) with no JSON decode, and it is what makes a rewrite
+    // that preserves file size visible to the revision token.
+    source.seek(SeekFrom::Start(offset))?;
+    let mut hasher = sha2::Sha256::new();
+    let mut remaining = Read::by_ref(source).take(len);
+    let mut buffer = [0u8; 64 * 1024];
+    let mut read = 0u64;
+    loop {
+        let count = remaining.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+        read += count as u64;
+    }
+    if read != len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "rollout shrank during projection",
+        ));
+    }
+    step.source_digest = Some(hasher.finalize().into());
     if header.kind == "session_meta" {
         *skip_prefix =
             header.meta.as_ref().and_then(|meta| meta.role.as_deref()) == Some("side_task");

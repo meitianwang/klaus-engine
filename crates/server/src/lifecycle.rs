@@ -446,6 +446,7 @@ fn protocol_lifecycle_with_config_root(
     let read_store = store.clone();
     let stamp_store = store.clone();
     let page_store = read_store.clone();
+    let head_store = store.clone();
     let summary_store = store.clone();
     let profile_store = store.clone();
     let read_subagent_store = store.clone();
@@ -594,6 +595,16 @@ fn protocol_lifecycle_with_config_root(
                 })
             },
         )),
+        read_thread_history_head: Some(Arc::new(move |thread_id: String| {
+            let store = head_store.clone();
+            Box::pin(async move {
+                store
+                    .thread_history_head(&thread_id)
+                    .await
+                    .map_err(|error| Box::new(error) as BoxError)
+            }) as klaus_agent_protocol::server::ReadThreadHistoryHeadFuture
+        })
+            as klaus_agent_protocol::server::ReadThreadHistoryHead),
         read_subagent_history: Some(Arc::new(move |thread_id: String, agent_id: String| {
             let store = read_subagent_store.clone();
             Box::pin(async move {

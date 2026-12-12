@@ -468,9 +468,9 @@ async fn queued_workflow_children_keep_the_initiating_step_and_explicit_target_a
     assert_eq!(provider, "capture-b");
     assert_eq!(root_next.model, "capture-b");
     assert!(
-        root_next.system.iter().any(|part| part
-            .text
-            .contains("Proactive multi-agent delegation is active")),
+        root_next.system.iter().any(|part| part.text.contains(
+            "Any earlier instruction enabling proactive multi-agent delegation no longer applies"
+        )),
         "{:?}",
         root_next.system
     );

@@ -1200,6 +1200,10 @@ async fn run_turn(
                 return;
             }
         }
+        let compact_before = messages.iter().rev().find_map(|message| match message {
+            Message::CompactBoundary(boundary) => Some(boundary.uuid.clone()),
+            _ => None,
+        });
         if !prediction_query
             && !run_turn_compaction_check(
                 &shared,
@@ -1216,6 +1220,37 @@ async fn run_turn(
             .await
         {
             return;
+        }
+        let compact_after = messages.iter().rev().find_map(|message| match message {
+            Message::CompactBoundary(boundary) => Some(boundary.uuid.clone()),
+            _ => None,
+        });
+        if compact_before != compact_after {
+            // Inputs admitted while the compactor was running belong to the very
+            // next request, not to a later tool continuation.
+            if !run_turn_tool_results(
+                &shared,
+                &signal,
+                false,
+                &Vec::new(),
+                &[],
+                &final_usage,
+                &mut messages,
+                &mut turn_pdf_bytes,
+                &mut turn_pdf_documents,
+                &mut admitted_human_user_steer,
+            )
+            .await
+            {
+                return;
+            }
+            prepared = shared.prepare(
+                &messages,
+                &system_prompt,
+                effective_max_output,
+                &tool_specs,
+                Some(&turn_override),
+            );
         }
         // Compaction may have removed authoritative context after the first
         // request preparation. Restore it before crossing the provider boundary.

@@ -1,4 +1,6 @@
 use super::fork_snapshot;
+#[path = "session_pending_mcp_tests.rs"]
+mod pending_mcp_tests;
 #[path = "session_subagent_model_policy_tests.rs"]
 mod subagent_model_policy_tests;
 use super::forwarded_resume;

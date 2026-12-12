@@ -1476,6 +1476,7 @@ fn project_cached_prefix_messages(
             !crate::context::instruction_policy::is_workspace_instruction_projection(message)
                 && !crate::context::runtime_reminders::is_step(message)
                 && !is_user_display_system_message(message)
+                && !crate::engine::catalog_notification::is_catalog_notification(message)
         })
         .collect();
     if target_canonical.is_empty() {
@@ -1487,6 +1488,7 @@ fn project_cached_prefix_messages(
         if crate::context::instruction_policy::is_workspace_instruction_projection(snap_msg)
             || crate::context::runtime_reminders::is_step(snap_msg)
             || is_user_display_system_message(snap_msg)
+            || crate::engine::catalog_notification::is_catalog_notification(snap_msg)
         {
             continue;
         }
@@ -1509,6 +1511,7 @@ fn project_cached_prefix_messages(
     let end_exclusive = if rest.iter().all(|message| {
         crate::context::runtime_reminders::is_step(message)
             || is_user_display_system_message(message)
+            || crate::engine::catalog_notification::is_catalog_notification(message)
     }) {
         snapshot_messages.len()
     } else {

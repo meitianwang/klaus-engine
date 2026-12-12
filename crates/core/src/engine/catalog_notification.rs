@@ -119,7 +119,7 @@ fn message_uuid(message: &Message) -> Option<RuntimeString> {
     }
 }
 
-fn is_catalog_notification(message: &Message) -> bool {
+pub(crate) fn is_catalog_notification(message: &Message) -> bool {
     matches!(message, Message::User(user)
         if user.is_meta == Some(true)
         && user.content.len() == 1

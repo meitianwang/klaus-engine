@@ -89,6 +89,7 @@ const BROWSER_PRELUDE_SOURCE: &str = include_str!("vendor/browser-prelude.js");
 // prelude: helpers resolve their target at call time and fail with an
 // actionable message instead of a TypeError.
 const COMPUTER_PRELUDE_SOURCE: &str = include_str!("vendor/computer-prelude.js");
+const PENDING_MCP_SOURCE: &str = include_str!("vendor/pending-mcp.js");
 
 /// Captured console, the result formatter entry point and the context seal.
 const REPL_BOOTSTRAP_SOURCE: &str = r#"
@@ -455,6 +456,7 @@ fn bootstrap(scope: &mut v8::PinScope<'_, '_>) -> Result<(), RuntimeString> {
         REPL_BOOTSTRAP_SOURCE,
         BROWSER_PRELUDE_SOURCE,
         COMPUTER_PRELUDE_SOURCE,
+        PENDING_MCP_SOURCE,
     ] {
         eval_plain_script(scope, source)?;
     }
@@ -1045,18 +1047,18 @@ fn repl_tool_callback(
         let Some(state) = scope.get_slot_mut::<ReplRuntimeState>() else {
             return;
         };
-        let Some(tool) = state
+        if !state
             .enabled_tools
             .iter()
-            .find(|entry| entry.tool_name == tool_name)
-        else {
+            .any(|entry| entry.tool_name == tool_name)
+        {
             return;
-        };
+        }
         let id = state.next_tool_call_id;
         state.next_tool_call_id = state.next_tool_call_id.saturating_add(1);
         state.pending_tool_calls.insert(id, resolver);
-        state.pending_tool_order.push((id, tool.tool_name.clone()));
-        (tool.tool_name.clone(), state.event_tx.clone(), id)
+        state.pending_tool_order.push((id, tool_name.clone()));
+        (tool_name.clone(), state.event_tx.clone(), id)
     };
     let _ = event_tx.send(ReplEvent::ToolCall {
         id,

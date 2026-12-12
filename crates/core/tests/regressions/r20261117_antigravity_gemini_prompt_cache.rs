@@ -664,7 +664,13 @@ async fn antigravity_gemini_keeps_deferred_tools_out_of_declarations_and_invokes
         .collect();
     assert_eq!(
         step0_tool_names,
-        vec!["call_mcp_tool", "read", "tool_search", "update_plan"],
+        vec![
+            "call_mcp_tool",
+            "orchestrate_execution",
+            "read",
+            "tool_search",
+            "update_plan"
+        ],
         "deferred MCP tools must never bloat functionDeclarations"
     );
     assert_eq!(normal_calls[0].wire["tools"], normal_calls[1].wire["tools"]);
@@ -783,7 +789,7 @@ async fn large_deferred_catalog_stays_deferred_while_keeping_direct_tools_and_av
         .collect();
     assert_eq!(
         step0_decls,
-        vec!["call_mcp_tool", "read", "tool_search", "update_plan"],
+        vec!["call_mcp_tool", "orchestrate_execution", "read", "tool_search", "update_plan"],
         "direct tools and call_mcp_tool must stay visible while deferred catalogs remain out of functionDeclarations"
     );
     assert_eq!(

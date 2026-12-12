@@ -274,6 +274,97 @@ pub struct ManagedClient {
     lazy_stdio: Option<Arc<LazyStdioConnection>>,
     recoverable_remote: Option<Arc<RecoverableRemoteConnection>>,
     call_timeout_ms: u64,
+    /// Per-row pull-refresh state (throttle window + single-flight slot). One
+    /// `Arc` per logical connection row: clones of the same row share it, so a
+    /// session-wide refresh storm is one re-list regardless of which clone asks.
+    refresh_cell: Option<Arc<Mutex<ToolsRefreshSlot>>>,
+}
+
+/// Default minimum interval between host-driven `tools/list` pulls for one
+/// server when the caller does not force. Long enough that a chatty session
+/// costs at most a couple of extra round-trips a minute; short enough that a
+/// server whose catalog changed without pushing converges quickly.
+pub const MANAGED_TOOLS_REFRESH_THROTTLE_MS: i64 = 30_000;
+
+/// The result of one [`ManagedClient::refresh_tools`] attempt.
+#[derive(Clone)]
+pub struct ToolsRefreshOutcome {
+    /// Whether the model-visible tool set actually changed. A throttled skip or
+    /// an identical re-list reports `false`; a caller that rebuilds registrations
+    /// on change only needs to act when this is `true`.
+    pub changed: bool,
+    /// The refresh was skipped because the last attempt is still inside the
+    /// throttle window (only possible with `force: false`).
+    pub skipped_throttled: bool,
+    /// This outcome was inherited from an in-flight refresh another caller
+    /// claimed (single-flight ride-along), rather than produced by a re-list
+    /// this call started.
+    pub shared: bool,
+    /// The server answered with the SAME tool-name set in a different ORDER. No
+    /// re-wrap happened (the model-visible set is name-keyed and equivalent);
+    /// `changed` stays false so callers do not churn registrations over order.
+    pub reordered: bool,
+    /// The current wrapped tool set AFTER the attempt — the same view every
+    /// clone of this row sees, since the replacement happens in shared cells.
+    pub tools: Vec<Arc<dyn Tool>>,
+}
+
+impl std::fmt::Debug for ToolsRefreshOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `dyn Tool` has no Debug; report the model-visible names instead.
+        let names: Vec<String> = self
+            .tools
+            .iter()
+            .map(|t| t.name().try_to_utf8().unwrap_or_default())
+            .collect();
+        f.debug_struct("ToolsRefreshOutcome")
+            .field("changed", &self.changed)
+            .field("skipped_throttled", &self.skipped_throttled)
+            .field("shared", &self.shared)
+            .field("reordered", &self.reordered)
+            .field("tools", &names)
+            .finish()
+    }
+}
+
+/// Shared per-row refresh bookkeeping behind [`ManagedClient::refresh_tools`].
+struct ToolsRefreshSlot {
+    /// When the last real attempt was CLAIMED, in epoch ms. Skips that never
+    /// touched the server (throttle hits, standby-lazy deferrals) do not stamp
+    /// it, so they cannot starve the next real check.
+    last_attempt_ms: Option<i64>,
+    /// The in-flight winner's broadcast slot: `None` until the re-list settles,
+    /// then `Some(Ok(..))` / `Some(Err(..))`. Present only while a refresh owns
+    /// the single flight; losers subscribe instead of firing their own request.
+    inflight: Option<watch::Sender<Option<Result<ToolsRefreshOutcome, McpError>>>>,
+}
+
+/// Releases the single-flight slot if the winner's future dies before publishing
+/// (drop on cancellation, or a panic unwinding through the refresh). Waiters see
+/// the channel close and fall back to claiming the slot themselves instead of
+/// hanging on a dead winner. On the normal path the result is sent BEFORE this
+/// guard runs, so waiters inherit the verdict and the guard only clears the slot.
+struct RefreshSlotRelease {
+    cell: Arc<Mutex<ToolsRefreshSlot>>,
+    sender: Option<watch::Sender<Option<Result<ToolsRefreshOutcome, McpError>>>>,
+}
+
+impl Drop for RefreshSlotRelease {
+    fn drop(&mut self) {
+        let mut guard = self
+            .cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Only clear OUR slot: a newer claim may already own it. `Sender`s from
+        // the same channel compare equal on their identity.
+        if guard.inflight.as_ref().is_some_and(|slot| {
+            self.sender
+                .as_ref()
+                .is_some_and(|mine| mine.same_channel(slot))
+        }) {
+            guard.inflight = None;
+        }
+    }
 }
 
 enum RemoteLiveState {
@@ -502,9 +593,10 @@ impl RecoverableRemoteConnection {
                 );
             }));
         }
-        if !server_capabilities_tools_list_changed(client) {
-            return;
-        }
+        // The handler is installed regardless of the advertised `listChanged`
+        // capability: a server that pushes anyway gets its catalog refreshed
+        // immediately instead of waiting for a reconnect, and a server that never
+        // pushes still converges through the periodic pull refresh.
         let weak = Arc::downgrade(self);
         let client_handle = client.clone();
         client.set_notification_handler("notifications/tools/list_changed", Arc::new(move |_| {
@@ -658,6 +750,384 @@ impl ManagedClient {
     /// The current wrapped tool set (a snapshot; a live re-list may replace it).
     pub fn tools(&self) -> Vec<Arc<dyn Tool>> {
         self.tools.lock().unwrap().clone()
+    }
+
+    /// A placeholder row for a server whose dial is still in flight. Carries the
+    /// config so a snapshot consumer can reconcile pending names against their
+    /// declarations; when the dial settles the manager REPLACES the row with the
+    /// real one (whose push-listener callbacks point at its own cells) and
+    /// publishes a fresh full snapshot. Hosts read state from snapshots — never
+    /// from a stale clone — which is what makes replace-on-publish sound.
+    pub(crate) fn connecting_client(config: &McpServerConfig) -> ManagedClient {
+        let name = config_name(config).to_string();
+        let mut client = stated_client(&name, McpConnectionState::Connecting, None);
+        client.declaration = Some(config.clone());
+        client
+    }
+
+    /// Re-run `tools/list` against the live connection and replace this row's
+    /// catalog IN PLACE (through the shared cells, so every clone of THIS settled
+    /// row observes the new set). This is the pull half of directory freshness: servers that never
+    /// push `notifications/tools/list_changed` (capability flag false or absent)
+    /// still converge on a host-driven refresh.
+    ///
+    /// - `force=false` is an opportunistic refresh: a per-row throttle (default
+    ///   [`MANAGED_TOOLS_REFRESH_THROTTLE_MS`]) collapses the many no-listChanged
+    ///   turns of a session into roughly one re-list per interval per server, and
+    ///   a refresh that just completed returns `changed: false` without touching
+    ///   the server. The FIRST attempt after construction always runs (nothing has
+    ///   been attempted yet), so a step boundary right after connect still gets a
+    ///   real check; afterwards the window applies and the last good catalog
+    ///   stands.
+    /// - `force=true` is an explicit user action (reload / reconnect surfaces):
+    ///   the throttle is skipped and the round-trip always happens.
+    /// - `signal` cancels the in-flight re-list; a cancelled or failed refresh
+    ///   leaves the last good catalog untouched and reports the error. A caller
+    ///   that rides along with an in-flight refresh (`shared: true`) also aborts
+    ///   its wait when ITS OWN signal fires and returns `Err(aborted)` rather
+    ///   than inheriting another caller's result.
+    ///
+    /// Concurrent callers share ONE re-list: the first taker runs it while the
+    /// rest wait on the same single-flight slot and inherit its outcome, so N
+    /// parallel tool calls at most add one `tools/list`, never N. If the winner
+    /// dies before publishing (a panic), the slot releases through the claim's
+    /// Drop guard and the waiters fall back to their own attempt instead of
+    /// hanging forever.
+    ///
+    /// A lazy-stdio row in standby is NOT woken by `force=false` — pulling its
+    /// catalog would spawn the child process the lazy contract exists to defer
+    /// (its cached descriptors are already the freshest thing available without
+    /// a wake). An explicit `force=true` does wake it.
+    pub async fn refresh_tools(
+        &self,
+        force: bool,
+        signal: Option<AbortSignal>,
+    ) -> Result<ToolsRefreshOutcome, McpError> {
+        self.refresh_tools_once(force, signal, false).await
+    }
+
+    /// `retry` bounds the dead-winner re-entry to exactly one extra pass, so a
+    /// pathological claim race can never loop here.
+    async fn refresh_tools_once(
+        &self,
+        force: bool,
+        signal: Option<AbortSignal>,
+        retry: bool,
+    ) -> Result<ToolsRefreshOutcome, McpError> {
+        let Some(cell) = &self.refresh_cell else {
+            return Err(McpError::new("mcp_server_unavailable: row cannot refresh"));
+        };
+        // Standby lazy rows never wake for an opportunistic pull, and that skip
+        // must not spend the throttle budget: nothing was actually attempted, so
+        // the next force/turn-boundary still gets its real chance.
+        let standby_lazy = if let Some(lazy) = &self.lazy_stdio {
+            matches!(*lazy.live.lock().await, LazyLiveState::Standby)
+        } else {
+            false
+        };
+        if standby_lazy && !force {
+            return Ok(ToolsRefreshOutcome {
+                changed: false,
+                skipped_throttled: false,
+                shared: false,
+                reordered: false,
+                tools: self.tools(),
+            });
+        }
+        if signal.as_ref().is_some_and(AbortSignal::is_cancelled) {
+            return Err(McpError::aborted());
+        }
+
+        // Single flight: ride an existing in-flight refresh, or claim the slot.
+        enum Claim {
+            Winner(watch::Sender<Option<Result<ToolsRefreshOutcome, McpError>>>),
+            Loser(watch::Receiver<Option<Result<ToolsRefreshOutcome, McpError>>>),
+            Throttled,
+        }
+        let claim = {
+            let mut guard = cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(inflight) = guard.inflight.as_ref() {
+                // No receiver may exist yet while the winner is running. Sender
+                // is_closed describes receiver count, not the winner's lifetime.
+                Claim::Loser(inflight.subscribe())
+            } else {
+                let now = now_ms();
+                if !force
+                    && guard.last_attempt_ms.is_some_and(|at| {
+                        now.saturating_sub(at) < MANAGED_TOOLS_REFRESH_THROTTLE_MS
+                    })
+                {
+                    Claim::Throttled
+                } else {
+                    // The timestamp is stamped at CLAIM time (not completion): a
+                    // burst of concurrent forced callers collapses into the one
+                    // round-trip, and later callers inside the window see the
+                    // attempt that is already running instead of queueing another.
+                    guard.last_attempt_ms = Some(now);
+                    let (tx, _) = watch::channel(None);
+                    guard.inflight = Some(tx.clone());
+                    Claim::Winner(tx)
+                }
+            }
+        };
+        match claim {
+            Claim::Throttled => Ok(ToolsRefreshOutcome {
+                changed: false,
+                skipped_throttled: true,
+                shared: false,
+                reordered: false,
+                tools: self.tools(),
+            }),
+            Claim::Loser(mut rx) => {
+                // Wait for the winner's publication, cancellable by OUR signal.
+                loop {
+                    let event = tokio::select! {
+                        biased;
+                        changed = rx.changed() => changed,
+                        _ = match &signal {
+                            Some(sig) => futures::future::Either::Left(sig.cancelled()),
+                            None => futures::future::Either::Right(std::future::pending::<()>()),
+                        } => return Err(McpError::aborted()),
+                    };
+                    if event.is_err() {
+                        // Only one retry can claim a slot after an abandoned winner.
+                        if retry {
+                            return Err(McpError::new("MCP refresh was abandoned twice"));
+                        }
+                        return Box::pin(self.refresh_tools_once(force, signal, true)).await;
+                    }
+                    let published = rx.borrow_and_update().clone();
+                    if let Some(value) = published {
+                        // Inherit the winner's verdict but re-snapshot the tool
+                        // view through our own cells (same Arcs, so normally
+                        // identical — this keeps a stale channel value from ever
+                        // being reported as current).
+                        let mut outcome = value?;
+                        outcome.shared = true;
+                        outcome.tools = self.tools();
+                        return Ok(outcome);
+                    }
+                }
+            }
+            Claim::Winner(sender) => {
+                // Releases the slot if this future is dropped or panics mid
+                // refresh, so waiters never hang on a dead winner; on the normal
+                // path the result is published BEFORE the guard drops.
+                let release = RefreshSlotRelease {
+                    cell: cell.clone(),
+                    sender: Some(sender.clone()),
+                };
+                let outcome = self.run_tools_refresh(force, signal).await;
+                let _ = sender.send(Some(match &outcome {
+                    Ok(value) => Ok(value.clone()),
+                    Err(error) => Err(McpError::new(error.message.clone())),
+                }));
+                drop(release);
+                outcome
+            }
+        }
+    }
+
+    /// The actual re-list behind [`Self::refresh_tools`], run by the single-flight
+    /// winner only. The catalog cells are replaced ONLY when the server actually
+    /// answers with a different list: an error, a cancel, or a same-set re-list
+    /// all leave the last good raw/wrapped state byte-identical (no re-wrap, no
+    /// registration churn), and an order-only difference is reported as unchanged.
+    async fn run_tools_refresh(
+        &self,
+        force: bool,
+        signal: Option<AbortSignal>,
+    ) -> Result<ToolsRefreshOutcome, McpError> {
+        let started_raw = self
+            .raw_tools
+            .as_ref()
+            .map(|cell| cell.lock().unwrap().clone());
+        let listed = self.list_tools_for_refresh(force, signal).await?;
+        let (Some(raw_cell), Some(config_cell), Some(refresh_lock)) =
+            (&self.raw_tools, &self.tool_config, &self.tool_refresh_lock)
+        else {
+            return Err(McpError::new("mcp_server_unavailable: row cannot refresh"));
+        };
+        let _guard = refresh_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if started_raw
+            .as_ref()
+            .is_some_and(|initial| *initial != *raw_cell.lock().unwrap())
+        {
+            // A notification or newer connection already published after this
+            // request began. Its result wins over the older in-flight pull.
+            return Ok(ToolsRefreshOutcome {
+                changed: false,
+                skipped_throttled: false,
+                shared: false,
+                reordered: false,
+                tools: self.tools(),
+            });
+        }
+        // Change detection compares FULL descriptors per tool name, not just the
+        // name set: a same-name tool whose schema/description/annotations changed
+        // IS a model-visible change and must re-wrap. Only a pure reshuffle (same
+        // names, each carrying an exactly equal descriptor) is order-only churn
+        // worth skipping.
+        let current = raw_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let by_name: HashMap<RuntimeString, &McpToolDescriptor> =
+            current.iter().map(|t| (t.name.clone(), t)).collect();
+        let structurally_equal = current.len() == listed.len()
+            && listed
+                .iter()
+                .all(|t| by_name.get(&t.name).is_some_and(|previous| *previous == t));
+        if structurally_equal {
+            let identical_order = current.as_slice() == listed.as_slice();
+            if identical_order {
+                return Ok(ToolsRefreshOutcome {
+                    changed: false,
+                    skipped_throttled: false,
+                    shared: false,
+                    reordered: false,
+                    tools: self.tools(),
+                });
+            }
+            // Order-only drift: refresh the raw cache to the server's new order
+            // WITHOUT re-wrapping (every wrapped tool carries an equal descriptor),
+            // so the next diff compares against the freshest raw list and no
+            // registration churn follows from a reshuffle alone.
+            *raw_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = listed;
+            return Ok(ToolsRefreshOutcome {
+                changed: false,
+                skipped_throttled: false,
+                shared: false,
+                reordered: true,
+                tools: self.tools(),
+            });
+        }
+        let base_call = self.current_tool_call()?;
+        let expected = listed.clone();
+        let current = raw_cell.clone();
+        let make_call: McpToolCall = Arc::new(move |name, args, progress, signal| {
+            let base_call = base_call.clone();
+            let expected = expected.iter().find(|tool| tool.name == name).cloned();
+            let current = current.clone();
+            Box::pin(async move {
+                let fresh = current
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|tool| tool.name == name)
+                    .cloned();
+                if expected.is_none() || fresh != expected {
+                    return Err(ToolError::new("MCP tool definition changed before admission; discover its current schema before calling again"));
+                }
+                base_call(name, args, progress, signal).await
+            })
+        });
+        let config = config_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let wrapped = wrap_listed_with_call(
+            make_call,
+            &self.name.try_to_utf8().unwrap_or_default(),
+            config_always_load(&config),
+            listed.clone(),
+            &config,
+        );
+        *raw_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = listed;
+        *self
+            .tools
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = wrapped;
+        Ok(ToolsRefreshOutcome {
+            changed: true,
+            skipped_throttled: false,
+            shared: false,
+            reordered: false,
+            tools: self.tools(),
+        })
+    }
+
+    /// Drive one `tools/list` over whatever connection shape this row currently
+    /// owns. A recoverable remote rides its recovery loop (a dead session
+    /// re-dials inside the call); a lazy stdio row wakes only when `force`.
+    async fn list_tools_for_refresh(
+        &self,
+        force: bool,
+        signal: Option<AbortSignal>,
+    ) -> Result<Vec<McpToolDescriptor>, McpError> {
+        if let Some(remote) = &self.recoverable_remote {
+            return remote
+                .run_with_recovery(signal, |client, timeout, signal| async move {
+                    // The recovery loop's `timeout` is the CALL budget; a catalog
+                    // re-list belongs to connect-time policy, so it keeps the row's
+                    // connect-scale ceiling (never shorter than one call window).
+                    client
+                        .list_tools(RequestOptions {
+                            timeout_ms: self.call_timeout_ms.max(timeout),
+                            signal,
+                            ..Default::default()
+                        })
+                        .await
+                        .map_err(classify_list_error)
+                })
+                .await;
+        }
+        if let Some(client) = &self.client {
+            if client.is_closed() {
+                return Err(McpError::new("connection closed"));
+            }
+            return client
+                .list_tools(RequestOptions {
+                    timeout_ms: self.call_timeout_ms,
+                    signal,
+                    ..Default::default()
+                })
+                .await;
+        }
+        if let Some(lazy) = &self.lazy_stdio {
+            if !force && matches!(*lazy.live.lock().await, LazyLiveState::Standby) {
+                return Err(McpError::new("mcp_server_standby: refresh requires force"));
+            }
+            let (client, _lease) = lazy
+                .ensure_client(signal.clone())
+                .await
+                .map_err(McpError::new)?;
+            return client
+                .list_tools(RequestOptions {
+                    timeout_ms: self.call_timeout_ms,
+                    signal,
+                    ..Default::default()
+                })
+                .await;
+        }
+        Err(McpError::new("mcp_server_unavailable: no live connection"))
+    }
+
+    /// The invocation closure matching the row's CURRENT connection shape, so a
+    /// re-wrap after a refresh never captures a stale transport handle.
+    fn current_tool_call(&self) -> Result<McpToolCall, McpError> {
+        if let Some(remote) = &self.recoverable_remote {
+            return Ok(make_recoverable_tool_call(remote.clone()));
+        }
+        if let (Some(client), Some(lease)) = (&self.client, &self.lease) {
+            return Ok(make_tool_call(
+                client.clone(),
+                self.call_timeout_ms,
+                lease.clone(),
+            ));
+        }
+        if let Some(lazy) = &self.lazy_stdio {
+            return Ok(make_lazy_tool_call(lazy.clone(), self.call_timeout_ms));
+        }
+        Err(McpError::new("mcp_server_unavailable: no live connection"))
     }
 
     pub(crate) fn reconfigure_tool_visibility(&self, config: &McpServerConfig) -> bool {
@@ -895,7 +1365,7 @@ struct ClientInner {
     request_handlers: Mutex<HashMap<String, ReqHandler>>,
     request_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     close_signal: AbortSignal,
-    close_completion: std::sync::OnceLock<watch::Receiver<bool>>,
+    close_completion: std::sync::OnceLock<watch::Receiver<Option<Result<(), McpError>>>>,
     supports_elicitation: bool,
     /// Session-wide "a user is answering an elicitation" flag; every request's
     /// timeout pauses while it is set.
@@ -1631,24 +2101,33 @@ impl Client {
             .inner
             .close_completion
             .get_or_init(|| {
-                let (send, receive) = watch::channel(false);
+                // The spawn closure is the sole producer, so a channel that
+                // starts as None ("close in flight") cannot race a terminal
+                // value onto the wire.
+                let (send, receive) = watch::channel(None);
                 let inner = self.inner.clone();
                 // Connection ownership outlives any individual close waiter.
                 // Every caller must join the same request/transport drain.
                 tokio::spawn(async move {
                     drain_request_tasks(&inner).await;
                     let transport = inner.transport.lock().unwrap().take();
-                    if let Some(transport) = transport {
-                        let _ = transport.close().await;
-                    }
-                    let _ = send.send(true);
+                    let outcome = match transport {
+                        Some(transport) => transport.close().await,
+                        None => Ok(()),
+                    };
+                    // A receiver dropped by a cancelled waiter must not erase
+                    // the verdict: send_replace keeps the last value for the
+                    // remaining waiters and any late re-borrow.
+                    let _ = send.send_replace(Some(outcome));
                 });
                 receive
             })
             .clone();
         loop {
-            if *completion.borrow() {
-                return Ok(());
+            match completion.borrow_and_update().as_ref() {
+                Some(Ok(())) => return Ok(()),
+                Some(Err(error)) => return Err(clone_close_error(error)),
+                None => {}
             }
             if completion.changed().await.is_err() {
                 return Err(McpError::new("client close ended without a completion"));
@@ -1657,10 +2136,30 @@ impl Client {
     }
 }
 
+/// McpError is not Clone; rebuild the shared close verdict for each waiter,
+/// preserving the code and abort flag alongside the message.
+fn clone_close_error(error: &McpError) -> McpError {
+    let mut cloned = match error.code {
+        Some(code) => McpError::with_code(error.message.clone(), code),
+        None => McpError::new(error.message.clone()),
+    };
+    cloned.aborted = error.aborted;
+    cloned
+}
+
 fn timeout_opts(timeout_ms: u64) -> RequestOptions {
     RequestOptions {
         timeout_ms,
         ..Default::default()
+    }
+}
+
+/// A plain list failure is not a session-loss signal; `run_with_recovery` only
+/// retries when the error says the session died.
+fn classify_list_error(error: McpError) -> TransportSendError {
+    TransportSendError {
+        error,
+        recoverable_session_loss: false,
     }
 }
 
@@ -2751,6 +3250,10 @@ async fn connect_mcp_server_inner(
                     lazy_stdio: Some(lazy),
                     recoverable_remote: None,
                     call_timeout_ms,
+                    refresh_cell: Some(Arc::new(Mutex::new(ToolsRefreshSlot {
+                        last_attempt_ms: None,
+                        inflight: None,
+                    }))),
                 };
             }
         }
@@ -3024,6 +3527,10 @@ async fn connect_mcp_server_inner(
         lazy_stdio: None,
         recoverable_remote,
         call_timeout_ms,
+        refresh_cell: Some(Arc::new(Mutex::new(ToolsRefreshSlot {
+            last_attempt_ms: None,
+            inflight: None,
+        }))),
     };
 
     if managed.recoverable_remote.is_none() {
@@ -3057,9 +3564,10 @@ fn install_tools_list_changed_listener(
     call_timeout_ms: u64,
     stdio_cache: Option<(StdioCatalogCache, String)>,
 ) {
-    if !server_capabilities_tools_list_changed(client) {
-        return;
-    }
+    // The handler is installed regardless of the advertised `listChanged`
+    // capability: a server that pushes anyway gets its catalog refreshed
+    // immediately instead of waiting for a reconnect, and a server that never
+    // pushes still converges through the periodic pull refresh.
     let gen = Arc::new(AtomicI64::new(0));
     let handler_client = client.clone();
     let config_for_relist = tool_config.clone();
@@ -3136,14 +3644,6 @@ fn server_capabilities_has_tools(client: &Client) -> bool {
         .server_capabilities()
         .and_then(|c| c.get("tools").cloned())
         .map(|t| !t.is_null())
-        .unwrap_or(false)
-}
-
-fn server_capabilities_tools_list_changed(client: &Client) -> bool {
-    client
-        .server_capabilities()
-        .and_then(|c| c.get("tools").and_then(|t| t.get("listChanged")).cloned())
-        .and_then(|v| v.as_bool())
         .unwrap_or(false)
 }
 
@@ -3460,7 +3960,7 @@ fn is_ascii_word(unit: u16) -> bool {
 }
 
 /// A degraded client: no client handle, no tools, idempotent no-op close.
-fn failed_client(name: &str) -> ManagedClient {
+pub(crate) fn failed_client(name: &str) -> ManagedClient {
     stated_client(name, McpConnectionState::Failed, None)
 }
 
@@ -3491,6 +3991,10 @@ fn stated_client(
         lazy_stdio: None,
         recoverable_remote: None,
         call_timeout_ms: DEFAULT_CALL_TIMEOUT_MS,
+        refresh_cell: Some(Arc::new(Mutex::new(ToolsRefreshSlot {
+            last_attempt_ms: None,
+            inflight: None,
+        }))),
     }
 }
 

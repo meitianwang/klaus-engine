@@ -7799,6 +7799,74 @@
       }
     ]
   },
+  "crates/core/src/provider/proxy_routing.rs::NetworkProxyMode": {
+    "kind": "enum",
+    "shape": "enum",
+    "canEncode": true,
+    "canDecode": true,
+    "renameAllSerialize": "lowercase",
+    "renameAllDeserialize": "lowercase",
+    "denyUnknownFields": false,
+    "transparent": false,
+    "containerDefault": false,
+    "taggingKind": "external",
+    "variants": [
+      {
+        "rustName": "System",
+        "shape": "unit",
+        "wireSerialize": "system",
+        "wireDeserialize": "system",
+        "other": false,
+        "rustDefault": true
+      },
+      {
+        "rustName": "Manual",
+        "shape": "unit",
+        "wireSerialize": "manual",
+        "wireDeserialize": "manual",
+        "other": false,
+        "rustDefault": false
+      },
+      {
+        "rustName": "Direct",
+        "shape": "unit",
+        "wireSerialize": "direct",
+        "wireDeserialize": "direct",
+        "other": false,
+        "rustDefault": false
+      }
+    ]
+  },
+  "crates/core/src/provider/proxy_routing.rs::NetworkProxyProtocol": {
+    "kind": "enum",
+    "shape": "enum",
+    "canEncode": true,
+    "canDecode": true,
+    "renameAllSerialize": "lowercase",
+    "renameAllDeserialize": "lowercase",
+    "denyUnknownFields": false,
+    "transparent": false,
+    "containerDefault": false,
+    "taggingKind": "external",
+    "variants": [
+      {
+        "rustName": "Http",
+        "shape": "unit",
+        "wireSerialize": "http",
+        "wireDeserialize": "http",
+        "other": false,
+        "rustDefault": true
+      },
+      {
+        "rustName": "Socks5",
+        "shape": "unit",
+        "wireSerialize": "socks5",
+        "wireDeserialize": "socks5",
+        "other": false,
+        "rustDefault": false
+      }
+    ]
+  },
   "crates/core/src/schemas/background_process.rs::BackgroundProcessStatus": {
     "kind": "enum",
     "shape": "enum",
@@ -8073,6 +8141,17 @@
         "wireSerialize": "modelSource",
         "wireDeserialize": "modelSource",
         "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "skipSerializeIf": "Option::is_none",
+        "flatten": false
+      },
+      {
+        "rustName": "use_proxy",
+        "rustType": "Option < bool >",
+        "wireSerialize": "useProxy",
+        "wireDeserialize": "useProxy",
+        "default": true,
         "skipSerialize": false,
         "skipDeserialize": false,
         "skipSerializeIf": "Option::is_none",
@@ -12989,6 +13068,16 @@
         "rustType": "Option < String >",
         "wireSerialize": "cursorEpoch",
         "wireDeserialize": "cursorEpoch",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "phase",
+        "rustType": "Option < String >",
+        "wireSerialize": "phase",
+        "wireDeserialize": "phase",
         "default": false,
         "skipSerialize": false,
         "skipDeserialize": false,

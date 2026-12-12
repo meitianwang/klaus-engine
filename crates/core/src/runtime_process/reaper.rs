@@ -297,6 +297,16 @@ pub(super) trait UnixChildKernel: Send + Sync + 'static {
         KernelSignalObservation::AlreadyGone
     }
 
+    /// Read-only liveness probe of the registration's own process group. A
+    /// probe must never enumerate members or deliver a real signal per member:
+    /// a leader PID that was recycled into an unrelated group would otherwise
+    /// receive live signals through this path. Implementations only answer
+    /// whether the recorded group is still extant.
+    fn probe_process_group(&self, identity: RegistrationIdentity) -> KernelSignalObservation {
+        let _ = identity;
+        KernelSignalObservation::AlreadyGone
+    }
+
     fn terminate_session_before_reap(&self, identity: RegistrationIdentity, proven_exit: bool) {
         let _ = (identity, proven_exit);
     }
@@ -483,6 +493,25 @@ impl UnixChildKernel for LibcUnixChildKernel {
         }
         let rc = unsafe { libc::kill(identity.pid, 0) };
         rc == -1 && last_errno() == libc::ESRCH
+    }
+
+    fn probe_process_group(&self, identity: RegistrationIdentity) -> KernelSignalObservation {
+        let process_group = identity.pid.checked_neg().unwrap_or_else(|| abort());
+        loop {
+            let result = unsafe { libc::kill(process_group, 0) };
+            if result == 0 {
+                return KernelSignalObservation::Delivered;
+            }
+            let errno = last_errno();
+            if errno == libc::EINTR {
+                continue;
+            }
+            return if errno == libc::ESRCH {
+                KernelSignalObservation::AlreadyGone
+            } else {
+                KernelSignalObservation::Error(errno)
+            };
+        }
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -2625,6 +2654,10 @@ impl Registration {
             abort();
         }
         let result = consume_drop_action(&mut lifecycle, || {
+            // Hidden cleanup reaches this closure only without a terminal
+            // outcome (checked above), so the recorded PID still names this
+            // tree and the group sweep is safe to deliver. The recycle guard on
+            // the owner-drop path does not apply here.
             self.perform_hard_action(kernel, self.cleanup_target, libc::SIGKILL, true)
         });
         self.hidden_cleanup_pollable.store(true, Ordering::Release);
@@ -2720,9 +2753,14 @@ impl Registration {
         if self.terminate_session_on_leader_exit() {
             kernel.terminate_session_before_reap(self.identity, false);
         }
-        let survivors_before_reap = self.owns_session()
+        let survivors_before_reap = (self.owns_session()
             && !self.terminate_session_on_leader_exit()
-            && kernel.session_has_other_members(self.identity);
+            && kernel.session_has_other_members(self.identity))
+            || (self.cleanup_target == KillTarget::UnixProcessGroup
+                && matches!(
+                    kernel.probe_process_group(self.identity),
+                    KernelSignalObservation::Delivered
+                ));
         let observation = kernel.wait_nonblocking(self.identity);
         let outcome = match observation {
             KernelWaitObservation::Running => return ReaperPollResult::Running,
@@ -2767,9 +2805,14 @@ impl Registration {
         if self.terminate_session_on_leader_exit() {
             kernel.terminate_session_before_reap(self.identity, true);
         }
-        let survivors_before_reap = self.owns_session()
+        let survivors_before_reap = (self.owns_session()
             && !self.terminate_session_on_leader_exit()
-            && kernel.session_has_other_members(self.identity);
+            && kernel.session_has_other_members(self.identity))
+            || (self.cleanup_target == KillTarget::UnixProcessGroup
+                && matches!(
+                    kernel.probe_process_group(self.identity),
+                    KernelSignalObservation::Delivered
+                ));
         let outcome = match kernel.wait_proven_exit(self.identity) {
             KernelWaitObservation::Exited(raw) => Ok(SharedExitStatus(ExitStatus::from_raw(raw))),
             KernelWaitObservation::Running => Err(ReaperInvariant::ProvenExitNotTerminal {
@@ -2828,6 +2871,14 @@ impl Registration {
                 })
             }
             RuntimeDropAction::HardKill(KillTarget::UnixProcessGroup) => {
+                // The recorded PGID equals the leader PID. Once a terminal
+                // outcome is cached, `consume_drop_action` short-circuits to
+                // SkippedTerminal without delivering anything: that is the
+                // recycled-PID guard. After reaping, the numeric PID may name
+                // an unrelated process group at any moment, and a blind group
+                // SIGKILL would strike that stranger; the drop therefore
+                // reports "skipped", never "safe", and the survivor sweep runs
+                // only through the leader-live paths below.
                 consume_drop_action(&mut lifecycle, || {
                     self.perform_hard_action(
                         kernel,
@@ -3013,6 +3064,13 @@ impl RuntimeChildController {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let kernel = self.supervisor.kernel.as_ref();
+        if lifecycle.terminal.is_some()
+            && (target != KillTarget::UnixProcessGroup
+                || !lifecycle.session_may_have_survivors
+                || !kernel.pid_is_absent(self.registration.identity))
+        {
+            return DirectChildActionResult::SkippedTerminal;
+        }
         let sweep_session = if lifecycle.terminal.is_none() {
             true
         } else if lifecycle.session_may_have_survivors {
@@ -3041,6 +3099,31 @@ impl RuntimeChildController {
             lifecycle.session_may_have_survivors = false;
         }
         result
+    }
+
+    /// Observe the owned group without signaling an unrelated reused leader PID.
+    pub(super) fn owned_process_group_alive(&self) -> bool {
+        if self.registration.cleanup_target != KillTarget::UnixProcessGroup {
+            return false;
+        }
+        let lifecycle = self
+            .registration
+            .lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let kernel = self.supervisor.kernel.as_ref();
+        // Once the leader is reaped, its PID may be recycled into a different
+        // process group at any moment; a live kill-0 on the recorded PGID then
+        // proves nothing about this registration. Only while the leader PID is
+        // still absent-or-live-and-reapable does the group probe describe the
+        // tree this registration owns.
+        if lifecycle.terminal.is_some() && !kernel.pid_is_absent(self.registration.identity) {
+            return false;
+        }
+        matches!(
+            kernel.probe_process_group(self.registration.identity),
+            KernelSignalObservation::Delivered
+        )
     }
 
     pub(super) fn kill_process_group_survivors(&self) -> bool {

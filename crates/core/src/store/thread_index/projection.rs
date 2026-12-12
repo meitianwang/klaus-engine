@@ -257,12 +257,7 @@ impl TurnIndexDb {
         let _lease = self.projection_lease()?;
         let source = crate::store::compression::open_seekable(Path::new(path))?;
         let metadata = source.metadata()?;
-        let stamp = metadata
-            .modified()?
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(io::Error::other)?
-            .as_nanos()
-            .min(i64::MAX as u128) as i64;
+        let stamp = crate::store::jsonl_store::file_stamp(&metadata);
         self.ensure(thread, path, metadata.len(), stamp, &source)
     }
 

@@ -1070,7 +1070,8 @@ impl Session {
         this.planning.set_preserve_tool_prefix(preserve_mode_prefix);
         let plugin_mcp_clients = this.plugin_mcp_clients_snapshot();
         let plugin_mcp_tools = Session::mcp_tools_from_clients(&plugin_mcp_clients);
-        let late_mcp_expected = (!plugin_mcp_clients.is_empty() && plugin_mcp_tools.is_empty())
+        let late_mcp_expected = !this.mcp.plugin_servers().is_empty()
+            || (!plugin_mcp_clients.is_empty() && plugin_mcp_tools.is_empty())
             || crate::engine::catalog_notification::has_prior_catalog_notification(&this.history());
         let web_selection = select_web_search(
             ensure_tool_search_with_late_mcp(
@@ -1246,6 +1247,16 @@ impl Session {
                     .unwrap_or_else(|| bundle.config.model.clone());
                 Box::pin(async move {
                     let refresh_system_prompt = this.reconcile_plugin_mcp_for_step().await?;
+                    for client in this.plugin_mcp_clients_snapshot() {
+                        if client.state == crate::mcp::types::McpConnectionState::Ready {
+                            let signal = this.turn.current_abort_snapshot();
+                            tokio::spawn(async move {
+                                if let Err(error) = client.refresh_tools(false, signal).await {
+                                    tracing::debug!(server = ?client.name, error = ?error.message, "MCP catalog refresh retained last good snapshot");
+                                }
+                            });
+                        }
+                    }
                     let step_preserve_prefix = bundle.preserves_mode_tool_prefix(is_main_role);
                     this.planning.set_preserve_tool_prefix(step_preserve_prefix);
                     let mut base = this
@@ -1378,6 +1389,18 @@ impl Session {
                     policy.sandbox_backend.clone(),
                 );
                 ctx.reply_gate = Some(reply_gate.clone());
+                {
+                    let session = this.clone();
+                    ctx.pending_namespaces =
+                        Some(Box::new(move || session.pending_mcp_namespaces()));
+                    let session = this.clone();
+                    let signal = abort.clone();
+                    ctx.await_tool = Some(Arc::new(move |name| {
+                        let session = session.clone();
+                        let signal = signal.clone();
+                        Box::pin(async move { session.await_mcp_tool(name, signal).await })
+                    }));
+                }
                 {
                     let session = this.clone();
                     let turn = question_turn_id.clone();
@@ -2623,6 +2646,27 @@ impl Session {
                             &turn_id,
                         )
                         .await;
+                    // Discovery owned by an explicit reference may have completed
+                    // after preflight. Include that settled inventory in this request
+                    // while retaining the provider's deferred-wire policy.
+                    for tool in Session::mcp_tools_from_clients(&this2.plugin_mcp_clients_snapshot()) {
+                        if let Some(existing) = params.tools.iter_mut().find(|entry| entry.name() == tool.name()) {
+                            *existing = tool;
+                        } else { params.tools.push(tool); }
+                    }
+                    if let Some(definition) = &this2.root_agent_definition {
+                        definition.retain_tools(&mut params.tools);
+                    }
+                    this2.prepare_subagent_tool_inventory(&mut params.tools, &initial_bundle.config);
+                    params.tool_specs = to_tool_specs(&params.tools);
+                    if let Some(notification) = crate::engine::catalog_notification::catalog_notification_message(
+                        &initial_bundle.config, &this2.history_snapshot(), &params.tools,
+                        initial_bundle.provider.native_deferred_loading_active(&turn_model),
+                    ) {
+                        index_turn_message(&this2, &notification, &turn_id);
+                        params.messages.push(notification.clone());
+                        this2.push_history(notification);
+                    }
                     if !ref_surfaced.is_empty() {
                         // Only a native deferred lane materializes an explicit
                         // reference into the wire inventory. On the static
@@ -3501,6 +3545,81 @@ impl Session {
         let extension_snapshot = self.extension_runtime_snapshot();
         let plugin_entries = &extension_snapshot.plugin_runtime.entries;
         let gated_skills = self.gated_skills();
+        // An explicit reference owns discovery of that namespace. Optional
+        // servers not mentioned by this input remain asynchronous.
+        let mut referenced_servers = std::collections::HashSet::new();
+        for reference in &references {
+            match reference.kind {
+                ExplicitResourceKind::Plugin => {
+                    if let Some(entry) = match_plugin_runtime_entry(plugin_entries, reference)
+                        .filter(|entry| entry.enabled)
+                    {
+                        referenced_servers
+                            .extend(entry.permission_scope.mcp_servers.iter().cloned());
+                    }
+                }
+                ExplicitResourceKind::Skill => {
+                    let requested = RuntimeString::from(reference.key());
+                    if let Some(skill) =
+                        resolve_skill_by_name(&gated_skills, &requested).or_else(|| {
+                            reference.path.as_deref().and_then(|path| {
+                                gated_skills.iter().find(|skill| skill.path == path)
+                            })
+                        })
+                    {
+                        if let Some(namespace) = &skill.plugin_namespace {
+                            if let Some(entry) = plugin_entries.iter().find(|entry| {
+                                entry.enabled
+                                    && (&entry.plugin_namespace == namespace
+                                        || &entry.name == namespace)
+                            }) {
+                                referenced_servers
+                                    .extend(entry.permission_scope.mcp_servers.iter().cloned());
+                            }
+                        }
+                    }
+                }
+                ExplicitResourceKind::Mcp => {
+                    referenced_servers.insert(RuntimeString::from(reference.key()));
+                }
+            }
+        }
+        if !referenced_servers.is_empty() {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                let notified = self.mcp.clients_changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let pending = self.pending_mcp_namespaces().into_iter().any(|namespace| {
+                    namespace.pending
+                        && referenced_servers.iter().any(|server| {
+                            namespace.name
+                                == format!("mcp__{}", server.try_to_utf8().unwrap_or_default())
+                        })
+                });
+                if !pending {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = signal.cancelled() => return (Vec::new(), Vec::new()),
+                    _ = tokio::time::sleep_until(deadline) => break,
+                    _ = &mut notified => {},
+                }
+            }
+        }
+        let mut current_tools = tools.to_vec();
+        for tool in Self::mcp_tools_from_clients(&self.plugin_mcp_clients_snapshot()) {
+            if let Some(existing) = current_tools
+                .iter_mut()
+                .find(|entry| entry.name() == tool.name())
+            {
+                *existing = tool;
+            } else {
+                current_tools.push(tool);
+            }
+        }
+        let tools = current_tools.as_slice();
         let invocable_skills: Vec<_> = gated_skills
             .iter()
             .filter(|s| is_model_invocable(s))

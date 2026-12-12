@@ -4,6 +4,8 @@ mod load;
 mod pipeline;
 mod presentation;
 mod projection;
+#[cfg(test)]
+mod revision_tests;
 mod scan;
 #[cfg(test)]
 mod tests;
@@ -58,6 +60,26 @@ pub struct ThreadPageSnapshot {
     pub page: PageEnvelope,
     pub shells: Vec<TurnShell>,
     pub file_changes: crate::engine::session::SessionFileChanges,
+    /// Opaque revision of the projected item payloads, taken inside the same
+    /// read snapshot as the page rows. `None` means the store cannot prove the
+    /// revision covers this thread's items (legacy row without a token); readers
+    /// must treat that as "no reuse evidence", never as an error.
+    pub items_revision: Option<String>,
+}
+
+/// The head of one thread's durable history: inclusive backwards cursors plus
+/// the opaque item revision covering them. Served from indexed bookkeeping, so
+/// a resume-time freshness check costs no item payload decoding.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ThreadHistoryHead {
+    pub turns_backwards_cursor: Option<String>,
+    pub items_backwards_cursor: Option<String>,
+    /// Only present when the projection recorded a token for the checkpoint
+    /// it currently sits at. A token is valid only while the stored offset
+    /// equals the token's own offset; a writer that advances the checkpoint
+    /// without publishing a new token leaves the pair inconsistent and reads
+    /// report `None`.
+    pub items_revision: Option<String>,
 }
 
 /// Controls shared by turn and message windows. Ascending cursors are inclusive;
@@ -155,8 +177,7 @@ impl TurnIndexDb {
             conn.execute_batch("CREATE INDEX IF NOT EXISTS history_turn_order ON history_turn_projection(thread,ordinal); PRAGMA user_version=6;").map_err(sql_error)?;
         }
         if version < 7 {
-            conn.execute_batch(
-                "BEGIN IMMEDIATE;
+            conn.execute_batch(                "BEGIN IMMEDIATE;
                  CREATE TABLE IF NOT EXISTS history_side_task_state (
                     thread TEXT PRIMARY KEY, prefix_open INTEGER NOT NULL
                  );
@@ -182,6 +203,33 @@ impl TurnIndexDb {
                  COMMIT;",
             )
             .map_err(sql_error)?;
+        }
+        if version < 8 {
+            // The revision token lives on the projection checkpoint row. Old rows
+            // carry no token, so head reads report "unknown" until the next item
+            // write publishes one — a conservative cache miss, never an error.
+            let columns: Vec<String> = conn
+                .prepare("PRAGMA table_info(history_projection_state)")
+                .map_err(sql_error)?
+                .query_map([], |row| row.get(1))
+                .map_err(sql_error)?
+                .collect::<Result<_, _>>()
+                .map_err(sql_error)?;
+            conn.execute_batch("BEGIN IMMEDIATE").map_err(sql_error)?;
+            if !columns.iter().any(|name| name == "items_revision") {
+                conn.execute_batch(
+                    "ALTER TABLE history_projection_state ADD COLUMN items_revision TEXT",
+                )
+                .map_err(sql_error)?;
+            }
+            if !columns.iter().any(|name| name == "items_revision_offset") {
+                conn.execute_batch(
+                    "ALTER TABLE history_projection_state ADD COLUMN items_revision_offset INTEGER",
+                )
+                .map_err(sql_error)?;
+            }
+            conn.execute_batch("PRAGMA user_version=8; COMMIT;")
+                .map_err(sql_error)?;
         }
         Ok(Self { conn, _lock: lock })
     }
@@ -241,6 +289,7 @@ impl TurnIndexDb {
             page,
             shells,
             file_changes,
+            items_revision: self.items_revision(thread)?,
         })
     }
 
@@ -383,6 +432,7 @@ impl TurnIndexDb {
             page,
             shells,
             file_changes,
+            items_revision: self.items_revision(thread)?,
         }))
     }
 
@@ -496,6 +546,74 @@ impl TurnIndexDb {
             }
         }
         Ok(())
+    }
+    /// The revision token valid for the projection's current checkpoint, read
+    /// inside the caller's snapshot. A token whose offset no longer equals the
+    /// checkpoint was left behind by a writer that advanced without publishing,
+    /// so it is reported as unknown rather than trusted.
+    fn items_revision(&self, thread: &str) -> io::Result<Option<String>> {
+        let source: Option<(String, i64, i64)> = self
+            .conn
+            .query_row(
+                "SELECT path,indexed_len,stamp FROM page_threads_v2 WHERE id=?1",
+                params![thread],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(sql_error)?;
+        if let Some((path, len, stamp)) = source {
+            if stamp > 1_000_000_000_000_000 {
+                match std::fs::metadata(&path) {
+                    Ok(metadata)
+                        if metadata.len() as i64 == len
+                            && crate::store::jsonl_store::file_stamp(&metadata) == stamp => {}
+                    _ => return Ok(None),
+                }
+            }
+        }
+        self.conn
+            .query_row(
+                "SELECT CASE WHEN items_revision_offset = next_rollout_byte_offset THEN items_revision END FROM history_projection_state WHERE thread=?1",
+                params![thread],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional().map(|value| value.flatten()).map_err(sql_error)
+    }
+    /// Inclusive backwards cursors plus the item revision, served entirely from
+    /// indexed bookkeeping — no item payload is decoded. `None` revision means
+    /// "cannot prove freshness"; callers must re-read instead of reusing.
+    pub fn history_head(&mut self, thread: &str) -> io::Result<ThreadHistoryHead> {
+        // A head read never waits on the projection writer and never launches a
+        // catch-up scan: it reports the committed checkpoint as-is. When the
+        // durable file has moved past the checkpoint, the token cannot cover the
+        // newest items, so the head degrades to unknown (a cache miss).
+        let _lease = self.try_projection_lease()?;
+        self.read_snapshot(|db| {
+            let revision = db.items_revision(thread)?;
+            let turns_backwards_cursor = db
+                .conn
+                .query_row(
+                    "SELECT turn FROM history_turn_projection WHERE thread=?1 ORDER BY ordinal DESC LIMIT 1",
+                    params![thread],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(sql_error)?;
+            let items_backwards_cursor = db
+                .conn
+                .query_row(
+                    "SELECT item_id FROM history_items WHERE thread=?1 ORDER BY rollout_ordinal DESC LIMIT 1",
+                    params![thread],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(sql_error)?;
+            Ok(ThreadHistoryHead {
+                turns_backwards_cursor,
+                items_backwards_cursor,
+                items_revision: revision,
+            })
+        })
     }
     fn turn_ordinal(&self, thread: &str, turn: &str) -> io::Result<Option<i64>> {
         self.conn
@@ -665,8 +783,18 @@ impl TurnIndexDb {
                 |row| row.get(0),
             )
             .map_err(sql_error)?;
-        let rebuild = !projected;
-        if projected {
+        let rewrite =
+            stored
+                .as_ref()
+                .is_some_and(|(previous_path, indexed, previous_stamp, ..)| {
+                    previous_path != path
+                        || (*indexed == len as i64
+                            && stamp > 1_000_000_000_000_000
+                            && *previous_stamp > 1_000_000_000_000_000
+                            && *previous_stamp != stamp)
+                });
+        let rebuild = !projected || rewrite;
+        if projected && !rewrite {
             let indexed = stored
                 .as_ref()
                 .ok_or_else(|| io::Error::other("history projection control ledger is missing"))?
@@ -674,7 +802,7 @@ impl TurnIndexDb {
             if indexed > len as i64 {
                 return Err(io::Error::other("durable rollout shrank before projection"));
             }
-            if indexed == len as i64 {
+            if indexed == len as i64 && stored.as_ref().unwrap().2 == stamp {
                 return Ok(());
             }
         }
@@ -704,6 +832,37 @@ impl TurnIndexDb {
                     |row| row.get(0),
                 )
                 .map_err(sql_error)?
+        };
+        // The running item-content digest chain. A token is only published once
+        // the whole source prefix has been digested; a legacy projection whose
+        // earlier bytes were never hashed stays unknown until an explicit
+        // full rebuild, so its revision never claims coverage it cannot prove.
+        let mut revision: Option<[u8; 32]> = if rebuild {
+            Some([0; 32])
+        } else {
+            let checkpoint: i64 = self
+                .conn
+                .query_row(
+                    "SELECT next_rollout_byte_offset FROM history_projection_state WHERE thread=?1",
+                    params![thread],
+                    |row| row.get(0),
+                )
+                .map_err(sql_error)?;
+            if checkpoint == from as i64 {
+                self.conn
+                    .query_row(
+                        "SELECT items_revision, items_revision_offset FROM history_projection_state WHERE thread=?1",
+                        params![thread],
+                        |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<i64>>(1)?)),
+                    )
+                    .optional()
+                    .map_err(sql_error)?
+                    .filter(|(_, offset)| *offset == Some(from as i64))
+                    .and_then(|(token, _)| token)
+                    .and_then(|token| decode_revision_token(&token))
+            } else {
+                None
+            }
         };
         let source = source.try_clone()?;
         let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -770,8 +929,18 @@ impl TurnIndexDb {
                                 } else {
                                     self.conn.query_row("SELECT record_count,turn_count FROM page_threads_v2 WHERE id=?1",params![thread],|row|Ok((row.get(0)?,row.get(1)?))).optional().map_err(sql_error)?.unwrap_or((0,0))
                                 };
-                                let stats = self.apply_batch(thread, &mut batch)?;
-                                self.conn.execute("INSERT INTO history_projection_state(thread,next_rollout_byte_offset,next_rollout_ordinal) VALUES(?1,?2,?3) ON CONFLICT(thread) DO UPDATE SET next_rollout_byte_offset=excluded.next_rollout_byte_offset,next_rollout_ordinal=excluded.next_rollout_ordinal",params![thread,batch.end as i64,batch.next_ordinal]).map_err(sql_error)?;
+                                let stats =
+                                    self.apply_batch(thread, &mut batch, revision.as_mut())?;
+                                let token: Option<String> = revision.map(|chain| {
+                                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                                    let mut out = String::with_capacity(64);
+                                    for byte in chain {
+                                        out.push(HEX[(byte >> 4) as usize] as char);
+                                        out.push(HEX[(byte & 0x0f) as usize] as char);
+                                    }
+                                    out
+                                });
+                                self.conn.execute("INSERT INTO history_projection_state(thread,next_rollout_byte_offset,next_rollout_ordinal,items_revision,items_revision_offset) VALUES(?1,?2,?3,?4,?2) ON CONFLICT(thread) DO UPDATE SET next_rollout_byte_offset=excluded.next_rollout_byte_offset,next_rollout_ordinal=excluded.next_rollout_ordinal,items_revision=COALESCE(excluded.items_revision, items_revision),items_revision_offset=CASE WHEN excluded.items_revision IS NOT NULL THEN excluded.next_rollout_byte_offset ELSE items_revision_offset END",params![thread,batch.end as i64,batch.next_ordinal,token]).map_err(sql_error)?;
                                 self.conn.execute("INSERT INTO page_threads_v2(id,path,indexed_len,stamp,newline,record_count,turn_count) VALUES(?1,?2,?3,?4,1,?5,?6) ON CONFLICT(id) DO UPDATE SET path=?2,indexed_len=?3,stamp=?4,newline=1,record_count=excluded.record_count,turn_count=excluded.turn_count",params![thread,path,batch.end as i64,stamp,counts.0+stats.records_added as i64,counts.1+stats.turn_delta]).map_err(sql_error)?;
                                 Ok(stats)
                             })();
@@ -839,6 +1008,19 @@ impl TurnIndexDb {
     /// source moved: it serves the committed pages and only repairs the index
     /// when the writer lease is free. A projection that is behind is a cache
     /// miss, never a reason to hide committed history.
+    /// Whether the durable source differs from what the projection last covered.
+    /// Growth always counts; an equal-length file only counts when its mtime
+    /// moved, which is how a rewrite that preserved size (and a truncate-then-
+    /// append back to the same length) stops looking fresh-complete. A stored
+    /// stamp of 0 means the writer recorded no mtime, so length alone decides.
+    fn source_moved(indexed: i64, len: i64, last_stamp: i64, stamp: i64) -> bool {
+        indexed < len
+            || (indexed == len
+                && stamp > 1_000_000_000_000_000
+                && last_stamp > 1_000_000_000_000_000
+                && stamp != last_stamp)
+    }
+
     fn try_catch_up_projection(
         &mut self,
         thread: &str,
@@ -846,32 +1028,36 @@ impl TurnIndexDb {
         len: u64,
         stamp: i64,
     ) -> io::Result<()> {
-        let indexed: Option<i64> = self
+        let stored: Option<(i64, i64)> = self
             .conn
             .query_row(
-                "SELECT indexed_len FROM page_threads_v2 WHERE id=?1",
+                "SELECT indexed_len, stamp FROM page_threads_v2 WHERE id=?1",
                 params![thread],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(sql_error)?;
-        if indexed.is_none_or(|indexed| indexed >= len as i64) {
+        if stored.is_none_or(|(indexed, last_stamp)| {
+            !Self::source_moved(indexed, len as i64, last_stamp, stamp)
+        }) {
             return Ok(());
         }
         let Ok(_lease) = self.try_projection_lease() else {
             // A writer owns the projection; it will publish the new prefix.
             return Ok(());
         };
-        let indexed: Option<i64> = self
+        let stored: Option<(i64, i64)> = self
             .conn
             .query_row(
-                "SELECT indexed_len FROM page_threads_v2 WHERE id=?1",
+                "SELECT indexed_len, stamp FROM page_threads_v2 WHERE id=?1",
                 params![thread],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(sql_error)?;
-        if indexed.is_none_or(|indexed| indexed >= len as i64) {
+        if stored.is_none_or(|(indexed, last_stamp)| {
+            !Self::source_moved(indexed, len as i64, last_stamp, stamp)
+        }) {
             return Ok(());
         }
         let source = match crate::store::compression::open_seekable(Path::new(path)) {
@@ -1014,6 +1200,7 @@ impl TurnIndexDb {
         &self,
         thread: &str,
         batch: &mut pipeline::Batch,
+        mut revision: Option<&mut [u8; 32]>,
     ) -> io::Result<projection::ApplyStats> {
         let records_started = std::time::Instant::now();
         let mut rewound = false;
@@ -1049,6 +1236,29 @@ impl TurnIndexDb {
         for step in &mut batch.steps {
             let offset = step.offset;
             let len = step.len;
+            // Content revisions exclude mutable turn metadata. Consumers fetch
+            // fresh status/timing maps independently while reusing item payloads.
+            let content_changed = step.header.as_ref().is_some_and(|header| {
+                matches!(header.kind.as_str(), "message" | "compacted")
+                    || matches!(
+                        header.event.as_deref(),
+                        Some(
+                            "rollback"
+                                | "thread_rolled_back"
+                                | "tool_result_output"
+                                | "user_input_presentation"
+                        )
+                    )
+            });
+            if let (true, Some(chain), Some(digest)) =
+                (content_changed, revision.as_mut(), step.source_digest)
+            {
+                use sha2::Digest as _;
+                let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+                hasher.update(**chain);
+                hasher.update(digest);
+                **chain = hasher.finalize().into();
+            }
             self.conn.execute("INSERT INTO history_rollout_ordinals(thread,byte_offset,ordinal) VALUES(?1,?2,?3)",params![thread,offset as i64,step.ordinal]).map_err(sql_error)?;
             if let Some(header) = step.header.as_ref() {
                 if header.kind == "session_meta" {
@@ -1281,6 +1491,27 @@ fn page_window(
         },
     ))
 }
+/// Parse a stored revision token back into its 32-byte digest. Tokens are
+/// lowercase hex written by this module only; a malformed value is treated as
+/// absent so the read degrades to "unknown revision" instead of failing.
+pub(crate) fn decode_revision_token(token: &str) -> Option<[u8; 32]> {
+    let bytes = token.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (slot, pair) in out.iter_mut().zip(bytes.chunks(2)) {
+        let digit = |value: u8| match value {
+            b'0'..=b'9' => Some(value - b'0'),
+            b'a'..=b'f' => Some(value - b'a' + 10),
+            _ => None,
+        };
+        let (high, low) = (digit(pair[0])?, digit(pair[1])?);
+        *slot = (high << 4) | low;
+    }
+    Some(out)
+}
+
 fn oversized(bytes: u64) -> io::Error {
     invalid_input(&format!(
         "decoded message length too large: found at least {bytes} bytes"

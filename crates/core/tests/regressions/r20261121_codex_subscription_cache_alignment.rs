@@ -1003,10 +1003,17 @@ async fn codex_subagents_keep_parent_cache_key_for_same_model_and_isolate_specia
 
     // 1. Check 10,000-token (~40,000-char) creation-time tool output spill on Step 1:
     let step1_input_str = bodies[1]["input"].to_string();
+    let tool_output = bodies[1]["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .and_then(|item| item["output"].as_str())
+        .expect("tool result output");
     assert!(
-        step1_input_str.len() < 45_000,
+        tool_output.len() < 45_000,
         "60,000-char tool output must be spilled under the 10,000-token model cap, got len={}",
-        step1_input_str.len()
+        tool_output.len()
     );
     assert!(
         step1_input_str.contains("tool-results"),

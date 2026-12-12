@@ -150,6 +150,63 @@ fn fixture() -> Value {
 }
 
 #[tokio::test]
+async fn saved_history_head_matches_item_pages_without_provider_activation() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = fixture();
+    write_rows(
+        &dir.path().join("1700000000000-history.jsonl"),
+        source["items"].as_array().unwrap(),
+    );
+    let activations = Arc::new(AtomicUsize::new(0));
+    let mut client = read_only_client(dir.path(), activations.clone());
+    client.initialize().await;
+    let page = read(
+        &mut client,
+        930,
+        "engine/readThreadHistory",
+        json!({"threadId":"history","itemsView":"full","limit":100}),
+    )
+    .await;
+    let revision = page["result"]["itemsRevision"]
+        .as_str()
+        .expect("materialized item revision")
+        .to_owned();
+    let head = read(
+        &mut client,
+        931,
+        "engine/readThreadHistoryHead",
+        json!({"threadId":"history"}),
+    )
+    .await;
+    assert_eq!(head["result"]["itemsRevision"], revision);
+    assert_eq!(head["result"]["threadId"], "history");
+    assert!(
+        head["result"].get("history").is_none(),
+        "head does not transfer item bodies"
+    );
+    assert!(head["result"]["turnsBackwardsCursor"].is_string());
+    let metadata = read(
+        &mut client,
+        932,
+        "engine/readThreadHistory",
+        json!({"threadId":"history","itemsView":"notLoaded","limit":100}),
+    )
+    .await;
+    assert_eq!(metadata["result"]["itemsRevision"], revision);
+    assert_eq!(metadata["result"]["history"], json!([]));
+    assert_eq!(activations.load(Ordering::SeqCst), 0);
+    let invalid = read(
+        &mut client,
+        933,
+        "engine/readThreadHistoryHead",
+        json!({"threadId":""}),
+    )
+    .await;
+    assert_eq!(invalid["error"]["code"], wire::INVALID_PARAMS);
+    client.close().await;
+}
+
+#[tokio::test]
 async fn paged_history_large_image_references_are_substituted_before_the_page_guard() {
     use std::io::Write;
     let dir = tempfile::tempdir().unwrap();

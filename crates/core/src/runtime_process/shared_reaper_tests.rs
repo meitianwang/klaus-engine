@@ -53,6 +53,8 @@ struct FakeKernelState {
     signals: HashMap<u64, VecDeque<KernelSignalObservation>>,
     next_signals: VecDeque<KernelSignalObservation>,
     next_group_signals: VecDeque<KernelSignalObservation>,
+    next_probes: VecDeque<KernelSignalObservation>,
+    pid_absences: VecDeque<bool>,
     pidfd_plans: VecDeque<PidfdPlan>,
     pidfd_prepare_count: usize,
     panic_waits: HashSet<u64>,
@@ -217,6 +219,22 @@ impl FakeKernel {
             .next_proven_waits
             .push_back(observation);
     }
+
+    fn push_pid_absence(&self, absent: bool) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pid_absences
+            .push_back(absent);
+    }
+
+    fn push_next_probe(&self, observation: KernelSignalObservation) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next_probes
+            .push_back(observation);
+    }
 }
 
 impl UnixChildKernel for FakeKernel {
@@ -301,6 +319,29 @@ impl UnixChildKernel for FakeKernel {
             .next_group_signals
             .pop_front()
             .unwrap_or(KernelSignalObservation::Delivered)
+    }
+
+    fn probe_process_group(&self, identity: RegistrationIdentity) -> KernelSignalObservation {
+        // Read-only liveness probe: it records no GroupSignal event and draws
+        // from its own queue, so polls that consult group survival cannot
+        // shift the exact kernel-event vectors older tests assert on. The
+        // default is AlreadyGone (group extinct), matching a world where only
+        // the leader ever existed.
+        let _ = identity;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .next_probes
+            .pop_front()
+            .unwrap_or(KernelSignalObservation::AlreadyGone)
+    }
+
+    fn pid_is_absent(&self, identity: RegistrationIdentity) -> bool {
+        // Mirrors the production meaning: absent unless a test explicitly
+        // declares the recorded leader still live. Tests exercising the
+        // recycled-PID guard push an observation before dropping the child.
+        let _ = identity;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.pid_absences.pop_front().unwrap_or(true)
     }
 
     fn prepare_pidfd(&self, identity: RegistrationIdentity) -> Option<PreparedPidfd> {
@@ -410,7 +451,214 @@ async fn process_group_success_never_sends_a_redundant_direct_child_signal() {
         reaper.poll(identity),
         ReaperPollResult::Published(Ok(_))
     ));
+    // The leader PID is now reaped; a recycled-PID guard must treat it as
+    // absent so shutdown can retire the row instead of retaining it live.
+    kernel.push_pid_absence(false);
     reaper.shutdown().await.expect("group child reaped");
+}
+
+/// A terminal outcome means the recorded PGID (equal to the leader PID) may be
+/// recycled into an unrelated process group at any moment. The drop path must
+/// therefore never deliver a blind group SIGKILL after the wait right was
+/// consumed: `consume_drop_action` short-circuits to SkippedTerminal and no
+/// kernel signal goes out at all — the stranger is protected by omission, not
+/// by a claim of safety. The retained row makes shutdown fail closed until a
+/// later observation proves the leader absent.
+#[tokio::test]
+async fn terminal_outcome_never_delivers_a_group_kill_after_reap() {
+    let (reaper, kernel) = fake_reaper();
+    let child = reaper
+        .adopt_pid_with_target_for_test(
+            52_010,
+            RuntimeDropAction::HardKill(KillTarget::UnixProcessGroup),
+            KillTarget::UnixProcessGroup,
+        )
+        .await
+        .expect("admit group-owned child");
+    let identity = child.identity_for_test();
+    // Consume the wait right exactly as close()/wait() does; this retires the
+    // map row while the unique owner still holds the registration Arc.
+    kernel.push_next_wait(KernelWaitObservation::Exited(libc::SIGTERM));
+    assert!(matches!(
+        reaper.poll(identity),
+        ReaperPollResult::Published(Ok(_))
+    ));
+    let _ = kernel.take_events();
+
+    // Even when the leader PID is observed as still live (a zombie heading for
+    // recycle), the drop must stay silent toward the whole tree.
+    kernel.push_pid_absence(false);
+    drop(child);
+    assert!(
+        kernel.group_signal_identities().is_empty(),
+        "a recycled-capable leader PID must never receive a group-directed kill"
+    );
+    assert!(
+        kernel.signal_identities().is_empty(),
+        "a recycled-capable leader PID must never receive a direct-child kill either"
+    );
+    // The retired row leaves nothing behind: shutdown completes without ever
+    // having claimed a successful sweep it did not perform.
+    reaper
+        .shutdown()
+        .await
+        .expect("retired group child closes cleanly");
+}
+
+/// Before any terminal outcome the leader PID provably names this tree, so the
+/// drop's hard action is the classic survivor sweep: one group SIGKILL, no
+/// redundant direct-child signal, and the receipt settles once.
+#[tokio::test]
+async fn pre_terminal_drop_sweeps_the_owned_group_exactly_once() {
+    let (reaper, kernel) = fake_reaper();
+    let child = reaper
+        .adopt_pid_with_target_for_test(
+            52_011,
+            RuntimeDropAction::HardKill(KillTarget::UnixProcessGroup),
+            KillTarget::UnixProcessGroup,
+        )
+        .await
+        .expect("admit group-owned child");
+    let identity = child.identity_for_test();
+    let _ = kernel.take_events();
+
+    drop(child);
+    assert_eq!(kernel.group_signal_identities(), vec![identity]);
+    assert!(kernel.signal_identities().is_empty());
+    assert_eq!(
+        reaper.drop_action_result_for_test(identity),
+        Some(DirectChildActionResult::ProcessGroup {
+            group: SignalActionResult::Delivered,
+            direct_child_fallback: None,
+        }),
+    );
+    kernel.push_wait(identity, KernelWaitObservation::Exited(libc::SIGKILL));
+    assert!(matches!(
+        reaper.poll(identity),
+        ReaperPollResult::Published(Ok(_))
+    ));
+    assert_eq!(kernel.group_signal_identities(), vec![identity]);
+    reaper.shutdown().await.expect("group child reaped");
+}
+
+/// The survivor sweep through an explicit controller call must gate on the
+/// leader PID being proven absent. With a live group at publish time
+/// (`probe_process_group` Delivered records `session_may_have_survivors`) and
+/// the leader later proven gone, the sweep fires exactly one group SIGKILL;
+/// while the leader PID is still present — the recycled-PID shape — the same
+/// call stays silent and reports nothing delivered, because the recorded PGID
+/// may now name an unrelated process group.
+#[tokio::test]
+async fn controller_survivor_sweep_requires_a_proven_absent_leader() {
+    // Case A: leader proven absent after the terminal outcome -> one sweep.
+    let (reaper, kernel) = fake_reaper();
+    let child = reaper
+        .adopt_pid_with_target_for_test(
+            52_012,
+            RuntimeDropAction::HardKill(KillTarget::UnixProcessGroup),
+            KillTarget::UnixProcessGroup,
+        )
+        .await
+        .expect("admit group-owned child");
+    let identity = child.identity_for_test();
+    let controller = child.controller();
+    kernel.push_next_probe(KernelSignalObservation::Delivered);
+    kernel.push_next_probe(KernelSignalObservation::Delivered);
+    kernel.push_next_wait(KernelWaitObservation::Exited(libc::SIGTERM));
+    assert!(matches!(
+        reaper.poll(identity),
+        ReaperPollResult::Published(Ok(_))
+    ));
+    let _ = kernel.take_events();
+
+    kernel.push_pid_absence(true);
+    assert!(
+        controller.kill_process_group_survivors(),
+        "an absent leader with recorded survivors must receive the sweep"
+    );
+    assert_eq!(kernel.group_signal_identities(), vec![identity, identity]);
+    assert!(
+        kernel.signal_identities().is_empty(),
+        "the bounded survivor sweep targets only its owned group"
+    );
+
+    // Case B: leader PID still live after the terminal outcome (recycled-PID
+    // risk) -> the sweep must stay completely silent toward the group.
+    let (reaper, kernel) = fake_reaper();
+    let child = reaper
+        .adopt_pid_with_target_for_test(
+            52_013,
+            RuntimeDropAction::HardKill(KillTarget::UnixProcessGroup),
+            KillTarget::UnixProcessGroup,
+        )
+        .await
+        .expect("admit group-owned child");
+    let identity = child.identity_for_test();
+    let controller = child.controller();
+    kernel.push_next_probe(KernelSignalObservation::Delivered);
+    kernel.push_next_probe(KernelSignalObservation::Delivered);
+    kernel.push_next_wait(KernelWaitObservation::Exited(libc::SIGTERM));
+    assert!(matches!(
+        reaper.poll(identity),
+        ReaperPollResult::Published(Ok(_))
+    ));
+    let _ = kernel.take_events();
+
+    kernel.push_pid_absence(false);
+    assert!(
+        !controller.kill_process_group_survivors(),
+        "a still-live leader PID may be recycled into a stranger group; no sweep"
+    );
+    assert!(
+        kernel.group_signal_identities().is_empty(),
+        "the recycled-PID guard must not deliver any group-directed signal"
+    );
+    assert!(kernel.signal_identities().is_empty());
+}
+
+/// The survival probe consulted by bounded shutdown is read-only: it draws
+/// from its own queue, records no kernel event, and therefore cannot shift the
+/// exact signal vectors older tests assert on per poll.
+#[tokio::test]
+async fn group_survival_probe_records_no_kernel_event() {
+    let (reaper, kernel) = fake_reaper();
+    let mut child = reaper
+        .adopt_pid_with_target_for_test(
+            52_014,
+            RuntimeDropAction::HardKill(KillTarget::UnixProcessGroup),
+            KillTarget::UnixProcessGroup,
+        )
+        .await
+        .expect("admit group-owned child");
+    let identity = child.identity_for_test();
+    let controller = child.controller();
+    let _ = kernel.take_events();
+
+    kernel.push_next_probe(KernelSignalObservation::Delivered);
+    assert!(
+        controller.owned_process_group_alive(),
+        "a Delivered probe reads as a live owned group"
+    );
+    assert!(
+        kernel.take_events().is_empty(),
+        "the liveness probe must not emit GroupSignal/Signal events"
+    );
+    // Default AlreadyGone reads as dead without touching the signal queues.
+    assert!(!controller.owned_process_group_alive());
+    assert!(kernel.group_signal_identities().is_empty());
+    assert!(kernel.signal_identities().is_empty());
+
+    kernel.push_wait(identity, KernelWaitObservation::Exited(0));
+    assert!(matches!(
+        reaper.poll(identity),
+        ReaperPollResult::Published(Ok(_))
+    ));
+    child.disarm();
+    drop(child);
+    reaper
+        .shutdown()
+        .await
+        .expect("probe-only child closes cleanly");
 }
 
 fn fake_notified_reaper() -> (SharedUnixReaper, TestLinuxNotifierHandle, Arc<FakeKernel>) {

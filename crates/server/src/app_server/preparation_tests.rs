@@ -45,7 +45,20 @@ async fn preparation_waits_for_selected_core_publication_and_reuses_parallel_rec
     client
         .send(json!({"id": 4, "method": "session/prepare", "params": {"sessionId": session_id}}))
         .await;
-    let premature = tokio::time::timeout(Duration::from_millis(30), client.lines.next_line()).await;
+    let premature = tokio::time::timeout(Duration::from_millis(30), async {
+        loop {
+            let line = client.lines.next_line().await.unwrap().unwrap();
+            let message: Value = serde_json::from_str(&line).unwrap();
+            if matches!(message["id"].as_u64(), Some(3 | 4)) {
+                break message;
+            }
+            assert!(
+                message.get("method").is_some(),
+                "unexpected response: {message}"
+            );
+        }
+    })
+    .await;
     assert!(
         premature.is_err(),
         "readiness must not precede restoration: {premature:?}"

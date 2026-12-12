@@ -846,6 +846,13 @@ pub trait SessionStore: Send + Sync {
     ) -> std::io::Result<Option<crate::store::thread_index::ThreadPageSnapshot>> {
         Ok(None)
     }
+    /// Read the durable content head without creating a provider or loading payloads.
+    async fn thread_history_head(
+        &self,
+        _thread_id: &str,
+    ) -> std::io::Result<Option<crate::store::thread_index::ThreadHistoryHead>> {
+        Ok(None)
+    }
     /// Serve a saved turn's message window without decoding unrequested rows.
     async fn paged_turn_slice(
         &self,

@@ -10,6 +10,9 @@
 //! - The file header records what broke, the one-line root cause, and the
 //!   fixing commit / work item for traceability.
 
+#[path = "regressions/r20261212_pending_mcp_startup.rs"]
+mod r20261212_pending_mcp_startup;
+
 #[path = "regressions/r20261209_resume_and_fork_preserve_session_permissions.rs"]
 mod r20261209_resume_and_fork_preserve_session_permissions;
 

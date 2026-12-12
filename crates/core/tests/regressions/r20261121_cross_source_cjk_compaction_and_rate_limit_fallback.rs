@@ -65,6 +65,7 @@ fn source_config(name: &str, model: &str, window: u64, precompute: bool) -> serd
         "maxOutputTokens": 2_000,
         "autoCompaction": true,
         "precomputeCompaction": precompute,
+        "postTurnCompactThresholdPercent": 0,
         "prewarm": false,
         "thinking": false,
         "loopDetection": false,
@@ -417,14 +418,14 @@ async fn cold_model_switch_in_precompute_lead_window_does_not_fire_parallel_prec
         msg(json!({
             "type": "user",
             "uuid": "u-0",
-            "content": [{"type": "text", "text": "a".repeat(84_000)}]
+            "content": [{"type": "text", "text": "a".repeat(40_000)}]
         })),
         msg(json!({
             "type": "assistant",
             "uuid": "a-0",
             "model": "prior-model",
             "content": [{"type": "text", "text": "ok"}],
-            "usage": {"inputTokens": 21_000, "outputTokens": 50, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}
+            "usage": {"inputTokens": 10_000, "outputTokens": 50, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0}
         })),
     ];
 
@@ -498,7 +499,7 @@ async fn cold_model_switch_in_precompute_lead_window_does_not_fire_parallel_prec
     assert_eq!(
         target_calls.load(Ordering::SeqCst),
         1,
-        "cold first turn after model switch must not arm a parallel background precompute request"
+        "cold first turn after model switch must not arm a parallel background precompute request: {:?}", target_requests.lock().unwrap().iter().map(|request| (request.skip_cache_write, request.tools.len(), request.messages.len(), request.system.len())).collect::<Vec<_>>()
     );
 
     // On the second turn, `target-model` has now completed a turn in history

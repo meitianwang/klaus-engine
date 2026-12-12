@@ -95,7 +95,11 @@ async fn until(
     predicate: impl Fn(&Value) -> bool,
 ) -> Vec<Value> {
     while !seen.iter().any(&predicate) {
-        assert!(seen.len() < 256, "pending continuation frame flood");
+        assert!(
+            seen.len() < 256,
+            "pending continuation frame flood: {:?}",
+            &seen[seen.len().saturating_sub(8)..]
+        );
         seen.push(client.next_message().await);
     }
     seen

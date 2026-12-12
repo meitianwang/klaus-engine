@@ -611,6 +611,7 @@ pub(crate) struct SessionMcpRuntime {
     status_observer: Arc<crate::mcp::types::McpStatusObserverSlot>,
     manager: tokio::sync::Mutex<McpConnectionManager>,
     runtime_clients: RwLock<Vec<Arc<ManagedClient>>>,
+    clients_changed: tokio::sync::Notify,
     gate: Arc<tokio::sync::RwLock<()>>,
 }
 

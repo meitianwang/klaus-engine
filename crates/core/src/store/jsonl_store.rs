@@ -369,6 +369,29 @@ impl JsonlSessionStore {
         Ok(Some(snapshot?))
     }
 
+    /// The durable history head for one saved thread: inclusive backwards
+    /// cursors plus the item revision token. Never initializes a provider,
+    /// acquires a writer lease, or launches a catch-up scan; a missing rollout
+    /// reports `None`.
+    pub async fn thread_history_head(
+        &self,
+        thread_id: &str,
+    ) -> io::Result<Option<crate::store::thread_index::ThreadHistoryHead>> {
+        let candidates = self.locate_namespaces(thread_id).await?;
+        if candidates.0.is_none() && candidates.1.is_none() {
+            return Ok(None);
+        }
+        let db_path = join_path(&self.dir, "threads-index.sqlite3");
+        let thread = thread_id.to_string();
+        let head = tokio::task::spawn_blocking(move || {
+            let mut db = crate::store::thread_index::TurnIndexDb::open(&db_path)?;
+            db.history_head(&thread)
+        })
+        .await
+        .map_err(|error| io::Error::other(error.to_string()))?;
+        Ok(Some(head?))
+    }
+
     /// One message window of a saved turn, selected before decoding content.
     pub async fn paged_turn_slice(
         &self,
@@ -1520,6 +1543,13 @@ impl SessionStore for JsonlSessionStore {
             sort_direction,
         )
         .await
+    }
+
+    async fn thread_history_head(
+        &self,
+        thread_id: &str,
+    ) -> io::Result<Option<crate::store::thread_index::ThreadHistoryHead>> {
+        JsonlSessionStore::thread_history_head(self, thread_id).await
     }
 
     async fn paged_turn_slice(
@@ -3909,6 +3939,19 @@ fn parse_raw_rollout_line(raw_line: &[u8]) -> Option<RolloutItem> {
 }
 
 pub(crate) fn file_stamp(metadata: &std::fs::Metadata) -> i64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // ctime cannot be restored by an ordinary mtime-preserving rewrite. File
+        // identity changes likewise invalidate an equal-length replacement.
+        metadata
+            .ctime()
+            .wrapping_mul(1_000_000_000)
+            .wrapping_add(metadata.ctime_nsec())
+            .wrapping_add(metadata.ino() as i64)
+            .wrapping_add(metadata.dev() as i64)
+    }
+    #[cfg(not(unix))]
     metadata
         .modified()
         .ok()

@@ -1242,6 +1242,18 @@ impl Tool for ToolSearchTool {
             }
         };
 
+        if let (Some(wait), Some(query)) =
+            (&ctx.await_tool, input.get("query").and_then(Json::as_str))
+        {
+            let names = parse_select_query(query).unwrap_or_else(|| vec![query.clone()]);
+            for name in names {
+                if ctx.pending_namespaces.as_ref().is_some_and(|list| {
+                    crate::mcp::pending::matching_namespace(&name, &list()).is_some()
+                }) {
+                    let _ = wait(name).await?;
+                }
+            }
+        }
         let catalog = tool_catalog()
             .into_iter()
             .filter(|tool| tool.exposure != ToolExposure::Hidden)
@@ -1513,6 +1525,21 @@ impl Tool for CallMcpTool {
             .cloned()
             .unwrap_or_else(|| Json::Object(RuntimeObject::new()));
 
+        let qualified = server
+            .map(|server| {
+                RuntimeString::from("mcp__")
+                    .concat(server)
+                    .concat(&"__".into())
+                    .concat(&requested_name)
+            })
+            .unwrap_or_else(|| requested_name.clone());
+        if let Some(wait) = &ctx.await_tool {
+            if ctx.pending_namespaces.as_ref().is_some_and(|list| {
+                crate::mcp::pending::matching_namespace(&qualified, &list()).is_some()
+            }) {
+                let _ = wait(qualified).await?;
+            }
+        }
         let catalog = tool_catalog();
         let Some(resolved_name) =
             resolve_indirect_catalog_target(&requested_name, server, &catalog)
@@ -1881,6 +1908,8 @@ mod tests {
             surface_tools: None,
             activate_skill_paths: None,
             tool_catalog: None,
+            pending_namespaces: None,
+            await_tool: None,
             elicit: None,
             plan_file: None,
             apply_skill_context: None,

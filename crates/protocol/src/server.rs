@@ -699,6 +699,22 @@ pub type ReadThreadPageFuture = Pin<
 pub type ReadThreadPage =
     Arc<dyn Fn(String, ThreadPageRequest) -> ReadThreadPageFuture + Send + Sync>;
 
+pub type ReadThreadHistoryHeadFuture = Pin<
+    Box<
+        dyn Future<
+                Output = Result<
+                    Option<klaus_agent_core::store::thread_index::ThreadHistoryHead>,
+                    BoxError,
+                >,
+            > + Send,
+    >,
+>;
+
+/// Reads one thread's durable history head (backwards cursors plus the opaque
+/// item revision) without decoding any item payload. `None` means the store
+/// cannot serve an indexed head; callers fall back to their own cursor math.
+pub type ReadThreadHistoryHead = Arc<dyn Fn(String) -> ReadThreadHistoryHeadFuture + Send + Sync>;
+
 pub type ReadThreadStamp = Arc<
     dyn Fn(
             String,
@@ -769,6 +785,9 @@ pub struct ProtocolLifecycle {
     /// Paged saved-transcript reads backed by the store's durable turn index.
     /// `None` keeps every paged read on the whole-file projection.
     pub read_thread_page: Option<ReadThreadPage>,
+    /// Durable history head (cursors + item revision) without payload decoding.
+    /// `None` means head reads report an empty head.
+    pub read_thread_history_head: Option<ReadThreadHistoryHead>,
     pub read_thread_file_changes: Option<ReadThreadFileChanges>,
     pub read_session_summary: Option<ReadSessionSummary>,
     pub read_profile_activity: Option<ReadProfileActivity>,

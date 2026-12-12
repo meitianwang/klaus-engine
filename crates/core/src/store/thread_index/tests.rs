@@ -1414,3 +1414,205 @@ fn stable_item_anchors_survive_storage_cursor_epochs() {
         "a"
     );
 }
+
+fn revision_of(thread: &str, path: &str, len: u64, stamp: i64, index: &Path) -> Option<String> {
+    let mut db = TurnIndexDb::open(index.to_str().unwrap()).unwrap();
+    db.window(thread, path, len, stamp, None, 10, true, "full")
+        .unwrap()
+        .items_revision
+}
+
+#[test]
+fn items_revision_is_stable_across_reads_and_advances_only_on_content_change() {
+    let dir = TempDir::new();
+    let index = dir.path().join("rev-index.sqlite3");
+    let rows = vec![
+        context("one"),
+        message("u1", "first"),
+        message("a1", "reply"),
+    ];
+    let (path, len) = save(dir.path(), &rows);
+    let first = revision_of("t", &path, len, 1, &index).expect("fresh projection carries a token");
+    // Repeated reads of the same bytes reuse the stored token: no rescan, no churn.
+    assert_eq!(
+        revision_of("t", &path, len, 2, &index).as_deref(),
+        Some(first.as_str())
+    );
+    assert_eq!(
+        revision_of("t", &path, len, 3, &index).as_deref(),
+        Some(first.as_str())
+    );
+    // An append moves the revision; the head cursor tracks it in the same read.
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    writeln!(file, "{}", message("a2", "later")).unwrap();
+    drop(file);
+    let len2 = std::fs::metadata(&path).unwrap().len();
+    let appended = revision_of("t", &path, len2, 4, &index).expect("token after append");
+    assert_ne!(appended, first, "an append invalidates the revision");
+    // A full read and a metadata-only page agree on one token inside one checkpoint.
+    let mut db = TurnIndexDb::open(index.to_str().unwrap()).unwrap();
+    let full = db
+        .window("t", &path, len2, 4, None, 10, true, "full")
+        .unwrap();
+    let not_loaded = db
+        .window("t", &path, len2, 4, None, 10, true, "notLoaded")
+        .unwrap();
+    assert_eq!(full.items_revision.as_deref(), Some(appended.as_str()));
+    assert_eq!(
+        not_loaded.items_revision, full.items_revision,
+        "views share one revision"
+    );
+    let head = db.history_head("t").unwrap();
+    assert_eq!(
+        head.items_revision.as_deref(),
+        Some(appended.as_str()),
+        "the head reports the checkpoint token"
+    );
+    assert!(head.turns_backwards_cursor.is_some() && head.items_backwards_cursor.is_some());
+}
+
+#[test]
+fn equal_length_rewrite_invalidates_the_revision_through_the_durable_writer_path() {
+    let dir = TempDir::new();
+    let index = dir.path().join("rewrite-index.sqlite3");
+    let (path, len) = save(dir.path(), &[context("one"), message("u1", "aaaa")]);
+    let before = revision_of("t", &path, len, 7, &index).expect("token");
+    // Replace the line in place keeping the byte length identical, then make a
+    // durable write that appends past the old checkpoint. The catch-up scan
+    // starts at the checkpoint and cannot see the rewritten prefix, so the
+    // token must not silently claim coverage of a mutated history.
+    let original = std::fs::read_to_string(&path).unwrap();
+    let swapped = original.replace("aaaa", "bbbb");
+    assert_eq!(swapped.len(), original.len());
+    std::fs::write(&path, &swapped).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    writeln!(file, "{}", message("u2", "tail")).unwrap();
+    drop(file);
+    let len2 = std::fs::metadata(&path).unwrap().len();
+    let mut db = TurnIndexDb::open(index.to_str().unwrap()).unwrap();
+    let after = db
+        .window("t", &path, len2, 8, None, 10, true, "full")
+        .unwrap()
+        .items_revision;
+    assert_ne!(
+        after.as_deref(),
+        Some(before.as_str()),
+        "the changed content must not reuse the earlier token"
+    );
+    // An explicit full rebuild also proves the changed prefix, independently of catch-up.
+    db.delete_thread("t").unwrap();
+    db.materialize_rollout("t", &path).unwrap();
+    let rebuilt = db
+        .window("t", &path, len2, 9, None, 10, true, "full")
+        .unwrap()
+        .items_revision
+        .expect("rebuilt token");
+    assert_ne!(
+        rebuilt, before,
+        "the rebuilt chain covers the rewritten line"
+    );
+    // And it is stable again for subsequent plain reads.
+    assert_eq!(
+        db.window("t", &path, len2, 10, None, 10, true, "full")
+            .unwrap()
+            .items_revision
+            .as_deref(),
+        Some(rebuilt.as_str())
+    );
+}
+
+#[test]
+fn rollback_appends_move_the_revision_and_keep_a_usable_token() {
+    let dir = TempDir::new();
+    let index = dir.path().join("rollback-index.sqlite3");
+    let (path, len) = save(dir.path(), &[context("one"), message("u1", "body")]);
+    let mut db = TurnIndexDb::open(index.to_str().unwrap()).unwrap();
+    let base = db
+        .window("t", &path, len, 1, None, 10, true, "full")
+        .unwrap()
+        .items_revision
+        .clone();
+    let rollback =
+        json!({"kind":"event","event":"rollback","numTurns":1,"turnId":"one"}).to_string();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    writeln!(file, "{rollback}").unwrap();
+    drop(file);
+    let len2 = std::fs::metadata(&path).unwrap().len();
+    let after = db
+        .window("t", &path, len2, 2, None, 10, true, "full")
+        .unwrap()
+        .items_revision;
+    assert_ne!(after, base, "a rewind changes the persisted history state");
+    assert!(
+        after.is_some(),
+        "the rewound state still carries a usable token"
+    );
+}
+
+#[test]
+fn legacy_projection_without_a_token_reports_unknown_revision_and_head_survives() {
+    let dir = TempDir::new();
+    let (path, len) = save(dir.path(), &[context("one"), message("u1", "body")]);
+    let index = dir.path().join("legacy-index.sqlite3");
+    {
+        let mut db = TurnIndexDb::open(index.to_str().unwrap()).unwrap();
+        db.window("t", &path, len, 1, None, 10, true, "full")
+            .unwrap();
+    }
+    // Simulate a row written by a pre-token version of the projection ledger.
+    {
+        let conn = Connection::open(&index).unwrap();
+        conn.execute("UPDATE history_projection_state SET items_revision=NULL, items_revision_offset=NULL WHERE thread='t'", []).unwrap();
+    }
+    let mut db = TurnIndexDb::open(index.to_str().unwrap()).unwrap();
+    let page = db
+        .window("t", &path, len, 2, None, 10, true, "full")
+        .unwrap();
+    assert_eq!(
+        page.items_revision, None,
+        "a missing legacy token reads as unknown, never an error"
+    );
+    assert_eq!(
+        page.history.history.len(),
+        1,
+        "the page itself stays fully served"
+    );
+    let head = db.history_head("t").unwrap();
+    assert_eq!(head.items_revision, None);
+    assert!(
+        head.turns_backwards_cursor.is_some() && head.items_backwards_cursor.is_some(),
+        "cursors remain usable for paging"
+    );
+}
+
+#[test]
+fn checkpoint_advanced_without_a_token_degrades_the_head_to_unknown() {
+    let dir = TempDir::new();
+    let (path, len) = save(dir.path(), &[context("one"), message("u1", "body")]);
+    let index = dir.path().join("lag-index.sqlite3");
+    {
+        let mut db = TurnIndexDb::open(index.to_str().unwrap()).unwrap();
+        db.window("t", &path, len, 1, None, 10, true, "full")
+            .unwrap();
+    }
+    {
+        // An older writer moved the checkpoint but knew nothing about tokens.
+        let conn = Connection::open(&index).unwrap();
+        conn.execute("UPDATE history_projection_state SET next_rollout_byte_offset = next_rollout_byte_offset + 1 WHERE thread='t'", []).unwrap();
+    }
+    let mut db = TurnIndexDb::open(index.to_str().unwrap()).unwrap();
+    let head = db.history_head("t").unwrap();
+    assert_eq!(
+        head.items_revision, None,
+        "a token whose offset no longer matches the checkpoint is never trusted"
+    );
+}

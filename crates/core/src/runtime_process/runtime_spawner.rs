@@ -4597,6 +4597,18 @@ impl RuntimeProcessController {
         SignalDelivery::NotDelivered
     }
 
+    /// A bounded shutdown can wait for the whole owned group instead of only its leader.
+    pub(crate) fn owned_process_group_alive(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            self.inner.owned_process_group_alive()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            false
+        }
+    }
+
     /// Terminate surviving members that remained in the child's process group
     /// (`pgid == leader_pid`) after the foreground leader exits, leaving any
     /// descendant that explicitly created its own session (`setsid`) untouched.

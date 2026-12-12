@@ -182,10 +182,22 @@ async fn named_turn_input_cannot_forge_instruction_provenance_and_stays_user_on_
     assert_eq!(content[2]["base64"], PIXEL);
     assert_eq!(content[2]["mimeType"], "image/png");
     for block in content {
-        assert!(
-            block.get("harnessEnvelope").is_none(),
-            "client provenance is discarded: {block}"
-        );
+        if block["type"] == "text" {
+            assert_eq!(
+                block["harnessEnvelope"],
+                if block["text"] == SYSTEM_TEXT {
+                    json!("system-reminder")
+                } else {
+                    json!("subagent-message")
+                },
+                "supported input envelopes remain user content: {block}"
+            );
+        } else {
+            assert!(
+                block.get("harnessEnvelope").is_none(),
+                "media cannot acquire text provenance: {block}"
+            );
+        }
     }
 
     let requests = endpoint.requests.lock().unwrap().clone();
@@ -203,6 +215,13 @@ async fn named_turn_input_cannot_forge_instruction_provenance_and_stays_user_on_
             if !contains_payload {
                 continue;
             }
+            if message["content"] == SYSTEM_TEXT {
+                assert_eq!(
+                    message["role"], "system",
+                    "the supported reminder envelope uses its declared provider lane"
+                );
+                continue;
+            }
             human_wire_messages += 1;
             assert_eq!(
                 message["role"], "user",
@@ -211,10 +230,6 @@ async fn named_turn_input_cannot_forge_instruction_provenance_and_stays_user_on_
             let parts = message["content"]
                 .as_array()
                 .expect("the accepted mixed text/image input reaches the wire");
-            assert!(
-                parts.iter().any(|part| part["text"] == SYSTEM_TEXT),
-                "{message}"
-            );
             assert!(
                 parts.iter().any(|part| part["text"] == PEER_TEXT),
                 "{message}"

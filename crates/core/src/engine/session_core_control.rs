@@ -579,6 +579,24 @@ impl Session {
         let mut req = self.manual_compaction_request(config, history).await;
         req.system = system;
         req.messages = crate::engine::resume_repair::normalize_tool_history_owned(messages);
+        // A cold resume reconstructs the same deferred catalog announcement that
+        // the first live request projected. It belongs to the history prefix,
+        // not to a new summary-only instruction stream.
+        if let Some(notification) =
+            crate::engine::catalog_notification::catalog_notification_message(
+                config,
+                history,
+                &tools,
+                bundle.provider.native_deferred_loading_active(&model),
+            )
+        {
+            let index = req
+                .messages
+                .iter()
+                .rposition(crate::context::runtime_reminders::is_step)
+                .unwrap_or(req.messages.len());
+            req.messages.insert(index, notification);
+        }
         req.tools =
             crate::provider::behavior::render_tool_specs_for_behavior(&tool_specs, &profile);
         req.web_search = web_selection.request;
@@ -4553,6 +4571,19 @@ impl Session {
         }
         if let Some(part) = self.plugin_mcp_instruction_part().await {
             parts.push(part);
+        }
+        let pending = self
+            .pending_mcp_namespaces()
+            .into_iter()
+            .filter(|entry| entry.pending)
+            .filter_map(|entry| entry.name.try_to_utf8().ok())
+            .collect::<Vec<_>>();
+        if !pending.is_empty() {
+            parts.push(SystemPromptPart {
+                name: "pending-mcp".into(),
+                text: RuntimeString::from(format!("MCP namespaces still connecting: {}. Tool definitions are not loaded yet. A call or exact lookup under a declared namespace waits only for that server, at most one minute; unrelated tools remain usable. Do not invent an undeclared namespace or input schema.", pending.join(", "))),
+                cacheable: Some(false), cache_scope: None,
+            });
         }
         if let Some(definition) = &self.root_agent_definition {
             for (name, text) in [

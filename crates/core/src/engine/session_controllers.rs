@@ -194,6 +194,8 @@ pub(crate) fn bare_tool_context(
         surface_tools: None,
         activate_skill_paths: None,
         tool_catalog: None,
+        pending_namespaces: None,
+        await_tool: None,
         elicit: None,
         async_question: None,
         plan_file: None,

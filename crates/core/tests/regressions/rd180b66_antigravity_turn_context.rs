@@ -263,7 +263,10 @@ async fn public_turn_context_stays_system_outside_antigravity_gemini() {
         assert_eq!(wires.len(), 2);
         let sys = wires[0]["systemInstruction"].to_string();
         assert!(!sys.contains("TURN-ONE") && !sys.contains("HOOK-ONE"));
-        assert!(sys.contains("Dynamic permission policy."));
+        assert!(!sys.contains("Dynamic permission policy."));
+        assert!(wires[0]["contents"]
+            .to_string()
+            .contains("Dynamic permission policy."));
         assert_eq!(wires.iter().map(snapshots).collect::<Vec<_>>(), [1, 2]);
     }
     claude_fixture.session.dispose().await;

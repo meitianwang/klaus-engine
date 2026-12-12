@@ -72,6 +72,7 @@ pub(crate) fn native_deferred_tools_default(provider: &str, model: &RuntimeStrin
             "gpt-6.1-terra",
             "gpt-6.2-sol",
             "gpt-6.2-astra",
+            "gpt-6.3-astra",
             "gpt-reserve",
             "codex-auto-review",
             "gpt-daybreak-blue-latest",
@@ -79,17 +80,16 @@ pub(crate) fn native_deferred_tools_default(provider: &str, model: &RuntimeStrin
         ],
         _ => &[],
     };
-    let exact = if provider == "anthropic" {
-        model.strip_suffix("[1m]").unwrap_or(&model)
+    if provider == "anthropic" {
+        models.contains(&model.strip_suffix("[1m]").unwrap_or(&model))
     } else {
-        &model
-    };
-    models.contains(&exact)
+        models.contains(&model.as_str()) || models.contains(&normalize_capability_model_id(&model))
+    }
 }
 
 /// Normalize a model id for offline capability lookups: drop the 1M-context
 /// suffix, a trailing `-latest`, and a trailing dated `-YYYYMMDD` suffix.
-fn normalize_capability_model_id(model: &str) -> &str {
+pub(crate) fn normalize_capability_model_id(model: &str) -> &str {
     let exact = model.strip_suffix("[1m]").unwrap_or(model);
     let exact = exact.strip_suffix("-latest").unwrap_or(exact);
     let bytes = exact.as_bytes();
@@ -138,6 +138,7 @@ fn openai_additional_tools_model(model: &str) -> bool {
             | "gpt-6.1-terra"
             | "gpt-6.2-astra"
             | "gpt-6.2-sol"
+            | "gpt-6.3-astra"
     )
 }
 
@@ -2244,6 +2245,119 @@ mod tests {
         assert!(error.contains("500"));
         assert_eq!(catalog.entry_count(), 1);
         let _ = server.await.unwrap();
+    }
+
+    #[test]
+    fn offline_wire_fact_lists_pin_the_current_gpt_generation() {
+        // The four offline capability lists are the classification of record
+        // for models that arrive without a source declaration. Pin membership
+        // exactly: adding or removing a model from any list must be a
+        // deliberate edit here, never an accident in another module.
+        let batch = |model: &str| additional_tools_default("openai", &RuntimeString::from(model));
+        let deferred =
+            |model: &str| native_deferred_tools_default("openai", &RuntimeString::from(model));
+        let mid_convo =
+            |model: &str| mid_convo_system_messages_default("openai", &RuntimeString::from(model));
+        let cache_mode =
+            |model: &str| explicit_prompt_cache_mode_default("openai", &RuntimeString::from(model));
+
+        // Cumulative-batch generation: every batch member also accepts system
+        // messages mid-conversation and the explicit cache-options parameter.
+        for model in [
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6.1-sol",
+            "gpt-6.1-terra",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.3-astra",
+        ] {
+            assert!(batch(model), "{model}: batch wire");
+            assert!(deferred(model), "{model}: deferred declarations");
+            assert!(mid_convo(model), "{model}: mid-convo system");
+            assert!(cache_mode(model), "{model}: explicit cache mode");
+        }
+
+        // Deferred-only members: top-level declarations ride the deferred
+        // protocol but they stay on the eager tool inventory and collapsed
+        // system behavior.
+        for model in [
+            "gpt-5.4",
+            "gpt-5.4-mini",
+            "gpt-5.4-nano",
+            "gpt-5.5",
+            "gpt-reserve",
+            "codex-auto-review",
+            "gpt-daybreak-blue-latest",
+            "gpt-daybreak-red-latest",
+        ] {
+            assert!(deferred(model), "{model}: deferred declarations");
+            assert!(!batch(model), "{model}: eager inventory");
+            assert_eq!(
+                mid_convo(model),
+                matches!(model, "gpt-5.4" | "gpt-5.4-mini" | "gpt-5.5"),
+                "{model}: only the pre-6 openai family accepts system updates"
+            );
+            assert!(!cache_mode(model), "{model}: no explicit cache option");
+        }
+
+        // Members outside both lists keep the ordinary function-tool protocol.
+        for model in ["gpt-5.4-pro", "gpt-5.1-codex", "my-custom-responses-model"] {
+            assert!(!deferred(model), "{model}");
+            assert!(!batch(model), "{model}");
+        }
+
+        // Provider isolation: an id listed for openai is never a fact for
+        // another provider, and unknown providers carry no offline facts.
+        assert!(!native_deferred_tools_default(
+            "anthropic",
+            &RuntimeString::from("gpt-6.3-astra")
+        ));
+        assert!(!additional_tools_default(
+            "anthropic",
+            &RuntimeString::from("gpt-6.3-astra")
+        ));
+        assert!(!native_deferred_tools_default(
+            "gemini",
+            &RuntimeString::from("gpt-6.3-astra")
+        ));
+    }
+
+    #[test]
+    fn offline_wire_facts_survive_alias_suffixes() {
+        // Endpoint aliases normalize onto the same offline facts: the 1M
+        // suffix, the rolling `-latest` tag, and dated snapshot tags all map
+        // back to the base id before the list lookup.
+        for alias in [
+            "gpt-6.3-astra",
+            "gpt-6.3-astra[1m]",
+            "gpt-6.3-astra-latest",
+            "gpt-6.3-astra-latest[1m]",
+            "gpt-6.3-astra-20991231",
+        ] {
+            let model = RuntimeString::from(alias);
+            assert!(
+                native_deferred_tools_default("openai", &model),
+                "{alias}: deferred"
+            );
+            assert!(additional_tools_default("openai", &model), "{alias}: batch");
+            assert!(
+                mid_convo_system_messages_default("openai", &model),
+                "{alias}: mid-convo system"
+            );
+            assert!(
+                explicit_prompt_cache_mode_default("openai", &model),
+                "{alias}: explicit cache mode"
+            );
+        }
+        // A near-miss id never inherits the facts through normalization.
+        let near = RuntimeString::from("gpt-6.3-astronaut");
+        assert!(!native_deferred_tools_default("openai", &near));
+        assert!(!additional_tools_default("openai", &near));
     }
 
     #[test]

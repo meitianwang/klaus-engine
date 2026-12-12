@@ -3659,8 +3659,10 @@ const PRE_ADAPTIVE_REPL_SHA256: &str =
     "5a01290a211d665bb0117f7f97d5f9544d07e29c0e4d7163bff1985f7fe3e9f7";
 const PREV_ADAPTIVE_REPL_SHA256: &str =
     "0eea5b801a7a0f5ed6a88e37676e3a097066a8659d89220fe1f69ad86ca0e016";
-const ADAPTIVE_REPL_SHA256: &str =
+const PRE_PENDING_REPL_SHA256: &str =
     "2798dc855fc9c1b70575ab2d1e9921a1703659e4086e07622cd1b242e20e3f24";
+const ADAPTIVE_REPL_SHA256: &str =
+    "1642eef2e235cf3947c1b49fd5012a6977188afb8615e236af2f29213cd3ed18";
 
 /// Migrate the approved batching and persistence guidance after whole-catalog
 /// source checks. All complete contracts are pinned; only the approved
@@ -3701,7 +3703,7 @@ fn migrate_baseline_repl_raw_spec(
     }
     if !matches!(
         source_sha.as_str(),
-        PRE_ADAPTIVE_REPL_SHA256 | PREV_ADAPTIVE_REPL_SHA256
+        PRE_ADAPTIVE_REPL_SHA256 | PREV_ADAPTIVE_REPL_SHA256 | PRE_PENDING_REPL_SHA256
     ) {
         return Err(format!("{context} REPL predecessor raw contract drifted"));
     }
@@ -13423,7 +13425,27 @@ async fn validate_tool_result_reconstruction(
                     start_event_index: call_start_event_index,
                     terminal_event_index: call_terminal_event_index,
                 });
-                let output = active_tool_output(&trace.engine_events, &id)?;
+                let progress_output = active_tool_output(&trace.engine_events, &id)?;
+                // Foreground progress is a bounded rolling preview, not a complete
+                // output carrier. A content-addressed spill owns the complete bytes;
+                // authenticate its name and every observed chunk before rebuilding.
+                let output = trace
+                    .after_files
+                    .iter()
+                    .find_map(|(path, full)| {
+                        let hash = sha256_hex(&full.to_node_utf8());
+                        let expected = RuntimeString::from(format!(
+                            ".klaus/tool-results/bash-{}.txt",
+                            &hash[..16]
+                        ));
+                        (path == &expected
+                            && !progress_output.is_empty()
+                            && progress_output
+                                .try_to_utf8()
+                                .is_ok_and(|progress| full.contains(&progress)))
+                        .then(|| full.clone())
+                    })
+                    .unwrap_or(progress_output);
                 let (text, reconstructed_is_error, bash_spill) =
                     reconstruct_bash_outcome(&id, &terminal, &output)?;
                 if is_error != reconstructed_is_error {
@@ -14072,6 +14094,27 @@ async fn validate_tool_result_reconstruction(
             let history_result = history_tool_result(&trace.history, &rebuilt_tool_use_id)?;
             let expected_content = runtime_codec::encode_value(&rebuilt.content)?;
             if history_result.get("content") != Some(&expected_content) {
+                let expected_text = runtime_json::stringify(&expected_content).to_node_utf8();
+                let actual_text = runtime_json::stringify(
+                    history_result.get("content").unwrap_or(&RuntimeJson::Null),
+                )
+                .to_node_utf8();
+                let first_diff = expected_text
+                    .iter()
+                    .zip(&actual_text)
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(expected_text.len().min(actual_text.len()));
+                eprintln!(
+                    "tool result first diff at {first_diff}: expected {:?}; actual {:?}",
+                    String::from_utf8_lossy(
+                        &expected_text[first_diff.saturating_sub(120)
+                            ..expected_text.len().min(first_diff + 260)]
+                    ),
+                    String::from_utf8_lossy(
+                        &actual_text[first_diff.saturating_sub(120)
+                            ..actual_text.len().min(first_diff + 260)]
+                    )
+                );
                 return Err(ProviderBehaviorEvalError::Task(format!(
                     "history tool_result content {:?} differs from independent reconstruction: expected {expected_content:?}, got {:?}",
                     rebuilt.tool_use_id,
@@ -16513,6 +16556,8 @@ fn tool_context_with_depth(
         surface_tools: None,
         activate_skill_paths,
         tool_catalog: None,
+        pending_namespaces: None,
+        await_tool: None,
         elicit: ctx.elicit.clone(),
         plan_file: ctx.plan_file.clone(),
         apply_skill_context: None,
@@ -17621,7 +17666,7 @@ fn evaluate_provider_expectations(
     add_substring_expectations(
         failures,
         "tool result text",
-        &tool_result_text(history),
+        &tool_result_text(history, run),
         &expectations.tool_result_includes,
         &expectations.tool_result_excludes,
     );
@@ -17880,7 +17925,16 @@ fn behavior_json_string(value: &Json) -> RuntimeString {
     }
 }
 
-fn tool_result_text(history: &[Json]) -> RuntimeString {
+fn tool_result_text(history: &[Json], run: &TraceRun) -> RuntimeString {
+    let profile = resolve_provider_behavior_profile(
+        Some(&ProviderInfo {
+            name: run.provider_info.name.clone(),
+            base_url: None,
+            env_key: None,
+            default_model: run.model.clone(),
+        }),
+        &run.model,
+    );
     runtime_join(
         history
             .iter()
@@ -17893,6 +17947,20 @@ fn tool_result_text(history: &[Json]) -> RuntimeString {
                     .flatten()
             })
             .map(|block| {
+                if let Ok(OutputBlock::Text(text)) =
+                    runtime_codec::decode_value::<OutputBlock>(block)
+                {
+                    if text.harness_envelope
+                        == Some(crate::schemas::content::HarnessEnvelope::SystemReminder)
+                    {
+                        return crate::provider::behavior::render_provider_text_envelope(
+                            crate::provider::behavior::ProviderTextEnvelopeKind::SystemReminder,
+                            text.text,
+                            &profile,
+                            Default::default(),
+                        );
+                    }
+                }
                 block
                     .get("text")
                     .and_then(Json::as_str)

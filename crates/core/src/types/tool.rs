@@ -1314,6 +1314,17 @@ pub struct AdvisorContext {
 pub type PathsFn = Box<dyn Fn(Vec<RuntimePath>) + Send + Sync>;
 /// `tool_catalog`: list the `ToolCatalogEntry` items.
 pub type ToolCatalogFn = Box<dyn Fn() -> Vec<ToolCatalogEntry> + Send + Sync>;
+/// Declared namespaces and asynchronous exact-name discovery share session ownership.
+pub type PendingNamespacesFn =
+    Box<dyn Fn() -> Vec<crate::mcp::pending::PendingMcpNamespace> + Send + Sync>;
+pub type AwaitToolFn = Arc<
+    dyn Fn(
+            RuntimeString,
+        )
+            -> BoxFuture<'static, Result<Vec<Arc<dyn Tool>>, crate::types::errors::ToolError>>
+        + Send
+        + Sync,
+>;
 /// `apply_skill_context`: apply a `SkillContextMod`.
 pub type ApplySkillContextFn = Box<dyn Fn(SkillContextMod) + Send + Sync>;
 /// `run_bash`: run a command, yielding its output.
@@ -1547,6 +1558,8 @@ pub struct ToolContext {
     pub activate_skill_paths: Option<PathsFn>,
     /// Enumerate all tools (for tool_search to match against).
     pub tool_catalog: Option<ToolCatalogFn>,
+    pub pending_namespaces: Option<PendingNamespacesFn>,
+    pub await_tool: Option<AwaitToolFn>,
     pub advisor: Option<AdvisorContext>,
     /// Reply-scoped gate shared by Yield / TaskOutput / TaskStop.
     pub reply_gate: Option<std::sync::Arc<ReplyScopedGate>>,

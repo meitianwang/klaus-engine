@@ -1597,10 +1597,14 @@ async fn session_start_adopts_a_host_supplied_thread_id() {
             "params": { "sessionId": session_id, "input": "hi" }
         }))
         .await;
-    let (_, _) = client.response_for(3).await;
+    let (_, observed) = client.response_for(3).await;
     let mut adopted = None;
+    let mut observed = observed.into_iter();
     for _ in 0..40 {
-        let message = client.next_message().await;
+        let message = match observed.next() {
+            Some(message) => message,
+            None => client.next_message().await,
+        };
         let thread_id = match message.get("method").and_then(Value::as_str) {
             Some("thread/started") => message["params"]["threadId"].as_str().map(str::to_string),
             Some("session/event") => message["params"]["event"]["event"]

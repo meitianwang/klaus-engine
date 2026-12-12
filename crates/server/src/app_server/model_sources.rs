@@ -1995,7 +1995,7 @@ async fn codex_tiers(
 fn codex_pricing(model: &str) -> Option<Value> {
     let rates = match model.trim().to_ascii_lowercase().as_str() {
         "gpt-6.2-sol" => (2.0, 10.0, 0.1, 2.5),
-        "gpt-6.2-astra" => (8.0, 40.0, 0.4, 10.0),
+        "gpt-6.2-astra" | "gpt-6.3-astra" => (8.0, 40.0, 0.4, 10.0),
         "gpt-6.1-terra" => (1.0, 5.0, 0.05, 1.25),
         "gpt-6.1-sol" => (2.0, 10.0, 0.1, 2.5),
         "gpt-6-astra" => (10.0, 50.0, 1.0, 12.5),
@@ -3882,6 +3882,7 @@ mod tests {
         for (model, input, output, cache_read, cache_write) in [
             ("gpt-6.2-sol", 2.0, 10.0, 0.1, 2.5),
             ("gpt-6.2-astra", 8.0, 40.0, 0.4, 10.0),
+            ("gpt-6.3-astra", 8.0, 40.0, 0.4, 10.0),
             ("gpt-6.1-terra", 1.0, 5.0, 0.05, 1.25),
             ("gpt-6.1-sol", 2.0, 10.0, 0.1, 2.5),
             ("gpt-6-astra", 10.0, 50.0, 1.0, 12.5),
@@ -3931,6 +3932,14 @@ mod tests {
                 .iter()
                 .any(|(_, m)| *m == "gpt-6.2-astra" || *m == "gpt-6-astra"),
             "Astra must stay a deliberate pick, not an auxiliary-work default"
+        );
+        // The current flagship generation inherits the same rule: it joins the
+        // lineup as a user pick only, never as a tier default.
+        assert!(
+            !CODEX_TIER_DEFAULTS
+                .iter()
+                .any(|(_, m)| *m == "gpt-6.3-astra"),
+            "the current flagship must stay a deliberate pick, not a default"
         );
     }
 

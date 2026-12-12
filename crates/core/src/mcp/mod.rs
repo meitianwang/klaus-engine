@@ -20,10 +20,15 @@ pub mod mcp_trust;
 pub mod needs_auth_cache;
 pub mod oauth;
 pub mod oauth_provider;
+pub mod pending;
+#[cfg(test)]
+mod pending_repl_tests;
 pub mod persist_blob;
 pub mod runtime_snapshot;
 pub mod stateless;
 pub mod stdio_catalog_cache;
+#[cfg(test)]
+mod stdio_shutdown_tests;
 pub mod tool_naming;
 pub mod tool_wrapper;
 pub mod transports;

@@ -191,6 +191,8 @@ type GoalOwnedResourceCache = (
     Arc<crate::goal::owned_resources::GoalOwnedResources>,
 );
 
+type OpenProgressReader = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
+
 pub struct GoalRuntime {
     thread_id: RuntimeString,
     accounting: Arc<GoalAccountingState>,
@@ -236,7 +238,7 @@ pub struct GoalRuntime {
     descendants: Mutex<HashMap<String, Option<RuntimeString>>>,
     owned_cache: Mutex<Option<GoalOwnedResourceCache>>,
     cached_goal: Arc<Mutex<Option<ThreadGoal>>>,
-    open_progress_reader: Mutex<Option<Arc<dyn Fn() -> Vec<String> + Send + Sync>>>,
+    open_progress_reader: Mutex<Option<OpenProgressReader>>,
 }
 impl std::fmt::Debug for GoalRuntime {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

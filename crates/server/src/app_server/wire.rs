@@ -878,6 +878,15 @@ pub struct EngineReadThreadHistoryParams {
     pub sort_direction: Option<String>,
 }
 
+/// Reads one thread's durable history head: inclusive backwards cursors plus
+/// the opaque item revision, without decoding any item payload.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineReadThreadHistoryHeadParams {
+    pub thread_id: String,
+}
+
 /// The page envelope a paged history read returns beside its rows.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]

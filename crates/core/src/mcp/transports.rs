@@ -828,6 +828,7 @@ pub struct StdioTransport {
     stderr_stop: Mutex<Option<tokio::sync::watch::Sender<()>>>,
     /// Makes termination idempotent: the signals go out at most once.
     terminated: AtomicBool,
+    termination_complete: Arc<AtomicBool>,
 }
 
 impl StdioTransport {
@@ -848,6 +849,7 @@ impl StdioTransport {
             controller: Mutex::new(None),
             stderr_stop: Mutex::new(None),
             terminated: AtomicBool::new(false),
+            termination_complete: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -974,19 +976,51 @@ impl Transport for StdioTransport {
     }
 
     async fn close(&self) -> McpResult<()> {
-        // Stop the server tree first so nothing keeps writing into streams
-        // that are about to go away.
-        self.terminate();
+        // EOF lets cooperative servers flush their state before group termination.
         *self.stdin.lock().await = None;
+        self.terminate();
+        let controller = self.controller.lock().unwrap().clone();
         if let Some(mut child) = self.child.lock().await.take() {
-            // The group already received the terminate-then-kill escalation;
-            // this bounded wait only covers a server wedged past every signal.
             if tokio::time::timeout(MCP_TRANSPORT_CLOSE_WAIT, child.wait())
                 .await
                 .is_err()
             {
                 child.controller().signal(RuntimeSignal::Kill);
-                let _ = child.wait().await;
+                if tokio::time::timeout(MCP_TRANSPORT_CLOSE_WAIT, child.wait())
+                    .await
+                    .is_err()
+                {
+                    return Err(McpError::new(
+                        "MCP server did not exit after forced shutdown",
+                    ));
+                }
+            }
+        }
+        let termination_deadline = tokio::time::Instant::now() + MCP_TRANSPORT_CLOSE_WAIT;
+        while !self.termination_complete.load(Ordering::Acquire) {
+            if tokio::time::Instant::now() >= termination_deadline {
+                return Err(McpError::new(
+                    "MCP group termination did not complete before its deadline",
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        if let Some(controller) = controller {
+            let deadline = tokio::time::Instant::now() + MCP_PROCESS_TERM_GRACE_PERIOD;
+            while controller.owned_process_group_alive() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            if controller.owned_process_group_alive() {
+                controller.signal(RuntimeSignal::Kill);
+                let deadline = tokio::time::Instant::now() + MCP_TRANSPORT_CLOSE_WAIT;
+                while controller.owned_process_group_alive() {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(McpError::new(
+                            "MCP process group is still alive after forced shutdown",
+                        ));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
             }
         }
         Ok(())
@@ -1006,21 +1040,29 @@ impl StdioTransport {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 if controller.signal(RuntimeSignal::Terminate) == SignalDelivery::Delivered {
+                    let complete = self.termination_complete.clone();
                     std::thread::spawn(move || {
                         std::thread::sleep(MCP_PROCESS_TERM_GRACE_PERIOD);
                         controller.signal(RuntimeSignal::Kill);
+                        complete.store(true, Ordering::Release);
                     });
+                } else {
+                    self.termination_complete.store(true, Ordering::Release);
                 }
             }
             #[cfg(windows)]
             {
                 // Windows tree control is one pinned hard action.
                 controller.signal(RuntimeSignal::Kill);
+                self.termination_complete.store(true, Ordering::Release);
             }
             #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
             {
                 let _ = controller;
+                self.termination_complete.store(true, Ordering::Release);
             }
+        } else {
+            self.termination_complete.store(true, Ordering::Release);
         }
         if let Some(stop) = self.stderr_stop.lock().unwrap().clone() {
             let _ = stop.send(());

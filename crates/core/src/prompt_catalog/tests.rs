@@ -965,7 +965,7 @@ fn bundled_commentary_flows_from_catalog_data_with_identical_bytes() {
     );
     assert_eq!(
         crate::prompt_catalog::bundled().revision,
-        RuntimeString::from("bundled-r13")
+        RuntimeString::from("bundled-r14")
     );
 }
 
@@ -1186,7 +1186,7 @@ fn for_route_binds_the_source_key_through_the_active_store() {
     );
 
     store.install((*bundled_before).clone());
-    assert_eq!(store.active().revision, RuntimeString::from("bundled-r13"));
+    assert_eq!(store.active().revision, RuntimeString::from("bundled-r14"));
 }
 
 mod store_refresh {
@@ -1251,7 +1251,7 @@ mod store_refresh {
         let store = PromptCatalogStore::load(Some(&dir));
         assert_eq!(
             store.active().revision.try_to_utf8().unwrap().as_str(),
-            "bundled-r13"
+            "bundled-r14"
         );
 
         let v1 = document("distributed-v1");
@@ -1374,7 +1374,7 @@ mod store_refresh {
         let store = PromptCatalogStore::load(Some(&dir));
         assert_eq!(
             store.active().revision.try_to_utf8().unwrap().as_str(),
-            "bundled-r13"
+            "bundled-r14"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -1467,6 +1467,89 @@ fn bundled_model_packs_resolve_per_model_and_share_across_routes() {
         sol.title_instructions(),
         RuntimeString::from(crate::engine::session::SESSION_TITLE_PROMPT)
     );
+}
+
+#[test]
+fn current_gpt_astra_generation_binds_its_own_pack() {
+    // The current flagship generation resolves through its own binding and
+    // profile rather than inheriting the previous model's pack.
+    let astra = ModelFragments::for_model(&RuntimeString::from("gpt-6.3-astra"), None);
+    let previous = ModelFragments::for_model(&RuntimeString::from("gpt-6.2-astra"), None);
+    let generic = RuntimeString::from(crate::context::system_prompt::BASE_INSTRUCTIONS);
+
+    assert_eq!(
+        astra
+            .resolved()
+            .profile_ref
+            .as_ref()
+            .and_then(|value| value.try_to_utf8().ok())
+            .as_deref(),
+        Some("model/gpt-6.3-astra")
+    );
+    assert_ne!(astra.base_instructions(), generic);
+    assert_ne!(
+        astra.base_instructions(),
+        previous.base_instructions(),
+        "the new generation must not silently reuse the previous pack"
+    );
+    // The new pack extends the previous one: same body, appended tail only.
+    let new_base = astra.base_instructions().try_to_utf8().unwrap();
+    let old_base = previous.base_instructions().try_to_utf8().unwrap();
+    assert!(new_base.starts_with(&old_base));
+    assert!(new_base.len() > old_base.len());
+    // Identity and product surface stay Klaus's own; the appended tail is the
+    // only new copy, so hygiene is checked against the whole fragment.
+    assert!(new_base.starts_with("You are Klaus."));
+    for banned in [
+        "functions.",
+        "{{",
+        "ImageGen",
+        "exec_command",
+        "$CODEX_HOME",
+        "skills.read",
+        "list_mcp_resource_templates",
+    ] {
+        assert!(!new_base.contains(banned), "pack contains {banned}");
+    }
+    // Commentary is shared with the sibling packs of the same release line.
+    assert_eq!(astra.commentary(), previous.commentary());
+
+    // Decorated aggregating-route selections reach the same pack through the
+    // canonical model key, on any source kind (wildcard binding).
+    for selection in [
+        "gpt-6.3-astra",
+        "gpt-6.3-astra[context=1m,fast=false,reasoning=high]@max",
+    ] {
+        let routed =
+            ModelFragments::for_route(&RuntimeString::from(selection), Some("cursor"), None);
+        assert_eq!(
+            routed.base_instructions(),
+            astra.base_instructions(),
+            "decorated selection {selection} must resolve the current flagship pack"
+        );
+    }
+
+    // The bundle carries the fragment behind the profile reference.
+    let raw = crate::runtime_values::runtime_json::parse(&RuntimeString::from(include_str!(
+        "bundled.json"
+    )))
+    .unwrap();
+    let fragments = raw
+        .as_object()
+        .unwrap()
+        .get("fragments")
+        .unwrap()
+        .as_object()
+        .unwrap();
+    let stored = fragments
+        .get(RuntimeString::from("base-gpt-6.3-astra"))
+        .expect("current flagship fragment present")
+        .as_string()
+        .unwrap()
+        .try_to_utf8()
+        .unwrap();
+    assert_eq!(stored.len(), new_base.len());
+    assert!(new_base.contains("Use clear, established terminology"));
 }
 
 #[test]
@@ -2203,5 +2286,5 @@ fn bundled_and_default_base_instructions_declare_katex_math_rendering() {
             );
         }
     }
-    assert_eq!(base_count, 28);
+    assert_eq!(base_count, 29);
 }

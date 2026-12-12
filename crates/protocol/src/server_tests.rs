@@ -4698,6 +4698,7 @@ fn protocol_lifecycle(agent: Arc<Agent>, store: Arc<dyn SessionStore>) -> Protoc
         read_thread: None,
         read_thread_stamp: None,
         read_thread_page: None,
+        read_thread_history_head: None,
         read_thread_file_changes: None,
         read_session_summary: None,
         read_profile_activity: None,

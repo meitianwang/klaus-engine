@@ -288,6 +288,9 @@ facade_methods! {
     EngineReadThread => "engine/readThread" (wire::EngineReadThreadParams) -> wire::ThreadReadResult;
     /// Full message/TurnIndex envelope for a saved conversation; no provider or writer.
     EngineReadThreadHistory => "engine/readThreadHistory" (wire::EngineReadThreadHistoryParams) -> RawJson;
+    /// Durable history head: backwards cursors plus the opaque item revision,
+    /// served from indexed bookkeeping without touching any item payload.
+    EngineReadThreadHistoryHead => "engine/readThreadHistoryHead" (wire::EngineReadThreadHistoryHeadParams) -> RawJson;
     /// One turn's messages, paged by message cursor; no provider or writer.
     EngineReadThreadFileChanges => "engine/readThreadFileChanges" (wire::EngineReadThreadFileChangesParams) -> RawJson;
     EngineReadThreadItems => "engine/readThreadItems" (wire::EngineReadThreadItemsParams) -> RawJson;

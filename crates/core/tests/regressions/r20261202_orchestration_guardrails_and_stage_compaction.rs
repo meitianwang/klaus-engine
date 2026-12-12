@@ -168,6 +168,8 @@ fn make_test_ctx() -> ToolContext {
         surface_tools: None,
         activate_skill_paths: None,
         tool_catalog: None,
+        pending_namespaces: None,
+        await_tool: None,
         elicit: None,
         plan_file: None,
         apply_skill_context: None,

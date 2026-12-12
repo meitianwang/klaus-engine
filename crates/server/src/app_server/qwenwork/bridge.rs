@@ -1116,8 +1116,11 @@ mod tests {
             }
         });
 
-        std::env::set_var("QWENWORK_API_BASE", &upstream_origin);
-        std::env::remove_var("QWENWORK_MAAS_BASE");
+        klaus_agent_core::runtime_process::set_process_environment_var(
+            "QWENWORK_API_BASE",
+            &upstream_origin,
+        );
+        klaus_agent_core::runtime_process::remove_process_environment_var("QWENWORK_MAAS_BASE");
         super::super::adopt_credential(
             json!({
                 "uid": "u-1",
@@ -1204,6 +1207,6 @@ mod tests {
         assert_eq!(last_chat.2["thinking"], json!({ "type": "enabled" }));
 
         let _ = super::super::logout();
-        std::env::remove_var("QWENWORK_API_BASE");
+        klaus_agent_core::runtime_process::remove_process_environment_var("QWENWORK_API_BASE");
     }
 }

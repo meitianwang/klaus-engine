@@ -356,8 +356,8 @@ async fn refresh_live_toolbar(session: &CliSession, status: &mut tui::toolbar::S
     {
         if let Some(snapshot) = &event.context {
             if snapshot.context_window > 0 {
-                let used = snapshot.total_tokens as u64;
-                let total = snapshot.context_window as u64;
+                let used = snapshot.total_tokens;
+                let total = snapshot.context_window;
                 status.context = Some((used as f64 / total as f64, used, total));
             }
         }

@@ -197,6 +197,7 @@ use crate::tools::file_state::InMemoryFileStateCache;
 use crate::types::abort::AbortSignal;
 use crate::types::errors::InputValidationError;
 use crate::types::errors::InputValidationErrorCode;
+use crate::types::errors::ToolError;
 use crate::types::file_state::FileStateCache;
 use crate::types::permission::ExternalPermissionMode;
 use crate::types::permission::PermissionContext;
@@ -622,6 +623,7 @@ impl SessionMcpRuntime {
     /// Publish the live client set derived from the connection manager.
     pub(crate) fn set_runtime_clients(&self, clients: Vec<Arc<ManagedClient>>) {
         *self.runtime_clients.write_recover() = clients;
+        self.clients_changed.notify_waiters();
     }
     /// A snapshot of the live plugin MCP clients.
     pub(crate) fn runtime_clients_snapshot(&self) -> Vec<Arc<ManagedClient>> {
@@ -1633,6 +1635,7 @@ impl Session {
                 status_observer: mcp_status_observer,
                 manager: tokio::sync::Mutex::new(mcp_manager),
                 runtime_clients: RwLock::new(Vec::new()),
+                clients_changed: tokio::sync::Notify::new(),
                 gate: Arc::new(tokio::sync::RwLock::new(())),
             },
             slash_commands: init.slash_commands,
@@ -4759,17 +4762,54 @@ impl Session {
         Ok(())
     }
 
-    pub(crate) async fn plugin_mcp_clients(self: &Arc<Self>) -> Vec<Arc<ManagedClient>> {
-        self.ensure_mcp_manager_initialized().await;
-        self.plugin_mcp_clients_snapshot()
-    }
-
     pub(crate) async fn plugin_mcp_clients_for_turn(
         self: &Arc<Self>,
         abort: &crate::types::abort::AbortSignal,
     ) -> Vec<Arc<ManagedClient>> {
-        if !self.wait_for_mcp_manager_for_turn(abort).await {
+        if abort.is_cancelled() {
             return Vec::new();
+        }
+        let completion = self.start_mcp_manager_initialization();
+        let required_names = self
+            .mcp
+            .plugin_servers()
+            .into_iter()
+            .filter(|config| {
+                config.is_enabled()
+                    && (config.options().required == Some(true)
+                        || config.options().always_load == Some(true))
+            })
+            .map(|config| RuntimeString::from(format!("mcp__{}", config.name())))
+            .collect::<Vec<_>>();
+        let required = !required_names.is_empty();
+        // Only explicitly eager or required servers own preflight. A slow optional
+        // sibling cannot keep this request behind the whole manager's batch.
+        loop {
+            let notified = self.mcp.clients_changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let clients = self.plugin_mcp_clients_snapshot();
+            let pending = required_names.iter().any(|name| {
+                clients
+                    .iter()
+                    .find(|client| {
+                        *name == format!("mcp__{}", client.name.try_to_utf8().unwrap_or_default())
+                    })
+                    .is_none_or(|client| {
+                        client.state == crate::mcp::types::McpConnectionState::Connecting
+                    })
+            });
+            if !pending {
+                break;
+            }
+            tokio::select! {
+                biased;
+                _ = abort.cancelled() => return Vec::new(),
+                _ = &mut notified => {},
+            }
+        }
+        if !required && !*completion.borrow() {
+            return self.plugin_mcp_clients_snapshot();
         }
         if !abort.is_cancelled()
             && self
@@ -4778,17 +4818,32 @@ impl Session {
                 .iter()
                 .any(|client| client.state == crate::mcp::types::McpConnectionState::Cancelled)
         {
-            let manager = tokio::select! {
-                biased;
-                _ = abort.cancelled() => None,
-                guard = self.mcp.manager.lock() => Some(guard),
-            };
-            if let Some(mut manager) = manager {
-                manager.set_connection_context(Some(self.cwd_now()), Some(abort.clone()));
-                if manager.reconnect_cancelled().await {
-                    self.begin_mcp_registration_change();
-                    self.sync_mcp_runtime_surface(&manager);
+            let session = self.clone();
+            let signal = abort.clone();
+            let reconnect = async move {
+                let mut manager = tokio::select! {
+                    biased;
+                    _ = signal.cancelled() => return,
+                    manager = session.mcp.manager.lock() => manager,
+                };
+                manager.set_connection_context(Some(session.cwd_now()), Some(signal));
+                let published = session.clone();
+                if manager
+                    .reconnect_cancelled_publishing(Arc::new(move |clients| {
+                        published
+                            .mcp
+                            .set_runtime_clients(clients.into_iter().map(Arc::new).collect());
+                    }))
+                    .await
+                {
+                    session.begin_mcp_registration_change();
+                    session.sync_mcp_runtime_surface(&manager);
                 }
+            };
+            if required {
+                reconnect.await;
+            } else {
+                tokio::spawn(reconnect);
             }
         }
         if abort.is_cancelled() {
@@ -4844,8 +4899,20 @@ impl Session {
                         if !session.mcp.shutdown_signal().is_cancelled() && !session.is_disposed() {
                             manager
                                 .set_connection_context(Some(session.cwd_now()), Some(init_signal));
-                            session.begin_mcp_registration_change();
-                            manager.connect_all(configs.clone()).await;
+                            if !configs.is_empty() {
+                                session.begin_mcp_registration_change();
+                            }
+                            let publication_session = session.clone();
+                            manager
+                                .connect_all_publishing(
+                                    configs.clone(),
+                                    Arc::new(move |clients| {
+                                        publication_session.mcp.set_runtime_clients(
+                                            clients.into_iter().map(Arc::new).collect(),
+                                        );
+                                    }),
+                                )
+                                .await;
                             *session.mcp.plugin_servers.write_recover() = configs;
                             session.sync_mcp_runtime_surface(&manager);
                         }
@@ -4971,6 +5038,10 @@ impl Session {
             .manual_servers
             .write_recover()
             .retain(|config| config.name() != server_name);
+        self.mcp
+            .plugin_servers
+            .write_recover()
+            .retain(|config| config.name() != server_name);
         Ok(manager.runtime_snapshot())
     }
 
@@ -4986,6 +5057,7 @@ impl Session {
         self.begin_mcp_registration_change();
         manager.reload(configs.clone()).await?;
         self.sync_mcp_runtime_surface(&manager);
+        *self.mcp.plugin_servers.write_recover() = configs.clone();
         *self.mcp.manual_servers.write_recover() = configs;
         Ok(manager.runtime_snapshot())
     }
@@ -5091,6 +5163,112 @@ impl Session {
         Ok(status)
     }
 
+    /// Describe declared namespaces even while their initial connection is pending.
+    pub(crate) fn pending_mcp_namespaces(&self) -> Vec<crate::mcp::pending::PendingMcpNamespace> {
+        let clients = self.plugin_mcp_clients_snapshot();
+        self.mcp
+            .plugin_servers()
+            .into_iter()
+            .filter(McpServerConfig::is_enabled)
+            .map(|config| {
+                let client = clients.iter().find(|client| client.name == config.name());
+                crate::mcp::pending::PendingMcpNamespace {
+                    name: RuntimeString::from(format!("mcp__{}", config.name())),
+                    pending: client.is_none_or(|client| {
+                        matches!(
+                            client.state,
+                            crate::mcp::types::McpConnectionState::Connecting
+                                | crate::mcp::types::McpConnectionState::Cancelled
+                        )
+                    }),
+                    failure: client
+                        .filter(|client| {
+                            client.state != crate::mcp::types::McpConnectionState::Ready
+                                && client.state != crate::mcp::types::McpConnectionState::Connecting
+                                && client.state != crate::mcp::types::McpConnectionState::Cancelled
+                        })
+                        .map(|client| {
+                            client
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| RuntimeString::from("MCP server is unavailable"))
+                        }),
+                }
+            })
+            .collect()
+    }
+
+    /// Wait only for the server explicitly named by this call. No execution occurs here.
+    pub(crate) async fn await_mcp_tool(
+        self: &Arc<Self>,
+        name: RuntimeString,
+        signal: crate::types::abort::AbortSignal,
+    ) -> Result<Vec<Arc<dyn Tool>>, ToolError> {
+        let namespaces = self.pending_mcp_namespaces();
+        let Some(namespace) = crate::mcp::pending::matching_namespace(&name, &namespaces) else {
+            return Ok(Vec::new());
+        };
+        let namespace_name = namespace.name.clone();
+        let _ = self.start_mcp_manager_initialization();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let notified = self.mcp.clients_changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if signal.is_cancelled() || self.is_disposed() {
+                return Err(ToolError::new("Tool discovery cancelled before admission"));
+            }
+            let namespaces = self.pending_mcp_namespaces();
+            let Some(state) = namespaces.iter().find(|entry| entry.name == namespace_name) else {
+                return Err(ToolError::new(
+                    "MCP namespace was removed before tool admission",
+                ));
+            };
+            if let Some(failure) = &state.failure {
+                return Err(ToolError::new(format!(
+                    "MCP namespace {} failed: {}",
+                    namespace_name.try_to_utf8().unwrap_or_default(),
+                    failure.try_to_utf8().unwrap_or_default()
+                )));
+            }
+            if !state.pending {
+                let clients = self.plugin_mcp_clients_snapshot();
+                let mut tools = Self::mcp_tools_from_clients(&clients);
+                if crate::mcp::pending::find_tool(&tools, &name).is_none() {
+                    for client in &clients {
+                        if format!("mcp__{}", client.name.try_to_utf8().unwrap_or_default())
+                            == namespace_name
+                        {
+                            tokio::select! {
+                                biased;
+                                _ = signal.cancelled() => return Err(ToolError::new("Tool discovery cancelled before admission")),
+                                _ = tokio::time::sleep_until(deadline) => return Err(ToolError::new("MCP tool discovery exceeded its one-minute deadline")),
+                                result = client.refresh_tools(true, Some(signal.clone())) => {
+                                    result.map_err(|error| ToolError::new(error.message))?;
+                                }
+                            }
+                        }
+                    }
+                    tools = Self::mcp_tools_from_clients(&clients);
+                }
+                if crate::mcp::pending::find_tool(&tools, &name).is_some() {
+                    return Ok(tools);
+                }
+                return Err(ToolError::new(format!(
+                    "MCP namespace {} has no available tool {}",
+                    namespace_name.try_to_utf8().unwrap_or_default(),
+                    name.try_to_utf8().unwrap_or_default()
+                )));
+            }
+            tokio::select! {
+                biased;
+                _ = signal.cancelled() => return Err(ToolError::new("Tool discovery cancelled before admission")),
+                _ = tokio::time::sleep_until(deadline) => return Err(ToolError::new(format!("MCP namespace {} is still connecting; tool {} is unavailable", namespace_name.try_to_utf8().unwrap_or_default(), name.try_to_utf8().unwrap_or_default()))),
+                _ = &mut notified => {},
+            }
+        }
+    }
+
     pub(crate) fn mcp_tools_from_clients(clients: &[Arc<ManagedClient>]) -> Vec<Arc<dyn Tool>> {
         clients.iter().flat_map(|client| client.tools()).collect()
     }
@@ -5109,7 +5287,7 @@ impl Session {
     }
 
     pub(crate) async fn plugin_mcp_instruction_part(self: &Arc<Self>) -> Option<SystemPromptPart> {
-        self.plugin_mcp_clients().await;
+        let _ = self.start_mcp_manager_initialization();
         self.plugin_mcp_instruction_snapshot()
     }
 

@@ -1214,6 +1214,67 @@ async fn read_thread_history(
     }
 }
 
+/// Read one thread's durable history head through the store hook. A store
+/// without indexed paging answers with an empty head (all-unknown), which every
+/// client must treat as "no reuse evidence" rather than an error. The read
+/// never resolves a session, starts a provider, or acquires a writer.
+async fn read_thread_history_head(state: Arc<AppServerState>, id: Value, thread_id: String) {
+    let result: Result<Payload, crate::lifecycle::BoxError> = async {
+        let lifecycle = state
+            .lifecycle
+            .as_ref()
+            .ok_or("history requires a session store")?;
+        let head = match &lifecycle.read_thread_history_head {
+            Some(hook) => hook(thread_id.clone()).await?,
+            None => None,
+        }
+        .unwrap_or_default();
+        Ok(Payload::Runtime(exact_payload::object([
+            ("threadId", RuntimeJson::from(thread_id)),
+            (
+                "turnsBackwardsCursor",
+                head.turns_backwards_cursor
+                    .map(RuntimeJson::from)
+                    .unwrap_or(RuntimeJson::Null),
+            ),
+            (
+                "itemsBackwardsCursor",
+                head.items_backwards_cursor
+                    .map(RuntimeJson::from)
+                    .unwrap_or(RuntimeJson::Null),
+            ),
+            (
+                "itemsRevision",
+                head.items_revision
+                    .map(RuntimeJson::from)
+                    .unwrap_or(RuntimeJson::Null),
+            ),
+        ])))
+    }
+    .await;
+    match result {
+        Ok(reply) => state.send(exact_payload::response(&id, reply)).await,
+        Err(error) => {
+            let code = if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            {
+                wire::UNKNOWN_SESSION
+            } else if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.kind() == std::io::ErrorKind::InvalidInput)
+            {
+                wire::INVALID_PARAMS
+            } else {
+                wire::ENGINE_ERROR
+            };
+            state
+                .send(wire::error_response(&id, code, &error.to_string()))
+                .await
+        }
+    }
+}
+
 /// Read directly through the store hook. No scope resolution or initialization
 /// is allowed: a read of an archived or sleeping thread must leave it that way.
 /// Page ONE turn's messages by message cursor, carrying no other turn's rows.
@@ -1447,6 +1508,14 @@ fn indexed_history_payload(
         "page".into(),
         Payload::Scalar(serde_json::to_value(&snapshot.page)?),
     ));
+    // Opaque revision of the projected item payloads, stable while no history
+    // record changes. A metadata-only reply (notLoaded) carries fresh turn
+    // metadata plus this token, which is what lets a client reuse an earlier
+    // full capture instead of re-transferring every item.
+    fields.push((
+        "itemsRevision".into(),
+        Payload::Scalar(serde_json::to_value(&snapshot.items_revision)?),
+    ));
     fields.push((
         "turns".into(),
         Payload::Scalar(serde_json::to_value(&snapshot.shells)?),
@@ -1504,6 +1573,10 @@ fn indexed_items_payload(
     fields.push((
         "page".into(),
         Payload::Scalar(serde_json::to_value(snapshot.page)?),
+    ));
+    fields.push((
+        "itemsRevision".into(),
+        Payload::Scalar(serde_json::to_value(&snapshot.items_revision)?),
     ));
     fields.push((
         "threadId".into(),
@@ -2996,6 +3069,28 @@ async fn handle_request(state: Arc<AppServerState>, id: Value, method: String, p
             tokio::spawn(async move {
                 let _guard = guard;
                 read_thread_history(state, id, thread_id, agent_id, paging).await;
+            });
+        }
+        "engine/readThreadHistoryHead" => {
+            let params = match params.deserialize::<wire::EngineReadThreadHistoryHeadParams>() {
+                Ok(params) => params,
+                Err(error) => return send_invalid_params(&state, &id, &error).await,
+            };
+            if params.thread_id.trim().is_empty() {
+                return state
+                    .send(wire::error_response(
+                        &id,
+                        wire::INVALID_PARAMS,
+                        "threadId must be nonempty",
+                    ))
+                    .await;
+            }
+            let Some(guard) = HeavyRequestGuard::acquire(&state, &id).await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let _guard = guard;
+                read_thread_history_head(state, id, params.thread_id).await;
             });
         }
         "engine/readThreadFileChanges" => {
@@ -7525,10 +7620,9 @@ async fn refresh_network_proxy_state(
     force_configured: bool,
 ) -> Result<wire::EngineConfigureNetworkProxyResult, String> {
     let Ok(document) = config_store::load(&state.config_path).await else {
-        let has_password = read_network_proxy_password(state).await.is_some();
         return Ok(wire::EngineConfigureNetworkProxyResult {
             generation: klaus_agent_core::provider::proxy_routing::generation(),
-            has_password,
+            has_password: false,
         });
     };
     refresh_network_proxy_from_document(state, &document, force_configured).await
@@ -7567,19 +7661,21 @@ async fn refresh_network_proxy_from_document(
         runtime.fail_closed_reset = false;
         hint
     };
+    // An unconfigured proxy has no credential dependency. Reading an unrelated
+    // keychain entry here would block the entire JSON-RPC handshake before its
+    // own startup deadline can take ownership.
+    if raw_proxy.is_none() && !hint.host_configured && !force_configured {
+        return Ok(wire::EngineConfigureNetworkProxyResult {
+            generation: generation(),
+            has_password: false,
+        });
+    }
     let stored_password = read_network_proxy_password(state).await;
     let effective_password = hint
         .runtime_password
         .or(stored_password)
         .filter(|v| !v.is_empty());
     let has_password = effective_password.is_some();
-
-    if raw_proxy.is_none() && !hint.host_configured && !force_configured {
-        return Ok(wire::EngineConfigureNetworkProxyResult {
-            generation: generation(),
-            has_password,
-        });
-    }
 
     let mut settings = match raw_proxy {
         Some(val) => NetworkProxySettings::from_config_json(val),

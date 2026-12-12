@@ -872,7 +872,33 @@ fn execute_tool_call_body(
             id: call.visible.id.clone(),
         };
         let arguments_json = call.initial_internal_input.clone();
-        let tools = shared.tools.lock_recover().clone();
+        let mut tools = shared.tools.lock_recover().clone();
+        if find_runtime_tool(&tools, &call.internal_name).is_none() {
+            let discovery = (shared.params.tool_context_base)();
+            if let Some(wait) = &discovery.await_tool {
+                match wait(call.internal_name.clone()).await {
+                    Ok(arrived) => {
+                        let mut next = tools.as_ref().clone();
+                        for tool in arrived {
+                            if let Some(existing) =
+                                next.iter_mut().find(|entry| entry.name() == tool.name())
+                            {
+                                *existing = tool;
+                            } else {
+                                next.push(tool);
+                            }
+                        }
+                        tools = Arc::new(next);
+                        *shared.tools.lock_recover() = tools.clone();
+                    }
+                    Err(error) => {
+                        return Ok(error_result(&call, &shared, error.message, &[])
+                            .await
+                            .into())
+                    }
+                }
+            }
+        }
         let tool = call.bind_resolved_tool(&tools);
         if !tool_call_authorized(
             &shared,
@@ -1090,6 +1116,43 @@ fn execute_tool_call_body(
         {
             let s = Arc::clone(&shared);
             let profile = call.profile.clone();
+            let refresh_catalog = ctx.await_tool.clone();
+            if let Some(wait) = refresh_catalog {
+                let s = Arc::clone(&shared);
+                ctx.await_tool = Some(Arc::new(move |name| {
+                    let s = s.clone();
+                    let wait = wait.clone();
+                    Box::pin(async move {
+                        let namespace = name.try_to_utf8().ok().and_then(|raw| {
+                            raw.rsplit_once("__").map(|(prefix, _)| prefix.to_owned())
+                        });
+                        let arrived = wait(name).await?;
+                        let mut guard = s.tools.lock_recover();
+                        let mut tools = guard.as_ref().clone();
+                        if let Some(namespace) = namespace {
+                            let prefix = format!("{namespace}__");
+                            tools.retain(|tool| {
+                                !tool
+                                    .name()
+                                    .try_to_utf8()
+                                    .is_ok_and(|raw| raw.starts_with(&prefix))
+                                    || arrived.iter().any(|current| current.name() == tool.name())
+                            });
+                        }
+                        for tool in &arrived {
+                            if let Some(existing) =
+                                tools.iter_mut().find(|entry| entry.name() == tool.name())
+                            {
+                                *existing = tool.clone();
+                            } else {
+                                tools.push(tool.clone());
+                            }
+                        }
+                        *guard = Arc::new(tools);
+                        Ok(arrived)
+                    })
+                }));
+            }
             ctx.tool_catalog = Some(Box::new(move || {
                 let tools = s.tools.lock_recover().clone();
                 build_tool_catalog(&tools, &profile)
@@ -1139,6 +1202,7 @@ fn execute_tool_call_body(
         }
         {
             let s = Arc::clone(&shared);
+            let await_tool = ctx.await_tool.clone();
             let owner = call.internal_name.clone();
             let owner_id = call.visible.id.clone();
             let profile = call.profile.clone();
@@ -1147,6 +1211,7 @@ fn execute_tool_call_body(
                 let owner = owner.clone();
                 let owner_id = owner_id.clone();
                 let profile = profile.clone();
+                let await_tool = await_tool.clone();
                 Box::pin(async move {
                     if s.params.signal.is_cancelled() {
                         return Err(ToolError::new("Tool invocation cancelled before admission"));
@@ -1157,8 +1222,16 @@ fn execute_tool_call_body(
                             "Tool {name_host} cannot invoke itself"
                         )));
                     }
-                    let tools = s.tools.lock_recover().clone();
-                    match find_runtime_tool(&tools, &name) {
+                    let mut tools = s.tools.lock_recover().as_ref().clone();
+                    if find_runtime_tool(&tools, &name).is_none() {
+                        if let Some(wait) = &await_tool {
+                            let _ = wait(name.clone()).await?;
+                            tools = s.tools.lock_recover().as_ref().clone();
+                        }
+                    }
+                    match find_runtime_tool(&tools, &name)
+                        .or_else(|| crate::mcp::pending::find_tool(&tools, &name))
+                    {
                         None => {
                             let name_host = invoked_tool_name_to_registry_host(&name);
                             Err(ToolError::new(format!("Unknown tool: {name_host}")))

@@ -1779,7 +1779,7 @@ fn flush_media(out: &mut Vec<Value>, pending: &mut Vec<Value>) {
 /// `reasoning.effort` invalidates the prompt cache for the whole request; the
 /// item form carries the new level at the transcript tail and the backend
 /// applies it to the next reply, leaving the cached prefix intact.
-const MID_CONVO_EFFORT_MODELS: [&str; 7] = [
+const MID_CONVO_EFFORT_MODELS: [&str; 8] = [
     "gpt-6-astra",
     "gpt-6-sol",
     "gpt-6-luna",
@@ -1787,6 +1787,7 @@ const MID_CONVO_EFFORT_MODELS: [&str; 7] = [
     "gpt-6.1-terra",
     "gpt-6.2-astra",
     "gpt-6.2-sol",
+    "gpt-6.3-astra",
 ];
 
 /// The fallback top-level `reasoning.effort` held constant while
@@ -1795,9 +1796,9 @@ const MID_CONVO_EFFORT_MODELS: [&str; 7] = [
 const CONFIGURATION_UPDATE_PINNED_EFFORT: &str = "medium";
 
 fn model_takes_configuration_update_effort(model: &RuntimeString) -> bool {
-    model
-        .try_to_utf8()
-        .is_ok_and(|id| MID_CONVO_EFFORT_MODELS.contains(&id.as_str()))
+    model.try_to_utf8().is_ok_and(|id| {
+        MID_CONVO_EFFORT_MODELS.contains(&super::model_catalog::normalize_capability_model_id(&id))
+    })
 }
 
 fn pinned_configuration_update_effort(
@@ -6970,6 +6971,26 @@ impl OpenAIProvider {
                 }
                 capabilities
             });
+        // Exact current-model defaults fill only undeclared fields. Source catalogs
+        // and caller overrides remain authoritative, including explicit false values.
+        if model.try_to_utf8().ok().is_some_and(|id| {
+            super::model_catalog::normalize_capability_model_id(&id) == "gpt-6.3-astra"
+        }) {
+            capabilities.context_window.get_or_insert(1_050_000);
+            capabilities.max_output_tokens.get_or_insert(128_000);
+            capabilities
+                .effort
+                .get_or_insert_with(|| crate::types::provider::EffortCapability {
+                    levels: vec![
+                        EffortLevel::Low,
+                        EffortLevel::Medium,
+                        EffortLevel::High,
+                        EffortLevel::Xhigh,
+                        EffortLevel::Max,
+                    ],
+                    default: Some(EffortLevel::Low),
+                });
+        }
         capabilities.native_deferred_tools =
             Some(capabilities.native_deferred_tools.unwrap_or_else(|| {
                 self.api == OpenAiApi::Responses
@@ -9839,6 +9860,7 @@ mod tests {
             "gpt-6.1-terra",
             "gpt-6.2-astra",
             "gpt-6.2-sol",
+            "gpt-6.3-astra",
         ];
         let deferred_only_models = [
             "gpt-5.4",
@@ -9857,6 +9879,50 @@ mod tests {
             "gpt-5.3-codex",
             "my-custom-responses-model",
         ];
+        // Every openai id named by the offline lists must land in exactly one
+        // class: the three literals above are a set-complete mirror, and a
+        // model added to a list without joining a class here fails this gate.
+        let mut classified: Vec<&str> = batch_models
+            .iter()
+            .chain(deferred_only_models.iter())
+            .chain(eager_only_models.iter())
+            .copied()
+            .collect();
+        classified.sort_unstable();
+        assert_eq!(
+            classified.len(),
+            classified
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            "a model appears in two shape classes"
+        );
+        for known in [
+            "gpt-5.4",
+            "gpt-5.4-mini",
+            "gpt-5.4-nano",
+            "gpt-5.5",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6.1-sol",
+            "gpt-6.1-terra",
+            "gpt-6.2-astra",
+            "gpt-6.2-sol",
+            "gpt-6.3-astra",
+            "gpt-reserve",
+            "codex-auto-review",
+            "gpt-daybreak-blue-latest",
+            "gpt-daybreak-red-latest",
+        ] {
+            assert!(
+                classified.contains(&known),
+                "{known}: missing from the shape matrix"
+            );
+        }
         let caps = ModelCapabilities::default();
         for model in batch_models {
             let body = matrix_body(model, true, &caps);
@@ -9937,7 +10003,7 @@ mod tests {
         }
         // Third-party surfaces receive the identical items and ids without the
         // internal passthrough metadata, whatever the shape class.
-        for model in ["gpt-6.2-sol", "gpt-5.5", "my-custom-responses-model"] {
+        for model in ["gpt-6.3-astra", "gpt-5.5", "my-custom-responses-model"] {
             let body = matrix_body(model, false, &caps);
             let input = body["input"].as_array().unwrap();
             for item in input {
@@ -9956,6 +10022,177 @@ mod tests {
                 "{model}: identified instruction items survive without the metadata"
             );
         }
+    }
+
+    #[test]
+    fn current_model_defaults_fill_only_undeclared_fields() {
+        use crate::types::provider::EffortCapability;
+        // The exact current-model defaults apply on every surface variant:
+        // window/output fills are wire-independent, while native deferred
+        // declarations additionally require the Responses API plus a first-
+        // party endpoint.
+        let official = OpenAIProvider::new(OpenAIProviderOptions {
+            api: Some(OpenAiApi::Responses),
+            api_key: Some("fixture".into()),
+            ..Default::default()
+        });
+        let chat = OpenAIProvider::new(OpenAIProviderOptions {
+            api_key: Some("fixture".into()),
+            ..Default::default()
+        });
+        let expected_effort = EffortCapability {
+            levels: vec![
+                EffortLevel::Low,
+                EffortLevel::Medium,
+                EffortLevel::High,
+                EffortLevel::Xhigh,
+                EffortLevel::Max,
+            ],
+            default: Some(EffortLevel::Low),
+        };
+        for (surface, provider) in [("responses", &official), ("chat", &chat)] {
+            let caps = provider.model_metadata(&"gpt-6.3-astra".into());
+            assert_eq!(
+                caps.context_window,
+                Some(1_050_000),
+                "{surface}: API-surface window fill"
+            );
+            assert_eq!(
+                caps.max_output_tokens,
+                Some(128_000),
+                "{surface}: output ceiling fill"
+            );
+            assert_eq!(
+                caps.effort.as_ref(),
+                Some(&expected_effort),
+                "{surface}: effort ladder low..max with no off rung"
+            );
+            assert!(
+                !caps
+                    .effort
+                    .as_ref()
+                    .unwrap()
+                    .levels
+                    .contains(&EffortLevel::None),
+                "{surface}: the current generation has no thinking-off level"
+            );
+            assert_eq!(
+                caps.native_deferred_tools,
+                Some(surface == "responses"),
+                "{surface}: deferred declarations only on the Responses surface"
+            );
+            // Endpoint aliases reach the same defaults through normalization.
+            for alias in ["gpt-6.3-astra[1m]", "gpt-6.3-astra-latest"] {
+                let aliased = provider.model_metadata(&alias.into());
+                assert_eq!(aliased.context_window, Some(1_050_000), "{surface}/{alias}");
+                assert_eq!(
+                    aliased.max_output_tokens,
+                    Some(128_000),
+                    "{surface}/{alias}"
+                );
+                assert_eq!(
+                    aliased.effort.as_ref(),
+                    Some(&expected_effort),
+                    "{surface}/{alias}"
+                );
+            }
+        }
+        // A host-declared entry is authoritative: an explicit smaller window,
+        // a different ceiling, and an explicit false override all survive the
+        // hard-coded fill (get_or_insert semantics + Some(short-circuit)).
+        let declared = ModelCapabilities {
+            context_window: Some(272_000),
+            max_output_tokens: Some(1024),
+            additional_tools: Some(false),
+            native_deferred_tools: Some(false),
+            ..Default::default()
+        };
+        let decorated = OpenAIProvider::new(OpenAIProviderOptions {
+            api: Some(OpenAiApi::Responses),
+            api_key: Some("fixture".into()),
+            capabilities_by_model: Some(HashMap::from([(
+                "gpt-6.3-astra".to_string(),
+                declared.clone(),
+            )])),
+            ..Default::default()
+        });
+        let caps = decorated.model_metadata(&"gpt-6.3-astra".into());
+        assert_eq!(caps.context_window, Some(272_000), "declared window wins");
+        assert_eq!(caps.max_output_tokens, Some(1024), "declared ceiling wins");
+        assert_eq!(
+            caps.additional_tools,
+            Some(false),
+            "explicit false survives"
+        );
+        assert_eq!(
+            caps.native_deferred_tools,
+            Some(false),
+            "explicit false survives the deferred recompute"
+        );
+        // The declared entry still receives the undeclared effort fill.
+        assert_eq!(caps.effort.as_ref(), Some(&expected_effort));
+        // An explicit batch-negative declaration pulls the model back to the
+        // eager top-level tool shape on the request wire.
+        let eager_caps = ModelCapabilities {
+            additional_tools: Some(false),
+            ..Default::default()
+        };
+        let body = matrix_body("gpt-6.3-astra", true, &eager_caps);
+        assert!(
+            body["tools"].as_array().is_some(),
+            "explicit false overrides the offline batch classification"
+        );
+        assert_eq!(body["input"][0]["type"], json!("message"));
+        // A sibling model never inherits the fill.
+        let sibling = official.model_metadata(&"gpt-6.2-astra".into());
+        assert_eq!(sibling.context_window, None);
+        assert_eq!(sibling.max_output_tokens, None);
+        assert_eq!(sibling.effort, None);
+    }
+
+    #[test]
+    fn effort_ladder_without_off_rung_clamps_and_spells_midconvo_updates() {
+        // The current generation's ladder runs low..max with no `none` rung:
+        // a thinking-off selection clamps to the lowest rung, the pinned
+        // top-level parameter comes from the ladder default, and mid-tier
+        // spellings stay stable across switches.
+        let mut caps = caps_with_levels(&[
+            EffortLevel::Low,
+            EffortLevel::Medium,
+            EffortLevel::High,
+            EffortLevel::Xhigh,
+            EffortLevel::Max,
+        ]);
+        caps.default_reasoning_effort = Some("low".into());
+        let mut request = matrix_request("gpt-6.3-astra");
+
+        request.effort = Some(EffortValue::Level(EffortLevel::None));
+        let body = responses_body(&request, &caps);
+        assert_eq!(body["reasoning"]["effort"], json!("low"));
+        assert_trailing_configuration_update(&body, "low");
+
+        request.effort = Some(EffortValue::Level(EffortLevel::Max));
+        let body = responses_body(&request, &caps);
+        assert_eq!(body["reasoning"]["effort"], json!("low"));
+        assert_trailing_configuration_update(&body, "max");
+
+        request.effort = Some(EffortValue::Level(EffortLevel::Xhigh));
+        let body = responses_body(&request, &caps);
+        assert_trailing_configuration_update(&body, "xhigh");
+
+        // Without a declared default spelling, the pin falls back to the
+        // family constant and the tail item still carries the request level.
+        let bare = caps_with_levels(&[
+            EffortLevel::Low,
+            EffortLevel::Medium,
+            EffortLevel::High,
+            EffortLevel::Xhigh,
+            EffortLevel::Max,
+        ]);
+        request.effort = Some(EffortValue::Level(EffortLevel::High));
+        let body = responses_body(&request, &bare);
+        assert_eq!(body["reasoning"]["effort"], json!("medium"));
+        assert_trailing_configuration_update(&body, "high");
     }
 
     #[test]

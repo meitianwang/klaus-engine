@@ -25,7 +25,7 @@ use serde_json::{json, Map, Value};
 use super::model_sources;
 
 const CATALOG_TTL_MS: i64 = 6 * 60 * 60 * 1000;
-const NORMALIZED_CATALOG_VERSION: u64 = 5;
+pub(crate) const NORMALIZED_CATALOG_VERSION: u64 = 5;
 const FETCH_TIMEOUT_MS: u64 = 15_000;
 
 /// Audio MIME types accepted by Codex subscription Responses endpoints for
@@ -180,6 +180,14 @@ pub(crate) fn bundled_api_models() -> Vec<Value> {
     bundled_review_models()
         .into_iter()
         .filter(|entry| entry.get("supportedInApi").and_then(Value::as_bool) == Some(true))
+        .map(|mut entry| {
+            if entry["id"] == "gpt-6.3-astra" {
+                entry["contextWindow"] = json!(1_050_000);
+                entry["maxContextWindow"] = json!(1_050_000);
+                entry["maxOutputTokens"] = json!(128_000);
+            }
+            entry
+        })
         .collect()
 }
 
@@ -1476,6 +1484,7 @@ mod tests {
             "gpt-6.1-terra",
             "gpt-6.2-astra",
             "gpt-6.2-sol",
+            "gpt-6.3-astra",
             "gpt-reserve",
         ];
         assert_eq!(ids, expected);
@@ -1485,8 +1494,8 @@ mod tests {
     fn complete_internal_catalog_keeps_picker_seed_separate() {
         let public = super::bundled_models();
         let all = super::bundled_review_models();
-        assert_eq!(all.len(), 15);
-        assert_eq!(public.len(), 12);
+        assert_eq!(all.len(), 16);
+        assert_eq!(public.len(), 13);
         let sol = public
             .iter()
             .find(|entry| entry["id"] == "gpt-6.2-sol")
@@ -1509,6 +1518,92 @@ mod tests {
         assert!(super::bundled_api_models()
             .iter()
             .any(|entry| entry["id"] == "gpt-5.5"));
+    }
+
+    #[test]
+    fn subscription_and_api_windows_are_pinned_per_surface() {
+        // The current flagship rides two different context envelopes: the
+        // subscription bundle advertises the tier window, while the API
+        // surface override carries the larger published window and output
+        // ceiling. Both sides are pinned so a future edit to either path is
+        // an explicit decision.
+        let sub = super::bundled_models()
+            .into_iter()
+            .find(|entry| entry["id"] == "gpt-6.3-astra")
+            .expect("subscription bundle carries the current flagship");
+        assert_eq!(sub["contextWindow"], 272000);
+        assert_eq!(sub["maxContextWindow"], 872000);
+        assert_eq!(sub["maxOutputTokens"], 128000);
+        assert_eq!(sub["nativeDeferredTools"], true);
+        assert_eq!(sub["supportedInApi"], true);
+        // Effort vocabulary: five spellable rungs low..max, no off rung and
+        // no beyond-max rung in the product ladder. `parse` flattens the
+        // level objects to strings, so project through the shared limits path.
+        let parsed = super::parse(&serde_json::json!({ "models": [sub.clone()] }));
+        let levels = super::limits_from_entry(&parsed[0]).effort_levels.unwrap();
+        assert_eq!(levels, ["low", "medium", "high", "xhigh", "max"]);
+        assert_eq!(sub["defaultReasoningEffort"], "low");
+        assert_eq!(sub["multiAgentReasoningEffort"], "xhigh");
+
+        let api = super::bundled_api_models()
+            .into_iter()
+            .find(|entry| entry["id"] == "gpt-6.3-astra")
+            .expect("the flagship is supported in the API surface");
+        assert_eq!(api["contextWindow"], 1_050_000);
+        assert_eq!(api["maxContextWindow"], 1_050_000);
+        assert_eq!(api["maxOutputTokens"], 128000);
+        // The API override must not leak back into the subscription view.
+        let sub_again = super::bundled_models()
+            .into_iter()
+            .find(|entry| entry["id"] == "gpt-6.3-astra")
+            .unwrap();
+        assert_eq!(sub_again["contextWindow"], 272000);
+
+        // limits_from_entry prefers contextWindow then maxContextWindow, so
+        // each surface yields its own envelope through the shared projection.
+        let sub_limits = super::limits_from_entry(&sub_again);
+        assert_eq!(sub_limits.context_window, Some(272000));
+        assert_eq!(sub_limits.max_output_tokens, Some(128000));
+        let api_limits = super::limits_from_entry(&api);
+        assert_eq!(api_limits.context_window, Some(1_050_000));
+        assert_eq!(api_limits.max_output_tokens, Some(128000));
+    }
+
+    #[test]
+    fn bundled_subscription_row_keeps_the_raw_current_flagship_shape() {
+        // The JSON file is the subscription source of record: the tier window
+        // pair and the five-rung ladder live there verbatim, with the ultra
+        // rung deliberately absent for this generation.
+        let raw: serde_json::Value =
+            serde_json::from_str(include_str!("bundled_codex_models.json")).expect("bundle");
+        let entry = raw
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == "gpt-6.3-astra")
+            .expect("current flagship row");
+        assert_eq!(entry["contextWindow"], 272000);
+        assert_eq!(entry["maxContextWindow"], 872000);
+        assert_eq!(entry["maxOutputTokens"], 128000);
+        assert_eq!(
+            entry["supportedReasoningLevels"],
+            serde_json::json!(["low", "medium", "high", "xhigh", "max"])
+        );
+        assert_eq!(entry["defaultReasoningEffort"], "low");
+        assert_eq!(entry["defaultReasoningLevel"], "low");
+        assert_eq!(entry["multiAgentReasoningEffort"], "xhigh");
+        assert_eq!(entry["nativeDeferredTools"], true);
+        assert_eq!(entry["supportedInApi"], true);
+        assert_eq!(entry["outputVerbosity"], "low");
+        assert_eq!(entry["responsesLite"], true);
+        assert_eq!(entry["toolOutputTokenLimit"], 10000);
+        assert_eq!(entry["supportsReasoningSummaryParameter"], true);
+        assert_eq!(entry["supportsImageDetailOriginal"], true);
+        assert_eq!(entry["nodeReplAutoReviewRequired"], true);
+        assert_eq!(entry["requiresSandboxedReview"], false);
+        assert_eq!(entry["compHash"], "3000");
+        assert_eq!(entry["priority"], 2.5);
+        assert_eq!(entry["visibility"], "list");
     }
 
     #[test]

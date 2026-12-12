@@ -189,6 +189,7 @@ const COVERAGE: &[(&str, Reach)] = &[
     ("EngineProfileActivity", Reach::Withheld("the desktop profile displays lifetime activity; the CLI has no personal profile page")),
     ("EngineReadThread", Reach::Withheld("cross-thread paginated inspection is a desktop tool; CLI history keeps the bound-session full transcript contract")),
     ("EngineReadThreadHistory", Reach::Withheld("provider-free saved history is used by desktop recovery; CLI history reads its bound session")),
+    ("EngineReadThreadHistoryHead", Reach::Withheld("the desktop's transcript cache proves item identity through this bounded head read; the CLI has no cached capture to refresh")),
     ("EngineReadThreadItems", Reach::Withheld("single-turn message paging serves the desktop transcript's bounded first paint; CLI history reads its bound session whole")),
     ("EngineReadSubagentHistory", Reach::Withheld("desktop recovery reads saved child history without a parent binding; CLI child history uses its bound session")),
     ("EngineImportExternalSession", Reach::Withheld("external ecosystem normalization belongs to the importing desktop host; the CLI has no import-source workflow")),

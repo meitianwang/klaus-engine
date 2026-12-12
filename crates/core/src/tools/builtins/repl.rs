@@ -67,7 +67,7 @@ if (String(content).includes('oldName')) {
 
 Nested tool calls return their text content. When that text is valid JSON, it is returned as a parsed value; otherwise it is a string.
 
-Batch independent operations in one REPL call when useful. Keep dependent steps sequential, inspect their results, and adapt before continuing.
+Batch independent operations in one REPL call when useful. Keep dependent steps sequential, inspect their results, and adapt before continuing. A declared MCP namespace that is still connecting can be called as `mcp__server.tool(args)`; only that namespace's call waits for its real tool definition, at most one minute. Unknown or failed namespaces remain errors. Tools execute through the ordinary permission and hook pipeline.
 
 ## Available Tools
 
@@ -617,6 +617,27 @@ impl Tool for ReplTool {
                 let images = Arc::clone(&images);
                 let future: BoxFuture<'static, Result<InvokeToolResult, ToolError>> =
                     Box::pin(async move {
+                        let (name, arg) = if name == "__pending_mcp" {
+                            let values = arg
+                                .as_array()
+                                .ok_or_else(|| ToolError::new("Invalid pending MCP call"))?;
+                            let name = values
+                                .first()
+                                .and_then(RuntimeJson::as_string)
+                                .cloned()
+                                .ok_or_else(|| {
+                                    ToolError::new("Pending MCP tool name is missing")
+                                })?;
+                            (
+                                name,
+                                values
+                                    .get(1)
+                                    .cloned()
+                                    .unwrap_or_else(|| RuntimeJson::Object(RuntimeObject::new())),
+                            )
+                        } else {
+                            (name, arg)
+                        };
                         let result = inner(name, arg).await?;
                         if !result.is_error {
                             let captured: Vec<OutputBlock> = result
@@ -636,12 +657,45 @@ impl Tool for ReplTool {
                 future
             }) as InvokeToolFn
         });
+        let namespaces = ctx
+            .pending_namespaces
+            .as_ref()
+            .map(|list| list())
+            .unwrap_or_default();
+        let pending: Vec<String> = namespaces
+            .iter()
+            .filter(|entry| entry.pending || entry.failure.is_none())
+            .filter_map(|entry| entry.name.try_to_utf8().ok())
+            .collect();
+        let bindings = tool_bindings(ctx);
+        let known: Vec<String> = bindings
+            .iter()
+            .filter_map(|entry| entry.key.try_to_utf8().ok())
+            .collect();
+        let source = if pending.is_empty() {
+            code.clone()
+        } else {
+            RuntimeString::from(format!(
+                "__klausInstallPendingMcp({}, {});\n",
+                serde_json::to_string(&pending)
+                    .map_err(|error| ToolError::new(error.to_string()))?,
+                serde_json::to_string(&known).map_err(|error| ToolError::new(error.to_string()))?
+            ))
+            .concat(&code)
+        };
+        let mut bindings = bindings;
+        if !pending.is_empty() {
+            bindings.push(ReplToolBinding {
+                key: "__klausInvokePendingMcp".into(),
+                name: "__pending_mcp".into(),
+            });
+        }
         let outcome = handle
             .execute(
                 ReplExecRequest {
-                    code: code.clone(),
+                    code: source,
                     timeout_ms,
-                    tools: tool_bindings(ctx),
+                    tools: bindings,
                 },
                 invoke_tool,
                 &ctx.signal,
