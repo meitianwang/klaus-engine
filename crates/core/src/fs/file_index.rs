@@ -245,8 +245,15 @@ impl FileIndex {
             }
         } else {
             // default_load_entries already applies `ignore` during the walk.
-            default_load_entries(&process_context, &opts.root, &ignore, timeout, max_entries, cancel)
-                .await
+            default_load_entries(
+                &process_context,
+                &opts.root,
+                &ignore,
+                timeout,
+                max_entries,
+                cancel,
+            )
+            .await
         };
 
         let mut state = State {
@@ -931,8 +938,11 @@ fn walk<'a>(
             Ok(path) => path,
             Err(_) => return,
         };
-        let mut rd = match tokio::time::timeout_at(budget.deadline, tokio::fs::read_dir(projected_dir))
-            .await
+        let mut rd = match tokio::time::timeout_at(
+            budget.deadline,
+            tokio::fs::read_dir(projected_dir),
+        )
+        .await
         {
             Ok(Ok(r)) => r,
             Ok(Err(_)) => return,
@@ -1005,9 +1015,7 @@ fn walk<'a>(
                 )
                 .await
                 {
-                    Ok(Ok(p)) => {
-                        runtime_path_from_native(&crate::fs::node_path::simplify_host(p))
-                    }
+                    Ok(Ok(p)) => runtime_path_from_native(&crate::fs::node_path::simplify_host(p)),
                     Ok(Err(_)) => continue,
                     Err(_) => {
                         budget.timed_out = true;
@@ -1087,20 +1095,20 @@ async fn default_load_entries(
             };
         }
     };
-    let ignore_files = match tokio::time::timeout_at(deadline, load_repo_ignore(root, in_repo)).await
-    {
-        Ok(value) => value,
-        Err(_) => {
-            let slow_network_fs = is_runtime_path_slow_network_fs(root).await;
-            return LoadOutcome {
-                files: Vec::new(),
-                dirs: Vec::new(),
-                timed_out: true,
-                truncated: true,
-                slow_network_fs,
-            };
-        }
-    };
+    let ignore_files =
+        match tokio::time::timeout_at(deadline, load_repo_ignore(root, in_repo)).await {
+            Ok(value) => value,
+            Err(_) => {
+                let slow_network_fs = is_runtime_path_slow_network_fs(root).await;
+                return LoadOutcome {
+                    files: Vec::new(),
+                    dirs: Vec::new(),
+                    timed_out: true,
+                    truncated: true,
+                    slow_network_fs,
+                };
+            }
+        };
 
     if in_repo {
         match git_list_files(process_context, root, deadline, &cancel).await {

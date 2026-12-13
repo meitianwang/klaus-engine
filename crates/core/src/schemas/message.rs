@@ -721,7 +721,10 @@ mod tests {
             ..result(None)
         };
         let skipped_encoded = runtime_codec::encode_value(&skipped).unwrap();
-        assert_eq!(skipped_encoded.get("skipped"), Some(&RuntimeJson::Bool(true)));
+        assert_eq!(
+            skipped_encoded.get("skipped"),
+            Some(&RuntimeJson::Bool(true))
+        );
         let skipped_decoded =
             runtime_codec::decode_value::<ToolResultMessage>(&skipped_encoded).unwrap();
         assert!(skipped_decoded.skipped);

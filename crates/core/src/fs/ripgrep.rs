@@ -1605,13 +1605,19 @@ mod tests {
     #[test]
     fn exit_zero_parses_lines() {
         let a = base_attempt(Some(0), "a\r\nb\n");
-        assert_eq!(expect_ok_output(handle(&a, false, false)), (vec!["a".into(), "b".into()], false, false));
+        assert_eq!(
+            expect_ok_output(handle(&a, false, false)),
+            (vec!["a".into(), "b".into()], false, false)
+        );
     }
 
     #[test]
     fn exit_one_is_no_matches() {
         let a = base_attempt(Some(1), "");
-        assert_eq!(expect_ok_output(handle(&a, false, false)), (Vec::<String>::new(), false, false));
+        assert_eq!(
+            expect_ok_output(handle(&a, false, false)),
+            (Vec::<String>::new(), false, false)
+        );
     }
 
     #[test]

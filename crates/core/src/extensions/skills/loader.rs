@@ -1463,12 +1463,8 @@ mod tests {
         let cfg = unique_dir("cfg-timeout");
         let _g = EnvGuard::set(path_str(&cfg));
 
-        let skills = discover_skills_with_timeout(
-            path_str(&project),
-            &[],
-            std::time::Duration::ZERO,
-        )
-        .await;
+        let skills =
+            discover_skills_with_timeout(path_str(&project), &[], std::time::Duration::ZERO).await;
         assert!(skills.is_empty());
     }
 }

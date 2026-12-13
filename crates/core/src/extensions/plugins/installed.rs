@@ -428,24 +428,26 @@ pub async fn load_installed_plugins_report_with_timeout(
             continue;
         }
 
-        let load_path =
-            match tokio::time::timeout_at(deadline, installed_record_load_path(home, record)).await
-            {
-                Ok(res) => res?,
-                Err(_) => {
-                    let slow_network_fs =
-                        crate::fs::slow_network_fs::is_slow_network_fs(home).await;
-                    tracing::warn!(
-                        home = %home.display(),
-                        plugin = %node_utf8_installed_plugin_host_boundary(&record.name),
-                        loaded_enabled = report.enabled.len(),
-                        timeout_ms = timeout.as_millis() as u64,
-                        slow_network_fs,
-                        "resolving installed plugin path exceeded session startup timeout; returning partial report"
-                    );
-                    break;
-                }
-            };
+        let load_path = match tokio::time::timeout_at(
+            deadline,
+            installed_record_load_path(home, record),
+        )
+        .await
+        {
+            Ok(res) => res?,
+            Err(_) => {
+                let slow_network_fs = crate::fs::slow_network_fs::is_slow_network_fs(home).await;
+                tracing::warn!(
+                    home = %home.display(),
+                    plugin = %node_utf8_installed_plugin_host_boundary(&record.name),
+                    loaded_enabled = report.enabled.len(),
+                    timeout_ms = timeout.as_millis() as u64,
+                    slow_network_fs,
+                    "resolving installed plugin path exceeded session startup timeout; returning partial report"
+                );
+                break;
+            }
+        };
         let mut loaded = match tokio::time::timeout_at(
             deadline,
             load_one_plugin_report(&load_path, dup_command_opts(&opts)),

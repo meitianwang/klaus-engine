@@ -147,7 +147,10 @@ pub(crate) fn parse_proc_mounts(content: &str) -> Vec<MountEntry> {
 }
 
 /// Find the deepest mount entry whose mountpoint contains `path` on a path boundary.
-pub(crate) fn find_deepest_mount<'a>(path: &str, mounts: &'a [MountEntry]) -> Option<&'a MountEntry> {
+pub(crate) fn find_deepest_mount<'a>(
+    path: &str,
+    mounts: &'a [MountEntry],
+) -> Option<&'a MountEntry> {
     let normalized = if path.len() > 1 {
         path.trim_end_matches('/')
     } else {
@@ -342,7 +345,10 @@ pub(crate) fn is_windows_unc_path(path: &str) -> bool {
         return matches!(upper.as_deref(), Some("UNC\\" | "UNC/"));
     }
     if let Some(rest) = path.strip_prefix("\\\\") {
-        return !rest.is_empty() && !rest.starts_with('\\') && !rest.starts_with('?') && !rest.starts_with('.');
+        return !rest.is_empty()
+            && !rest.starts_with('\\')
+            && !rest.starts_with('?')
+            && !rest.starts_with('.');
     }
     if let Some(rest) = path.strip_prefix("//") {
         return !rest.is_empty() && !rest.starts_with('/');
@@ -861,7 +867,10 @@ local-fuse /mnt/local fuse.encfs rw 0 0
         clear_mount_cache();
         let dir = std::env::temp_dir();
         let first = is_slow_network_fs(&dir).await;
-        assert!(!first, "local temp dir should not classify as slow network fs");
+        assert!(
+            !first,
+            "local temp dir should not classify as slow network fs"
+        );
         let second = is_slow_network_fs(&dir).await;
         assert!(!second);
     }

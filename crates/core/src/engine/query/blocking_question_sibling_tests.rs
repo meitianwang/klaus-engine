@@ -113,7 +113,11 @@ struct ScriptedQuestionTool {
 }
 
 impl ScriptedQuestionTool {
-    fn into_tool(name: &'static str, calls: Arc<AtomicUsize>, reply_text: &'static str) -> Arc<dyn Tool> {
+    fn into_tool(
+        name: &'static str,
+        calls: Arc<AtomicUsize>,
+        reply_text: &'static str,
+    ) -> Arc<dyn Tool> {
         Arc::new(Self {
             name,
             schema: empty_schema(),

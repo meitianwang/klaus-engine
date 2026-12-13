@@ -2338,7 +2338,11 @@ mod live_output_tests {
         .unwrap();
         let output_item = projected_messages
             .iter()
-            .find(|row| row["type"].as_string().is_some_and(|t| t == "functionCallOutput"))
+            .find(|row| {
+                row["type"]
+                    .as_string()
+                    .is_some_and(|t| t == "functionCallOutput")
+            })
             .expect("functionCallOutput item");
         assert_eq!(output_item["isError"], RuntimeJson::Bool(false));
         assert_eq!(output_item["skipped"], RuntimeJson::Bool(true));
