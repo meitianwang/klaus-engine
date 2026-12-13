@@ -10,6 +10,10 @@
 //! - The file header records what broke, the one-line root cause, and the
 //!   fixing commit / work item for traceability.
 
+#[cfg(feature = "testing")]
+#[path = "regressions/r20261213_responses_ws_cooldown_and_prewarm.rs"]
+mod r20261213_responses_ws_cooldown_and_prewarm;
+
 #[path = "regressions/r20261212_pending_mcp_startup.rs"]
 mod r20261212_pending_mcp_startup;
 

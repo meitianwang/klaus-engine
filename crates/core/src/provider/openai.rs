@@ -6929,6 +6929,17 @@ impl OpenAIProvider {
             .set_ws_heartbeat_for_test(send_timeout, ping_interval, pong_timeout);
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    pub fn testing_set_ws_fallback_cooldown(&self, cooldown: std::time::Duration) {
+        self.codex_transport
+            .set_ws_fallback_cooldown_for_test(cooldown);
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn testing_has_session_transport_state(&self, session_key: &str) -> bool {
+        self.codex_transport.has_session_state(session_key)
+    }
+
     fn endpoint_origin(&self) -> String {
         let normalized = self
             .request_base_url
@@ -7073,6 +7084,19 @@ impl OpenAIProvider {
 
     fn uses_responses_backend_format(&self) -> bool {
         self.uses_subscription_wire_format() || self.is_codex_subscription_backend()
+    }
+
+    /// Whether ordinary session turns on this provider prefer the HTTP/1.1
+    /// Responses WebSocket upgrade channel over the HTTP/2 SSE pool.
+    fn prefers_responses_websocket_transport(&self) -> bool {
+        if self.api != OpenAiApi::Responses
+            || !self.uses_responses_backend_format()
+            || self.responses_websocket == Some(false)
+            || self.interceptor.is_some()
+        {
+            return false;
+        }
+        codex_session::ws_scheme_allowed(&self.request_base_url, self.responses_websocket)
     }
 
     /// Whether requests go directly to a first-party OpenAI surface (the
@@ -7459,6 +7483,7 @@ impl OpenAIProvider {
             apply_session_affinity_headers(&mut extra_headers, &req, &affinity_format);
             let codex_session_key = codex_session::transport_session_key(&req);
             let mut codex_auth_scope = String::new();
+            let mut use_ws = false;
             if codex_backend {
                 let (scope, _) = codex_session::resolve_codex_auth_scope(
                     auth.as_ref(),
@@ -7469,6 +7494,18 @@ impl OpenAIProvider {
                 if signal.is_cancelled() {
                     return;
                 }
+                // Check WebSocket eligibility before preparing sticky turn state
+                // so a cooldown recovery clears stale HTTP turn state and anchor
+                // data before headers are assembled for the fresh WS handshake.
+                use_ws = codex_transport.should_use_websocket(
+                    &raw_base_url,
+                    &origin,
+                    &scope,
+                    responses_websocket,
+                    interceptor.is_some(),
+                    review_stream,
+                    &req,
+                );
                 let turn_state = codex_transport.prepare_turn_state(
                     &req.messages,
                     &scope,
@@ -7485,16 +7522,7 @@ impl OpenAIProvider {
                 );
                 codex_auth_scope = scope;
             }
-            if codex_backend
-                && codex_transport.should_use_websocket(
-                    &raw_base_url,
-                    &origin,
-                    responses_websocket,
-                    interceptor.is_some(),
-                    review_stream,
-                    &req,
-                )
-            {
+            if use_ws {
                 let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
                 let ws_fut = codex_session::drive_codex_websocket_turn(
                     codex_transport.clone(),
@@ -8127,12 +8155,24 @@ impl ModelProvider for OpenAIProvider {
     fn prewarm_transport(
         &self,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<PrewarmOutcome>> + Send>> {
-        let client = self
-            .explicit_client
-            .clone()
-            .unwrap_or_else(|| self.transport_route.http_client());
+        let origin = self.endpoint_origin();
+        let use_ws_pool = self.prefers_responses_websocket_transport()
+            && !self
+                .codex_transport
+                .is_origin_ws_temporarily_disabled(&origin);
+        let client = if use_ws_pool {
+            self.transport_route.http1_client()
+        } else {
+            self.explicit_client
+                .clone()
+                .unwrap_or_else(|| self.transport_route.http_client())
+        };
         let endpoint = endpoint_origin(&self.request_base_url);
         Box::pin(async move { vec![probe(&client, &endpoint).await] })
+    }
+
+    fn evict_session(&self, session_key: &str) {
+        self.codex_transport.evict_session(session_key);
     }
 }
 

@@ -3847,6 +3847,9 @@ impl Session {
                 outcome.push_failure(error);
             }
         }
+        // Evict again after active turns have drained so no late turn return
+        // leaves an idle WebSocket or session routing state behind.
+        self.evict_provider_session_transport();
         match tokio::time::timeout_at(cleanup_deadline, async {
             tokio::join!(
                 self.shutdown_approval_review(),

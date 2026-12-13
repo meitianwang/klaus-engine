@@ -34,6 +34,7 @@ const WS_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const WS_HEARTBEAT_PONG_TIMEOUT: Duration = Duration::from_secs(15);
 const WS_UPGRADE_REJECT_COOLDOWN: Duration = Duration::from_secs(60);
+const WS_FALLBACK_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const WS_MIDSTREAM_FALLBACK_THRESHOLD: u32 = 2;
 
 #[derive(Clone, Copy, Debug)]
@@ -98,15 +99,53 @@ struct CodexWsSession {
     last_response: Option<LastResponseAnchor>,
 }
 
-#[derive(Default)]
+type WsFallbackKey = (String, String, String);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WsSessionFallback {
+    /// Endpoint explicitly returned `426 Upgrade Required` for this session;
+    /// stay on HTTP SSE until the proxy generation changes or the session closes.
+    SessionPermanent { proxy_generation: u64 },
+    /// Transient handshake or stream failure; stay on HTTP SSE until `deadline`
+    /// (or a proxy generation change), then automatically re-attempt WebSocket.
+    CooldownUntil {
+        deadline: Instant,
+        proxy_generation: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WsHandshakeFallback {
+    SessionPermanent,
+    SessionCooldown { retry_after: Option<Duration> },
+    OriginUnsupported { retry_after: Option<Duration> },
+    Cancelled,
+}
+
 pub(super) struct CodexTransportState {
     cookies: Mutex<HashMap<(String, String), HashMap<String, StoredCookie>>>,
     turn_states: Mutex<HashMap<String, TurnStickyEntry>>,
     ws_sessions: Mutex<HashMap<String, CodexWsSession>>,
     ws_disabled_until: Mutex<HashMap<String, Instant>>,
-    ws_stream_failures: Mutex<HashMap<(String, String), u32>>,
-    ws_fallback_sessions: Mutex<HashMap<(String, String), u64>>,
+    ws_stream_failures: Mutex<HashMap<WsFallbackKey, u32>>,
+    ws_fallback_sessions: Mutex<HashMap<WsFallbackKey, WsSessionFallback>>,
     ws_heartbeat: Mutex<WsHeartbeatPolicy>,
+    ws_fallback_cooldown: Mutex<Duration>,
+}
+
+impl Default for CodexTransportState {
+    fn default() -> Self {
+        Self {
+            cookies: Mutex::new(HashMap::new()),
+            turn_states: Mutex::new(HashMap::new()),
+            ws_sessions: Mutex::new(HashMap::new()),
+            ws_disabled_until: Mutex::new(HashMap::new()),
+            ws_stream_failures: Mutex::new(HashMap::new()),
+            ws_fallback_sessions: Mutex::new(HashMap::new()),
+            ws_heartbeat: Mutex::new(WsHeartbeatPolicy::default()),
+            ws_fallback_cooldown: Mutex::new(WS_FALLBACK_COOLDOWN),
+        }
+    }
 }
 
 impl CodexTransportState {
@@ -346,14 +385,40 @@ impl CodexTransportState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn should_use_websocket(
         &self,
         url: &str,
         origin: &str,
+        auth_scope: &str,
         force_ws: Option<bool>,
         has_interceptor: bool,
         review_stream: bool,
         req: &ModelRequest,
+    ) -> bool {
+        self.should_use_websocket_at(
+            url,
+            origin,
+            auth_scope,
+            force_ws,
+            has_interceptor,
+            review_stream,
+            req,
+            Instant::now(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn should_use_websocket_at(
+        &self,
+        url: &str,
+        origin: &str,
+        auth_scope: &str,
+        force_ws: Option<bool>,
+        has_interceptor: bool,
+        review_stream: bool,
+        req: &ModelRequest,
+        now: Instant,
     ) -> bool {
         if has_interceptor || review_stream {
             return false;
@@ -372,34 +437,62 @@ impl CodexTransportState {
         if !has_transport_session && force_ws != Some(true) {
             return false;
         }
-        let scheme_allowed = url.starts_with("https://")
-            || url.starts_with("wss://")
-            || url.starts_with("ws://")
-            || (force_ws == Some(true) && url.starts_with("http://"));
-        if !scheme_allowed {
+        if !ws_scheme_allowed(url, force_ws) {
             return false;
         }
-        let now = Instant::now();
-        let mut disabled = self.ws_disabled_until.lock_recover();
-        if let Some(until) = disabled.get(origin).copied() {
-            if now < until {
-                return false;
-            }
-            disabled.remove(origin);
+        if self.is_origin_ws_temporarily_disabled_at(origin, now) {
+            return false;
         }
-        drop(disabled);
         if let Some(session_key) = transport_session_key(req) {
-            let key = (session_key, origin.to_string());
+            let key = (
+                session_key.clone(),
+                origin.to_string(),
+                auth_scope.to_string(),
+            );
             let current_gen = crate::provider::proxy_routing::generation();
-            let mut fallback = self.ws_fallback_sessions.lock_recover();
-            if let Some(recorded_gen) = fallback.get(&key).copied() {
-                if recorded_gen == current_gen {
-                    return false;
+            let recovered = {
+                let mut fallback = self.ws_fallback_sessions.lock_recover();
+                match fallback.get(&key).copied() {
+                    Some(WsSessionFallback::SessionPermanent { proxy_generation }) => {
+                        if proxy_generation == current_gen {
+                            return false;
+                        }
+                        fallback.remove(&key);
+                        true
+                    }
+                    Some(WsSessionFallback::CooldownUntil {
+                        deadline,
+                        proxy_generation,
+                    }) => {
+                        if proxy_generation == current_gen && now < deadline {
+                            return false;
+                        }
+                        fallback.remove(&key);
+                        true
+                    }
+                    None => false,
                 }
-                fallback.remove(&key);
+            };
+            if recovered {
+                self.reset_state_for_ws_reconnect(&session_key, origin, auth_scope);
             }
         }
         true
+    }
+
+    pub(super) fn is_origin_ws_temporarily_disabled(&self, origin: &str) -> bool {
+        self.is_origin_ws_temporarily_disabled_at(origin, Instant::now())
+    }
+
+    fn is_origin_ws_temporarily_disabled_at(&self, origin: &str, now: Instant) -> bool {
+        let mut disabled = self.ws_disabled_until.lock_recover();
+        if let Some(until) = disabled.get(origin).copied() {
+            if now < until {
+                return true;
+            }
+            disabled.remove(origin);
+        }
+        false
     }
 
     fn disable_ws_temporarily(&self, origin: &str) {
@@ -409,37 +502,205 @@ impl CodexTransportState {
         );
     }
 
-    pub(super) fn record_ws_stream_success(&self, session_key: &str, origin: &str) {
-        self.ws_stream_failures
-            .lock_recover()
-            .remove(&(session_key.to_string(), origin.to_string()));
+    fn reset_state_for_ws_reconnect(&self, session_key: &str, origin: &str, auth_scope: &str) {
+        self.ws_stream_failures.lock_recover().remove(&(
+            session_key.to_string(),
+            origin.to_string(),
+            auth_scope.to_string(),
+        ));
+        let mut ws_sessions = self.ws_sessions.lock_recover();
+        if ws_sessions
+            .get(session_key)
+            .is_some_and(|session| session.origin == origin && session.auth_scope == auth_scope)
+        {
+            ws_sessions.remove(session_key);
+        }
+        drop(ws_sessions);
+        let mut turn_states = self.turn_states.lock_recover();
+        if turn_states
+            .get(session_key)
+            .is_some_and(|entry| entry.auth_scope == auth_scope)
+        {
+            turn_states.remove(session_key);
+        }
     }
 
-    /// Track a mid-stream WebSocket failure or stall for `(session_key, origin)`.
-    /// Once failures reach the threshold (or immediately on a dead keepalive probe),
-    /// disable WebSocket for this session under the current proxy generation so
-    /// retries switch cleanly to HTTP SSE.
+    fn fallback_cooldown(&self) -> Duration {
+        *self.ws_fallback_cooldown.lock_recover()
+    }
+
+    fn cooldown_deadline(&self, now: Instant, retry_after: Option<Duration>) -> Instant {
+        let base = now + self.fallback_cooldown();
+        match retry_after {
+            Some(delay) => base.max(now + delay),
+            None => base,
+        }
+    }
+
+    pub(super) fn activate_ws_http_fallback_permanent(
+        &self,
+        session_key: &str,
+        origin: &str,
+        auth_scope: &str,
+    ) {
+        self.ws_sessions.lock_recover().remove(session_key);
+        let key = (
+            session_key.to_string(),
+            origin.to_string(),
+            auth_scope.to_string(),
+        );
+        self.ws_fallback_sessions.lock_recover().insert(
+            key,
+            WsSessionFallback::SessionPermanent {
+                proxy_generation: crate::provider::proxy_routing::generation(),
+            },
+        );
+    }
+
+    pub(super) fn activate_ws_http_fallback_cooldown(
+        &self,
+        session_key: &str,
+        origin: &str,
+        auth_scope: &str,
+        retry_after: Option<Duration>,
+    ) {
+        self.activate_ws_http_fallback_cooldown_at(
+            session_key,
+            origin,
+            auth_scope,
+            Instant::now(),
+            retry_after,
+        );
+    }
+
+    fn activate_ws_http_fallback_cooldown_at(
+        &self,
+        session_key: &str,
+        origin: &str,
+        auth_scope: &str,
+        now: Instant,
+        retry_after: Option<Duration>,
+    ) {
+        self.ws_sessions.lock_recover().remove(session_key);
+        let key = (
+            session_key.to_string(),
+            origin.to_string(),
+            auth_scope.to_string(),
+        );
+        let current_gen = crate::provider::proxy_routing::generation();
+        let deadline = self.cooldown_deadline(now, retry_after);
+        let mut map = self.ws_fallback_sessions.lock_recover();
+        match map.get(&key).copied() {
+            Some(WsSessionFallback::SessionPermanent { proxy_generation })
+                if proxy_generation == current_gen => {}
+            Some(WsSessionFallback::CooldownUntil {
+                deadline: existing,
+                proxy_generation,
+            }) if proxy_generation == current_gen => {
+                map.insert(
+                    key,
+                    WsSessionFallback::CooldownUntil {
+                        deadline: existing.max(deadline),
+                        proxy_generation: current_gen,
+                    },
+                );
+            }
+            _ => {
+                map.insert(
+                    key,
+                    WsSessionFallback::CooldownUntil {
+                        deadline,
+                        proxy_generation: current_gen,
+                    },
+                );
+            }
+        }
+    }
+
+    pub(super) fn record_ws_stream_success(
+        &self,
+        session_key: &str,
+        origin: &str,
+        auth_scope: &str,
+    ) {
+        self.ws_stream_failures.lock_recover().remove(&(
+            session_key.to_string(),
+            origin.to_string(),
+            auth_scope.to_string(),
+        ));
+    }
+
+    /// Track a WebSocket failure or stall for `(session_key, origin, auth_scope)`.
+    /// Once failures reach the threshold (or immediately on a dead keepalive
+    /// probe or repeated pre-frame disconnect), arm a cooldown HTTP SSE fallback
+    /// under the current proxy generation so retries switch cleanly to HTTP SSE
+    /// and later turns automatically probe WebSocket again after cooldown expiry.
     pub(super) fn record_ws_stream_failure(
         &self,
         session_key: &str,
         origin: &str,
+        auth_scope: &str,
         immediate_fallback: bool,
+        retry_after: Option<Duration>,
+    ) -> bool {
+        self.record_ws_stream_failure_at(
+            session_key,
+            origin,
+            auth_scope,
+            immediate_fallback,
+            Instant::now(),
+            retry_after,
+        )
+    }
+
+    fn record_ws_stream_failure_at(
+        &self,
+        session_key: &str,
+        origin: &str,
+        auth_scope: &str,
+        immediate_fallback: bool,
+        now: Instant,
+        retry_after: Option<Duration>,
     ) -> bool {
         self.ws_sessions.lock_recover().remove(session_key);
-        let key = (session_key.to_string(), origin.to_string());
+        let key = (
+            session_key.to_string(),
+            origin.to_string(),
+            auth_scope.to_string(),
+        );
         let failures = {
             let mut map = self.ws_stream_failures.lock_recover();
-            let count = map.entry(key.clone()).or_insert(0);
+            let count = map.entry(key).or_insert(0);
             *count = count.saturating_add(1);
             *count
         };
         if immediate_fallback || failures >= WS_MIDSTREAM_FALLBACK_THRESHOLD {
-            self.ws_fallback_sessions
-                .lock_recover()
-                .insert(key, crate::provider::proxy_routing::generation());
+            self.activate_ws_http_fallback_cooldown_at(
+                session_key,
+                origin,
+                auth_scope,
+                now,
+                retry_after,
+            );
             return true;
         }
         false
+    }
+
+    /// Drop all per-session transport state (idle WebSocket socket, sticky turn
+    /// state, failure streak, and fallback entries) when a session closes.
+    pub(super) fn evict_session(&self, session_key: &str) {
+        if session_key.is_empty() {
+            return;
+        }
+        self.ws_sessions.lock_recover().remove(session_key);
+        self.turn_states.lock_recover().remove(session_key);
+        self.ws_stream_failures
+            .lock_recover()
+            .retain(|(sid, _, _), _| sid != session_key);
+        self.ws_fallback_sessions
+            .lock_recover()
+            .retain(|(sid, _, _), _| sid != session_key);
     }
 
     fn heartbeat_policy(&self) -> WsHeartbeatPolicy {
@@ -458,6 +719,27 @@ impl CodexTransportState {
             ping_interval,
             pong_timeout,
         };
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) fn set_ws_fallback_cooldown_for_test(&self, cooldown: Duration) {
+        *self.ws_fallback_cooldown.lock_recover() = cooldown;
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub(super) fn has_session_state(&self, session_key: &str) -> bool {
+        self.ws_sessions.lock_recover().contains_key(session_key)
+            || self.turn_states.lock_recover().contains_key(session_key)
+            || self
+                .ws_stream_failures
+                .lock_recover()
+                .keys()
+                .any(|(sid, _, _)| sid == session_key)
+            || self
+                .ws_fallback_sessions
+                .lock_recover()
+                .keys()
+                .any(|(sid, _, _)| sid == session_key)
     }
 
     fn take_ws_session(
@@ -971,6 +1253,20 @@ fn json_strings_semantically_equal(
     }
 }
 
+pub(super) fn ws_scheme_allowed(url: &str, force_ws: Option<bool>) -> bool {
+    url.starts_with("https://")
+        || url.starts_with("wss://")
+        || url.starts_with("ws://")
+        || (force_ws == Some(true) && url.starts_with("http://"))
+}
+
+fn retry_after_from_header_map(headers: &HeaderMap) -> Option<Duration> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    let mut map = HashMap::with_capacity(1);
+    map.insert("retry-after".to_string(), raw.to_string());
+    crate::provider::retry::parse_retry_after(&map).map(Duration::from_millis)
+}
+
 fn http_upgrade_url(url: &str) -> String {
     if let Some(rest) = url.strip_prefix("wss://") {
         format!("https://{rest}")
@@ -993,7 +1289,7 @@ async fn open_codex_websocket(
     api_key: Option<&str>,
     transport_state: &CodexTransportState,
     signal: &AbortSignal,
-) -> Result<CodexWsSession, (ProviderError, bool)> {
+) -> Result<CodexWsSession, (ProviderError, WsHandshakeFallback)> {
     let upgrade_url = http_upgrade_url(url);
     let mut header_map = HeaderMap::new();
     header_map.insert(
@@ -1043,7 +1339,7 @@ async fn open_codex_websocket(
                         message: super::error_with_source_chain(&err),
                         ..Default::default()
                     }),
-                    false,
+                    WsHandshakeFallback::SessionCooldown { retry_after: None },
                 )
             })?;
 
@@ -1055,7 +1351,16 @@ async fn open_codex_websocket(
             response.headers(),
         );
         if status != reqwest::StatusCode::SWITCHING_PROTOCOLS {
-            let disable_ws = matches!(status.as_u16(), 400 | 404 | 405 | 426 | 501);
+            let retry_after = retry_after_from_header_map(response.headers());
+            let fallback = if status == reqwest::StatusCode::UPGRADE_REQUIRED {
+                WsHandshakeFallback::SessionPermanent
+            } else if matches!(status.as_u16(), 404 | 405 | 501) {
+                WsHandshakeFallback::OriginUnsupported { retry_after }
+            } else {
+                // Keep 400 and other per-session/transient rejections scoped to
+                // this session's cooldown so unrelated sessions stay on WS.
+                WsHandshakeFallback::SessionCooldown { retry_after }
+            };
             let body_text = crate::provider::util::read_bounded_error_body(response).await;
             return Err((
                 classify_error(&RawProviderError {
@@ -1067,7 +1372,7 @@ async fn open_codex_websocket(
                     },
                     ..Default::default()
                 }),
-                disable_ws,
+                fallback,
             ));
         }
 
@@ -1089,7 +1394,7 @@ async fn open_codex_websocket(
                     message: "Invalid WebSocket upgrade handshake headers".into(),
                     ..super::aborted_error()
                 },
-                true,
+                WsHandshakeFallback::OriginUnsupported { retry_after: None },
             ));
         }
 
@@ -1099,7 +1404,7 @@ async fn open_codex_websocket(
                     message: super::error_with_source_chain(&err),
                     ..Default::default()
                 }),
-                false,
+                WsHandshakeFallback::SessionCooldown { retry_after: None },
             )
         })?;
         let ws_config = WebSocketConfig {
@@ -1120,7 +1425,7 @@ async fn open_codex_websocket(
     };
 
     tokio::select! {
-        _ = signal.cancelled() => Err((super::aborted_error(), false)),
+        _ = signal.cancelled() => Err((super::aborted_error(), WsHandshakeFallback::Cancelled)),
         res = tokio::time::timeout(WS_HANDSHAKE_TIMEOUT, connect) => match res {
             Ok(inner) => inner,
             Err(_) => Err((
@@ -1129,7 +1434,7 @@ async fn open_codex_websocket(
                     message: "Responses WebSocket connection timed out".into(),
                     ..super::aborted_error()
                 },
-                false,
+                WsHandshakeFallback::SessionCooldown { retry_after: None },
             )),
         }
     }
@@ -1176,6 +1481,7 @@ struct WsIdleTimeoutGuard {
     transport_state: Arc<CodexTransportState>,
     session_key: String,
     origin: String,
+    auth_scope: String,
     liveness: Option<crate::observability::provider_timing::StreamLiveness>,
     disarmed: bool,
 }
@@ -1187,8 +1493,13 @@ impl Drop for WsIdleTimeoutGuard {
                 crate::observability::provider_timing::StreamLiveness::is_idle_timed_out,
             )
         {
-            self.transport_state
-                .record_ws_stream_failure(&self.session_key, &self.origin, false);
+            self.transport_state.record_ws_stream_failure(
+                &self.session_key,
+                &self.origin,
+                &self.auth_scope,
+                false,
+                None,
+            );
         }
     }
 }
@@ -1212,19 +1523,20 @@ pub(super) async fn drive_codex_websocket_turn(
     let Some(session_key) = transport_session_key(&req) else {
         return WsStreamOutcome::FallbackToHttp;
     };
-    let mut idle_guard = WsIdleTimeoutGuard {
-        transport_state: transport_state.clone(),
-        session_key: session_key.clone(),
-        origin: origin.clone(),
-        liveness: crate::observability::provider_timing::current_stream_liveness(),
-        disarmed: false,
-    };
     let thread_id = routing_thread_key(&req);
     let (auth_scope, resolved_auth_headers) =
         resolve_codex_auth_scope(auth.as_ref(), api_key.as_deref(), &signal).await;
     if signal.is_cancelled() {
         return WsStreamOutcome::Completed;
     }
+    let mut idle_guard = WsIdleTimeoutGuard {
+        transport_state: transport_state.clone(),
+        session_key: session_key.clone(),
+        origin: origin.clone(),
+        auth_scope: auth_scope.clone(),
+        liveness: crate::observability::provider_timing::current_stream_liveness(),
+        disarmed: false,
+    };
 
     let mut ws_session = transport_state.take_ws_session(&session_key, &origin, &auth_scope);
     let mut allow_full_retry = true;
@@ -1259,9 +1571,34 @@ pub(super) async fn drive_codex_websocket_turn(
                 Ok(opened) => {
                     ws_session = Some(opened);
                 }
-                Err((_err, disable_ws)) => {
-                    if disable_ws {
-                        transport_state.disable_ws_temporarily(&origin);
+                Err((_err, fallback)) => {
+                    idle_guard.disarmed = true;
+                    match fallback {
+                        WsHandshakeFallback::Cancelled => return WsStreamOutcome::Completed,
+                        WsHandshakeFallback::SessionPermanent => {
+                            transport_state.activate_ws_http_fallback_permanent(
+                                &session_key,
+                                &origin,
+                                &auth_scope,
+                            );
+                        }
+                        WsHandshakeFallback::SessionCooldown { retry_after } => {
+                            transport_state.activate_ws_http_fallback_cooldown(
+                                &session_key,
+                                &origin,
+                                &auth_scope,
+                                retry_after,
+                            );
+                        }
+                        WsHandshakeFallback::OriginUnsupported { retry_after } => {
+                            transport_state.disable_ws_temporarily(&origin);
+                            transport_state.activate_ws_http_fallback_cooldown(
+                                &session_key,
+                                &origin,
+                                &auth_scope,
+                                retry_after,
+                            );
+                        }
                     }
                     return WsStreamOutcome::FallbackToHttp;
                 }
@@ -1301,7 +1638,14 @@ pub(super) async fn drive_codex_websocket_turn(
                 allow_full_retry = false;
                 continue;
             }
-            transport_state.record_ws_stream_failure(&session_key, &origin, true);
+            transport_state.record_ws_stream_failure(
+                &session_key,
+                &origin,
+                &auth_scope,
+                true,
+                None,
+            );
+            idle_guard.disarmed = true;
             return WsStreamOutcome::FallbackToHttp;
         }
 
@@ -1347,7 +1691,13 @@ pub(super) async fn drive_codex_websocket_turn(
                     // Either the keepalive ping failed to send or no frame arrived
                     // before the pong deadline: treat the socket as half-open/dead
                     // and switch this session to HTTP SSE.
-                    transport_state.record_ws_stream_failure(&session_key, &origin, true);
+                    transport_state.record_ws_stream_failure(
+                        &session_key,
+                        &origin,
+                        &auth_scope,
+                        true,
+                        None,
+                    );
                     idle_guard.disarmed = true;
                     if !emitted_downstream {
                         fallback_to_http = true;
@@ -1394,10 +1744,24 @@ pub(super) async fn drive_codex_websocket_turn(
                             allow_full_retry = false;
                             retry_without_anchor = true;
                         } else {
+                            transport_state.record_ws_stream_failure(
+                                &session_key,
+                                &origin,
+                                &auth_scope,
+                                true,
+                                None,
+                            );
+                            idle_guard.disarmed = true;
                             fallback_to_http = true;
                         }
                     } else {
-                        transport_state.record_ws_stream_failure(&session_key, &origin, false);
+                        transport_state.record_ws_stream_failure(
+                            &session_key,
+                            &origin,
+                            &auth_scope,
+                            false,
+                            None,
+                        );
                     }
                     break 'frames;
                 }
@@ -1410,11 +1774,25 @@ pub(super) async fn drive_codex_websocket_turn(
                             allow_full_retry = false;
                             retry_without_anchor = true;
                         } else {
+                            transport_state.record_ws_stream_failure(
+                                &session_key,
+                                &origin,
+                                &auth_scope,
+                                true,
+                                None,
+                            );
+                            idle_guard.disarmed = true;
                             fallback_to_http = true;
                         }
                         break 'frames;
                     }
-                    transport_state.record_ws_stream_failure(&session_key, &origin, false);
+                    transport_state.record_ws_stream_failure(
+                        &session_key,
+                        &origin,
+                        &auth_scope,
+                        false,
+                        None,
+                    );
                     idle_guard.disarmed = true;
                     let error = classify_ws_stream_error(&err);
                     let _ = tx.send(ModelStreamEvent::Error {
@@ -1577,7 +1955,7 @@ pub(super) async fn drive_codex_websocket_turn(
                 output_items: completed_output_items,
             });
         }
-        transport_state.record_ws_stream_success(&session_key, &origin);
+        transport_state.record_ws_stream_success(&session_key, &origin, &auth_scope);
         idle_guard.disarmed = true;
         transport_state.put_ws_session(session_key, active);
         return WsStreamOutcome::Completed;
@@ -1660,27 +2038,409 @@ mod tests {
         let req_b = make_req("session-b");
         let origin = "https://chatgpt.com";
         let base_url = "https://chatgpt.com/backend-api/codex";
+        let scope = "acct-1";
 
-        assert!(state.should_use_websocket(base_url, origin, Some(true), false, false, &req_a));
-        assert!(state.should_use_websocket(base_url, origin, Some(true), false, false, &req_b));
+        assert!(state.should_use_websocket(
+            base_url,
+            origin,
+            scope,
+            Some(true),
+            false,
+            false,
+            &req_a
+        ));
+        assert!(state.should_use_websocket(
+            base_url,
+            origin,
+            scope,
+            Some(true),
+            false,
+            false,
+            &req_b
+        ));
 
         // First non-immediate failure does not disable WebSocket yet.
-        assert!(!state.record_ws_stream_failure("session-a", origin, false));
-        assert!(state.should_use_websocket(base_url, origin, Some(true), false, false, &req_a));
+        assert!(!state.record_ws_stream_failure("session-a", origin, scope, false, None));
+        assert!(state.should_use_websocket(
+            base_url,
+            origin,
+            scope,
+            Some(true),
+            false,
+            false,
+            &req_a
+        ));
 
         // A clean completed stream clears the streak.
-        state.record_ws_stream_success("session-a", origin);
-        assert!(!state.record_ws_stream_failure("session-a", origin, false));
-        assert!(state.should_use_websocket(base_url, origin, Some(true), false, false, &req_a));
+        state.record_ws_stream_success("session-a", origin, scope);
+        assert!(!state.record_ws_stream_failure("session-a", origin, scope, false, None));
+        assert!(state.should_use_websocket(
+            base_url,
+            origin,
+            scope,
+            Some(true),
+            false,
+            false,
+            &req_a
+        ));
 
         // Second consecutive mid-stream failure arms session-scoped HTTPS SSE fallback.
-        assert!(state.record_ws_stream_failure("session-a", origin, false));
-        assert!(!state.should_use_websocket(base_url, origin, Some(true), false, false, &req_a));
+        assert!(state.record_ws_stream_failure("session-a", origin, scope, false, None));
+        assert!(!state.should_use_websocket(
+            base_url,
+            origin,
+            scope,
+            Some(true),
+            false,
+            false,
+            &req_a
+        ));
         // Other sessions remain unaffected.
-        assert!(state.should_use_websocket(base_url, origin, Some(true), false, false, &req_b));
+        assert!(state.should_use_websocket(
+            base_url,
+            origin,
+            scope,
+            Some(true),
+            false,
+            false,
+            &req_b
+        ));
 
         // Immediate fallback (e.g. dead keepalive probe) arms on the very first failure.
-        assert!(state.record_ws_stream_failure("session-b", origin, true));
-        assert!(!state.should_use_websocket(base_url, origin, Some(true), false, false, &req_b));
+        assert!(state.record_ws_stream_failure("session-b", origin, scope, true, None));
+        assert!(!state.should_use_websocket(
+            base_url,
+            origin,
+            scope,
+            Some(true),
+            false,
+            false,
+            &req_b
+        ));
+    }
+
+    #[test]
+    fn ws_cooldown_recovers_after_five_minutes_and_clears_failures_and_turn_state() {
+        let state = CodexTransportState::default();
+        let req: ModelRequest = crate::runtime_values::runtime_codec::decode_value(
+            &crate::runtime_values::runtime_json::parse(&RuntimeString::from(
+                r#"{"model":"gpt-6.2-sol","system":[],"messages":[],"tools":[],"maxOutputTokens":1024,"cacheKey":"session-cool"}"#,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let origin = "https://chatgpt.com";
+        let base_url = "https://chatgpt.com/backend-api/codex";
+        let scope = "acct-cool";
+        let t0 = Instant::now();
+
+        // Populate a sticky turn state token from prior turns.
+        let _ = state.prepare_turn_state(&[], scope, Some("session-cool"));
+        state.record_turn_state("session-cool", scope, "sticky-http-token");
+        assert_eq!(
+            state
+                .current_turn_state(scope, Some("session-cool"))
+                .as_deref(),
+            Some("sticky-http-token")
+        );
+
+        // Two consecutive midstream failures arm the default 5-minute cooldown.
+        assert!(!state.record_ws_stream_failure_at("session-cool", origin, scope, false, t0, None));
+        assert!(state.record_ws_stream_failure_at("session-cool", origin, scope, false, t0, None));
+
+        // Before 5 minutes elapse, the session remains on HTTP SSE.
+        assert!(!state.should_use_websocket_at(
+            base_url,
+            origin,
+            scope,
+            Some(true),
+            false,
+            false,
+            &req,
+            t0 + Duration::from_secs(5 * 60 - 1),
+        ));
+        assert_eq!(
+            state
+                .current_turn_state(scope, Some("session-cool"))
+                .as_deref(),
+            Some("sticky-http-token")
+        );
+
+        // Once 5 minutes elapse, WS re-enables and clears both failure count and stale turn state.
+        assert!(state.should_use_websocket_at(
+            base_url,
+            origin,
+            scope,
+            Some(true),
+            false,
+            false,
+            &req,
+            t0 + WS_FALLBACK_COOLDOWN,
+        ));
+        assert_eq!(state.current_turn_state(scope, Some("session-cool")), None);
+        // Failure streak was cleared on reconnect, so one fresh non-immediate failure does not re-trip.
+        assert!(!state.record_ws_stream_failure_at(
+            "session-cool",
+            origin,
+            scope,
+            false,
+            t0 + WS_FALLBACK_COOLDOWN,
+            None,
+        ));
+    }
+
+    #[test]
+    fn ws_cooldown_honors_retry_after_when_longer_than_default_window() {
+        let state = CodexTransportState::default();
+        let req: ModelRequest = crate::runtime_values::runtime_codec::decode_value(
+            &crate::runtime_values::runtime_json::parse(&RuntimeString::from(
+                r#"{"model":"gpt-6.2-sol","system":[],"messages":[],"tools":[],"maxOutputTokens":1024,"cacheKey":"session-ra"}"#,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let origin = "https://chatgpt.com";
+        let base_url = "https://chatgpt.com/backend-api/codex";
+        let scope = "acct-ra";
+        let t0 = Instant::now();
+
+        // Retry-After shorter than 5 min still respects the 5 min minimum cooldown.
+        state.activate_ws_http_fallback_cooldown_at(
+            "session-ra",
+            origin,
+            scope,
+            t0,
+            Some(Duration::from_secs(60)),
+        );
+        assert!(!state.should_use_websocket_at(
+            base_url,
+            origin,
+            scope,
+            Some(true),
+            false,
+            false,
+            &req,
+            t0 + Duration::from_secs(299),
+        ));
+        assert!(state.should_use_websocket_at(
+            base_url,
+            origin,
+            scope,
+            Some(true),
+            false,
+            false,
+            &req,
+            t0 + Duration::from_secs(300),
+        ));
+
+        // Retry-After longer than 5 min extends the deadline to max(5 min, Retry-After).
+        state.activate_ws_http_fallback_cooldown_at(
+            "session-ra",
+            origin,
+            scope,
+            t0,
+            Some(Duration::from_secs(600)),
+        );
+        assert!(!state.should_use_websocket_at(
+            base_url,
+            origin,
+            scope,
+            Some(true),
+            false,
+            false,
+            &req,
+            t0 + Duration::from_secs(599),
+        ));
+        assert!(state.should_use_websocket_at(
+            base_url,
+            origin,
+            scope,
+            Some(true),
+            false,
+            false,
+            &req,
+            t0 + Duration::from_secs(600),
+        ));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            reqwest::header::RETRY_AFTER,
+            HeaderValue::from_static("420"),
+        );
+        assert_eq!(
+            retry_after_from_header_map(&headers),
+            Some(Duration::from_secs(420))
+        );
+    }
+
+    #[test]
+    fn ws_426_permanent_fallback_persists_beyond_cooldown_and_clears_on_proxy_generation_change() {
+        let state = CodexTransportState::default();
+        let make_req = |session_id: &str| -> ModelRequest {
+            let raw = format!(
+                r#"{{"model":"gpt-6.2-sol","system":[],"messages":[],"tools":[],"maxOutputTokens":1024,"cacheKey":"{session_id}"}}"#
+            );
+            crate::runtime_values::runtime_codec::decode_value(
+                &crate::runtime_values::runtime_json::parse(&RuntimeString::from(raw)).unwrap(),
+            )
+            .unwrap()
+        };
+        let req_a = make_req("session-426");
+        let req_other = make_req("session-other");
+        let origin = "https://chatgpt.com";
+        let base_url = "https://chatgpt.com/backend-api/codex";
+        let scope = "acct-1";
+        let t0 = Instant::now();
+
+        let _ = state.prepare_turn_state(&[], scope, Some("session-426"));
+        state.record_turn_state("session-426", scope, "stale-426-token");
+        state.activate_ws_http_fallback_permanent("session-426", origin, scope);
+
+        // Even an hour later, 426 stays permanent for this session under the same proxy generation.
+        assert!(!state.should_use_websocket_at(
+            base_url,
+            origin,
+            scope,
+            Some(true),
+            false,
+            false,
+            &req_a,
+            t0 + Duration::from_secs(3600),
+        ));
+        // Unrelated sessions are not affected.
+        assert!(state.should_use_websocket_at(
+            base_url,
+            origin,
+            scope,
+            Some(true),
+            false,
+            false,
+            &req_other,
+            t0,
+        ));
+        // A later cooldown activation must not downgrade SessionPermanent.
+        state.activate_ws_http_fallback_cooldown_at("session-426", origin, scope, t0, None);
+        assert!(!state.should_use_websocket_at(
+            base_url,
+            origin,
+            scope,
+            Some(true),
+            false,
+            false,
+            &req_a,
+            t0 + Duration::from_secs(3600),
+        ));
+
+        // Simulate a proxy generation mismatch on the stored entry: next check recovers and resets state.
+        let key = (
+            "session-426".to_string(),
+            origin.to_string(),
+            scope.to_string(),
+        );
+        state.ws_fallback_sessions.lock_recover().insert(
+            key.clone(),
+            WsSessionFallback::SessionPermanent {
+                proxy_generation: crate::provider::proxy_routing::generation().wrapping_add(1),
+            },
+        );
+        state.ws_stream_failures.lock_recover().insert(key, 2);
+        assert!(state.should_use_websocket_at(
+            base_url,
+            origin,
+            scope,
+            Some(true),
+            false,
+            false,
+            &req_a,
+            t0,
+        ));
+        assert_eq!(state.current_turn_state(scope, Some("session-426")), None);
+        assert!(state.ws_stream_failures.lock_recover().is_empty());
+    }
+
+    #[test]
+    fn ws_fallback_and_failure_streaks_are_isolated_by_auth_scope() {
+        let state = CodexTransportState::default();
+        let req: ModelRequest = crate::runtime_values::runtime_codec::decode_value(
+            &crate::runtime_values::runtime_json::parse(&RuntimeString::from(
+                r#"{"model":"gpt-6.2-sol","system":[],"messages":[],"tools":[],"maxOutputTokens":1024,"cacheKey":"session-shared"}"#,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let origin = "https://chatgpt.com";
+        let base_url = "https://chatgpt.com/backend-api/codex";
+
+        assert!(state.record_ws_stream_failure("session-shared", origin, "acct-1", true, None));
+        assert!(!state.should_use_websocket(
+            base_url,
+            origin,
+            "acct-1",
+            Some(true),
+            false,
+            false,
+            &req
+        ));
+        // Switching to a different account on the same session immediately allows WS again.
+        assert!(state.should_use_websocket(
+            base_url,
+            origin,
+            "acct-2",
+            Some(true),
+            false,
+            false,
+            &req
+        ));
+
+        state.activate_ws_http_fallback_permanent("session-shared", origin, "acct-1");
+        assert!(state.should_use_websocket(
+            base_url,
+            origin,
+            "acct-2",
+            Some(true),
+            false,
+            false,
+            &req
+        ));
+    }
+
+    #[test]
+    fn ws_evict_session_clears_only_target_session_and_preserves_other_sessions_and_cookies() {
+        let state = CodexTransportState::default();
+        let origin = "https://chatgpt.com";
+        let scope = "acct-1";
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            reqwest::header::SET_COOKIE,
+            HeaderValue::from_static("__oailb=lb-cookie-1; Path=/; Max-Age=3600"),
+        );
+        state.capture_http_headers(origin, scope, Some("session-a"), &headers);
+
+        let _ = state.prepare_turn_state(&[], scope, Some("session-a"));
+        state.record_turn_state("session-a", scope, "turn-a");
+        let _ = state.prepare_turn_state(&[], scope, Some("session-b"));
+        state.record_turn_state("session-b", scope, "turn-b");
+
+        assert!(state.record_ws_stream_failure("session-a", origin, scope, true, None));
+        assert!(state.record_ws_stream_failure("session-b", origin, scope, true, None));
+
+        assert!(state.has_session_state("session-a"));
+        assert!(state.has_session_state("session-b"));
+
+        state.evict_session("session-a");
+
+        assert!(!state.has_session_state("session-a"));
+        assert!(state.has_session_state("session-b"));
+        assert_eq!(
+            state
+                .current_turn_state(scope, Some("session-b"))
+                .as_deref(),
+            Some("turn-b")
+        );
+        assert_eq!(
+            state.cookie_header_value(origin, scope).as_deref(),
+            Some("__oailb=lb-cookie-1")
+        );
     }
 }

@@ -16,9 +16,12 @@
 //!   client's pool — the first real request then reuses it;
 //! - a keep-alive loop re-probes entries before the pool's idle timeout can
 //!   evict them, and re-warms after transport failures (expiry/disconnect);
-//! - the first turn resolves the prewarm with the remaining connect budget:
-//!   ready → "hit" (handshake already paid), timed out / failed → silent
-//!   cold path. Prewarm failures NEVER fail a request;
+//! - the first turn consumes the prewarm without blocking: if the initial
+//!   probe already completed warm it reuses the pooled connection ("hit"); if
+//!   the first turn arrives before prewarm starts or while it is still in
+//!   flight, the speculative initial probe is skipped/cancelled immediately so
+//!   the real turn proceeds without waiting. Prewarm failures NEVER fail a
+//!   request;
 //! - session shutdown cancels the loop.
 //!
 //! The whole feature is gated by `config.prewarm` (default on)
@@ -35,8 +38,7 @@ use tracing::debug;
 
 use crate::types::provider::ModelProvider;
 
-/// Budget granted to the startup prewarm when the first turn arrives (the
-/// reference uses the provider's websocket connect timeout for this).
+/// Connect budget retained for callers resolving transport prewarm.
 pub const PREWARM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Per-probe HTTP timeout (connect + one round trip).
 pub const PREWARM_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -56,7 +58,7 @@ pub struct PrewarmOutcome {
     pub elapsed_ms: u64,
 }
 
-/// The first turn's view of the prewarm (reference-aligned statuses).
+/// The first turn's view of the prewarm.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PrewarmResolution {
     /// At least one endpoint finished its handshake before the first turn
@@ -103,10 +105,13 @@ pub async fn probe(client: &reqwest::Client, endpoint: &str) -> PrewarmOutcome {
 }
 
 struct PrewarmShared {
-    /// Outcomes of the initial probe round (`None` while still warming).
+    /// Outcomes of the initial probe round (`None` while still warming or skipped).
     initial: Option<Vec<PrewarmOutcome>>,
     /// When the most recent probe round completed (drives re-warm).
     last_probe: Option<Instant>,
+    /// Set once a real turn arrives before the speculative initial probe
+    /// completes so an unstarted probe is skipped instead of racing the turn.
+    turn_arrived: bool,
 }
 
 /// A session-scoped transport prewarm: the initial probe plus the
@@ -114,6 +119,7 @@ struct PrewarmShared {
 pub struct TransportPrewarm {
     task: JoinHandle<()>,
     cancel: CancellationToken,
+    initial_cancel: CancellationToken,
     shared: Arc<Mutex<PrewarmShared>>,
     ready: Arc<tokio::sync::Notify>,
     started_at: Instant,
@@ -128,38 +134,74 @@ impl TransportPrewarm {
             return None;
         }
         let cancel = CancellationToken::new();
+        let initial_cancel = CancellationToken::new();
         let shared = Arc::new(Mutex::new(PrewarmShared {
             initial: None,
             last_probe: None,
+            turn_arrived: false,
         }));
         let ready = Arc::new(tokio::sync::Notify::new());
         let task = {
             let cancel = cancel.clone();
+            let initial_cancel = initial_cancel.clone();
             let shared = shared.clone();
             let ready = ready.clone();
             tokio::spawn(async move {
-                let outcomes = provider.prewarm_transport().await;
-                for outcome in &outcomes {
-                    if outcome.warm {
-                        debug!(
-                            endpoint = %outcome.endpoint,
-                            elapsed_ms = outcome.elapsed_ms,
-                            "transport prewarm: warm"
-                        );
+                let skip_initial = {
+                    let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.turn_arrived {
+                        state.last_probe.get_or_insert_with(Instant::now);
+                        true
                     } else {
-                        debug!(
-                            endpoint = %outcome.endpoint,
-                            detail = %outcome.detail,
-                            "transport prewarm: failed (silent degrade)"
-                        );
+                        false
+                    }
+                };
+                if skip_initial || cancel.is_cancelled() || initial_cancel.is_cancelled() {
+                    debug!("transport prewarm: skipped initial probe (turn arrived first)");
+                    ready.notify_waiters();
+                } else {
+                    let maybe_outcomes = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return,
+                        _ = initial_cancel.cancelled() => None,
+                        outcomes = provider.prewarm_transport() => Some(outcomes),
+                    };
+                    match maybe_outcomes {
+                        Some(outcomes) => {
+                            for outcome in &outcomes {
+                                if outcome.warm {
+                                    debug!(
+                                        endpoint = %outcome.endpoint,
+                                        elapsed_ms = outcome.elapsed_ms,
+                                        "transport prewarm: warm"
+                                    );
+                                } else {
+                                    debug!(
+                                        endpoint = %outcome.endpoint,
+                                        detail = %outcome.detail,
+                                        "transport prewarm: failed (silent degrade)"
+                                    );
+                                }
+                            }
+                            {
+                                let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                state.initial = Some(outcomes);
+                                state.last_probe = Some(Instant::now());
+                            }
+                            ready.notify_waiters();
+                        }
+                        None => {
+                            debug!(
+                                "transport prewarm: cancelled in-flight initial probe (turn arrived)"
+                            );
+                            {
+                                let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                                state.last_probe.get_or_insert_with(Instant::now);
+                            }
+                            ready.notify_waiters();
+                        }
                     }
                 }
-                {
-                    let mut state = shared.lock().unwrap();
-                    state.initial = Some(outcomes);
-                    state.last_probe = Some(Instant::now());
-                }
-                ready.notify_waiters();
 
                 // Keep-alive loop: re-probe entries that are old enough to be
                 // at risk of pool idle eviction; this also re-warms after a
@@ -174,14 +216,21 @@ impl TransportPrewarm {
                         _ = tick => {
                             let due = shared
                                 .lock()
-                                .unwrap()
+                                .unwrap_or_else(|e| e.into_inner())
                                 .last_probe
                                 .is_some_and(|at| at.elapsed() >= PREWARM_REWARM_AGE);
                             if !due {
                                 continue;
                             }
                             debug!("transport prewarm: re-warming aged entries");
-                            let outcomes = provider.prewarm_transport().await;
+                            let outcomes = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => {
+                                    debug!("transport prewarm: re-warm cancelled (session shutdown)");
+                                    break;
+                                }
+                                outcomes = provider.prewarm_transport() => outcomes,
+                            };
                             for outcome in &outcomes {
                                 if outcome.warm {
                                     debug!(
@@ -197,7 +246,10 @@ impl TransportPrewarm {
                                     );
                                 }
                             }
-                            shared.lock().unwrap().last_probe = Some(Instant::now());
+                            shared
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .last_probe = Some(Instant::now());
                         }
                     }
                 }
@@ -207,25 +259,45 @@ impl TransportPrewarm {
         Some(Self {
             task,
             cancel,
+            initial_cancel,
             shared,
             ready,
             started_at: Instant::now(),
         })
     }
 
-    /// The first turn's consumption point (reference: resolve the startup
-    /// prewarm with the remaining connect budget, then reuse or go cold).
-    pub async fn resolve(&self, timeout: Duration) -> PrewarmResolution {
-        let remaining = timeout.saturating_sub(self.started_at.elapsed());
-        let snapshot = self.shared.lock().unwrap().initial.clone();
-        let initial = if snapshot.is_some() {
-            snapshot
-        } else if remaining.is_zero() {
-            None
-        } else {
-            match tokio::time::timeout(remaining, self.ready.notified()).await {
-                Ok(()) => self.shared.lock().unwrap().initial.clone(),
-                Err(_) => None,
+    /// Skip an unstarted speculative initial probe or cancel one still in
+    /// flight when a real turn arrives first. Already-completed warm results
+    /// are preserved so the turn still reuses the warm connection pool.
+    pub fn skip_if_pending(&self) {
+        let should_cancel = {
+            let mut state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if state.initial.is_some() {
+                false
+            } else {
+                state.turn_arrived = true;
+                state.last_probe.get_or_insert_with(Instant::now);
+                true
+            }
+        };
+        if should_cancel {
+            self.initial_cancel.cancel();
+            self.ready.notify_waiters();
+        }
+    }
+
+    /// The first turn's non-blocking consumption point: reuse a completed warm
+    /// probe immediately, or skip/cancel any pending speculative probe so the
+    /// real turn never blocks waiting for prewarm.
+    pub async fn resolve(&self, _timeout: Duration) -> PrewarmResolution {
+        let initial = {
+            let mut state = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(outcomes) = state.initial.clone() {
+                Some(outcomes)
+            } else {
+                state.turn_arrived = true;
+                state.last_probe.get_or_insert_with(Instant::now);
+                None
             }
         };
         match initial {
@@ -241,16 +313,34 @@ impl TransportPrewarm {
                 PrewarmResolution::Unavailable { status: "failed" }
             }
             None => {
-                debug!("transport prewarm: miss (timed_out)");
-                PrewarmResolution::Unavailable {
-                    status: "timed_out",
-                }
+                self.initial_cancel.cancel();
+                self.ready.notify_waiters();
+                debug!(
+                    "transport prewarm: skipped (real turn arrived before initial probe completed)"
+                );
+                PrewarmResolution::Unavailable { status: "skipped" }
             }
         }
     }
 
+    #[cfg(test)]
+    async fn wait_initial_for_test(&self, timeout: Duration) {
+        let notified = self.ready.notified();
+        if self
+            .shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .initial
+            .is_some()
+        {
+            return;
+        }
+        let _ = tokio::time::timeout(timeout, notified).await;
+    }
+
     /// Stop the keep-alive loop (session shutdown).
     pub fn cancel(&self) {
+        self.initial_cancel.cancel();
         self.cancel.cancel();
         self.task.abort();
     }
@@ -258,18 +348,25 @@ impl TransportPrewarm {
 
 impl Drop for TransportPrewarm {
     fn drop(&mut self) {
+        self.initial_cancel.cancel();
         self.cancel.cancel();
         self.task.abort();
     }
 }
 
 /// Origin root (`scheme://host[:port]/`) of an absolute endpoint URL: the
-/// cheapest same-origin probe target. Unparseable values pass through so the
-/// probe itself reports the transport error.
+/// cheapest same-origin probe target. WebSocket schemes (`ws`/`wss`) are
+/// normalized to their HTTP upgrade equivalents (`http`/`https`). Unparseable
+/// values pass through so the probe itself reports the transport error.
 pub fn endpoint_origin(url: &str) -> String {
     match reqwest::Url::parse(url) {
         Ok(parsed) => {
-            let mut origin = format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or(""));
+            let scheme = match parsed.scheme() {
+                "wss" => "https",
+                "ws" => "http",
+                other => other,
+            };
+            let mut origin = format!("{scheme}://{}", parsed.host_str().unwrap_or(""));
             if let Some(port) = parsed.port() {
                 origin.push(':');
                 origin.push_str(&port.to_string());
@@ -504,6 +601,7 @@ mod tests {
         }
         let prewarm =
             TransportPrewarm::schedule(Arc::new(WarmProvider(server.url()))).expect("scheduled");
+        prewarm.wait_initial_for_test(PREWARM_CONNECT_TIMEOUT).await;
         let resolution = prewarm.resolve(PREWARM_CONNECT_TIMEOUT).await;
         match resolution {
             PrewarmResolution::Ready(outcomes) => {
@@ -555,6 +653,7 @@ mod tests {
             }
         }
         let prewarm = TransportPrewarm::schedule(Arc::new(ColdProvider)).expect("scheduled");
+        prewarm.wait_initial_for_test(PREWARM_CONNECT_TIMEOUT).await;
         let resolution = prewarm.resolve(PREWARM_CONNECT_TIMEOUT).await;
         assert_eq!(
             resolution,
@@ -564,8 +663,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_times_out_when_the_probe_is_still_running() {
-        struct SlowProvider;
+    async fn resolve_skips_in_flight_probe_without_blocking() {
+        struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        struct SlowProvider {
+            started: Arc<tokio::sync::Notify>,
+            dropped: Arc<std::sync::atomic::AtomicBool>,
+        }
         impl crate::types::provider::ModelProvider for SlowProvider {
             fn info(&self) -> &crate::types::provider::ProviderInfo {
                 static INFO: std::sync::LazyLock<crate::types::provider::ProviderInfo> =
@@ -596,19 +704,107 @@ mod tests {
             fn prewarm_transport(
                 &self,
             ) -> crate::types::tool::BoxFuture<'static, Vec<PrewarmOutcome>> {
-                Box::pin(async {
+                let started = self.started.clone();
+                let dropped = self.dropped.clone();
+                Box::pin(async move {
+                    let _flag = DropFlag(dropped);
+                    started.notify_one();
                     tokio::time::sleep(Duration::from_secs(60)).await;
                     vec![]
                 })
             }
         }
-        let prewarm = TransportPrewarm::schedule(Arc::new(SlowProvider)).expect("scheduled");
-        let resolution = prewarm.resolve(Duration::from_millis(150)).await;
+        let started = Arc::new(tokio::sync::Notify::new());
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let prewarm = TransportPrewarm::schedule(Arc::new(SlowProvider {
+            started: started.clone(),
+            dropped: dropped.clone(),
+        }))
+        .expect("scheduled");
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("probe should start");
+        let begin = Instant::now();
+        let resolution = prewarm.resolve(PREWARM_CONNECT_TIMEOUT).await;
+        let elapsed = begin.elapsed();
         assert_eq!(
             resolution,
-            PrewarmResolution::Unavailable {
-                status: "timed_out"
+            PrewarmResolution::Unavailable { status: "skipped" }
+        );
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "resolve must not block on an in-flight speculative probe (took {elapsed:?})"
+        );
+        // Yield briefly so the background task observes initial_cancel and drops the future.
+        for _ in 0..20 {
+            if dropped.load(Ordering::SeqCst) {
+                break;
             }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "in-flight speculative probe must be cancelled when a real turn arrives"
+        );
+        prewarm.cancel();
+    }
+
+    #[tokio::test]
+    async fn resolve_skips_unstarted_speculative_probe_when_turn_arrives_first() {
+        struct CountingProvider {
+            calls: Arc<AtomicUsize>,
+        }
+        impl crate::types::provider::ModelProvider for CountingProvider {
+            fn info(&self) -> &crate::types::provider::ProviderInfo {
+                static INFO: std::sync::LazyLock<crate::types::provider::ProviderInfo> =
+                    std::sync::LazyLock::new(|| crate::types::provider::ProviderInfo {
+                        name: crate::runtime_values::RuntimeString::from("test"),
+                        base_url: None,
+                        env_key: None,
+                        default_model: crate::runtime_values::RuntimeString::from("m"),
+                    });
+                &INFO
+            }
+            fn capabilities(
+                &self,
+                _model: &crate::runtime_values::RuntimeString,
+            ) -> crate::types::provider::ProviderCapabilities {
+                test_capabilities()
+            }
+            fn stream(
+                &self,
+                _req: crate::types::provider::ModelRequest,
+                _signal: crate::types::abort::AbortSignal,
+            ) -> crate::types::provider::ModelStream {
+                panic!("stream is unused in prewarm tests")
+            }
+            fn has_prewarm_endpoints(&self) -> bool {
+                true
+            }
+            fn prewarm_transport(
+                &self,
+            ) -> crate::types::tool::BoxFuture<'static, Vec<PrewarmOutcome>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { vec![] })
+            }
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let prewarm = TransportPrewarm::schedule(Arc::new(CountingProvider {
+            calls: calls.clone(),
+        }))
+        .expect("scheduled");
+        // Real turn arrives immediately before the spawned task gets polled.
+        prewarm.skip_if_pending();
+        let resolution = prewarm.resolve(PREWARM_CONNECT_TIMEOUT).await;
+        assert_eq!(
+            resolution,
+            PrewarmResolution::Unavailable { status: "skipped" }
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "speculative prewarm must be skipped when a real turn arrived first"
         );
         prewarm.cancel();
     }
@@ -657,6 +853,14 @@ mod tests {
         assert_eq!(
             endpoint_origin("https://us-east5-aiplatform.googleapis.com/v1/projects/p/x"),
             "https://us-east5-aiplatform.googleapis.com/"
+        );
+        assert_eq!(
+            endpoint_origin("wss://chatgpt.com/backend-api/codex/responses"),
+            "https://chatgpt.com/"
+        );
+        assert_eq!(
+            endpoint_origin("ws://127.0.0.1:9000/responses"),
+            "http://127.0.0.1:9000/"
         );
         assert_eq!(endpoint_origin("not a url"), "not a url");
     }

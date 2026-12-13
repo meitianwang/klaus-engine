@@ -508,6 +508,7 @@ impl Session {
 
     /// Run a turn, returning its live engine-event stream.
     pub fn run_streamed(self: &Arc<Self>, input: Input, opts: TurnOptions) -> Turn {
+        self.mark_turn_arrived_for_prewarm();
         let Ok(_inference_activity) = self.begin_inference_activity() else {
             return self.defer_model_update_turn(input, opts, None);
         };
@@ -561,6 +562,7 @@ impl Session {
         opts: TurnOptions,
         pending_resume: Option<PendingResumeBatch>,
     ) -> Turn {
+        self.mark_turn_arrived_for_prewarm();
         self.run_goal_coordinated(validated, opts, pending_resume, None)
     }
 

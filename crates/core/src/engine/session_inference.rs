@@ -1321,6 +1321,8 @@ impl Session {
             context_downshift: None,
         };
         next.context_downshift = previous.downshift_to(&next.config_for_model(&next.config.model));
+        let swapped_provider =
+            (!Arc::ptr_eq(&previous.provider, &next.provider)).then(|| previous.provider.clone());
         *current = Arc::new(next);
         if !orchestration_mode && admission.active == 0 {
             self.clear_orchestration_fallback();
@@ -1342,6 +1344,13 @@ impl Session {
         drop(admission);
         self.inference_changed.notify_waiters();
         self.cancel_transport_prewarm();
+        if let Some(old_provider) = swapped_provider {
+            if let Ok(session_key) = self.id.try_to_utf8() {
+                if !session_key.is_empty() {
+                    old_provider.evict_session(&session_key);
+                }
+            }
+        }
         self.cancel_cache_keepalive();
         self.transport_prewarm_consumed
             .store(false, std::sync::atomic::Ordering::SeqCst);

@@ -2689,6 +2689,10 @@ pub trait ModelProvider: Send + Sync {
     > {
         Box::pin(async { Vec::new() })
     }
+    /// Release any per-session transport state (idle WebSocket connections,
+    /// sticky routing tokens, failure streaks, and fallback timers) when a
+    /// session closes or unloads. Default is a no-op.
+    fn evict_session(&self, _session_key: &str) {}
 }
 
 /// Source-owned request budgets. Neither value replaces the model's ceiling.

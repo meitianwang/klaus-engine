@@ -980,6 +980,9 @@ impl ModelProvider for SummaryProvider {
             }
         })
     }
+    fn evict_session(&self, session_key: &str) {
+        self.inner.evict_session(session_key);
+    }
 }
 
 #[cfg(test)]

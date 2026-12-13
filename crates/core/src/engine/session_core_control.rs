@@ -1006,6 +1006,7 @@ impl Session {
         }
         self.cancel_ordinary_runtimes_for_shutdown();
         self.cancel_transport_prewarm();
+        self.evict_provider_session_transport();
         self.cancel_cache_keepalive();
         self.mcp_elicitation_router.cancel_all();
     }
@@ -1063,6 +1064,7 @@ impl Session {
             && queued.origin.is_none()
             && queued.agent_id.is_none()
         {
+            self.mark_turn_arrived_for_prewarm();
             let content = match queued.value {
                 QueuedValue::Text(text) => vec![crate::schemas::content::ContentBlock::Text(
                     crate::schemas::content::TextBlock {

@@ -11,9 +11,15 @@ use super::Session;
 
 impl Session {
     /// Spawn the startup prewarm for this session's provider (no-op when the
-    /// config switch is off or the provider exposes no HTTP endpoints).
+    /// config switch is off, a turn is already active/queued, or the provider
+    /// exposes no HTTP endpoints).
     pub(crate) fn schedule_transport_prewarm(self: &std::sync::Arc<Self>) {
         if !self.config.prewarm {
+            return;
+        }
+        if self.turn.active.load(std::sync::atomic::Ordering::SeqCst)
+            || !self.conversation.queue.is_empty()
+        {
             return;
         }
         let bundle = self.inference_snapshot();
@@ -21,17 +27,28 @@ impl Session {
             return;
         };
         let mut slot = self.transport_prewarm.lock_recover();
-        if self.model_revision() == bundle.revision {
+        if self.model_revision() == bundle.revision
+            && !self.turn.active.load(std::sync::atomic::Ordering::SeqCst)
+            && self.conversation.queue.is_empty()
+        {
             *slot = Some((bundle.revision, prewarm));
         } else {
             prewarm.cancel();
         }
     }
 
-    /// The first turn's consumption point: resolve the startup prewarm with
-    /// the connect budget so a ready warm pool is actually used, then hand
-    /// the handle back for the keep-alive loop. Later turns skip (the pool
-    /// stays warm via keep-alive re-probes).
+    /// Notify any pending startup prewarm that a real user turn has arrived so
+    /// an unstarted speculative probe is skipped and an in-flight probe is
+    /// cancelled immediately without discarding an already-warm result.
+    pub(crate) fn mark_turn_arrived_for_prewarm(&self) {
+        if let Some((_, prewarm)) = self.transport_prewarm.lock_recover().as_ref() {
+            prewarm.skip_if_pending();
+        }
+    }
+
+    /// The first turn's non-blocking consumption point: reuse a warm pool if
+    /// prewarm already finished, otherwise skip/cancel any pending speculative
+    /// probe immediately and hand the handle back for the keep-alive loop.
     pub(crate) async fn consume_transport_prewarm_for(&self, revision: u64) {
         let prewarm = {
             let mut slot = self.transport_prewarm.lock_recover();
@@ -67,5 +84,16 @@ impl Session {
         if let Some((_, prewarm)) = self.transport_prewarm.lock_recover().take() {
             prewarm.cancel();
         }
+    }
+
+    /// Release any per-session transport state (such as idle WebSocket sockets,
+    /// sticky routing tokens, and session fallback timers) held by the current
+    /// provider.
+    pub(crate) fn evict_provider_session_transport(&self) {
+        let Some(session_key) = self.id.try_to_utf8().ok().filter(|id| !id.is_empty()) else {
+            return;
+        };
+        let bundle = self.inference_snapshot();
+        bundle.provider.evict_session(&session_key);
     }
 }

@@ -1209,6 +1209,10 @@ impl ModelProvider for CapturedModelProvider {
     > {
         self.inner.prewarm_transport()
     }
+
+    fn evict_session(&self, session_key: &str) {
+        self.inner.evict_session(session_key);
+    }
 }
 
 impl CatalogModelProvider {
@@ -1575,6 +1579,10 @@ impl ModelProvider for CatalogModelProvider {
         Box<dyn std::future::Future<Output = Vec<crate::provider::prewarm::PrewarmOutcome>> + Send>,
     > {
         self.inner.prewarm_transport()
+    }
+
+    fn evict_session(&self, session_key: &str) {
+        self.inner.evict_session(session_key);
     }
 }
 
