@@ -562,13 +562,13 @@ impl TurnIndexDb {
             .optional()
             .map_err(sql_error)?;
         if let Some((path, len, stamp)) = source {
-            if stamp > 1_000_000_000_000_000 {
-                match std::fs::metadata(&path) {
-                    Ok(metadata)
-                        if metadata.len() as i64 == len
-                            && crate::store::jsonl_store::file_stamp(&metadata) == stamp => {}
-                    _ => return Ok(None),
-                }
+            let check_stamp = stamp > 1_000_000_000_000_000;
+            match std::fs::metadata(&path) {
+                Ok(metadata)
+                    if metadata.len() as i64 == len
+                        && (!check_stamp
+                            || crate::store::jsonl_store::file_stamp(&metadata) == stamp) => {}
+                _ => return Ok(None),
             }
         }
         self.conn
@@ -584,12 +584,26 @@ impl TurnIndexDb {
     /// "cannot prove freshness"; callers must re-read instead of reusing.
     pub fn history_head(&mut self, thread: &str) -> io::Result<ThreadHistoryHead> {
         // A head read never waits on the projection writer and never launches a
-        // catch-up scan: it reports the committed checkpoint as-is. When the
-        // durable file has moved past the checkpoint, the token cannot cover the
-        // newest items, so the head degrades to unknown (a cache miss).
-        let _lease = self.try_projection_lease()?;
+        // catch-up scan: it reports the committed checkpoint as-is. When another
+        // writer holds the projection lock or the durable file has moved past the
+        // checkpoint, the head degrades to unknown (a cache miss) instead of
+        // failing the caller.
+        let _lease = match self.try_projection_lease() {
+            Ok(lease) => lease,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return Ok(ThreadHistoryHead::default());
+            }
+            Err(error) => return Err(error),
+        };
         self.read_snapshot(|db| {
             let revision = db.items_revision(thread)?;
+            let epoch = db.epoch(thread)?;
+            let encode = |cursor: Option<String>| -> Option<String> {
+                cursor.map(|value| match epoch.as_deref() {
+                    Some(epoch) => format!("migration:{epoch}:{value}"),
+                    None => value,
+                })
+            };
             let turns_backwards_cursor = db
                 .conn
                 .query_row(
@@ -609,8 +623,8 @@ impl TurnIndexDb {
                 .optional()
                 .map_err(sql_error)?;
             Ok(ThreadHistoryHead {
-                turns_backwards_cursor,
-                items_backwards_cursor,
+                turns_backwards_cursor: encode(turns_backwards_cursor),
+                items_backwards_cursor: encode(items_backwards_cursor),
                 items_revision: revision,
             })
         })

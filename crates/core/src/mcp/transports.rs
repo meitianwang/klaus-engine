@@ -829,6 +829,7 @@ pub struct StdioTransport {
     /// Makes termination idempotent: the signals go out at most once.
     terminated: AtomicBool,
     termination_complete: Arc<AtomicBool>,
+    termination_cancel: Arc<(Mutex<bool>, std::sync::Condvar)>,
     close_gate: AsyncMutex<Option<McpResult<()>>>,
     pub(super) readers: tokio_util::task::TaskTracker,
     reader_stop: tokio_util::sync::CancellationToken,
@@ -853,6 +854,7 @@ impl StdioTransport {
             stderr_stop: Mutex::new(None),
             terminated: AtomicBool::new(false),
             termination_complete: Arc::new(AtomicBool::new(false)),
+            termination_cancel: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
             close_gate: AsyncMutex::new(None),
             readers: tokio_util::task::TaskTracker::new(),
             reader_stop: tokio_util::sync::CancellationToken::new(),
@@ -1032,6 +1034,17 @@ impl StdioTransport {
             owned_child.take();
         }
         drop(owned_child);
+        let cancel_grace_if_group_exited = || {
+            if controller
+                .as_ref()
+                .is_none_or(|ctrl| !ctrl.owned_process_group_alive())
+            {
+                let (lock, cvar) = &*self.termination_cancel;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                cvar.notify_all();
+            }
+        };
+        cancel_grace_if_group_exited();
         let termination_deadline = tokio::time::Instant::now() + MCP_TRANSPORT_CLOSE_WAIT;
         while !self.termination_complete.load(Ordering::Acquire) {
             if tokio::time::Instant::now() >= termination_deadline {
@@ -1039,6 +1052,7 @@ impl StdioTransport {
                     "MCP group termination did not complete before its deadline",
                 ));
             }
+            cancel_grace_if_group_exited();
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         if let Some(controller) = controller {
@@ -1077,9 +1091,18 @@ impl StdioTransport {
             {
                 if controller.signal(RuntimeSignal::Terminate) == SignalDelivery::Delivered {
                     let complete = self.termination_complete.clone();
+                    let cancel = self.termination_cancel.clone();
                     std::thread::spawn(move || {
-                        std::thread::sleep(MCP_PROCESS_TERM_GRACE_PERIOD);
-                        controller.signal(RuntimeSignal::Kill);
+                        let (lock, cvar) = &*cancel;
+                        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let (guard, _) = cvar
+                            .wait_timeout_while(guard, MCP_PROCESS_TERM_GRACE_PERIOD, |cancelled| {
+                                !*cancelled
+                            })
+                            .unwrap_or_else(|e| e.into_inner());
+                        if !*guard {
+                            controller.signal(RuntimeSignal::Kill);
+                        }
                         complete.store(true, Ordering::Release);
                     });
                 } else {

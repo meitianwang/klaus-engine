@@ -317,3 +317,25 @@ async fn dropping_stdio_transport_with_stubborn_wrapper_kills_group_survivor() {
     drop(transport);
     wait_gone(survivor, Duration::from_secs(5)).await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cooperative_stdio_close_finishes_well_below_termination_grace_period() {
+    let transport = StdioTransport::new(
+        crate::runtime_process::test_runtime_process_context(),
+        "/bin/sh".into(),
+        vec!["-c".into(), "exec sleep 30".into()],
+        None,
+    );
+    let (sink, _events) = tokio::sync::mpsc::unbounded_channel();
+    transport.start(sink).await.unwrap();
+
+    let started = Instant::now();
+    transport.close().await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(1200),
+        "cooperative close should not stall for the 2s escalation grace period: {elapsed:?}"
+    );
+    assert!(transport.readers.is_empty(), "all pipe readers have exited");
+}
