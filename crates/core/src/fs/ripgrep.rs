@@ -12,6 +12,10 @@ use crate::fs::node_path::{
     is_absolute_runtime, project_runtime_path, relative_posix_runtime, resolve_runtime,
     runtime_path_from_native,
 };
+use crate::fs::slow_network_fs::{
+    format_empty_search_timeout_message, is_any_runtime_path_slow_network_fs,
+    DEFAULT_SEARCH_TIMEOUT_MS,
+};
 use crate::runtime_process::{RuntimeEnv, RuntimeProcessContext, RuntimeSignal};
 use crate::runtime_values::{NodeBufferUtf8, RuntimePath, RuntimeString};
 use crate::types::abort::AbortSignal;
@@ -19,14 +23,14 @@ use crate::types::errors::ToolError;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use unicode_normalization::UnicodeNormalization;
 
 /// 20MB — large monorepos emit 200k+ paths.
 const MAX_BUFFER: usize = 20_000_000;
-/// Default search timeout; bumped to 60s on WSL2 (file reads 3-5x slower there).
-const DEFAULT_TIMEOUT_MS: u64 = 20_000;
+/// Default search timeout (30s); bumped to 60s on WSL2 (file reads 3-5x slower there).
+const DEFAULT_TIMEOUT_MS: u64 = DEFAULT_SEARCH_TIMEOUT_MS;
 const WSL_TIMEOUT_MS: u64 = 60_000;
 
 /// Detect WSL — a Linux kernel reporting "microsoft"/"wsl" in
@@ -74,7 +78,7 @@ fn parse_int_prefix(s: &str) -> i64 {
 }
 
 /// The per-call ripgrep timeout: an explicit
-/// KLAUS_GLOB_TIMEOUT_SECONDS override wins; otherwise 60s on WSL, 20s elsewhere.
+/// KLAUS_GLOB_TIMEOUT_SECONDS override wins; otherwise 60s on WSL, 30s elsewhere.
 fn effective_timeout_ms() -> u64 {
     let parsed = std::env::var("KLAUS_GLOB_TIMEOUT_SECONDS")
         .ok()
@@ -88,6 +92,16 @@ fn effective_timeout_ms() -> u64 {
     } else {
         DEFAULT_TIMEOUT_MS
     }
+}
+
+/// Structured outcome of a ripgrep invocation, preserving partial results and
+/// filesystem metadata when the time budget expires mid-search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RipgrepOutput {
+    pub lines: Vec<RuntimeString>,
+    pub timed_out: bool,
+    pub elapsed: Duration,
+    pub slow_network_fs: bool,
 }
 
 /// A failed ripgrep run, classified so the caller can react correctly.
@@ -321,6 +335,7 @@ struct Attempt {
     aborted: bool,
     /// A stream crossed the 20MB cap (truncated to exactly the cap) and we killed it.
     overflow: bool,
+    elapsed: Duration,
     stdout: RuntimeString,
     stderr: RuntimeString,
 }
@@ -338,7 +353,7 @@ enum Outcome {
 
 #[derive(Debug)]
 enum Handled {
-    Done(Result<Vec<RuntimeString>, RipgrepError>),
+    Done(Result<RipgrepOutput, RipgrepError>),
     /// Transient thread-spawn pressure — run once more, single-threaded.
     Retry,
 }
@@ -446,6 +461,7 @@ async fn spawn_rg(
     let mut aborted = false;
     let mut killed = false;
 
+    let started_at = Instant::now();
     let timeout = tokio::time::sleep(Duration::from_millis(effective_timeout_ms()));
     tokio::pin!(timeout);
 
@@ -546,6 +562,7 @@ async fn spawn_rg(
         timed_out,
         aborted,
         overflow,
+        elapsed: started_at.elapsed(),
         stdout: NodeBufferUtf8::decode(&stdout_buf),
         stderr: NodeBufferUtf8::decode(&stderr_buf),
     })
@@ -591,7 +608,7 @@ fn node_spawn_error_message(error: &std::io::Error, command: &str) -> Option<Str
 fn classify_spawn_error(
     error: std::io::Error,
     command: &str,
-) -> Result<Vec<RuntimeString>, RipgrepError> {
+) -> Result<RipgrepOutput, RipgrepError> {
     match error.kind() {
         std::io::ErrorKind::NotFound => Err(RipgrepError::Unavailable(
             "ripgrep (rg) was not found. Install ripgrep, set KLAUS_RIPGREP_PATH to its path, or add the @vscode/ripgrep package."
@@ -599,27 +616,42 @@ fn classify_spawn_error(
         )),
         _ => match node_spawn_error_message(&error, command) {
             Some(message) => Err(RipgrepError::Spawn(std::io::Error::new(error.kind(), message))),
-            None => Ok(Vec::new()),
+            None => Ok(RipgrepOutput {
+                lines: Vec::new(),
+                timed_out: false,
+                elapsed: Duration::ZERO,
+                slow_network_fs: false,
+            }),
         },
     }
 }
 
 /// Classify one finished invocation, branch by
 /// branch: clean exit → lines; exit 1 → no matches; EAGAIN → single retry;
-/// timeout/abort/overflow → trailing-line drop, with only a timeout-with-zero-
-/// results becoming an error.
-fn handle(a: &Attempt, is_retry: bool) -> Handled {
+/// timeout/abort/overflow → trailing-line drop, preserving partial results
+/// together with explicit `timed_out` and `slow_network_fs` metadata.
+fn handle(a: &Attempt, is_retry: bool, slow_network_fs: bool) -> Handled {
     // A clean zero exit (no kill, no overflow) is plain success. This also
     // covers a deadline that fired only after the process had already exited
     // on its own (the drain task was scheduled late): the drained output is
     // complete, so it resolves as a full result, not as a timeout.
     if a.exit_code == Some(0) && !a.overflow && !a.aborted {
-        return Handled::Done(Ok(parse_lines(&a.stdout)));
+        return Handled::Done(Ok(RipgrepOutput {
+            lines: parse_lines(&a.stdout),
+            timed_out: false,
+            elapsed: a.elapsed,
+            slow_network_fs,
+        }));
     }
     // Exit code 1 = "no matches", a normal result. (On Windows a killed child
     // also reports code 1, so a kill we initiated must not land here.)
     if a.exit_code == Some(1) && !a.overflow && !a.aborted && !a.timed_out {
-        return Handled::Done(Ok(Vec::new()));
+        return Handled::Done(Ok(RipgrepOutput {
+            lines: Vec::new(),
+            timed_out: false,
+            elapsed: a.elapsed,
+            slow_network_fs,
+        }));
     }
     // Transient thread-spawn pressure: retry once, single-threaded.
     if !is_retry && is_eagain(&a.stderr) {
@@ -638,19 +670,22 @@ fn handle(a: &Attempt, is_retry: bool) -> Handled {
     if !lines.is_empty() && (is_timeout || is_buffer_overflow) {
         lines.pop();
     }
-    // Only a TIMEOUT with zero results becomes an error (so "didn't finish"
-    // isn't read as "no matches"); an overflow always has output and resolves
-    // with the trimmed partial.
+    // Timeout with zero results becomes an explicit error (so "didn't finish"
+    // isn't read as "no matches"); timeout with partial results preserves them
+    // and marks `timed_out = true` so callers surface the partial-result notice.
     if is_timeout && lines.is_empty() {
+        let timeout = Duration::from_millis(effective_timeout_ms());
         return Handled::Done(Err(RipgrepError::Timeout {
-            message: format!(
-                "Search timed out after {}s. It may have matched files but did not finish — try a more specific path or pattern.",
-                effective_timeout_ms() / 1000
-            ),
+            message: format_empty_search_timeout_message(timeout, slow_network_fs),
             partial_results: lines,
         }));
     }
-    Handled::Done(Ok(lines))
+    Handled::Done(Ok(RipgrepOutput {
+        lines,
+        timed_out: is_timeout,
+        elapsed: a.elapsed,
+        slow_network_fs,
+    }))
 }
 
 async fn attempt_once(
@@ -686,7 +721,16 @@ async fn attempt_once(
                     a.exit_code, a.stderr
                 )))));
             }
-            handle(&a, is_retry)
+            let will_classify_timeout = !a.overflow
+                && (a.exit_code != Some(0) || a.aborted)
+                && (a.exit_code != Some(1) || a.aborted || a.timed_out)
+                && (a.timed_out || a.aborted || a.term_or_kill);
+            let slow_network_fs = if will_classify_timeout {
+                is_any_runtime_path_slow_network_fs(targets).await
+            } else {
+                false
+            };
+            handle(&a, is_retry, slow_network_fs)
         }
     }
 }
@@ -706,6 +750,19 @@ pub async fn run_ripgrep(
     targets: &[RuntimePath],
     signal: &AbortSignal,
 ) -> Result<Vec<RuntimeString>, RipgrepError> {
+    run_ripgrep_impl(process_context, args, targets, signal, None)
+        .await
+        .map(|output| output.lines)
+}
+
+/// Run ripgrep and return structured metadata including `timed_out`, `elapsed`,
+/// and `slow_network_fs` alongside collected lines.
+pub async fn run_ripgrep_search(
+    process_context: &RuntimeProcessContext,
+    args: &[RuntimeString],
+    targets: &[RuntimePath],
+    signal: &AbortSignal,
+) -> Result<RipgrepOutput, RipgrepError> {
     run_ripgrep_impl(process_context, args, targets, signal, None).await
 }
 
@@ -713,7 +770,7 @@ pub async fn run_task_ripgrep(
     ctx: &crate::types::tool::ToolContext,
     args: &[RuntimeString],
     targets: &[RuntimePath],
-) -> Result<Vec<RuntimeString>, RipgrepError> {
+) -> Result<RipgrepOutput, RipgrepError> {
     if let Some(scope) = ctx.sandbox.task_resource_scope() {
         for target in targets {
             scope
@@ -729,7 +786,7 @@ pub async fn run_task_ripgrep(
         )
         .await
     } else {
-        run_ripgrep(&ctx.process_context, args, targets, &ctx.signal).await
+        run_ripgrep_search(&ctx.process_context, args, targets, &ctx.signal).await
     }
 }
 
@@ -739,7 +796,7 @@ async fn run_ripgrep_impl(
     targets: &[RuntimePath],
     signal: &AbortSignal,
     sandbox: Option<(&dyn crate::types::sandbox::SandboxBackend, &RuntimePath)>,
-) -> Result<Vec<RuntimeString>, RipgrepError> {
+) -> Result<RipgrepOutput, RipgrepError> {
     match attempt_once(process_context, args, targets, signal, false, sandbox).await {
         Handled::Done(result) => result,
         Handled::Retry => {
@@ -1236,13 +1293,22 @@ mod tests {
     }
 
     fn expect_ok(h: Handled) -> Vec<String> {
+        expect_ok_output(h).0
+    }
+
+    fn expect_ok_output(h: Handled) -> (Vec<String>, bool, bool) {
         match h {
-            Handled::Done(Ok(v)) => v
-                .into_iter()
-                .map(|line| {
-                    String::from_utf8(line.to_node_utf8()).expect("Node UTF-8 test line is valid")
-                })
-                .collect(),
+            Handled::Done(Ok(out)) => (
+                out.lines
+                    .into_iter()
+                    .map(|line| {
+                        String::from_utf8(line.to_node_utf8())
+                            .expect("Node UTF-8 test line is valid")
+                    })
+                    .collect(),
+                out.timed_out,
+                out.slow_network_fs,
+            ),
             other => panic!("expected Ok, got {other:?}"),
         }
     }
@@ -1539,13 +1605,13 @@ mod tests {
     #[test]
     fn exit_zero_parses_lines() {
         let a = base_attempt(Some(0), "a\r\nb\n");
-        assert_eq!(expect_ok(handle(&a, false)), vec!["a", "b"]);
+        assert_eq!(expect_ok_output(handle(&a, false, false)), (vec!["a".into(), "b".into()], false, false));
     }
 
     #[test]
     fn exit_one_is_no_matches() {
         let a = base_attempt(Some(1), "");
-        assert_eq!(expect_ok(handle(&a, false)), Vec::<String>::new());
+        assert_eq!(expect_ok_output(handle(&a, false, false)), (Vec::<String>::new(), false, false));
     }
 
     #[test]
@@ -1554,9 +1620,9 @@ mod tests {
         // stdout, no trailing-line drop.
         let mut a = base_attempt(Some(2), "x\ny");
         a.stderr = r("regex parse error");
-        assert_eq!(expect_ok(handle(&a, false)), vec!["x", "y"]);
+        assert_eq!(expect_ok(handle(&a, false, false)), vec!["x", "y"]);
         let b = base_attempt(Some(2), "");
-        assert_eq!(expect_ok(handle(&b, false)), Vec::<String>::new());
+        assert_eq!(expect_ok(handle(&b, false, false)), Vec::<String>::new());
     }
 
     #[tokio::test]
@@ -1566,7 +1632,7 @@ mod tests {
         let secs = effective_timeout_ms() / 1000;
         let mut a = base_attempt(None, "");
         a.timed_out = true;
-        match handle(&a, false) {
+        match handle(&a, false, false) {
             Handled::Done(Err(RipgrepError::Timeout {
                 message,
                 partial_results,
@@ -1579,25 +1645,40 @@ mod tests {
             }
             other => panic!("expected timeout error, got {other:?}"),
         }
+        match handle(&a, false, true) {
+            Handled::Done(Err(RipgrepError::Timeout {
+                message,
+                partial_results,
+            })) => {
+                assert!(message.contains("slow network filesystem"));
+                assert!(message.contains(&format!("{secs}s")));
+                assert!(partial_results.is_empty());
+            }
+            other => panic!("expected slow-fs timeout error, got {other:?}"),
+        }
     }
 
     #[test]
-    fn timeout_with_partial_output_drops_torn_last_line() {
+    fn timeout_with_partial_output_drops_torn_last_line_and_marks_timed_out() {
         let mut a = base_attempt(None, "a\nb\nc");
         a.timed_out = true;
-        assert_eq!(expect_ok(handle(&a, false)), vec!["a", "b"]);
+        assert_eq!(
+            expect_ok_output(handle(&a, false, true)),
+            (vec!["a".into(), "b".into()], true, true)
+        );
     }
 
     #[test]
     fn partial_output_check_uses_ecmascript_trim_whitespace() {
         let mut nel = base_attempt(None, "\u{0085}kept\npartial");
         nel.timed_out = true;
-        let nel_lines = expect_ok(handle(&nel, false));
+        let (nel_lines, nel_timed_out, _) = expect_ok_output(handle(&nel, false, false));
 
         let mut bom = base_attempt(None, "\u{feff}kept\npartial");
         bom.timed_out = true;
-        let bom_lines = expect_ok(handle(&bom, false));
+        let (bom_lines, bom_timed_out, _) = expect_ok_output(handle(&bom, false, false));
 
+        assert!(nel_timed_out && bom_timed_out);
         assert_eq!(
             (nel_lines, bom_lines),
             (vec!["\u{0085}kept".to_string()], vec!["kept".to_string()],)
@@ -1611,7 +1692,10 @@ mod tests {
         // torn-line drop applies.
         let mut a = base_attempt(Some(0), "a\nb\n");
         a.timed_out = true;
-        assert_eq!(expect_ok(handle(&a, false)), vec!["a", "b"]);
+        assert_eq!(
+            expect_ok_output(handle(&a, false, false)),
+            (vec!["a".into(), "b".into()], false, false)
+        );
     }
 
     #[test]
@@ -1619,7 +1703,7 @@ mod tests {
         // One partial line: dropping the torn line leaves zero results → error.
         let mut a = base_attempt(None, "only");
         a.timed_out = true;
-        match handle(&a, false) {
+        match handle(&a, false, false) {
             Handled::Done(Err(RipgrepError::Timeout {
                 partial_results, ..
             })) => assert!(partial_results.is_empty()),
@@ -1632,7 +1716,7 @@ mod tests {
         let mut a = base_attempt(None, "");
         a.aborted = true;
         assert!(matches!(
-            handle(&a, false),
+            handle(&a, false, false),
             Handled::Done(Err(RipgrepError::Timeout { .. }))
         ));
     }
@@ -1641,11 +1725,14 @@ mod tests {
     fn external_kill_signal_classifies_like_timeout() {
         let mut a = base_attempt(None, "x\ny\nz");
         a.term_or_kill = true;
-        assert_eq!(expect_ok(handle(&a, false)), vec!["x", "y"]);
+        assert_eq!(
+            expect_ok_output(handle(&a, false, false)),
+            (vec!["x".into(), "y".into()], true, false)
+        );
         let mut b = base_attempt(None, "");
         b.term_or_kill = true;
         assert!(matches!(
-            handle(&b, false),
+            handle(&b, false, false),
             Handled::Done(Err(RipgrepError::Timeout { .. }))
         ));
     }
@@ -1654,21 +1741,27 @@ mod tests {
     fn overflow_always_resolves_with_trailing_line_dropped() {
         let mut a = base_attempt(None, "a\nb");
         a.overflow = true;
-        assert_eq!(expect_ok(handle(&a, false)), vec!["a"]);
+        assert_eq!(
+            expect_ok_output(handle(&a, false, false)),
+            (vec!["a".into()], false, false)
+        );
         // Even with zero lines, an overflow resolves — it never becomes a
         // timeout error.
         let mut b = base_attempt(None, "");
         b.overflow = true;
-        assert_eq!(expect_ok(handle(&b, false)), Vec::<String>::new());
+        assert_eq!(
+            expect_ok_output(handle(&b, false, false)),
+            (Vec::<String>::new(), false, false)
+        );
     }
 
     #[test]
     fn eagain_requests_single_retry() {
         let mut a = base_attempt(Some(2), "");
         a.stderr = r("rg: Resource temporarily unavailable");
-        assert!(matches!(handle(&a, false), Handled::Retry));
+        assert!(matches!(handle(&a, false, false), Handled::Retry));
         // On the retry itself, EAGAIN falls through to normal classification.
-        assert_eq!(expect_ok(handle(&a, true)), Vec::<String>::new());
+        assert_eq!(expect_ok(handle(&a, true, false)), Vec::<String>::new());
     }
 
     #[test]
@@ -1677,7 +1770,7 @@ mod tests {
         let mut a = base_attempt(None, "");
         a.timed_out = true;
         a.stderr = r("thread spawn failed (os error 11)");
-        assert!(matches!(handle(&a, false), Handled::Retry));
+        assert!(matches!(handle(&a, false, false), Handled::Retry));
     }
 
     // ---- shared helpers ----
@@ -2192,5 +2285,56 @@ mod tests {
             other => panic!("expected Timeout, got {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_timeout_preserves_partial_results_and_marks_timed_out() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _g = env_guard().await;
+        let dir = temp_dir();
+        let script = dir.join("slow-partial-rg.sh");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf 'first.rs\\nsecond.rs\\ntorn-line'\nsleep 10\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+
+        crate::runtime_process::set_process_environment_var(
+            "KLAUS_RIPGREP_PATH",
+            script.to_string_lossy().as_ref(),
+        );
+        crate::runtime_process::set_process_environment_var("KLAUS_GLOB_TIMEOUT_SECONDS", "1");
+        reset_ripgrep_command_for_test();
+
+        let context = crate::runtime_process::test_runtime_process_context();
+        let target = RuntimePath::from(dir.to_string_lossy().as_ref());
+        let signal = AbortSignal::new();
+        let out = super::run_ripgrep_search(
+            &context,
+            &[r("--files")],
+            std::slice::from_ref(&target),
+            &signal,
+        )
+        .await
+        .expect("partial timeout should return Ok(RipgrepOutput)");
+
+        crate::runtime_process::remove_process_environment_var("KLAUS_GLOB_TIMEOUT_SECONDS");
+        crate::runtime_process::remove_process_environment_var("KLAUS_RIPGREP_PATH");
+        reset_ripgrep_command_for_test();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(out.timed_out, "timeout must not be silently swallowed");
+        assert!(out.elapsed >= Duration::from_millis(800));
+        let lines: Vec<String> = out
+            .lines
+            .into_iter()
+            .map(|l| String::from_utf8(l.to_node_utf8()).unwrap())
+            .collect();
+        assert_eq!(lines, vec!["first.rs", "second.rs"]);
     }
 }

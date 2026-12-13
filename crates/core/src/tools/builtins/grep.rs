@@ -16,6 +16,7 @@ use crate::fs::ripgrep::{
     default_search_roots, expand_path, macos_container_exclude_args, node_stat_error_message,
     run_task_ripgrep, to_relative_path, RipgrepError,
 };
+use crate::fs::slow_network_fs::format_partial_search_timeout_notice;
 use crate::runtime_values::{
     RuntimeJson, RuntimeNumber, RuntimeObject, RuntimePath, RuntimeString,
 };
@@ -1438,7 +1439,7 @@ impl Tool for GrepTool {
         if pinned_search.is_none() {
             args.extend(macos_container_exclude_args(&rg_targets));
         }
-        let results = match run_task_ripgrep(ctx, &args, &rg_targets).await {
+        let rg_output = match run_task_ripgrep(ctx, &args, &rg_targets).await {
             Ok(r) => r,
             Err(RipgrepError::Unavailable(msg)) => {
                 return Ok(text_result(
@@ -1455,6 +1456,7 @@ impl Tool for GrepTool {
                     runtime_object([
                         ("numFiles", runtime_number(0.0)),
                         ("filenames", Json::Array(Vec::new())),
+                        ("timedOut", Json::Bool(true)),
                     ]),
                     message,
                     true,
@@ -1462,12 +1464,37 @@ impl Tool for GrepTool {
             }
             Err(RipgrepError::Spawn(e)) => return Err(ToolError::new(e.to_string())),
         };
+        let timed_out = rg_output.timed_out;
+        let elapsed = rg_output.elapsed;
+        let slow_network_fs = rg_output.slow_network_fs;
         let results = match &pinned_search {
-            Some(snapshot) => results
+            Some(snapshot) => rg_output
+                .lines
                 .into_iter()
                 .map(|result| snapshot.restore_search_output(&result))
                 .collect(),
-            None => results,
+            None => rg_output.lines,
+        };
+        let attach_timeout_meta = |mut value: Json, text: RuntimeString| -> (Json, RuntimeString) {
+            if !timed_out {
+                return (value, text);
+            }
+            if let Some(object) = value.as_object_mut() {
+                object.insert("timedOut", Json::Bool(true));
+                if slow_network_fs {
+                    object.insert("slowNetworkFs", Json::Bool(true));
+                }
+            }
+            let notice = RuntimeString::from(format_partial_search_timeout_notice(
+                elapsed,
+                slow_network_fs,
+            ));
+            let text = if text.is_empty() {
+                notice
+            } else {
+                text.concat(&RuntimeString::from("\n")).concat(&notice)
+            };
+            (value, text)
         };
 
         if js_string_is(&output_mode, "content") {
@@ -1488,11 +1515,11 @@ impl Tool for GrepTool {
                 applied_offset: None,
             };
             let text = render_grep_with_js_pagination(&output, &pagination)?;
-            return Ok(text_result(
+            let (json, text) = attach_timeout_meta(
                 grep_output_json_with_js_pagination(&output, &pagination),
                 text,
-                false,
-            ));
+            );
+            return Ok(text_result(json, text, false));
         }
 
         if js_string_is(&output_mode, "count") {
@@ -1544,16 +1571,21 @@ impl Tool for GrepTool {
                 applied_offset: None,
             };
             let text = render_grep_with_js_pagination(&output, &pagination)?;
-            return Ok(text_result(
+            let (json, text) = attach_timeout_meta(
                 grep_output_json_with_js_pagination(&output, &pagination),
                 text,
-                false,
-            ));
+            );
+            return Ok(text_result(json, text, false));
         }
 
         // files_with_matches (default): sort by mtime newest-first (filename
-        // tiebreaker); a failed stat sorts as mtime 0.
-        let mtimes = collect_mtimes(&results).await;
+        // tiebreaker); a failed stat sorts as mtime 0. Skip per-file stat calls
+        // if the search already timed out so a slow mount does not stall again.
+        let mtimes = if timed_out {
+            vec![0.0; results.len()]
+        } else {
+            collect_mtimes(&results).await
+        };
         // Deterministic filename order under test (keys off NODE_ENV).
         let node_test = std::env::var("NODE_ENV").ok().as_deref() == Some("test");
         let mut paired: Vec<(RuntimeString, f64)> = results.into_iter().zip(mtimes).collect();
@@ -1561,7 +1593,7 @@ impl Tool for GrepTool {
         // the locale order, exactly matching `b.mtime - a.mtime ||
         // a.file.localeCompare(b.file)` without crossing into V8 per compare.
         sort_runtime_by_key(&mut paired, |(path, _)| path);
-        if !node_test {
+        if !node_test && !timed_out {
             paired.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         }
         let sorted: Vec<RuntimeString> = paired.into_iter().map(|(p, _)| p).collect();
@@ -1584,11 +1616,11 @@ impl Tool for GrepTool {
             applied_offset: None,
         };
         let text = render_grep_with_js_pagination(&output, &pagination)?;
-        Ok(text_result(
+        let (json, text) = attach_timeout_meta(
             grep_output_json_with_js_pagination(&output, &pagination),
             text,
-            false,
-        ))
+        );
+        Ok(text_result(json, text, false))
     }
 }
 

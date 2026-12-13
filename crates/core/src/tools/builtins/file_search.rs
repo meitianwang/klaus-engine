@@ -4,6 +4,7 @@
 //! glob use `glob`, for file contents use `grep`. The index is ignore-aware and
 //! rebuilt per call. Descriptions are original.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -12,6 +13,9 @@ use serde_json::json;
 use crate::fs::file_index::{EntryKind, FileIndex, FileIndexOptions};
 use crate::fs::node_path::{project_runtime_path, resolve_runtime};
 use crate::fs::ripgrep::to_relative_path;
+use crate::fs::slow_network_fs::{
+    format_empty_search_timeout_message, format_partial_search_timeout_notice,
+};
 use crate::runtime_values::{
     RuntimeJson, RuntimeNumber, RuntimeObject, RuntimePath, RuntimeString,
 };
@@ -252,19 +256,34 @@ impl Tool for FileSearchTool {
             .unwrap_or(self.max_results);
 
         // Build the index fresh per call (no watcher); git ls-files is fast on large repos.
+        let cancel = Arc::new(AtomicBool::new(ctx.signal.is_cancelled()));
+        let cancel_bg = cancel.clone();
+        let signal_bg = ctx.signal.clone();
+        let abort_watcher = tokio::spawn(async move {
+            signal_bg.cancelled().await;
+            cancel_bg.store(true, Ordering::Relaxed);
+        });
         let index = FileIndex::create(
             ctx.process_context.clone(),
             FileIndexOptions {
                 root: root.clone(),
                 watch: false,
+                cancel: Some(cancel),
                 ..Default::default()
             },
         )
         .await;
+        abort_watcher.abort();
+
+        let index_timed_out = index.timed_out();
+        let index_truncated = index.truncated();
+        let index_elapsed = index.elapsed();
+        let index_slow_fs = index.slow_network_fs();
 
         // Over-fetch by one to detect truncation.
         let hits = index.search(&query, limit + 1);
-        let truncated = hits.len() > limit;
+        let limit_truncated = hits.len() > limit;
+        let truncated = limit_truncated || index_truncated;
         let mut results_json: Vec<Json> = Vec::new();
         let mut lines: Vec<RuntimeString> = Vec::new();
         for h in hits.iter().take(limit) {
@@ -293,13 +312,30 @@ impl Tool for FileSearchTool {
         let scanned = index.scanned_file_count();
         index.close();
 
-        let output = runtime_object([
+        let mut output_fields = vec![
             ("numResults", runtime_number(num_results)),
             ("results", RuntimeJson::Array(results_json)),
             ("truncated", RuntimeJson::Bool(truncated)),
             ("scanned", RuntimeJson::Number(RuntimeNumber::from(scanned))),
-        ]);
+        ];
+        if index_timed_out {
+            output_fields.push(("timedOut", RuntimeJson::Bool(true)));
+            if index_slow_fs {
+                output_fields.push(("slowNetworkFs", RuntimeJson::Bool(true)));
+            }
+        }
+        let output = runtime_object(output_fields);
         if num_results == 0 {
+            if index_timed_out {
+                return Ok(text_result(
+                    output,
+                    RuntimeString::from(format_empty_search_timeout_message(
+                        index_elapsed,
+                        index_slow_fs,
+                    )),
+                    true,
+                ));
+            }
             return Ok(text_result(
                 output,
                 RuntimeString::from("No files matched \"")
@@ -309,10 +345,20 @@ impl Tool for FileSearchTool {
             ));
         }
         let mut text_lines = lines;
-        if truncated {
+        if limit_truncated {
             text_lines.push(RuntimeString::from(
                 "(more results — raise limit or refine the query.)",
             ));
+        } else if index_truncated && !index_timed_out {
+            text_lines.push(RuntimeString::from(
+                "(index truncated — narrow the path or refine the query.)",
+            ));
+        }
+        if index_timed_out {
+            text_lines.push(RuntimeString::from(format_partial_search_timeout_notice(
+                index_elapsed,
+                index_slow_fs,
+            )));
         }
         let text = join_runtime(&text_lines, "\n");
         Ok(text_result(output, text, false))

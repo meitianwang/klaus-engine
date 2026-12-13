@@ -387,6 +387,8 @@ pub async fn user_name(
 pub struct GitContextOptions {
     /// Truncate the status listing at this many chars (default 2000).
     pub max_status_chars: Option<usize>,
+    /// Total time budget across all git snapshot queries (default 30s).
+    pub timeout: Option<Duration>,
 }
 
 /// A compact, model-facing git summary for the system prompt — branch, default
@@ -397,16 +399,104 @@ pub async fn git_context(
     cwd: &RuntimePath,
     opts: GitContextOptions,
 ) -> Option<RuntimeString> {
-    if !is_repo(cwd) {
+    let timeout = opts
+        .timeout
+        .unwrap_or(crate::fs::slow_network_fs::DEFAULT_SESSION_SCAN_TIMEOUT);
+    if timeout.is_zero() {
+        tracing::warn!("git context scan skipped because timeout budget is zero");
+        return None;
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    let cwd_owned = cwd.clone();
+    let in_repo = match tokio::time::timeout_at(
+        deadline,
+        tokio::task::spawn_blocking(move || is_repo(&cwd_owned)),
+    )
+    .await
+    {
+        Ok(Ok(value)) => value,
+        Ok(Err(_)) => return None,
+        Err(_) => {
+            let slow_network_fs =
+                crate::fs::slow_network_fs::is_runtime_path_slow_network_fs(cwd).await;
+            tracing::warn!(
+                timeout_ms = timeout.as_millis() as u64,
+                slow_network_fs,
+                "git repository detection exceeded session startup timeout"
+            );
+            return None;
+        }
+    };
+    if !in_repo {
         return None;
     }
     let max_status = opts.max_status_chars.unwrap_or(2000);
 
-    let branch = current_branch(process, cwd).await;
-    let def = default_branch(process, cwd).await;
-    let status = short_status(process, cwd).await;
-    let log = recent_commits_oneline(process, cwd, 5).await;
-    let user = user_name(process, cwd).await;
+    let mut timed_out = false;
+    let branch = match tokio::time::timeout_at(deadline, current_branch(process, cwd)).await {
+        Ok(v) => v,
+        Err(_) => {
+            timed_out = true;
+            None
+        }
+    };
+    let def = if !timed_out {
+        match tokio::time::timeout_at(deadline, default_branch(process, cwd)).await {
+            Ok(v) => v,
+            Err(_) => {
+                timed_out = true;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let status = if !timed_out {
+        match tokio::time::timeout_at(deadline, short_status(process, cwd)).await {
+            Ok(v) => v,
+            Err(_) => {
+                timed_out = true;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let log = if !timed_out {
+        match tokio::time::timeout_at(deadline, recent_commits_oneline(process, cwd, 5)).await {
+            Ok(v) => v,
+            Err(_) => {
+                timed_out = true;
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let user = if !timed_out {
+        match tokio::time::timeout_at(deadline, user_name(process, cwd)).await {
+            Ok(v) => v,
+            Err(_) => {
+                timed_out = true;
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if timed_out {
+        let slow_network_fs =
+            crate::fs::slow_network_fs::is_runtime_path_slow_network_fs(cwd).await;
+        tracing::warn!(
+            timeout_ms = timeout.as_millis() as u64,
+            slow_network_fs,
+            has_branch = branch.is_some(),
+            has_status = status.is_some(),
+            has_log = log.is_some(),
+            "git context snapshot exceeded session startup timeout; degrading to partial snapshot"
+        );
+    }
 
     // git unusable (every read failed) → omit the block entirely.
     if branch.is_none() && status.is_none() && log.is_none() {
@@ -678,5 +768,21 @@ mod tests {
             .await
             .unwrap();
         assert!(ctx.contains("(clean)"));
+    }
+
+    #[tokio::test]
+    async fn git_context_respects_zero_timeout_budget() {
+        let process = crate::runtime_process::test_runtime_process_context();
+        let r = TempRepo::new("zero-timeout").await;
+        let ctx = git_context(
+            &process,
+            &r.runtime_dir(),
+            GitContextOptions {
+                timeout: Some(Duration::ZERO),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(ctx.is_none());
     }
 }

@@ -732,11 +732,39 @@ async fn build_search_indices(
     let context = obtain_process_context()?;
     let mut indices = Vec::with_capacity(roots.len());
     let mut total_entries = 0u64;
+    let deadline =
+        tokio::time::Instant::now() + klaus_agent_core::fs::slow_network_fs::DEFAULT_SEARCH_TIMEOUT;
     for raw in roots {
+        let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            eprintln!(
+                "[klaus-agent-server] workspace file search budget exhausted before {raw}; returning partial indices ({} roots, {total_entries} entries)",
+                indices.len()
+            );
+            break;
+        };
+        if remaining.is_zero() {
+            eprintln!(
+                "[klaus-agent-server] workspace file search budget exhausted before {raw}; returning partial indices ({} roots, {total_entries} entries)",
+                indices.len()
+            );
+            break;
+        }
         let dir = validate_absolute_path(raw, "roots")?;
-        let meta = tokio::fs::metadata(&dir).await.map_err(|e| {
-            DispatchError::engine(format!("Workspace root is inaccessible ({raw}): {e}"))
-        })?;
+        let meta = match tokio::time::timeout_at(deadline, tokio::fs::metadata(&dir)).await {
+            Ok(Ok(meta)) => meta,
+            Ok(Err(e)) => {
+                return Err(DispatchError::engine(format!(
+                    "Workspace root is inaccessible ({raw}): {e}"
+                )));
+            }
+            Err(_) => {
+                eprintln!(
+                    "[klaus-agent-server] workspace root stat timed out for {raw}; returning partial indices ({} roots, {total_entries} entries)",
+                    indices.len()
+                );
+                break;
+            }
+        };
         if !meta.is_dir() {
             return Err(DispatchError::invalid(format!(
                 "Workspace root is not a directory: {raw}"
@@ -747,10 +775,20 @@ async fn build_search_indices(
             FileIndexOptions {
                 root: RuntimePath::from(dir.to_string_lossy().as_ref()),
                 watch: false,
+                timeout: Some(remaining),
                 ..Default::default()
             },
         )
         .await;
+        if index.timed_out() || index.truncated() {
+            eprintln!(
+                "[klaus-agent-server] workspace file index stopped early for {raw} (timed_out={}, truncated={}, slow_network_fs={}, entries={})",
+                index.timed_out(),
+                index.truncated(),
+                index.slow_network_fs(),
+                index.size() + index.all_dirs().len()
+            );
+        }
         total_entries += (index.size() + index.all_dirs().len()) as u64;
         indices.push((raw.clone(), index));
     }

@@ -1787,11 +1787,29 @@ pub const LOCAL_NAMES: [&str; 2] = ["AGENTS.local.md", "KLAUS.local.md"];
 
 /// Walk the memory tiers in priority order (User → root→cwd Project/Local), returning the ordered
 /// file list (least-priority first; cwd is highest) — the resolution used for the
-/// headless tiers.
+/// headless tiers. Bounded by [`DEFAULT_SESSION_SCAN_TIMEOUT`] (30s) so slow
+/// network mounts degrade to partial results instead of stalling session start.
 pub async fn get_memory_file_list(
     process: &RuntimeProcessContext,
     cwd: &RuntimePath,
     opts: &LoadMemoryOptions,
+) -> Vec<MemoryFileInfo> {
+    get_memory_file_list_with_timeout(
+        process,
+        cwd,
+        opts,
+        crate::fs::slow_network_fs::DEFAULT_SESSION_SCAN_TIMEOUT,
+    )
+    .await
+}
+
+/// Timeout-bounded variant of [`get_memory_file_list`]. Returns whatever tiers
+/// completed before `timeout` elapsed and logs a warning on timeout.
+pub async fn get_memory_file_list_with_timeout(
+    process: &RuntimeProcessContext,
+    cwd: &RuntimePath,
+    opts: &LoadMemoryOptions,
+    timeout: std::time::Duration,
 ) -> Vec<MemoryFileInfo> {
     let cwd_runtime = cwd;
     let cwd = runtime_path_to_memory_host(cwd_runtime);
@@ -1799,6 +1817,14 @@ pub async fn get_memory_file_list(
     if gates.enabled == Some(false) {
         return Vec::new();
     }
+    if timeout.is_zero() {
+        tracing::warn!(
+            cwd = %cwd,
+            "memory file scan timed out before starting; returning partial results"
+        );
+        return Vec::new();
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
     let user_dir = opts
         .user_config_dir
         .as_ref()
@@ -1808,6 +1834,28 @@ pub async fn get_memory_file_list(
     let mut processed_paths: HashSet<String> = HashSet::new();
     let mut result: Vec<MemoryFileInfo> = Vec::new();
 
+    macro_rules! bounded_step {
+        ($stage:expr, $fut:expr) => {
+            match tokio::time::timeout_at(deadline, $fut).await {
+                Ok(value) => value,
+                Err(_) => {
+                    let slow_network_fs =
+                        crate::fs::slow_network_fs::is_runtime_path_slow_network_fs(cwd_runtime)
+                            .await;
+                    tracing::warn!(
+                        cwd = %cwd,
+                        stage = $stage,
+                        loaded = result.len(),
+                        timeout_ms = timeout.as_millis() as u64,
+                        slow_network_fs,
+                        "memory file scan exceeded session startup timeout; returning partial results"
+                    );
+                    return result;
+                }
+            }
+        };
+    }
+
     // ── User tier (`~/.klaus`) — its @imports may always reach external files (always
     // allowed). ──
     if gates.user != Some(false) {
@@ -1815,7 +1863,8 @@ pub async fn get_memory_file_list(
             .iter()
             .map(|n| node_join(&[&user_dir, n]))
             .collect();
-        result.extend(
+        let user_files = bounded_step!(
+            "user_agents",
             process_first_file(
                 &candidates,
                 MemoryType::User,
@@ -1823,9 +1872,10 @@ pub async fn get_memory_file_list(
                 true,
                 &cwd,
             )
-            .await,
         );
-        result.extend(
+        result.extend(user_files);
+        let user_rules = bounded_step!(
+            "user_rules",
             process_md_rules(
                 &node_join(&[&user_dir, "rules"]),
                 MemoryType::User,
@@ -1835,8 +1885,8 @@ pub async fn get_memory_file_list(
                 &cwd,
                 None,
             )
-            .await,
         );
+        result.extend(user_rules);
     }
 
     // ── Project + Local: walk cwd→root (excluding the fs root), emit root-first. ──
@@ -1870,14 +1920,14 @@ pub async fn get_memory_file_list(
     // `find_git_roots` owns the large `run_git` process future. Keep that state
     // off the caller's async stack: `load_memory_files` is awaited directly by
     // session/test futures that otherwise inherit the whole process buffer.
-    let roots = Box::pin(find_git_roots(process, cwd_runtime))
-        .await
-        .map(|roots| {
+    let roots = bounded_step!("git_roots", Box::pin(find_git_roots(process, cwd_runtime))).map(
+        |roots| {
             (
                 runtime_path_to_memory_host(&roots.toplevel),
                 runtime_path_to_memory_host(&roots.canonical),
             )
-        });
+        },
+    );
     let is_nested_worktree = match &roots {
         Some((toplevel, canonical)) => {
             normalize_path_for_comparison(toplevel) != normalize_path_for_comparison(canonical)
@@ -1898,7 +1948,8 @@ pub async fn get_memory_file_list(
         if gates.project != Some(false) && !skip_project {
             let candidates: Vec<String> =
                 AGENTS_NAMES.iter().map(|n| node_join(&[dir, n])).collect();
-            result.extend(
+            let project_files = bounded_step!(
+                "project_agents",
                 process_first_file(
                     &candidates,
                     MemoryType::Project,
@@ -1906,13 +1957,14 @@ pub async fn get_memory_file_list(
                     include_external,
                     &cwd,
                 )
-                .await,
             );
+            result.extend(project_files);
             let dot_candidates: Vec<String> = AGENTS_NAMES
                 .iter()
                 .map(|n| node_join(&[dir, ".klaus", n]))
                 .collect();
-            result.extend(
+            let dot_files = bounded_step!(
+                "project_dot_agents",
                 process_first_file(
                     &dot_candidates,
                     MemoryType::Project,
@@ -1920,9 +1972,10 @@ pub async fn get_memory_file_list(
                     include_external,
                     &cwd,
                 )
-                .await,
             );
-            result.extend(
+            result.extend(dot_files);
+            let project_rules = bounded_step!(
+                "project_rules",
                 process_md_rules(
                     &node_join(&[dir, ".klaus", "rules"]),
                     MemoryType::Project,
@@ -1932,14 +1985,15 @@ pub async fn get_memory_file_list(
                     &cwd,
                     None,
                 )
-                .await,
             );
+            result.extend(project_rules);
         }
 
         if gates.local != Some(false) {
             let candidates: Vec<String> =
                 LOCAL_NAMES.iter().map(|n| node_join(&[dir, n])).collect();
-            result.extend(
+            let local_files = bounded_step!(
+                "local_agents",
                 process_first_file(
                     &candidates,
                     MemoryType::Local,
@@ -1947,8 +2001,8 @@ pub async fn get_memory_file_list(
                     include_external,
                     &cwd,
                 )
-                .await,
             );
+            result.extend(local_files);
         }
     }
 
@@ -2487,5 +2541,23 @@ mod tests {
         let out = load(&dir, "proj", None).await.unwrap_or_default();
         assert!(out.contains("(user's private project instructions, not checked in):"));
         assert!(out.contains("LOCAL-BODY"));
+    }
+
+    #[tokio::test]
+    async fn memory_file_scan_respects_zero_timeout_budget_gracefully() {
+        let dir = TempDir::new();
+        dir.write("proj/AGENTS.md", "PROJ-BODY");
+        let process = crate::runtime_process::test_runtime_process_context();
+        let proj = dir.0.join("proj").to_string_lossy().into_owned();
+        let user = dir.0.join("user").to_string_lossy().into_owned();
+        let cwd = RuntimePath::from(proj.as_str());
+        let opts = LoadMemoryOptions {
+            user_config_dir: Some(RuntimePath::from(user.as_str())),
+            ..Default::default()
+        };
+        let list =
+            get_memory_file_list_with_timeout(&process, &cwd, &opts, std::time::Duration::ZERO)
+                .await;
+        assert!(list.is_empty());
     }
 }

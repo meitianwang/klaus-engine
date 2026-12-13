@@ -17,6 +17,7 @@ use crate::fs::ripgrep::{
     default_search_roots, expand_path, is_env_truthy, macos_container_exclude_args,
     node_stat_error_message, run_task_ripgrep, to_relative_path, RipgrepError,
 };
+use crate::fs::slow_network_fs::format_partial_search_timeout_notice;
 use crate::runtime_values::{
     RuntimeJson, RuntimeNumber, RuntimeObject, RuntimePath, RuntimeString,
 };
@@ -428,22 +429,30 @@ impl Tool for GlobTool {
         if pinned_search.is_none() {
             args.extend(macos_container_exclude_args(&rg_targets));
         }
-        let all_paths = match run_task_ripgrep(ctx, &args, &rg_targets).await {
+        let rg_output = match run_task_ripgrep(ctx, &args, &rg_targets).await {
             Ok(r) => r,
             Err(RipgrepError::Unavailable(msg)) => {
                 return Ok(text_result(glob_empty_output(&start), msg, true))
             }
             Err(RipgrepError::Timeout { message, .. }) => {
-                return Ok(text_result(glob_empty_output(&start), message, true))
+                let mut empty = glob_empty_output(&start);
+                if let Some(obj) = empty.as_object_mut() {
+                    obj.insert("timedOut", RuntimeJson::Bool(true));
+                }
+                return Ok(text_result(empty, message, true));
             }
             Err(RipgrepError::Spawn(e)) => return Err(ToolError::new(e.to_string())),
         };
+        let timed_out = rg_output.timed_out;
+        let elapsed = rg_output.elapsed;
+        let slow_network_fs = rg_output.slow_network_fs;
         let all_paths = match &pinned_search {
-            Some(snapshot) => all_paths
+            Some(snapshot) => rg_output
+                .lines
                 .into_iter()
                 .map(|path| snapshot.restore_search_output(&path))
                 .collect(),
-            None => all_paths,
+            None => rg_output.lines,
         };
 
         let absolute_paths: Vec<RuntimePath> = all_paths
@@ -458,13 +467,14 @@ impl Tool for GlobTool {
                 }
             })
             .collect();
-        let truncated = absolute_paths.len() > self.max_results;
+        let capped = absolute_paths.len() > self.max_results;
+        let truncated = capped || timed_out;
         let filenames: Vec<RuntimeString> = absolute_paths
             .iter()
             .take(self.max_results)
             .map(|path| to_relative_path(path, &ctx.cwd).into_runtime_string())
             .collect();
-        let output = runtime_object([
+        let mut output_fields = vec![
             (
                 "durationMs",
                 runtime_number(start.elapsed().as_millis() as f64),
@@ -475,8 +485,25 @@ impl Tool for GlobTool {
                 RuntimeJson::Array(filenames.iter().cloned().map(RuntimeJson::String).collect()),
             ),
             ("truncated", RuntimeJson::Bool(truncated)),
-        ]);
+        ];
+        if timed_out {
+            output_fields.push(("timedOut", RuntimeJson::Bool(true)));
+            if slow_network_fs {
+                output_fields.push(("slowNetworkFs", RuntimeJson::Bool(true)));
+            }
+        }
+        let output = runtime_object(output_fields);
         if filenames.is_empty() {
+            if timed_out {
+                return Ok(text_result(
+                    output,
+                    RuntimeString::from(format_partial_search_timeout_notice(
+                        elapsed,
+                        slow_network_fs,
+                    )),
+                    true,
+                ));
+            }
             return Ok(text_result(
                 output,
                 RuntimeString::from("No files matched."),
@@ -484,10 +511,16 @@ impl Tool for GlobTool {
             ));
         }
         let mut text_lines = filenames;
-        if truncated {
+        if capped {
             text_lines.push(RuntimeString::from(
                 "(Results truncated — narrow the path or pattern for the rest.)",
             ));
+        }
+        if timed_out {
+            text_lines.push(RuntimeString::from(format_partial_search_timeout_notice(
+                elapsed,
+                slow_network_fs,
+            )));
         }
         let text = join_runtime(&text_lines, "\n");
         Ok(text_result(output, text, false))

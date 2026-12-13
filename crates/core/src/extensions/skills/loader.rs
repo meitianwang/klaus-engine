@@ -850,18 +850,56 @@ pub fn skill_search_roots_exact(cwd: &RuntimePath) -> [RuntimePath; 2] {
 }
 
 /// Discover skills across the standard search roots ([`skill_search_roots`]),
-/// then each of `extra_dirs` (caller-supplied).
+/// then each of `extra_dirs` (caller-supplied), bounded by
+/// [`DEFAULT_SESSION_SCAN_TIMEOUT`] (30s).
 ///
 /// Skills are deduped by `name` with first-wins semantics, so a project skill
 /// shadows a user skill of the same name.
 pub async fn discover_skills(cwd: &str, extra_dirs: &[String]) -> Vec<Skill> {
+    discover_skills_with_timeout(
+        cwd,
+        extra_dirs,
+        crate::fs::slow_network_fs::DEFAULT_SESSION_SCAN_TIMEOUT,
+    )
+    .await
+}
+
+/// Timeout-bounded variant of [`discover_skills`]. Returns all skills
+/// discovered before `timeout` elapses and logs a warning on timeout.
+pub async fn discover_skills_with_timeout(
+    cwd: &str,
+    extra_dirs: &[String],
+    timeout: std::time::Duration,
+) -> Vec<Skill> {
     let mut dirs: Vec<String> = Vec::from(skill_search_roots(cwd));
     dirs.extend(extra_dirs.iter().cloned());
 
     let mut seen: HashSet<RuntimeString> = HashSet::new();
     let mut result: Vec<Skill> = Vec::new();
+    if timeout.is_zero() {
+        tracing::warn!(
+            cwd = %cwd,
+            "skill discovery timed out before scanning; returning empty partial list"
+        );
+        return result;
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
     for dir in &dirs {
-        let skills = load_skills_from_dir(dir).await;
+        let skills = match tokio::time::timeout_at(deadline, load_skills_from_dir(dir)).await {
+            Ok(skills) => skills,
+            Err(_) => {
+                let slow_network_fs =
+                    crate::fs::slow_network_fs::is_slow_network_fs(std::path::Path::new(dir)).await;
+                tracing::warn!(
+                    dir = %dir,
+                    loaded = result.len(),
+                    timeout_ms = timeout.as_millis() as u64,
+                    slow_network_fs,
+                    "skill discovery exceeded session startup timeout; returning partial skills"
+                );
+                break;
+            }
+        };
         for skill in skills {
             if seen.contains(&skill.name) {
                 continue;
@@ -1416,5 +1454,21 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn discover_skills_with_timeout_returns_partial_on_expired_budget() {
+        let project = unique_dir("proj-timeout");
+        write_skill(&project.join(".klaus/skills"), "alpha", &skill_md("alpha"));
+        let cfg = unique_dir("cfg-timeout");
+        let _g = EnvGuard::set(path_str(&cfg));
+
+        let skills = discover_skills_with_timeout(
+            path_str(&project),
+            &[],
+            std::time::Duration::ZERO,
+        )
+        .await;
+        assert!(skills.is_empty());
     }
 }

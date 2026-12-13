@@ -380,9 +380,44 @@ pub async fn load_installed_plugins_report(
     home: impl AsRef<Path>,
     opts: CommandLoadOptions,
 ) -> io::Result<PluginLoadReport> {
+    load_installed_plugins_report_with_timeout(
+        home,
+        opts,
+        crate::fs::slow_network_fs::DEFAULT_SESSION_SCAN_TIMEOUT,
+    )
+    .await
+}
+
+/// Timeout-bounded variant of [`load_installed_plugins_report`]. Returns the
+/// partial report gathered before `timeout` elapses and logs a warning.
+pub async fn load_installed_plugins_report_with_timeout(
+    home: impl AsRef<Path>,
+    opts: CommandLoadOptions,
+    timeout: std::time::Duration,
+) -> io::Result<PluginLoadReport> {
     let home = home.as_ref();
-    let state = read_installed_plugins(home).await?;
     let mut report = PluginLoadReport::default();
+    if timeout.is_zero() {
+        tracing::warn!(
+            home = %home.display(),
+            "installed plugin scan timed out before starting; returning empty partial report"
+        );
+        return Ok(report);
+    }
+    let deadline = tokio::time::Instant::now() + timeout;
+    let state = match tokio::time::timeout_at(deadline, read_installed_plugins(home)).await {
+        Ok(res) => res?,
+        Err(_) => {
+            let slow_network_fs = crate::fs::slow_network_fs::is_slow_network_fs(home).await;
+            tracing::warn!(
+                home = %home.display(),
+                timeout_ms = timeout.as_millis() as u64,
+                slow_network_fs,
+                "reading installed plugins ledger exceeded session startup timeout; returning partial report"
+            );
+            return Ok(report);
+        }
+    };
     for record in state.plugins.values() {
         if !record.enabled {
             report.disabled.push(PluginDisabledEntry {
@@ -393,8 +428,45 @@ pub async fn load_installed_plugins_report(
             continue;
         }
 
-        let load_path = installed_record_load_path(home, record).await?;
-        let mut loaded = load_one_plugin_report(&load_path, dup_command_opts(&opts)).await;
+        let load_path =
+            match tokio::time::timeout_at(deadline, installed_record_load_path(home, record)).await
+            {
+                Ok(res) => res?,
+                Err(_) => {
+                    let slow_network_fs =
+                        crate::fs::slow_network_fs::is_slow_network_fs(home).await;
+                    tracing::warn!(
+                        home = %home.display(),
+                        plugin = %node_utf8_installed_plugin_host_boundary(&record.name),
+                        loaded_enabled = report.enabled.len(),
+                        timeout_ms = timeout.as_millis() as u64,
+                        slow_network_fs,
+                        "resolving installed plugin path exceeded session startup timeout; returning partial report"
+                    );
+                    break;
+                }
+            };
+        let mut loaded = match tokio::time::timeout_at(
+            deadline,
+            load_one_plugin_report(&load_path, dup_command_opts(&opts)),
+        )
+        .await
+        {
+            Ok(loaded) => loaded,
+            Err(_) => {
+                let slow_network_fs =
+                    crate::fs::slow_network_fs::is_slow_network_fs(Path::new(&load_path)).await;
+                tracing::warn!(
+                    plugin = %node_utf8_installed_plugin_host_boundary(&record.name),
+                    path = %load_path,
+                    loaded_enabled = report.enabled.len(),
+                    timeout_ms = timeout.as_millis() as u64,
+                    slow_network_fs,
+                    "loading installed plugin exceeded session startup timeout; returning partial report"
+                );
+                break;
+            }
+        };
         if loaded.enabled.is_empty()
             && loaded.disabled.is_empty()
             && loaded.errors.is_empty()
@@ -1158,5 +1230,19 @@ mod tests {
             .unwrap()
             .plugins
             .contains_key(&RuntimeString::from("helper@local")));
+    }
+
+    #[tokio::test]
+    async fn installed_plugin_scan_degrades_cleanly_on_zero_timeout() {
+        let home = temp_dir();
+        let report = load_installed_plugins_report_with_timeout(
+            &home,
+            CommandLoadOptions::default(),
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert!(report.enabled.is_empty());
+        assert!(report.errors.is_empty());
     }
 }

@@ -32,6 +32,7 @@ use crate::fs::node_path::{
     project_runtime_path, relative_posix_runtime, resolve_runtime, runtime_path_from_native,
     runtime_string_from_native,
 };
+use crate::fs::slow_network_fs::{is_runtime_path_slow_network_fs, DEFAULT_SEARCH_TIMEOUT};
 use crate::fs::watcher::{DirectoryWatcher, DirectoryWatcherOptions, WatchIgnore};
 use crate::runtime_process::{
     RuntimeCompletedProcessRequest, RuntimeCompletedProcessSurface, RuntimeProcessContext,
@@ -43,7 +44,13 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Default upper bound on indexed entries (files + directories) per root to
+/// keep memory and scan latency bounded on very large or slow directory trees.
+pub const DEFAULT_MAX_INDEX_ENTRIES: usize = 200_000;
 
 /// Extra ignore predicate: `(rel_path, is_dir) -> should_skip`.
 pub type IgnorePredicate = Arc<dyn Fn(&RuntimeString, bool) -> bool + Send + Sync>;
@@ -72,6 +79,13 @@ pub struct FileIndexOptions {
     pub debounce_ms: Option<u64>,
     /// Override the initial file-list source (test seam).
     pub load_files: Option<LoadFilesFn>,
+    /// Hard time budget for the initial index scan. Defaults to 30s.
+    pub timeout: Option<Duration>,
+    /// Maximum number of entries (files + dirs) collected during the initial
+    /// scan. Defaults to [`DEFAULT_MAX_INDEX_ENTRIES`].
+    pub max_entries: Option<usize>,
+    /// Optional cooperative cancellation flag checked during initial indexing.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 /// What a search hit refers to.
@@ -123,6 +137,10 @@ struct State {
     dirs: HashSet<RuntimeString>,
     sorted_cache: Option<Vec<RuntimeString>>,
     scanned_file_count: u64,
+    timed_out: bool,
+    truncated: bool,
+    elapsed: Duration,
+    slow_network_fs: bool,
 }
 
 /// The shared core of a [`FileIndex`]: shared between the handle and the
@@ -169,35 +187,82 @@ impl FileIndex {
             false
         });
 
+        let started = Instant::now();
+        let timeout = opts.timeout.unwrap_or(DEFAULT_SEARCH_TIMEOUT);
+        let max_entries = opts.max_entries.unwrap_or(DEFAULT_MAX_INDEX_ENTRIES);
+        let cancel = opts
+            .cancel
+            .clone()
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+
         // The load_files seam yields files only; directories are derived from
         // them. Without a seam, the default loader returns both (and a real walk
         // on a non-git root includes empty + symlinked directories).
-        let (files, dirs): (Vec<RuntimeString>, Vec<RuntimeString>) =
-            if let Some(load) = &opts.load_files {
-                // Filter FIRST, then derive directories — so an excluded file does not
-                // drag its (otherwise empty) ancestor directories into the index.
-                let loaded = load(opts.root.clone()).await;
-                let files: Vec<RuntimeString> = loaded
-                    .into_iter()
-                    .filter(|rel| !rel.is_empty() && !ignore_matches(&ignore, rel, false))
-                    .collect();
-                let dirs = derive_ancestor_dirs(&files);
-                (files, dirs)
-            } else {
-                // default_load_entries already applies `ignore` during the walk.
-                default_load_entries(&process_context, &opts.root, &ignore).await
+        let load_outcome = if let Some(load) = &opts.load_files {
+            let deadline = tokio::time::Instant::now() + timeout;
+            let loaded = match tokio::time::timeout_at(deadline, load(opts.root.clone())).await {
+                Ok(items) => items,
+                Err(_) => {
+                    let slow_network_fs = is_runtime_path_slow_network_fs(&opts.root).await;
+                    let shared = Arc::new(FileIndexInner {
+                        root: opts.root.clone(),
+                        ignore: ignore.clone(),
+                        state: Mutex::new(State {
+                            files: HashSet::new(),
+                            dirs: HashSet::new(),
+                            sorted_cache: None,
+                            scanned_file_count: 0,
+                            timed_out: true,
+                            truncated: true,
+                            elapsed: started.elapsed(),
+                            slow_network_fs,
+                        }),
+                    });
+                    return FileIndex {
+                        shared,
+                        watcher: Mutex::new(None),
+                    };
+                }
             };
+            // Filter FIRST, then derive directories — so an excluded file does not
+            // drag its (otherwise empty) ancestor directories into the index.
+            let mut files: Vec<RuntimeString> = loaded
+                .into_iter()
+                .filter(|rel| !rel.is_empty() && !ignore_matches(&ignore, rel, false))
+                .collect();
+            let mut truncated = false;
+            if files.len() > max_entries {
+                files.truncate(max_entries);
+                truncated = true;
+            }
+            let dirs = derive_ancestor_dirs(&files);
+            LoadOutcome {
+                files,
+                dirs,
+                timed_out: false,
+                truncated,
+                slow_network_fs: false,
+            }
+        } else {
+            // default_load_entries already applies `ignore` during the walk.
+            default_load_entries(&process_context, &opts.root, &ignore, timeout, max_entries, cancel)
+                .await
+        };
 
         let mut state = State {
             files: HashSet::new(),
             dirs: HashSet::new(),
             sorted_cache: None,
             scanned_file_count: 0,
+            timed_out: load_outcome.timed_out,
+            truncated: load_outcome.truncated,
+            elapsed: started.elapsed(),
+            slow_network_fs: load_outcome.slow_network_fs,
         };
-        for rel in files {
+        for rel in load_outcome.files {
             state.files.insert(rel);
         }
-        for rel in dirs {
+        for rel in load_outcome.dirs {
             if !ignore_matches(&ignore, &rel, true) {
                 state.dirs.insert(rel);
             }
@@ -283,6 +348,27 @@ impl FileIndex {
     /// Monotonic count of entries scored across all search / search_stream calls.
     pub fn scanned_file_count(&self) -> u64 {
         self.shared.state.lock().unwrap().scanned_file_count
+    }
+
+    /// Whether initial indexing hit its time budget and returned partial entries.
+    pub fn timed_out(&self) -> bool {
+        self.shared.state.lock().unwrap().timed_out
+    }
+
+    /// Whether initial indexing stopped early (timeout, entry cap, or cancellation).
+    pub fn truncated(&self) -> bool {
+        self.shared.state.lock().unwrap().truncated
+    }
+
+    /// Wall-clock duration of initial index construction.
+    pub fn elapsed(&self) -> Duration {
+        self.shared.state.lock().unwrap().elapsed
+    }
+
+    /// Whether the indexed root was classified as a slow/network filesystem
+    /// when a timeout occurred.
+    pub fn slow_network_fs(&self) -> bool {
+        self.shared.state.lock().unwrap().slow_network_fs
     }
 
     /// Rank the indexed entries (files AND directories) against `query`. An empty
@@ -529,7 +615,12 @@ impl FileIndexInner {
     /// Walk a newly-seen directory (following symlinked dirs), adding its entries.
     async fn add_tree(&self, abs_dir: &RuntimePath, changes: &mut Vec<FileChange>) {
         let dir_rel = to_rel(&self.root, abs_dir);
-        let (files, dirs) = collect_tree(abs_dir, &self.root, &self.ignore).await;
+        let mut budget = WalkBudget::new(
+            tokio::time::Instant::now() + DEFAULT_SEARCH_TIMEOUT,
+            DEFAULT_MAX_INDEX_ENTRIES,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (files, dirs) = collect_tree(abs_dir, &self.root, &self.ignore, &mut budget).await;
         let mut guard = self.state.lock().unwrap();
         let state = &mut *guard;
         if let Some(dr) = &dir_rel {
@@ -727,16 +818,66 @@ fn join(a: &RuntimePath, b: &RuntimeString) -> RuntimePath {
         .expect("a native file-index child resolves exactly")
 }
 
+struct LoadOutcome {
+    files: Vec<RuntimeString>,
+    dirs: Vec<RuntimeString>,
+    timed_out: bool,
+    truncated: bool,
+    slow_network_fs: bool,
+}
+
+struct WalkBudget {
+    deadline: tokio::time::Instant,
+    max_entries: usize,
+    cancel: Arc<AtomicBool>,
+    timed_out: bool,
+    truncated: bool,
+}
+
+impl WalkBudget {
+    fn new(deadline: tokio::time::Instant, max_entries: usize, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            deadline,
+            max_entries,
+            cancel,
+            timed_out: false,
+            truncated: false,
+        }
+    }
+
+    fn should_stop(&mut self, current_entries: usize) -> bool {
+        if self.cancel.load(Ordering::Relaxed) {
+            self.truncated = true;
+            return true;
+        }
+        if current_entries >= self.max_entries {
+            self.truncated = true;
+            return true;
+        }
+        if tokio::time::Instant::now() >= self.deadline {
+            self.timed_out = true;
+            self.truncated = true;
+            return true;
+        }
+        false
+    }
+}
+
 /// Recursively collect files + directories under `start_dir`, returning paths
 /// relative to `root`. Follows symlinked directories with realpath-based cycle
-/// protection, and includes empty directories.
+/// protection, includes empty directories, and enforces a cooperative cancel
+/// flag, entry cap, and hard deadline.
 async fn collect_tree(
     start_dir: &RuntimePath,
     root: &RuntimePath,
     ignore: &IgnorePredicate,
+    budget: &mut WalkBudget,
 ) -> (Vec<RuntimeString>, Vec<RuntimeString>) {
     let mut files = Vec::new();
     let mut dirs = Vec::new();
+    if budget.should_stop(0) {
+        return (files, dirs);
+    }
     // Cycle protection tracks only the realpaths on the CURRENT descent (a stack),
     // not every dir ever seen — so two sibling symlinks to the same directory are
     // both indexed, while a symlink back to an ancestor is skipped.
@@ -746,14 +887,18 @@ async fn collect_tree(
         Ok(path) => path,
         Err(_) => return (files, dirs),
     };
-    match tokio::fs::canonicalize(projected_start)
-        .await
-        .map(crate::fs::node_path::simplify_host)
-    {
-        Ok(p) => {
-            ancestors.insert(runtime_path_from_native(&p));
+    match tokio::time::timeout_at(budget.deadline, tokio::fs::canonicalize(projected_start)).await {
+        Ok(Ok(p)) => {
+            ancestors.insert(runtime_path_from_native(
+                &crate::fs::node_path::simplify_host(p),
+            ));
         }
-        Err(_) => return (files, dirs), // unreadable root — nothing to collect
+        Ok(Err(_)) => return (files, dirs), // unreadable root — nothing to collect
+        Err(_) => {
+            budget.timed_out = true;
+            budget.truncated = true;
+            return (files, dirs);
+        }
     }
 
     walk(
@@ -763,6 +908,7 @@ async fn collect_tree(
         &mut ancestors,
         &mut files,
         &mut dirs,
+        budget,
     )
     .await;
     (files, dirs)
@@ -775,20 +921,39 @@ fn walk<'a>(
     ancestors: &'a mut HashSet<RuntimePath>,
     files: &'a mut Vec<RuntimeString>,
     dirs: &'a mut Vec<RuntimeString>,
+    budget: &'a mut WalkBudget,
 ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
     Box::pin(async move {
+        if budget.should_stop(files.len() + dirs.len()) {
+            return;
+        }
         let projected_dir = match project_runtime_path(&abs_dir, "file index directory") {
             Ok(path) => path,
             Err(_) => return,
         };
-        let mut rd = match tokio::fs::read_dir(projected_dir).await {
-            Ok(r) => r,
-            Err(_) => return,
+        let mut rd = match tokio::time::timeout_at(budget.deadline, tokio::fs::read_dir(projected_dir))
+            .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => return,
+            Err(_) => {
+                budget.timed_out = true;
+                budget.truncated = true;
+                return;
+            }
         };
         loop {
-            let entry = match rd.next_entry().await {
-                Ok(Some(e)) => e,
-                _ => break,
+            if budget.should_stop(files.len() + dirs.len()) {
+                break;
+            }
+            let entry = match tokio::time::timeout_at(budget.deadline, rd.next_entry()).await {
+                Ok(Ok(Some(e))) => e,
+                Ok(_) => break,
+                Err(_) => {
+                    budget.timed_out = true;
+                    budget.truncated = true;
+                    break;
+                }
             };
             let child_name = runtime_string_from_native(&entry.file_name());
             let child_abs = join(&abs_dir, &child_name);
@@ -798,9 +963,14 @@ fn walk<'a>(
             };
 
             // Resolve directory-ness, following symlinks.
-            let ft = match entry.file_type().await {
-                Ok(t) => t,
-                Err(_) => continue,
+            let ft = match tokio::time::timeout_at(budget.deadline, entry.file_type()).await {
+                Ok(Ok(t)) => t,
+                Ok(Err(_)) => continue,
+                Err(_) => {
+                    budget.timed_out = true;
+                    budget.truncated = true;
+                    break;
+                }
             };
             let mut is_dir = ft.is_dir();
             if ft.is_symlink() {
@@ -808,9 +978,16 @@ fn walk<'a>(
                     Ok(path) => path,
                     Err(_) => continue,
                 };
-                match tokio::fs::metadata(projected_child).await {
-                    Ok(m) => is_dir = m.is_dir(),
-                    Err(_) => continue, // dangling symlink
+                match tokio::time::timeout_at(budget.deadline, tokio::fs::metadata(projected_child))
+                    .await
+                {
+                    Ok(Ok(m)) => is_dir = m.is_dir(),
+                    Ok(Err(_)) => continue, // dangling symlink
+                    Err(_) => {
+                        budget.timed_out = true;
+                        budget.truncated = true;
+                        break;
+                    }
                 }
             }
 
@@ -822,12 +999,21 @@ fn walk<'a>(
                     Ok(path) => path,
                     Err(_) => continue,
                 };
-                let real = match tokio::fs::canonicalize(projected_child)
-                    .await
-                    .map(crate::fs::node_path::simplify_host)
+                let real = match tokio::time::timeout_at(
+                    budget.deadline,
+                    tokio::fs::canonicalize(projected_child),
+                )
+                .await
                 {
-                    Ok(p) => runtime_path_from_native(&p),
-                    Err(_) => continue,
+                    Ok(Ok(p)) => {
+                        runtime_path_from_native(&crate::fs::node_path::simplify_host(p))
+                    }
+                    Ok(Err(_)) => continue,
+                    Err(_) => {
+                        budget.timed_out = true;
+                        budget.truncated = true;
+                        break;
+                    }
                 };
                 if ancestors.contains(&real) {
                     continue; // would descend into an ancestor — cycle
@@ -841,6 +1027,7 @@ fn walk<'a>(
                     &mut *ancestors,
                     &mut *files,
                     &mut *dirs,
+                    &mut *budget,
                 )
                 .await;
                 ancestors.remove(&real); // pop: siblings may share a realpath
@@ -849,6 +1036,12 @@ fn walk<'a>(
             }
         }
     })
+}
+
+enum GitListOutcome {
+    Ok(Vec<RuntimeString>),
+    TimedOut,
+    Failed,
 }
 
 /// Default initial loader: `git ls-files` (gitignore-aware, fast) when `root` is a
@@ -866,26 +1059,90 @@ async fn default_load_entries(
     process_context: &RuntimeProcessContext,
     root: &RuntimePath,
     ignore: &IgnorePredicate,
-) -> (Vec<RuntimeString>, Vec<RuntimeString>) {
-    let in_repo = is_repo_runtime(root).await;
-    let ignore_files = load_repo_ignore(root, in_repo).await;
+    timeout: Duration,
+    max_entries: usize,
+    cancel: Arc<AtomicBool>,
+) -> LoadOutcome {
+    let deadline = tokio::time::Instant::now() + timeout;
+    if cancel.load(Ordering::Relaxed) {
+        return LoadOutcome {
+            files: Vec::new(),
+            dirs: Vec::new(),
+            timed_out: false,
+            truncated: true,
+            slow_network_fs: false,
+        };
+    }
+
+    let in_repo = match tokio::time::timeout_at(deadline, is_repo_runtime(root)).await {
+        Ok(value) => value,
+        Err(_) => {
+            let slow_network_fs = is_runtime_path_slow_network_fs(root).await;
+            return LoadOutcome {
+                files: Vec::new(),
+                dirs: Vec::new(),
+                timed_out: true,
+                truncated: true,
+                slow_network_fs,
+            };
+        }
+    };
+    let ignore_files = match tokio::time::timeout_at(deadline, load_repo_ignore(root, in_repo)).await
+    {
+        Ok(value) => value,
+        Err(_) => {
+            let slow_network_fs = is_runtime_path_slow_network_fs(root).await;
+            return LoadOutcome {
+                files: Vec::new(),
+                dirs: Vec::new(),
+                timed_out: true,
+                truncated: true,
+                slow_network_fs,
+            };
+        }
+    };
 
     if in_repo {
-        if let Some(files) = git_list_files(process_context, root).await {
-            // `git ls-files --exclude-standard` already drops .gitignore'd files but
-            // NOT .ignore/.rgignore; apply the ignore-file matcher so those are
-            // honored uniformly with the walk path.
-            let kept: Vec<RuntimeString> = match &ignore_files {
-                Some(ig) => files
-                    .into_iter()
-                    .filter(|p| !ignore_matches(ig, p, false))
-                    .collect(),
-                None => files,
-            };
-            let dirs = derive_ancestor_dirs(&kept);
-            return (kept, dirs);
+        match git_list_files(process_context, root, deadline, &cancel).await {
+            GitListOutcome::Ok(files) => {
+                // `git ls-files --exclude-standard` already drops .gitignore'd files but
+                // NOT .ignore/.rgignore; apply the ignore-file matcher so those are
+                // honored uniformly with the walk path.
+                let mut kept: Vec<RuntimeString> = match &ignore_files {
+                    Some(ig) => files
+                        .into_iter()
+                        .filter(|p| !ignore_matches(ig, p, false))
+                        .collect(),
+                    None => files,
+                };
+                let mut truncated = false;
+                if kept.len() > max_entries {
+                    kept.truncate(max_entries);
+                    truncated = true;
+                }
+                let dirs = derive_ancestor_dirs(&kept);
+                return LoadOutcome {
+                    files: kept,
+                    dirs,
+                    timed_out: false,
+                    truncated,
+                    slow_network_fs: false,
+                };
+            }
+            GitListOutcome::TimedOut => {
+                let slow_network_fs = is_runtime_path_slow_network_fs(root).await;
+                return LoadOutcome {
+                    files: Vec::new(),
+                    dirs: Vec::new(),
+                    timed_out: true,
+                    truncated: true,
+                    slow_network_fs,
+                };
+            }
+            GitListOutcome::Failed => {
+                // ls-files failed inside a repo (rare): fall through to an ignore-AWARE walk.
+            }
         }
-        // ls-files failed inside a repo (rare): fall through to an ignore-AWARE walk.
     }
 
     let composed: IgnorePredicate = match &ignore_files {
@@ -898,44 +1155,82 @@ async fn default_load_entries(
         }
         None => ignore.clone(),
     };
-    collect_tree(root, root, &composed).await
+    let mut budget = WalkBudget::new(deadline, max_entries, cancel);
+    let (files, dirs) = collect_tree(root, root, &composed, &mut budget).await;
+    let slow_network_fs = if budget.timed_out {
+        is_runtime_path_slow_network_fs(root).await
+    } else {
+        false
+    };
+    LoadOutcome {
+        files,
+        dirs,
+        timed_out: budget.timed_out,
+        truncated: budget.truncated,
+        slow_network_fs,
+    }
 }
 
-/// Run `git ls-files` (tracked + untracked-not-ignored) for `root`, returning the
-/// POSIX-relative file list, or `None` if git errors / is unavailable.
+/// Run `git ls-files` (tracked + untracked-not-ignored) for `root`, bounded by
+/// `deadline` and cooperative `cancel`.
 async fn git_list_files(
     process_context: &RuntimeProcessContext,
     root: &RuntimePath,
-) -> Option<Vec<RuntimeString>> {
-    let output = process_context
-        .exec_completed(
-            RuntimeCompletedProcessRequest::new(
-                RuntimeCompletedProcessSurface::FileIndexGitStream,
-                RuntimeString::from("git"),
-            )
-            .with_args(vec![
-                RuntimeString::from("-C"),
-                root.as_runtime_string().clone(),
-                RuntimeString::from("ls-files"),
-                RuntimeString::from("-z"),
-                RuntimeString::from("--cached"),
-                RuntimeString::from("--others"),
-                RuntimeString::from("--exclude-standard"),
-            ]),
-        )
-        .await
-        .ok()?;
-    if !output.status.success() {
-        return None; // not a repo / git error
+    deadline: tokio::time::Instant,
+    cancel: &AtomicBool,
+) -> GitListOutcome {
+    if cancel.load(Ordering::Relaxed) {
+        return GitListOutcome::Failed;
     }
-    // `git ls-files` already uses POSIX separators.
-    let decoded = NodeBufferUtf8::decode(&output.stdout);
-    Some(
-        split_on_unit(&decoded, 0)
-            .into_iter()
-            .filter(|path| !path.is_empty())
-            .collect(),
+    let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+        return GitListOutcome::TimedOut;
+    };
+    if remaining.is_zero() {
+        return GitListOutcome::TimedOut;
+    }
+    let request = RuntimeCompletedProcessRequest::new(
+        RuntimeCompletedProcessSurface::FileIndexGitStream,
+        RuntimeString::from("git"),
     )
+    .with_args(vec![
+        RuntimeString::from("-C"),
+        root.as_runtime_string().clone(),
+        RuntimeString::from("ls-files"),
+        RuntimeString::from("-z"),
+        RuntimeString::from("--cached"),
+        RuntimeString::from("--others"),
+        RuntimeString::from("--exclude-standard"),
+    ])
+    .with_timeout(remaining);
+
+    match tokio::time::timeout_at(deadline, process_context.exec_completed(request)).await {
+        Err(_) => GitListOutcome::TimedOut,
+        Ok(Err(error)) => {
+            if error.stage() == crate::runtime_process::RuntimeExecFileErrorStage::Timeout
+                || tokio::time::Instant::now() >= deadline
+            {
+                GitListOutcome::TimedOut
+            } else {
+                GitListOutcome::Failed
+            }
+        }
+        Ok(Ok(output)) => {
+            if !output.status.success() {
+                if tokio::time::Instant::now() >= deadline {
+                    return GitListOutcome::TimedOut;
+                }
+                return GitListOutcome::Failed; // not a repo / git error
+            }
+            // `git ls-files` already uses POSIX separators.
+            let decoded = NodeBufferUtf8::decode(&output.stdout);
+            GitListOutcome::Ok(
+                split_on_unit(&decoded, 0)
+                    .into_iter()
+                    .filter(|path| !path.is_empty())
+                    .collect(),
+            )
+        }
+    }
 }
 
 /// Ripgrep-style ignore files, honored regardless of git presence.
@@ -1657,6 +1952,57 @@ mod tests {
         assert!(idx.has_dir(&r("empty"))); // empty dirs are indexed in the walk path
         assert!(idx.has(&r("link/f.ts"))); // followed the symlinked directory
                                            // Completing at all proves the self-loop was broken by realpath tracking.
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn respects_cancel_flag_and_entry_cap_and_timeout() {
+        let dir = temp_dir("fidxbudget");
+        for i in 0..12 {
+            std::fs::write(dir.join(format!("file_{i:02}.txt")), "x").unwrap();
+        }
+
+        // Entry cap truncates cleanly and retains partial entries.
+        let capped = FileIndex::create(
+            crate::runtime_process::test_runtime_process_context(),
+            FileIndexOptions {
+                root: runtime_path_from_native(&dir),
+                max_entries: Some(4),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(capped.truncated());
+        assert!(!capped.timed_out());
+        assert_eq!(capped.size(), 4);
+
+        // Pre-set cancel flag stops immediately and marks truncated.
+        let cancel = Arc::new(AtomicBool::new(true));
+        let cancelled = FileIndex::create(
+            crate::runtime_process::test_runtime_process_context(),
+            FileIndexOptions {
+                root: runtime_path_from_native(&dir),
+                cancel: Some(cancel),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(cancelled.truncated());
+        assert_eq!(cancelled.size(), 0);
+
+        // Zero timeout marks timed_out + truncated immediately.
+        let timed = FileIndex::create(
+            crate::runtime_process::test_runtime_process_context(),
+            FileIndexOptions {
+                root: runtime_path_from_native(&dir),
+                timeout: Some(Duration::ZERO),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(timed.timed_out());
+        assert!(timed.truncated());
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }

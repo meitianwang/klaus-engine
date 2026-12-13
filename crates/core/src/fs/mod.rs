@@ -15,5 +15,6 @@ pub mod plan_files;
 pub mod quote_match;
 pub mod ripgrep;
 pub mod sensitive_paths;
+pub mod slow_network_fs;
 pub mod text_file;
 pub mod watcher;
