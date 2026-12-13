@@ -1374,10 +1374,15 @@ async fn generate_content_with_rotation(
         .map(str::to_string)
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let mut attempted: Vec<String> = Vec::new();
+    let mut preferred_err: Option<String> = None;
+    let mut forced_next: Option<String> = None;
     loop {
-        let generation = auth::generation().ok_or("antigravity_not_signed_in")?;
-        let model = resolve_native_model(&generation, model_field, requested_model).await?;
-        let outcome: Result<Value, String> = async {
+        let generation = match forced_next.take() {
+            Some(next) => next,
+            None => auth::generation().ok_or("antigravity_not_signed_in")?,
+        };
+        let outcome: Result<(String, Value), String> = async {
+            let model = resolve_native_model(&generation, model_field, requested_model).await?;
             let project = project(Some(&generation), signal).await?;
             let (wire_conv_id, wire_step, wire_session_id) =
                 cloud::wire_conversation_context(&conversation_id, &generation, 0);
@@ -1393,11 +1398,12 @@ async fn generate_content_with_rotation(
                 Some(&wire_conv_id),
                 Some(wire_step),
             );
-            cloud::rpc("generateContent", body, Some(&generation), signal).await
+            let response = cloud::rpc("generateContent", body, Some(&generation), signal).await?;
+            Ok((model, response))
         }
         .await;
         match outcome {
-            Ok(response) => return Ok((generation, model, response)),
+            Ok((model, response)) => return Ok((generation, model, response)),
             Err(err)
                 if !signal.is_cancelled()
                     && cloud::is_rotatable_message(&err)
@@ -1405,20 +1411,39 @@ async fn generate_content_with_rotation(
                     && !attempted.contains(&generation) =>
             {
                 attempted.push(generation.clone());
-                match auth::rotate(&generation).await {
+                preferred_err = Some(match preferred_err.take() {
+                    Some(prev)
+                        if cloud::rotation_error_rank(&prev) > cloud::rotation_error_rank(&err) =>
+                    {
+                        prev
+                    }
+                    _ => err,
+                });
+                match auth::rotate_excluding(&generation, &attempted).await {
                     RotateOutcome::Rotated(next) if !attempted.contains(&next) => {
+                        forced_next = Some(next);
                         cloud::wait_rotation_cooldown(signal)
                             .await
                             .map_err(str::to_string)?;
                         continue;
                     }
                     RotateOutcome::AlreadyAdvanced(next) if !attempted.contains(&next) => {
+                        forced_next = Some(next);
                         continue;
                     }
-                    _ => return Err(err),
+                    _ => return Err(preferred_err.expect("recorded rotation error")),
                 }
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                return Err(match preferred_err {
+                    Some(prev)
+                        if cloud::rotation_error_rank(&prev) > cloud::rotation_error_rank(&err) =>
+                    {
+                        prev
+                    }
+                    _ => err,
+                })
+            }
         }
     }
 }

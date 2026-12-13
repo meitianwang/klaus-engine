@@ -3134,6 +3134,7 @@ async fn run_turn_stream_with_retry(
     let mut hint_fallback_used = false;
     let mut failure_recovery = "not-retryable";
     let mut credential_failures = HashSet::new();
+    let mut preferred_credential_error: Option<ProviderError> = None;
     let mut retry_recovery_nudge: Option<Message> = None;
     loop {
         append_admitted_messages(&mut prepared.request.messages, &admitted_messages);
@@ -3304,21 +3305,52 @@ async fn run_turn_stream_with_retry(
                 };
                 break;
             }
-            // Credential rotation: this account's allowance is spent — advance
-            // the multi-account queue and re-sample against the next account.
-            // Retrying the SAME account on a quota refusal would only burn the
-            // retry budget, so this branch sits ahead of the same-model retry.
+            // Credential rotation: this account's allowance is spent (or in a
+            // multi-account pool, this specific account lacks entitlement to
+            // the requested model) — advance the multi-account queue and
+            // re-sample against the next account. Retrying the SAME account on
+            // a quota refusal would only burn the retry budget, so this branch
+            // sits ahead of the same-model retry.
+            let quota_rotatable = crate::provider::rotation::is_quota_rotation_error(error);
+            let entitlement_rotatable = request_account.is_some()
+                && crate::provider::rotation::is_account_model_entitlement_error(error);
             if !private_review
                 && !prediction_query
                 && !signal.is_cancelled()
-                && crate::provider::rotation::is_quota_rotation_error(error)
+                && (quota_rotatable || entitlement_rotatable)
             {
+                if quota_rotatable {
+                    preferred_credential_error = Some(error.clone());
+                }
+                let apply_preferred_error =
+                    |out: Outcome, preferred: &Option<ProviderError>| match out {
+                        Outcome::Error {
+                            error: latest,
+                            emitted_text,
+                            partial_uuid,
+                        } if !crate::provider::rotation::is_quota_rotation_error(&latest) => {
+                            if let Some(prev) = preferred {
+                                Outcome::Error {
+                                    error: prev.clone(),
+                                    emitted_text,
+                                    partial_uuid,
+                                }
+                            } else {
+                                Outcome::Error {
+                                    error: latest,
+                                    emitted_text,
+                                    partial_uuid,
+                                }
+                            }
+                        }
+                        other => other,
+                    };
                 if error
                     .credential_recovery
                     .as_ref()
                     .is_some_and(|recovery| recovery.exhausted)
                 {
-                    outcome = out;
+                    outcome = apply_preferred_error(out, &preferred_credential_error);
                     break;
                 }
                 if let Some(recovery) = &error.credential_recovery {
@@ -3371,7 +3403,7 @@ async fn run_turn_stream_with_retry(
                                 "outcome": "exhausted",
                             }),
                         );
-                        outcome = out;
+                        outcome = apply_preferred_error(out, &preferred_credential_error);
                         break;
                     }
                     if rotation.as_ref().is_some_and(|outcome| outcome.retriable()) {

@@ -1708,11 +1708,36 @@ fn enter_active_generation(generation: &str) -> ActiveGenerationGuard {
     }
 }
 
-fn select_pooled_generation(session_key: Option<&str>, epoch: u64) -> Option<String> {
+fn catalog_omits_model(generation: &str, model: &str) -> bool {
+    !model.is_empty()
+        && super::cached_payload(generation).is_some_and(|cached| {
+            cached
+                .payload
+                .get("models")
+                .and_then(Value::as_object)
+                .is_some_and(|models| !models.is_empty() && !models.contains_key(model))
+        })
+}
+
+fn select_pooled_generation(
+    session_key: Option<&str>,
+    model: Option<&str>,
+    epoch: u64,
+) -> Option<String> {
     let usable = auth::usable_generations();
     if usable.is_empty() {
         return auth::generation();
     }
+    let eligible_exists =
+        model.is_some_and(|m| usable.iter().any(|gen| !catalog_omits_model(gen, m)));
+    let pick_usable = |candidates: &[String]| -> Option<String> {
+        if let Some(m) = model.filter(|_| eligible_exists) {
+            if let Some(found) = candidates.iter().find(|gen| !catalog_omits_model(gen, m)) {
+                return Some(found.clone());
+            }
+        }
+        candidates.first().cloned()
+    };
     let now_ms = chrono::Utc::now().timestamp_millis();
     let mut state = pool_routing().lock().unwrap_or_else(|p| p.into_inner());
     if auth::manual_switch_epoch() != epoch {
@@ -1725,13 +1750,18 @@ fn select_pooled_generation(session_key: Option<&str>, epoch: u64) -> Option<Str
             && !auth::is_generation_disabled(&lease.generation)
     });
     let Some(key) = session_key.filter(|k| !k.is_empty()) else {
-        return usable.into_iter().next();
+        return pick_usable(&usable);
     };
     if let Some(existing) = state.leases.get_mut(key) {
-        existing.last_active_ms = now_ms;
-        return Some(existing.generation.clone());
+        let omits_requested =
+            model.is_some_and(|m| eligible_exists && catalog_omits_model(&existing.generation, m));
+        if !omits_requested {
+            existing.last_active_ms = now_ms;
+            return Some(existing.generation.clone());
+        }
+        state.leases.remove(key);
     }
-    let chosen = usable.into_iter().next()?;
+    let chosen = pick_usable(&usable)?;
     state.leases.insert(
         key.to_string(),
         SessionLease {
@@ -1741,6 +1771,23 @@ fn select_pooled_generation(session_key: Option<&str>, epoch: u64) -> Option<Str
         },
     );
     Some(chosen)
+}
+
+fn evict_session_lease(session_key: Option<&str>, failed_generation: &str, epoch: u64) {
+    let Some(key) = session_key.filter(|k| !k.is_empty()) else {
+        return;
+    };
+    let mut state = pool_routing().lock().unwrap_or_else(|p| p.into_inner());
+    if auth::manual_switch_epoch() != epoch {
+        return;
+    }
+    if state
+        .leases
+        .get(key)
+        .is_some_and(|lease| lease.generation == failed_generation)
+    {
+        state.leases.remove(key);
+    }
 }
 
 fn rebind_session_lease(session_key: Option<&str>, generation: &str, epoch: u64) {
@@ -2872,9 +2919,43 @@ pub(super) fn is_rotatable_message(message: &str) -> bool {
         "antigravity_service_unavailable",
         "antigravity_model_access_denied",
         "antigravity_model_not_offered",
+        "antigravity_model_unlisted",
     ]
     .iter()
     .any(|tag| has_tag_prefix(message, tag))
+}
+
+pub(super) fn rotation_error_rank(message: &str) -> u8 {
+    if [
+        "antigravity_quota_exhausted",
+        "antigravity_rate_limited",
+        "antigravity_service_unavailable",
+    ]
+    .iter()
+    .any(|tag| has_tag_prefix(message, tag))
+    {
+        2
+    } else if [
+        "antigravity_model_unlisted",
+        "antigravity_model_not_offered",
+        "antigravity_model_access_denied",
+    ]
+    .iter()
+    .any(|tag| has_tag_prefix(message, tag))
+    {
+        0
+    } else {
+        1
+    }
+}
+
+fn prefer_exhausted_error(prior: Option<GeminiApiError>, latest: GeminiApiError) -> GeminiApiError {
+    match prior {
+        Some(prev) if rotation_error_rank(&prev.message) > rotation_error_rank(&latest.message) => {
+            prev
+        }
+        _ => latest,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3002,6 +3083,7 @@ impl GeminiClient for CloudClient {
         let pooled = self.generation.is_empty();
         let mut attempted: Vec<String> = Vec::new();
         let mut forced_next: Option<String> = None;
+        let mut preferred_err: Option<GeminiApiError> = None;
         let mut routing_epoch = auth::manual_switch_epoch();
         let (
             mut generation,
@@ -3018,12 +3100,13 @@ impl GeminiClient for CloudClient {
             if current_epoch != routing_epoch {
                 routing_epoch = current_epoch;
                 forced_next = None;
+                preferred_err = None;
                 attempted.clear();
             }
             let candidate_gen = if let Some(next) = forced_next.take() {
                 next
             } else if pooled {
-                select_pooled_generation(sticky_key.as_deref(), routing_epoch)
+                select_pooled_generation(sticky_key.as_deref(), Some(&model), routing_epoch)
                     .ok_or_else(|| api_error("antigravity_not_signed_in"))?
             } else {
                 self.generation.clone()
@@ -3072,7 +3155,9 @@ impl GeminiClient for CloudClient {
                         && !attempted.contains(&candidate_gen) =>
                 {
                     drop(guard);
+                    evict_session_lease(sticky_key.as_deref(), &candidate_gen, routing_epoch);
                     attempted.push(candidate_gen.clone());
+                    preferred_err = Some(prefer_exhausted_error(preferred_err.take(), err));
                     match auth::rotate_excluding(&candidate_gen, &attempted).await {
                         RotateOutcome::Rotated(next) if !attempted.contains(&next) => {
                             forced_next = Some(next);
@@ -3083,10 +3168,15 @@ impl GeminiClient for CloudClient {
                             forced_next = Some(next);
                             continue;
                         }
-                        _ => return Err(err),
+                        _ => return Err(preferred_err.expect("recorded rotation error")),
                     }
                 }
-                Err(err) => return Err(err),
+                Err(err) => {
+                    if pooled && !signal.is_cancelled() {
+                        evict_session_lease(sticky_key.as_deref(), &candidate_gen, routing_epoch);
+                    }
+                    return Err(prefer_exhausted_error(preferred_err, err));
+                }
             }
         };
 
@@ -3249,6 +3339,9 @@ impl GeminiClient for CloudClient {
                     && !tracker.has_prior_leg
                     && leg_err.as_ref().is_some_and(|err| is_rotatable_message(&err.message))
                 {
+                    if pooled {
+                        evict_session_lease(sticky_key.as_deref(), &generation, routing_epoch);
+                    }
                     let mut first_err = leg_err.take().unwrap();
                     if !in_stream_auth_renewed
                         && is_auth_refusal_message(&first_err.message)
@@ -3299,6 +3392,9 @@ impl GeminiClient for CloudClient {
                                 first_err = map_refresh_failure(refresh_err, first_err);
                             }
                         }
+                    }
+                    if pooled && !signal.is_cancelled() {
+                        evict_session_lease(sticky_key.as_deref(), &generation, routing_epoch);
                     }
                     if pooled
                         && is_rotatable_message(&first_err.message)
@@ -3368,12 +3464,26 @@ impl GeminiClient for CloudClient {
                                         && !attempted.contains(&generation) =>
                                 {
                                     drop(next_guard);
+                                    if !signal.is_cancelled() {
+                                        evict_session_lease(
+                                            sticky_key.as_deref(),
+                                            &generation,
+                                            routing_epoch,
+                                        );
+                                    }
                                     attempted.push(generation.clone());
-                                    terminal_err = err;
+                                    terminal_err = prefer_exhausted_error(Some(terminal_err), err);
                                 }
                                 Err(err) => {
                                     drop(next_guard);
-                                    yield Err(err);
+                                    if !signal.is_cancelled() {
+                                        evict_session_lease(
+                                            sticky_key.as_deref(),
+                                            &generation,
+                                            routing_epoch,
+                                        );
+                                    }
+                                    yield Err(prefer_exhausted_error(Some(terminal_err), err));
                                     return;
                                 }
                             }
@@ -3622,6 +3732,71 @@ impl GeminiClient for CloudClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_unlisted_refusal_is_account_rotatable_and_quota_remains_the_preferred_error() {
+        assert!(is_rotatable_message(
+            "antigravity_model_unlisted [NOT_FOUND]"
+        ));
+        assert!(is_rotatable_message(
+            "antigravity_quota_exhausted [RESOURCE_EXHAUSTED]"
+        ));
+        assert!(is_rotatable_message(
+            "antigravity_rate_limited [TOO_MANY_REQUESTS]"
+        ));
+        assert_eq!(rotation_error_rank("antigravity_quota_exhausted"), 2);
+        assert_eq!(rotation_error_rank("antigravity_rate_limited"), 2);
+        assert_eq!(rotation_error_rank("antigravity_service_unavailable"), 2);
+        assert_eq!(rotation_error_rank("antigravity_model_unlisted"), 0);
+        assert_eq!(rotation_error_rank("antigravity_model_not_offered"), 0);
+        assert_eq!(rotation_error_rank("antigravity_model_access_denied"), 0);
+        let preferred = prefer_exhausted_error(
+            Some(api_error("antigravity_quota_exhausted")),
+            api_error("antigravity_model_unlisted"),
+        );
+        assert_eq!(rotation_error_rank(&preferred.message), 2);
+    }
+
+    #[test]
+    fn failed_generation_evicts_only_its_matching_session_lease() {
+        clear_session_leases();
+        let epoch = auth::manual_switch_epoch();
+        rebind_session_lease(Some("chat"), "starter", epoch);
+        rebind_session_lease(Some("other-chat"), "ultra", epoch);
+        evict_session_lease(Some("chat"), "ultra", epoch);
+        assert_eq!(
+            pool_routing()
+                .lock()
+                .unwrap()
+                .leases
+                .get("chat")
+                .unwrap()
+                .generation,
+            "starter"
+        );
+        evict_session_lease(Some("chat"), "starter", epoch);
+        let state = pool_routing().lock().unwrap();
+        assert!(!state.leases.contains_key("chat"));
+        assert_eq!(state.leases.get("other-chat").unwrap().generation, "ultra");
+        drop(state);
+        clear_session_leases();
+    }
+
+    #[test]
+    fn cached_catalog_can_identify_a_model_missing_from_a_sticky_account() {
+        let generation = format!("catalog-test-{}", uuid::Uuid::new_v4());
+        super::super::cache().lock().unwrap().insert(
+            generation.clone(),
+            super::super::CachedCatalog {
+                payload: json!({"models": {"gemini-4-neon-high": {}}}),
+                fetched_at: chrono::Utc::now().timestamp_millis(),
+                from_disk: false,
+            },
+        );
+        assert!(catalog_omits_model(&generation, "gemini-4-carbon-high"));
+        assert!(!catalog_omits_model(&generation, "gemini-4-neon-high"));
+        super::super::cache().lock().unwrap().remove(&generation);
+    }
 
     #[test]
     fn manual_account_selection_fences_late_lease_replies() {

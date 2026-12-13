@@ -34,6 +34,15 @@ pub fn is_quota_rotation_error(error: &ProviderError) -> bool {
     )
 }
 
+/// Refusals that indicate a specific pooled account cannot serve the requested
+/// model even though another account in a multi-account queue may hold that
+/// tier entitlement (for example HTTP 404 model-not-found on a lower-tier
+/// backup account after a higher-tier account rotated on quota).
+pub fn is_account_model_entitlement_error(error: &ProviderError) -> bool {
+    error.status == Some(404)
+        || (error.status == Some(403) && error.kind == ProviderErrorKind::InvalidRequest)
+}
+
 /// What one rotation attempt decided.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RotateOutcome {
@@ -270,6 +279,41 @@ impl RotationInner {
                 "failed to persist credential rotation order: {error}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod model_entitlement_tests {
+    use super::*;
+
+    #[test]
+    fn multi_account_pools_can_rotate_past_model_entitlement_refusals() {
+        let not_found = ProviderError {
+            kind: ProviderErrorKind::InvalidRequest,
+            message: "model_not_found".into(),
+            status: Some(404),
+            code: None,
+            error_type: None,
+            media_origins: None,
+            media_repair_complete: false,
+            credential_recovery: None,
+            retry_after_ms: None,
+            request_id: None,
+        };
+        assert!(is_account_model_entitlement_error(&not_found));
+
+        let forbidden = ProviderError {
+            status: Some(403),
+            ..not_found.clone()
+        };
+        assert!(is_account_model_entitlement_error(&forbidden));
+
+        let unrelated = ProviderError {
+            status: Some(500),
+            kind: ProviderErrorKind::Network,
+            ..not_found
+        };
+        assert!(!is_account_model_entitlement_error(&unrelated));
     }
 }
 
