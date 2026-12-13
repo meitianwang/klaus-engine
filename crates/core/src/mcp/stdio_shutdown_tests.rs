@@ -264,6 +264,10 @@ async fn stdio_close_does_not_touch_setsid_escapes() {
     let started = Instant::now();
     transport.close().await.unwrap();
     let elapsed = started.elapsed();
+    assert!(
+        transport.readers.is_empty(),
+        "close joins stdout and stderr readers even when an escaped child keeps descriptors"
+    );
     // Cooperative leader with no same-group survivors: close must settle well
     // below the escalation budget, i.e. it did not chase the escapee.
     assert!(
@@ -271,6 +275,19 @@ async fn stdio_close_does_not_touch_setsid_escapes() {
         "close waited on an escaped process: {elapsed:?}"
     );
     assert_survives(escape_pid, Duration::from_millis(300)).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_stdio_close_callers_share_real_child_and_reader_completion() {
+    let (transport, _dir, child) = wrapper_fixture(true).await;
+    let (first, second) = tokio::join!(transport.close(), transport.close());
+    assert!(first.is_ok() && second.is_ok(), "{first:?} {second:?}");
+    assert!(
+        !alive(child.0),
+        "neither caller may return before the owned descendant exits"
+    );
+    assert!(transport.readers.is_empty(), "all pipe readers have exited");
 }
 
 /// Dropping without closing when the wrapper ignores TERM and keeps waiting:

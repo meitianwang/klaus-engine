@@ -883,13 +883,23 @@ impl ManagedClient {
             Claim::Loser(mut rx) => {
                 // Wait for the winner's publication, cancellable by OUR signal.
                 loop {
+                    if signal.as_ref().is_some_and(AbortSignal::is_cancelled) {
+                        return Err(McpError::aborted());
+                    }
+                    let published = rx.borrow_and_update().clone();
+                    if let Some(value) = published {
+                        let mut outcome = value?;
+                        outcome.shared = true;
+                        outcome.tools = self.tools();
+                        return Ok(outcome);
+                    }
                     let event = tokio::select! {
                         biased;
-                        changed = rx.changed() => changed,
                         _ = match &signal {
                             Some(sig) => futures::future::Either::Left(sig.cancelled()),
                             None => futures::future::Either::Right(std::future::pending::<()>()),
                         } => return Err(McpError::aborted()),
+                        changed = rx.changed() => changed,
                     };
                     if event.is_err() {
                         // Only one retry can claim a slot after an abandoned winner.
@@ -897,17 +907,6 @@ impl ManagedClient {
                             return Err(McpError::new("MCP refresh was abandoned twice"));
                         }
                         return Box::pin(self.refresh_tools_once(force, signal, true)).await;
-                    }
-                    let published = rx.borrow_and_update().clone();
-                    if let Some(value) = published {
-                        // Inherit the winner's verdict but re-snapshot the tool
-                        // view through our own cells (same Arcs, so normally
-                        // identical — this keeps a stale channel value from ever
-                        // being reported as current).
-                        let mut outcome = value?;
-                        outcome.shared = true;
-                        outcome.tools = self.tools();
-                        return Ok(outcome);
                     }
                 }
             }
@@ -920,9 +919,9 @@ impl ManagedClient {
                     sender: Some(sender.clone()),
                 };
                 let outcome = self.run_tools_refresh(force, signal).await;
-                let _ = sender.send(Some(match &outcome {
+                sender.send_replace(Some(match &outcome {
                     Ok(value) => Ok(value.clone()),
-                    Err(error) => Err(McpError::new(error.message.clone())),
+                    Err(error) => Err(error.clone()),
                 }));
                 drop(release);
                 outcome
@@ -4317,6 +4316,44 @@ mod tests {
 
     fn test_connect_options() -> ConnectMcpOptions {
         ConnectMcpOptions::new(crate::runtime_process::test_runtime_process_context())
+    }
+
+    #[tokio::test]
+    async fn refresh_subscriber_observes_a_result_published_before_subscription() {
+        let mut row = stated_client("published", McpConnectionState::Ready, None);
+        let (sender, _) = watch::channel(None);
+        sender.send_replace(Some(Ok(ToolsRefreshOutcome {
+            changed: false,
+            skipped_throttled: false,
+            shared: false,
+            reordered: false,
+            tools: Vec::new(),
+        })));
+        row.refresh_cell = Some(Arc::new(Mutex::new(ToolsRefreshSlot {
+            last_attempt_ms: None,
+            inflight: Some(sender),
+        })));
+        let result = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            row.refresh_tools(true, None),
+        )
+        .await
+        .expect("a published receipt must not wait for another change")
+        .unwrap();
+        assert!(result.shared);
+    }
+
+    #[tokio::test]
+    async fn shared_refresh_preserves_the_winners_abort_kind() {
+        let mut row = stated_client("aborted", McpConnectionState::Ready, None);
+        let (sender, _) = watch::channel(None);
+        sender.send_replace(Some(Err(McpError::aborted())));
+        row.refresh_cell = Some(Arc::new(Mutex::new(ToolsRefreshSlot {
+            last_attempt_ms: None,
+            inflight: Some(sender),
+        })));
+        let result = row.refresh_tools(true, None).await.unwrap_err();
+        assert!(result.aborted);
     }
 
     macro_rules! json {

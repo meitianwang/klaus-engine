@@ -5233,7 +5233,15 @@ impl Session {
             }
             if !state.pending {
                 let clients = self.plugin_mcp_clients_snapshot();
-                let mut tools = Self::mcp_tools_from_clients(&clients);
+                let mut tools = Self::mcp_tools_from_clients(&clients)
+                    .into_iter()
+                    .filter(|tool| {
+                        tool.mcp_server().is_some_and(|server| {
+                            namespace_name
+                                == format!("mcp__{}", server.try_to_utf8().unwrap_or_default())
+                        })
+                    })
+                    .collect::<Vec<_>>();
                 if crate::mcp::pending::find_tool(&tools, &name).is_none() {
                     for client in &clients {
                         if format!("mcp__{}", client.name.try_to_utf8().unwrap_or_default())
@@ -5249,7 +5257,15 @@ impl Session {
                             }
                         }
                     }
-                    tools = Self::mcp_tools_from_clients(&clients);
+                    tools = Self::mcp_tools_from_clients(&clients)
+                        .into_iter()
+                        .filter(|tool| {
+                            tool.mcp_server().is_some_and(|server| {
+                                namespace_name
+                                    == format!("mcp__{}", server.try_to_utf8().unwrap_or_default())
+                            })
+                        })
+                        .collect();
                 }
                 if crate::mcp::pending::find_tool(&tools, &name).is_some() {
                     return Ok(tools);

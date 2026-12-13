@@ -829,6 +829,9 @@ pub struct StdioTransport {
     /// Makes termination idempotent: the signals go out at most once.
     terminated: AtomicBool,
     termination_complete: Arc<AtomicBool>,
+    close_gate: AsyncMutex<Option<McpResult<()>>>,
+    pub(super) readers: tokio_util::task::TaskTracker,
+    reader_stop: tokio_util::sync::CancellationToken,
 }
 
 impl StdioTransport {
@@ -850,6 +853,9 @@ impl StdioTransport {
             stderr_stop: Mutex::new(None),
             terminated: AtomicBool::new(false),
             termination_complete: Arc::new(AtomicBool::new(false)),
+            close_gate: AsyncMutex::new(None),
+            readers: tokio_util::task::TaskTracker::new(),
+            reader_stop: tokio_util::sync::CancellationToken::new(),
         }
     }
 }
@@ -883,7 +889,8 @@ impl Transport for StdioTransport {
             let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(());
             *self.stderr_stop.lock().unwrap() = Some(stop_tx);
             let program_name = self.command.clone();
-            tokio::spawn(async move {
+            let reader_stop = self.reader_stop.clone();
+            self.readers.spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 let drain_deadline = tokio::time::sleep(MCP_STDERR_DRAIN_GRACE_PERIOD);
                 tokio::pin!(drain_deadline);
@@ -891,6 +898,7 @@ impl Transport for StdioTransport {
                 loop {
                     tokio::select! {
                         biased;
+                        _ = reader_stop.cancelled() => break,
                         _ = &mut drain_deadline, if draining => break,
                         _ = stop_rx.changed(), if !draining => {
                             draining = true;
@@ -920,12 +928,18 @@ impl Transport for StdioTransport {
         *self.stdin.lock().await = Some(stdin);
         *self.child.lock().await = Some(child);
 
-        tokio::spawn(async move {
+        let reader_stop = self.reader_stop.clone();
+        self.readers.spawn(async move {
             let mut reader = BufReader::new(stdout);
             let mut line = Vec::new();
             loop {
                 line.clear();
-                match reader.read_until(b'\n', &mut line).await {
+                let read = tokio::select! {
+                    biased;
+                    _ = reader_stop.cancelled() => break,
+                    read = reader.read_until(b'\n', &mut line) => read,
+                };
+                match read {
                     Ok(0) => break,
                     Ok(_) => {
                         let line = NodeBufferUtf8::decode(&line);
@@ -976,26 +990,48 @@ impl Transport for StdioTransport {
     }
 
     async fn close(&self) -> McpResult<()> {
+        let mut completed = self.close_gate.lock().await;
+        if let Some(result) = completed.as_ref() {
+            return result.clone();
+        }
+        let process_result = self.close_processes().await;
+        // Readers must settle even when waiting for a process reports an error.
+        self.reader_stop.cancel();
+        self.readers.close();
+        let reader_result = tokio::time::timeout(MCP_TRANSPORT_CLOSE_WAIT, self.readers.wait())
+            .await
+            .map_err(|_| McpError::new("MCP pipe readers did not finish before close"));
+        let result = process_result.and(reader_result);
+        *completed = Some(result.clone());
+        result
+    }
+}
+
+impl StdioTransport {
+    async fn close_processes(&self) -> McpResult<()> {
         // EOF lets cooperative servers flush their state before group termination.
         *self.stdin.lock().await = None;
         self.terminate();
         let controller = self.controller.lock().unwrap().clone();
-        if let Some(mut child) = self.child.lock().await.take() {
-            if tokio::time::timeout(MCP_TRANSPORT_CLOSE_WAIT, child.wait())
-                .await
-                .is_err()
-            {
+        let mut owned_child = self.child.lock().await;
+        if let Some(child) = owned_child.as_mut() {
+            let first = tokio::time::timeout(MCP_TRANSPORT_CLOSE_WAIT, child.wait()).await;
+            if let Ok(result) = first {
+                result.map_err(|error| McpError::new(format!("MCP child wait failed: {error}")))?;
+            } else {
                 child.controller().signal(RuntimeSignal::Kill);
-                if tokio::time::timeout(MCP_TRANSPORT_CLOSE_WAIT, child.wait())
+                tokio::time::timeout(MCP_TRANSPORT_CLOSE_WAIT, child.wait())
                     .await
-                    .is_err()
-                {
-                    return Err(McpError::new(
-                        "MCP server did not exit after forced shutdown",
-                    ));
-                }
+                    .map_err(|_| McpError::new("MCP server did not exit after forced shutdown"))?
+                    .map_err(|error| {
+                        McpError::new(format!(
+                            "MCP child wait failed after forced shutdown: {error}"
+                        ))
+                    })?;
             }
+            owned_child.take();
         }
+        drop(owned_child);
         let termination_deadline = tokio::time::Instant::now() + MCP_TRANSPORT_CLOSE_WAIT;
         while !self.termination_complete.load(Ordering::Acquire) {
             if tokio::time::Instant::now() >= termination_deadline {
@@ -1075,6 +1111,8 @@ impl Drop for StdioTransport {
         // A transport dropped without `close` (error paths, manager teardown
         // ordering) must not leave its server tree running.
         self.terminate();
+        self.reader_stop.cancel();
+        self.readers.close();
     }
 }
 

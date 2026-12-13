@@ -878,7 +878,13 @@ fn execute_tool_call_body(
             if let Some(wait) = &discovery.await_tool {
                 match wait(call.internal_name.clone()).await {
                     Ok(arrived) => {
-                        let mut next = tools.as_ref().clone();
+                        // The discovery await runs outside the lock and may take a
+                        // while; merge into the LIVE inventory re-read under the lock
+                        // so a catalog write that landed during the wait (for example
+                        // an asynchronous tool refresh) is not dropped by merging into
+                        // the stale pre-await snapshot.
+                        let mut inventory = shared.tools.lock_recover();
+                        let mut next = inventory.as_ref().clone();
                         for tool in arrived {
                             if let Some(existing) =
                                 next.iter_mut().find(|entry| entry.name() == tool.name())
@@ -889,7 +895,7 @@ fn execute_tool_call_body(
                             }
                         }
                         tools = Arc::new(next);
-                        *shared.tools.lock_recover() = tools.clone();
+                        *inventory = tools.clone();
                     }
                     Err(error) => {
                         return Ok(error_result(&call, &shared, error.message, &[])
@@ -898,6 +904,9 @@ fn execute_tool_call_body(
                     }
                 }
             }
+        }
+        if let Some(canonical) = crate::mcp::pending::find_tool(&tools, &call.internal_name) {
+            call.internal_name = canonical.name();
         }
         let tool = call.bind_resolved_tool(&tools);
         if !tool_call_authorized(

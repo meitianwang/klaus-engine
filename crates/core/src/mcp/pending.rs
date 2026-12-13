@@ -13,8 +13,21 @@ pub struct PendingMcpNamespace {
 pub(crate) fn comparable(value: &str) -> String {
     value
         .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .flat_map(char::to_lowercase)
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '_' || character == '$' {
+                character.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn normalized_segments(value: &str) -> Vec<String> {
+    value
+        .replace('.', "__")
+        .split("__")
+        .map(comparable)
         .collect()
 }
 
@@ -25,21 +38,39 @@ pub fn matching_namespace<'a>(
     namespaces: &'a [PendingMcpNamespace],
 ) -> Option<&'a PendingMcpNamespace> {
     let name = name.try_to_utf8().ok()?;
-    let segments: Vec<_> = name
-        .replace('.', "__")
-        .split("__")
-        .map(comparable)
-        .collect();
-    namespaces
+    let spelling = name.replace('.', "__");
+    let segments = normalized_segments(&name);
+    let mut matches = namespaces
         .iter()
         .filter_map(|namespace| {
             let raw = namespace.name.try_to_utf8().ok()?;
             let prefix: Vec<_> = raw.split("__").map(comparable).collect();
-            (segments.len() > prefix.len() && prefix.iter().zip(&segments).all(|(a, b)| a == b))
-                .then_some((prefix.len(), namespace))
+            (name.starts_with(&format!("{raw}__"))
+                || (segments.len() > prefix.len()
+                    && prefix.iter().zip(&segments).all(|(a, b)| a == b)))
+            .then_some((prefix.len(), namespace))
         })
-        .max_by_key(|(len, _)| *len)
-        .map(|(_, namespace)| namespace)
+        .collect::<Vec<_>>();
+    matches.sort_by_key(|(length, _)| std::cmp::Reverse(*length));
+    let (length, namespace) = matches.first()?;
+    if let Some((_, exact)) = matches
+        .iter()
+        .take_while(|(candidate_length, _)| candidate_length == length)
+        .find(|(_, namespace)| {
+            namespace.name.try_to_utf8().is_ok_and(|raw| {
+                name.starts_with(&format!("{raw}__")) || spelling.starts_with(&format!("{raw}__"))
+            })
+        })
+    {
+        return Some(exact);
+    }
+    if matches
+        .get(1)
+        .is_some_and(|(other_length, _)| other_length == length)
+    {
+        return None;
+    }
+    Some(namespace)
 }
 
 /// Exact names win; a normalized spelling is usable only when unambiguous.
@@ -50,11 +81,11 @@ pub fn find_tool(
     if let Some(tool) = tools.iter().find(|tool| tool.name() == *name) {
         return Some(tool.clone());
     }
-    let wanted = comparable(&name.try_to_utf8().ok()?);
+    let wanted = normalized_segments(&name.try_to_utf8().ok()?);
     let mut found = tools.iter().filter(|tool| {
         tool.name()
             .try_to_utf8()
-            .is_ok_and(|raw| comparable(&raw) == wanted)
+            .is_ok_and(|raw| raw.split("__").map(comparable).collect::<Vec<_>>() == wanted)
     });
     let first = found.next()?.clone();
     found.next().is_none().then_some(first)
@@ -63,6 +94,40 @@ pub fn find_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime_values::RuntimeJson;
+    use crate::types::errors::ToolError;
+    use crate::types::tool::{Tool, ToolContext, ToolProgress, ToolResult};
+
+    struct NamedTool(&'static str);
+    #[async_trait::async_trait]
+    impl Tool for NamedTool {
+        fn static_name(&self) -> &str {
+            self.0
+        }
+        fn static_description(&self) -> &str {
+            "Named discovery fixture"
+        }
+        fn input_schema(&self) -> RuntimeJson {
+            RuntimeJson::Null
+        }
+        fn is_enabled(&self) -> bool {
+            true
+        }
+        fn is_concurrency_safe(&self, _: &RuntimeJson) -> bool {
+            true
+        }
+        fn is_read_only(&self, _: &RuntimeJson) -> bool {
+            true
+        }
+        async fn call(
+            &self,
+            _: RuntimeJson,
+            _: &ToolContext,
+            _: Option<ToolProgress>,
+        ) -> Result<ToolResult, ToolError> {
+            unreachable!("discovery does not execute a tool")
+        }
+    }
     #[test]
     fn namespace_matching_is_segment_bounded_and_longest_first() {
         let namespaces = vec![
@@ -85,5 +150,71 @@ mod tests {
         );
         assert!(matching_namespace(&"mcp__docs_other__search".into(), &namespaces).is_none());
         assert!(matching_namespace(&"mcp__docs".into(), &namespaces).is_none());
+    }
+
+    #[test]
+    fn namespace_aliases_preserve_boundaries_and_refuse_ambiguous_servers() {
+        let namespaces =
+            ["mcp__foo_bar", "mcp__foobar", "mcp__foo-bar"].map(|name| PendingMcpNamespace {
+                name: name.into(),
+                pending: true,
+                failure: None,
+            });
+        assert_eq!(
+            matching_namespace(&"mcp__foo_bar__search".into(), &namespaces)
+                .unwrap()
+                .name,
+            "mcp__foo_bar"
+        );
+        assert_eq!(
+            matching_namespace(&"MCP.Foobar.Search".into(), &namespaces)
+                .unwrap()
+                .name,
+            "mcp__foobar"
+        );
+        assert!(matching_namespace(&"MCP.Foo_Bar.Search".into(), &namespaces).is_none());
+        assert!(matching_namespace(&"mcp__foo__bar__search".into(), &namespaces).is_none());
+        let nested = ["mcp__docs", "mcp__Docs__Archive"].map(|name| PendingMcpNamespace {
+            name: name.into(),
+            pending: true,
+            failure: None,
+        });
+        assert_eq!(
+            matching_namespace(&"mcp__docs__archive__read".into(), &nested)
+                .unwrap()
+                .name,
+            "mcp__Docs__Archive"
+        );
+        let dotted = [PendingMcpNamespace {
+            name: "mcp__foo.bar".into(),
+            pending: true,
+            failure: None,
+        }];
+        assert_eq!(
+            matching_namespace(&"mcp__foo.bar__read".into(), &dotted)
+                .unwrap()
+                .name,
+            "mcp__foo.bar"
+        );
+    }
+
+    #[test]
+    fn normalized_tool_lookup_cannot_join_or_erase_namespace_segments() {
+        let tools: Vec<std::sync::Arc<dyn Tool>> =
+            vec![std::sync::Arc::new(NamedTool("mcp__foobar__read"))];
+        assert!(find_tool(&tools, &"mcp__foo__bar__read".into()).is_none());
+        assert!(find_tool(&tools, &"mcp__foo_bar__read".into()).is_none());
+        assert!(find_tool(&tools, &"MCP.Foobar.Read".into()).is_some());
+        let tools: Vec<std::sync::Arc<dyn Tool>> = vec![
+            std::sync::Arc::new(NamedTool("mcp__foo-bar__read")),
+            std::sync::Arc::new(NamedTool("mcp__foo_bar__read")),
+        ];
+        assert!(find_tool(&tools, &"MCP.Foo_Bar.Read".into()).is_none());
+        assert_eq!(
+            find_tool(&tools, &"mcp__foo_bar__read".into())
+                .unwrap()
+                .name(),
+            "mcp__foo_bar__read"
+        );
     }
 }

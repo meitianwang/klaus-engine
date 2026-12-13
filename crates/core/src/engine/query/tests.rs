@@ -276,6 +276,9 @@ macro_rules! runtime_json {
         }};
     }
 
+#[path = "late_discovery_tests.rs"]
+mod late_discovery_tests;
+
 fn exact_test_string(value: &RuntimeString) -> RuntimeString {
     value.clone()
 }

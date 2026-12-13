@@ -513,13 +513,16 @@ async fn credential_rotation_interrupts_inflight_operations_without_rejecting_th
     let fixture = native_fixture().await;
     adopt(&fixture, root.path());
     *fixture.reply.lock().unwrap() = NativeReply::Hang;
-    let request = tokio::spawn(generate_audio(
+    let mut request = tokio::spawn(generate_audio(
         audio(json!({"text":"Hello"})),
         AbortSignal::new(),
     ));
-    tokio::time::timeout(Duration::from_secs(1), fixture.started.notified())
-        .await
-        .expect("request started");
+    tokio::select! {
+        result = &mut request => panic!("operation ended before reaching the fixture: {:?}", result.map(|result| result.err())),
+        started = tokio::time::timeout(Duration::from_secs(1), fixture.started.notified()) => {
+            started.expect("request started");
+        }
+    }
     let latest = super::super::adopt_credential(
         json!({"accessToken":"newer-account-token","clientIdentity":"newer-device"}),
         None,
