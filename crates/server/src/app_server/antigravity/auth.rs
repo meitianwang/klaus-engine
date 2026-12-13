@@ -562,6 +562,47 @@ pub(super) async fn rotate_excluding(
     failed_generation: &str,
     attempted: &[String],
 ) -> RotateOutcome {
+    rotate_excluding_ineligible(failed_generation, attempted, &[], &[]).await
+}
+
+fn select_rotation_candidate(
+    entries: &[StoredAccount],
+    failed_generation: &str,
+    attempted: &[String],
+    fresh_ineligible: &[String],
+    stale_ineligible: &[String],
+    now: i64,
+) -> Option<String> {
+    let eligible = |entry: &StoredAccount, allow_stale: bool, allow_needs_login: bool| {
+        entry.generation != failed_generation
+            && !attempted.contains(&entry.generation)
+            && !fresh_ineligible.contains(&entry.generation)
+            && (allow_stale || !stale_ineligible.contains(&entry.generation))
+            && (allow_needs_login || !entry_needs_login(entry, now))
+            && !is_generation_disabled(&entry.generation)
+    };
+    entries
+        .iter()
+        .find(|entry| eligible(entry, false, false))
+        .or_else(|| entries.iter().find(|entry| eligible(entry, false, true)))
+        .or_else(|| entries.iter().find(|entry| eligible(entry, true, false)))
+        .or_else(|| entries.iter().find(|entry| eligible(entry, true, true)))
+        .map(|entry| entry.generation.clone())
+}
+
+/// Advance the Antigravity account queue past `failed_generation`, skipping
+/// already-attempted generations and generations whose fresh in-memory catalog
+/// proves they do not offer the requested model (`fresh_ineligible`).
+/// Generations whose stale or disk-loaded catalog omits the model
+/// (`stale_ineligible`) are deprioritized behind eligible candidates rather than
+/// permanently excluded so an account that upgraded its plan can still serve
+/// when no other candidate remains.
+pub(super) async fn rotate_excluding_ineligible(
+    failed_generation: &str,
+    attempted: &[String],
+    fresh_ineligible: &[String],
+    stale_ineligible: &[String],
+) -> RotateOutcome {
     let _guard = credential_lock().lock().await;
     let mut head_changed = false;
     let outcome = with_store_file_lock(|| {
@@ -575,6 +616,17 @@ pub(super) async fn rotate_excluding(
         else {
             return Ok(RotateOutcome::Exhausted);
         };
+        let now = chrono::Utc::now().timestamp_millis();
+        let Some(gen) = select_rotation_candidate(
+            &entries,
+            failed_generation,
+            attempted,
+            fresh_ineligible,
+            stale_ineligible,
+            now,
+        ) else {
+            return Ok(RotateOutcome::Exhausted);
+        };
         let moved = index + 1 < entries.len();
         if moved {
             let failed = entries.remove(index);
@@ -582,25 +634,10 @@ pub(super) async fn rotate_excluding(
             head_changed = index == 0;
             write_accounts_unlocked(&entries)?;
         }
-        let now = chrono::Utc::now().timestamp_millis();
-        let next = entries
-            .iter()
-            .find(|entry| {
-                !attempted.contains(&entry.generation)
-                    && !entry_needs_login(entry, now)
-                    && !is_generation_disabled(&entry.generation)
-            })
-            .or_else(|| {
-                entries.iter().find(|entry| {
-                    !attempted.contains(&entry.generation)
-                        && !is_generation_disabled(&entry.generation)
-                })
-            })
-            .map(|entry| entry.generation.clone());
-        match next {
-            Some(gen) if moved => Ok(RotateOutcome::Rotated(gen)),
-            Some(gen) => Ok(RotateOutcome::AlreadyAdvanced(gen)),
-            None => Ok(RotateOutcome::Exhausted),
+        if moved {
+            Ok(RotateOutcome::Rotated(gen))
+        } else {
+            Ok(RotateOutcome::AlreadyAdvanced(gen))
         }
     });
     match outcome {
@@ -1018,5 +1055,64 @@ mod tests {
             validate(&credential),
             Err("antigravity_credential_invalid".into())
         );
+    }
+
+    fn stored_account(generation: &str, needs_login: bool) -> StoredAccount {
+        let credential: Credential = serde_json::from_value(json!({
+            "accessToken": format!("token-{generation}"),
+            "refreshToken": format!("refresh-{generation}"),
+            "authMethod": "consumer"
+        }))
+        .unwrap();
+        StoredAccount {
+            id: format!("acct-{generation}"),
+            generation: generation.to_string(),
+            credential,
+            needs_login,
+        }
+    }
+
+    #[test]
+    fn rotation_candidate_skips_fresh_ineligible_and_deprioritizes_stale_ineligible() {
+        let now = 1_000_000;
+        let entries = vec![
+            stored_account("ultra-1", false),
+            stored_account("starter-fresh", false),
+            stored_account("starter-stale", false),
+            stored_account("ultra-2", false),
+        ];
+
+        // Skips fresh-omitted and stale-omitted accounts to pick ultra-2 directly.
+        let picked = select_rotation_candidate(
+            &entries,
+            "ultra-1",
+            &["ultra-1".into()],
+            &["starter-fresh".into()],
+            &["starter-stale".into()],
+            now,
+        );
+        assert_eq!(picked.as_deref(), Some("ultra-2"));
+
+        // When no eligible account remains, falls back to stale-omitted (never fresh-omitted).
+        let picked = select_rotation_candidate(
+            &entries,
+            "ultra-2",
+            &["ultra-1".into(), "ultra-2".into()],
+            &["starter-fresh".into()],
+            &["starter-stale".into()],
+            now,
+        );
+        assert_eq!(picked.as_deref(), Some("starter-stale"));
+
+        // When only fresh-omitted accounts remain, returns None (exhausted without churning queue head).
+        let picked = select_rotation_candidate(
+            &entries,
+            "starter-stale",
+            &["ultra-1".into(), "ultra-2".into(), "starter-stale".into()],
+            &["starter-fresh".into()],
+            &["starter-stale".into()],
+            now,
+        );
+        assert_eq!(picked, None);
     }
 }

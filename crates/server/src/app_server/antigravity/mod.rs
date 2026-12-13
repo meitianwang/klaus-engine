@@ -256,6 +256,67 @@ fn forget_catalog() {
     let _ = std::fs::remove_file(config_root().join("antigravity-models.json"));
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CatalogModelSuitability {
+    /// Catalog lists the model, or no non-empty catalog is cached yet for this generation.
+    Eligible,
+    /// A stale or disk-loaded catalog omits the model; prefer eligible candidates first.
+    StaleOmitted,
+    /// A fresh in-memory catalog fetched from upstream omits the model.
+    FreshOmitted,
+}
+
+/// Lock-light, memory-only check of whether a generation's cached model catalog
+/// omits `model`. Callers must invoke this outside `pool_routing()` and
+/// credential locks so no disk I/O or lock nesting ever occurs.
+pub(super) fn catalog_model_suitability(generation: &str, model: &str) -> CatalogModelSuitability {
+    if model.is_empty() {
+        return CatalogModelSuitability::Eligible;
+    }
+    let cached = cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(generation)
+        .cloned();
+    let Some(cached) = cached else {
+        return CatalogModelSuitability::Eligible;
+    };
+    let omitted = cached
+        .payload
+        .get("models")
+        .and_then(Value::as_object)
+        .is_some_and(|models| !models.is_empty() && !models.contains_key(model));
+    if !omitted {
+        return CatalogModelSuitability::Eligible;
+    }
+    let fresh = !cached.from_disk
+        && chrono::Utc::now().timestamp_millis() - cached.fetched_at <= CATALOG_TTL_MS;
+    if fresh {
+        CatalogModelSuitability::FreshOmitted
+    } else {
+        CatalogModelSuitability::StaleOmitted
+    }
+}
+
+pub(super) fn partition_model_suitability(
+    generations: &[String],
+    model: Option<&str>,
+) -> (Vec<String>, Vec<String>) {
+    let Some(model) = model.filter(|m| !m.is_empty()) else {
+        return (Vec::new(), Vec::new());
+    };
+    let mut fresh_omitted = Vec::new();
+    let mut stale_omitted = Vec::new();
+    for gen in generations {
+        match catalog_model_suitability(gen, model) {
+            CatalogModelSuitability::FreshOmitted => fresh_omitted.push(gen.clone()),
+            CatalogModelSuitability::StaleOmitted => stale_omitted.push(gen.clone()),
+            CatalogModelSuitability::Eligible => {}
+        }
+    }
+    (fresh_omitted, stale_omitted)
+}
+
 fn cached_payload(generation: &str) -> Option<CachedCatalog> {
     if let Some(cached) = cache()
         .lock()
@@ -1369,6 +1430,7 @@ async fn generate_content_with_rotation(
     build_request: impl Fn(&str) -> Value,
     signal: &AbortSignal,
 ) -> Result<(String, String, Value), String> {
+    const MAX_ROTATION_ATTEMPTS: usize = 32;
     let conversation_id = session_id
         .filter(|id| !id.trim().is_empty())
         .map(str::to_string)
@@ -1376,10 +1438,40 @@ async fn generate_content_with_rotation(
     let mut attempted: Vec<String> = Vec::new();
     let mut preferred_err: Option<String> = None;
     let mut forced_next: Option<String> = None;
+    let mut routing_epoch = auth::manual_switch_epoch();
+    let mut rotations = 0usize;
     loop {
+        let current_epoch = auth::manual_switch_epoch();
+        if current_epoch != routing_epoch {
+            routing_epoch = current_epoch;
+            forced_next = None;
+            preferred_err = None;
+            attempted.clear();
+            rotations = 0;
+        }
         let generation = match forced_next.take() {
             Some(next) => next,
-            None => auth::generation().ok_or("antigravity_not_signed_in")?,
+            None => {
+                let usable = auth::usable_generations();
+                if let Some(req_model) = requested_model.filter(|m| !m.trim().is_empty()) {
+                    let (fresh_omitted, stale_omitted) =
+                        partition_model_suitability(&usable, Some(req_model));
+                    usable
+                        .iter()
+                        .find(|gen| !fresh_omitted.contains(gen) && !stale_omitted.contains(gen))
+                        .or_else(|| usable.iter().find(|gen| !fresh_omitted.contains(gen)))
+                        .or_else(|| usable.first())
+                        .cloned()
+                        .or_else(auth::generation)
+                        .ok_or("antigravity_not_signed_in")?
+                } else {
+                    usable
+                        .into_iter()
+                        .next()
+                        .or_else(auth::generation)
+                        .ok_or("antigravity_not_signed_in")?
+                }
+            }
         };
         let outcome: Result<(String, Value), String> = async {
             let model = resolve_native_model(&generation, model_field, requested_model).await?;
@@ -1408,19 +1500,24 @@ async fn generate_content_with_rotation(
                 if !signal.is_cancelled()
                     && cloud::is_rotatable_message(&err)
                     && auth::account_count() > 1
+                    && rotations < MAX_ROTATION_ATTEMPTS
                     && !attempted.contains(&generation) =>
             {
                 attempted.push(generation.clone());
-                preferred_err = Some(match preferred_err.take() {
-                    Some(prev)
-                        if cloud::rotation_error_rank(&prev) > cloud::rotation_error_rank(&err) =>
-                    {
-                        prev
-                    }
-                    _ => err,
-                });
-                match auth::rotate_excluding(&generation, &attempted).await {
+                preferred_err = Some(cloud::prefer_rotatable_message(preferred_err.take(), err));
+                let all_gens = auth::generations();
+                let (fresh_omitted, stale_omitted) =
+                    partition_model_suitability(&all_gens, requested_model);
+                match auth::rotate_excluding_ineligible(
+                    &generation,
+                    &attempted,
+                    &fresh_omitted,
+                    &stale_omitted,
+                )
+                .await
+                {
                     RotateOutcome::Rotated(next) if !attempted.contains(&next) => {
+                        rotations += 1;
                         forced_next = Some(next);
                         cloud::wait_rotation_cooldown(signal)
                             .await
@@ -1428,6 +1525,7 @@ async fn generate_content_with_rotation(
                         continue;
                     }
                     RotateOutcome::AlreadyAdvanced(next) if !attempted.contains(&next) => {
+                        rotations += 1;
                         forced_next = Some(next);
                         continue;
                     }
@@ -1435,14 +1533,10 @@ async fn generate_content_with_rotation(
                 }
             }
             Err(err) => {
-                return Err(match preferred_err {
-                    Some(prev)
-                        if cloud::rotation_error_rank(&prev) > cloud::rotation_error_rank(&err) =>
-                    {
-                        prev
-                    }
-                    _ => err,
-                })
+                if signal.is_cancelled() {
+                    return Err(err);
+                }
+                return Err(cloud::prefer_rotatable_message(preferred_err, err));
             }
         }
     }

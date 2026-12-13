@@ -3302,6 +3302,7 @@ async fn run_turn_stream_with_retry(
     let mut failure_recovery = "not-retryable";
     let mut credential_failures = HashSet::new();
     let mut preferred_credential_error: Option<ProviderError> = None;
+    let mut credential_rotations = 0usize;
     let mut retry_recovery_nudge: Option<Message> = None;
     loop {
         append_admitted_messages(&mut prepared.request.messages, &admitted_messages);
@@ -3476,8 +3477,9 @@ async fn run_turn_stream_with_retry(
             // multi-account pool, this specific account lacks entitlement to
             // the requested model) — advance the multi-account queue and
             // re-sample against the next account. Retrying the SAME account on
-            // a quota refusal would only burn the retry budget, so this branch
-            // sits ahead of the same-model retry.
+            // a quota or entitlement refusal would only burn the retry budget,
+            // so this branch sits ahead of the same-model retry.
+            const MAX_CREDENTIAL_ROTATIONS: usize = 32;
             let quota_rotatable = crate::provider::rotation::is_quota_rotation_error(error);
             let entitlement_rotatable = request_account.is_some()
                 && crate::provider::rotation::is_account_model_entitlement_error(error);
@@ -3486,38 +3488,36 @@ async fn run_turn_stream_with_retry(
                 && !signal.is_cancelled()
                 && (quota_rotatable || entitlement_rotatable)
             {
-                if quota_rotatable {
-                    preferred_credential_error = Some(error.clone());
-                }
-                let apply_preferred_error =
-                    |out: Outcome, preferred: &Option<ProviderError>| match out {
-                        Outcome::Error {
-                            error: latest,
+                let chosen = crate::provider::rotation::prefer_rotation_error(
+                    preferred_credential_error.take(),
+                    error.clone(),
+                );
+                preferred_credential_error = Some(chosen);
+                let finalize_preferred =
+                    |out: Outcome, preferred: &Option<ProviderError>| match (out, preferred) {
+                        (
+                            Outcome::Error {
+                                error: latest,
+                                emitted_text,
+                                partial_uuid,
+                            },
+                            Some(prev),
+                        ) => Outcome::Error {
+                            error: crate::provider::rotation::prefer_rotation_error(
+                                Some(prev.clone()),
+                                latest,
+                            ),
                             emitted_text,
                             partial_uuid,
-                        } if !crate::provider::rotation::is_quota_rotation_error(&latest) => {
-                            if let Some(prev) = preferred {
-                                Outcome::Error {
-                                    error: prev.clone(),
-                                    emitted_text,
-                                    partial_uuid,
-                                }
-                            } else {
-                                Outcome::Error {
-                                    error: latest,
-                                    emitted_text,
-                                    partial_uuid,
-                                }
-                            }
-                        }
-                        other => other,
+                        },
+                        (other, _) => other,
                     };
                 if error
                     .credential_recovery
                     .as_ref()
                     .is_some_and(|recovery| recovery.exhausted)
                 {
-                    outcome = apply_preferred_error(out, &preferred_credential_error);
+                    outcome = finalize_preferred(out, &preferred_credential_error);
                     break;
                 }
                 if let Some(recovery) = &error.credential_recovery {
@@ -3530,9 +3530,13 @@ async fn run_turn_stream_with_retry(
                     .or_else(|| request_account.clone());
                 if let Some(failed) = failed_account {
                     credential_failures.insert(failed.clone());
-                    let mut rotation = match shared.bundle() {
-                        Some(bundle) => bundle.provider.rotate_credential(&failed).await,
-                        None => None,
+                    let mut rotation = if credential_rotations >= MAX_CREDENTIAL_ROTATIONS {
+                        Some(crate::provider::rotation::RotateOutcome::Exhausted)
+                    } else {
+                        match shared.bundle() {
+                            Some(bundle) => bundle.provider.rotate_credential(&failed).await,
+                            None => None,
+                        }
                     };
                     // Concurrent requests may have advanced the shared head to
                     // an account this request already tried. Skip it locally.
@@ -3570,10 +3574,11 @@ async fn run_turn_stream_with_retry(
                                 "outcome": "exhausted",
                             }),
                         );
-                        outcome = apply_preferred_error(out, &preferred_credential_error);
+                        outcome = finalize_preferred(out, &preferred_credential_error);
                         break;
                     }
                     if rotation.as_ref().is_some_and(|outcome| outcome.retriable()) {
+                        credential_rotations += 1;
                         crate::observability::provider_diagnostics::record_named(
                             crate::observability::provider_diagnostics::TIMING_LOG_FILE_NAME,
                             "retry",
@@ -3596,7 +3601,11 @@ async fn run_turn_stream_with_retry(
                         notify(
                             &shared.q,
                             NotificationLevel::Warn,
-                            "Subscription allowance spent; switching to the next account",
+                            if quota_rotatable {
+                                "Subscription allowance spent; switching to the next account"
+                            } else {
+                                "Current account does not offer this model; switching to the next account"
+                            },
                         );
                         attempt = 0;
                         continue;

@@ -34,13 +34,156 @@ pub fn is_quota_rotation_error(error: &ProviderError) -> bool {
     )
 }
 
+const ACCOUNT_BLOCK_CODES: &[&str] = &[
+    "antigravity_account_disabled",
+    "antigravity_account_restricted",
+    "antigravity_region_unsupported",
+    "antigravity_verification_required",
+    "antigravity_permission_denied",
+];
+
+const MODEL_ENTITLEMENT_CODES: &[&str] = &[
+    "antigravity_model_unlisted",
+    "antigravity_model_not_offered",
+    "antigravity_model_access_denied",
+    "antigravity_native_model_unavailable",
+    "antigravity_capability_unavailable",
+    "model_not_found",
+    "model_access_denied",
+    "model_not_allowed",
+    "model_not_available",
+    "unsupported_model",
+];
+
+fn matches_error_code(error: &ProviderError, codes: &[&str]) -> bool {
+    let code = error
+        .code
+        .as_ref()
+        .and_then(|value| value.try_to_utf8().ok());
+    let error_type = error
+        .error_type
+        .as_ref()
+        .and_then(|value| value.try_to_utf8().ok());
+    let matched = [code.as_deref(), error_type.as_deref()]
+        .into_iter()
+        .flatten()
+        .any(|candidate| {
+            codes
+                .iter()
+                .any(|known| candidate.eq_ignore_ascii_case(known))
+        });
+    matched
+}
+
+fn message_indicates_model_entitlement(message: &str, status: Option<u16>) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("model_not_found")
+        || lower.contains("model_access_denied")
+        || lower.contains("model_not_offered")
+        || lower.contains("model_unlisted")
+    {
+        return true;
+    }
+    if !lower.contains("model") {
+        return false;
+    }
+    match status {
+        Some(404) => {
+            lower.contains("not found")
+                || lower.contains("not_found")
+                || lower.contains("does not exist")
+                || lower.contains("not available")
+                || lower.contains("not offered")
+                || lower.contains("unlisted")
+                || lower.starts_with("model:")
+                || lower.contains("model:")
+        }
+        Some(403) => {
+            lower.contains("access")
+                || lower.contains("entitle")
+                || lower.contains("permission")
+                || lower.contains("not available")
+                || lower.contains("not allowed")
+                || lower.contains("not permitted")
+                || lower.contains("subscription")
+                || lower.contains("plan")
+                || lower.contains("tier")
+                || lower.contains("denied")
+                || lower.contains("forbidden")
+        }
+        _ => false,
+    }
+}
+
 /// Refusals that indicate a specific pooled account cannot serve the requested
 /// model even though another account in a multi-account queue may hold that
-/// tier entitlement (for example HTTP 404 model-not-found on a lower-tier
-/// backup account after a higher-tier account rotated on quota).
+/// tier entitlement (for example HTTP 404 `not_found_error` / `model_not_found`
+/// or a model-scoped 403 on a lower-tier backup account).
+///
+/// Account-wide bans, region blocks, verification gates, and unrelated 404s
+/// (such as bad endpoints or missing files) deliberately return `false`.
 pub fn is_account_model_entitlement_error(error: &ProviderError) -> bool {
-    error.status == Some(404)
-        || (error.status == Some(403) && error.kind == ProviderErrorKind::InvalidRequest)
+    if matches_error_code(error, ACCOUNT_BLOCK_CODES) {
+        return false;
+    }
+    if matches_error_code(error, MODEL_ENTITLEMENT_CODES) {
+        return true;
+    }
+    if !matches!(error.status, Some(403 | 404)) {
+        return false;
+    }
+    let message = error.message.try_to_utf8().unwrap_or_default();
+    if error.status == Some(404)
+        && error
+            .error_type
+            .as_ref()
+            .and_then(|value| value.try_to_utf8().ok())
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("not_found_error"))
+        && message.to_ascii_lowercase().contains("model")
+    {
+        return true;
+    }
+    message_indicates_model_entitlement(&message, error.status)
+}
+
+/// Diagnostic priority for account-rotatable failures.
+///
+/// Returns `None` for non-rotatable request errors (such as context overflow,
+/// malformed requests, or cancellations) so those are never masked by an
+/// earlier account's quota failure. Higher values win when every account in the
+/// queue is exhausted so the user sees the true bottleneck (for example, an
+/// eligible account's quota exhaustion rather than a lower-tier backup
+/// account's model-not-found refusal).
+pub fn rotation_error_priority(error: &ProviderError) -> Option<u8> {
+    if is_account_model_entitlement_error(error) {
+        return Some(0);
+    }
+    match error.kind {
+        ProviderErrorKind::Quota => Some(4),
+        ProviderErrorKind::RateLimit => Some(3),
+        ProviderErrorKind::Overloaded => Some(2),
+        ProviderErrorKind::Auth => Some(1),
+        _ => None,
+    }
+}
+
+/// Choose the most diagnostically valuable failure across a multi-account
+/// rotation sequence.
+///
+/// If `latest` is a non-rotatable request error (`priority == None`), it always
+/// surfaces as-is. When both errors are rotatable, higher diagnostic priority
+/// wins and ties keep the earlier (primary/sticky) account's error.
+pub fn prefer_rotation_error(prior: Option<ProviderError>, latest: ProviderError) -> ProviderError {
+    let Some(latest_rank) = rotation_error_priority(&latest) else {
+        return latest;
+    };
+    match prior {
+        Some(prev) => match rotation_error_priority(&prev) {
+            Some(prev_rank) if prev_rank >= latest_rank => prev,
+            _ => latest,
+        },
+        None => latest,
+    }
 }
 
 /// What one rotation attempt decided.
@@ -286,34 +429,173 @@ impl RotationInner {
 mod model_entitlement_tests {
     use super::*;
 
-    #[test]
-    fn multi_account_pools_can_rotate_past_model_entitlement_refusals() {
-        let not_found = ProviderError {
-            kind: ProviderErrorKind::InvalidRequest,
-            message: "model_not_found".into(),
-            status: Some(404),
-            code: None,
-            error_type: None,
+    fn test_error(
+        kind: ProviderErrorKind,
+        status: Option<u16>,
+        code: Option<&str>,
+        error_type: Option<&str>,
+        message: &str,
+    ) -> ProviderError {
+        ProviderError {
+            kind,
+            message: message.into(),
+            status,
+            code: code.map(Into::into),
+            error_type: error_type.map(Into::into),
             media_origins: None,
             media_repair_complete: false,
             credential_recovery: None,
             retry_after_ms: None,
             request_id: None,
-        };
-        assert!(is_account_model_entitlement_error(&not_found));
+        }
+    }
 
-        let forbidden = ProviderError {
-            status: Some(403),
-            ..not_found.clone()
-        };
-        assert!(is_account_model_entitlement_error(&forbidden));
+    #[test]
+    fn multi_account_pools_identify_model_entitlement_refusals_without_false_positives() {
+        // Explicit model-not-found / entitlement failures rotate.
+        assert!(is_account_model_entitlement_error(&test_error(
+            ProviderErrorKind::InvalidRequest,
+            Some(404),
+            None,
+            Some("not_found_error"),
+            "model: claude-opus-4-6",
+        )));
+        assert!(is_account_model_entitlement_error(&test_error(
+            ProviderErrorKind::InvalidRequest,
+            Some(404),
+            Some("model_not_found"),
+            None,
+            "The model does not exist",
+        )));
+        assert!(is_account_model_entitlement_error(&test_error(
+            ProviderErrorKind::Auth,
+            Some(403),
+            None,
+            Some("permission_error"),
+            "Your account does not have access to model claude-opus-4-6",
+        )));
+        assert!(is_account_model_entitlement_error(&test_error(
+            ProviderErrorKind::InvalidRequest,
+            Some(404),
+            Some("antigravity_model_unlisted"),
+            None,
+            "antigravity_model_unlisted [NOT_FOUND]",
+        )));
+        assert!(is_account_model_entitlement_error(&test_error(
+            ProviderErrorKind::InvalidRequest,
+            Some(403),
+            Some("antigravity_model_access_denied"),
+            None,
+            "Access to this model requires a subscription.",
+        )));
 
-        let unrelated = ProviderError {
-            status: Some(500),
-            kind: ProviderErrorKind::Network,
-            ..not_found
-        };
-        assert!(!is_account_model_entitlement_error(&unrelated));
+        // Account bans, region blocks, verification gates, and unrelated 404s must NOT match.
+        for code in [
+            "antigravity_account_disabled",
+            "antigravity_account_restricted",
+            "antigravity_region_unsupported",
+            "antigravity_verification_required",
+            "antigravity_permission_denied",
+        ] {
+            assert!(
+                !is_account_model_entitlement_error(&test_error(
+                    ProviderErrorKind::InvalidRequest,
+                    Some(403),
+                    Some(code),
+                    None,
+                    code,
+                )),
+                "{code} must not be classified as a model entitlement refusal"
+            );
+        }
+        assert!(!is_account_model_entitlement_error(&test_error(
+            ProviderErrorKind::InvalidRequest,
+            Some(404),
+            None,
+            None,
+            "404 page not found",
+        )));
+        assert!(!is_account_model_entitlement_error(&test_error(
+            ProviderErrorKind::Auth,
+            Some(403),
+            None,
+            Some("permission_error"),
+            "Invalid API key",
+        )));
+        assert!(!is_account_model_entitlement_error(&test_error(
+            ProviderErrorKind::Network,
+            Some(500),
+            None,
+            None,
+            "internal server error",
+        )));
+    }
+
+    #[test]
+    fn prefer_rotation_error_preserves_diagnostic_root_cause_without_masking_request_errors() {
+        let quota = test_error(
+            ProviderErrorKind::Quota,
+            Some(429),
+            Some("insufficient_quota"),
+            None,
+            "primary quota exhausted",
+        );
+        let rate_limit = test_error(
+            ProviderErrorKind::RateLimit,
+            Some(429),
+            Some("rate_limit_exceeded"),
+            None,
+            "secondary rate limited",
+        );
+        let auth = test_error(
+            ProviderErrorKind::Auth,
+            Some(401),
+            Some("authentication_error"),
+            None,
+            "expired token",
+        );
+        let entitlement = test_error(
+            ProviderErrorKind::InvalidRequest,
+            Some(404),
+            Some("model_not_found"),
+            Some("not_found_error"),
+            "model: claude-opus-4-6",
+        );
+        let prompt_too_long = test_error(
+            ProviderErrorKind::PromptTooLong,
+            Some(400),
+            Some("prompt_too_long"),
+            None,
+            "prompt is too long",
+        );
+
+        // Higher-priority quota beats lower-priority rate-limit, auth, and entitlement errors.
+        let picked = prefer_rotation_error(Some(quota.clone()), entitlement.clone());
+        assert_eq!(picked.kind, ProviderErrorKind::Quota);
+        let picked = prefer_rotation_error(Some(quota.clone()), rate_limit.clone());
+        assert_eq!(picked.kind, ProviderErrorKind::Quota);
+        let picked = prefer_rotation_error(Some(entitlement.clone()), rate_limit.clone());
+        assert_eq!(picked.kind, ProviderErrorKind::RateLimit);
+        let picked = prefer_rotation_error(Some(auth.clone()), entitlement.clone());
+        assert_eq!(picked.kind, ProviderErrorKind::Auth);
+
+        // Ties retain the earlier (primary) account's diagnostic details.
+        let secondary_quota = test_error(
+            ProviderErrorKind::Quota,
+            Some(429),
+            Some("insufficient_quota"),
+            None,
+            "secondary quota exhausted",
+        );
+        let picked = prefer_rotation_error(Some(quota.clone()), secondary_quota);
+        assert_eq!(
+            picked.message.try_to_utf8().unwrap(),
+            "primary quota exhausted"
+        );
+
+        // Non-rotatable request errors are never masked by an earlier quota error.
+        let picked = prefer_rotation_error(Some(quota), prompt_too_long);
+        assert_eq!(picked.kind, ProviderErrorKind::PromptTooLong);
     }
 }
 

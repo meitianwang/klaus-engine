@@ -150,6 +150,9 @@ pub(super) enum Reply {
     },
     InvalidSignature400,
     Unauthorized,
+    ModelNotFound404,
+    ModelForbidden403,
+    InvalidRequest400,
 }
 
 #[derive(Clone)]
@@ -324,6 +327,21 @@ async fn serve(
                 "401 Unauthorized",
                 "application/json",
                 r#"{"type":"error","error":{"type":"authentication_error","message":"synthetic account is unauthorized"}}"#,
+            ),
+            Some((_, Reply::ModelNotFound404)) => (
+                "404 Not Found",
+                "application/json",
+                r#"{"type":"error","error":{"type":"not_found_error","message":"model: claude-opus-4-6"}}"#,
+            ),
+            Some((_, Reply::ModelForbidden403)) => (
+                "403 Forbidden",
+                "application/json",
+                r#"{"type":"error","error":{"type":"permission_error","message":"Your account does not have access to model claude-opus-4-6"}}"#,
+            ),
+            Some((_, Reply::InvalidRequest400)) => (
+                "400 Bad Request",
+                "application/json",
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.0.content: invalid parameter"}}"#,
             ),
             Some((_, Reply::RateLimited)) | None => (
                 "429 Too Many Requests",
@@ -1464,6 +1482,60 @@ async fn successful_response_resets_the_anchor_and_persists_each_later_rotation(
             vec!["b", "c", "a"],
         ]
     );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn rotation_skips_model_entitlement_refusals_without_refreshing_and_reaches_eligible_account()
+{
+    let fixture = Fixture::new(AuthMode::Multi(&["a", "b", "c"])).await;
+    fixture.plan(&[
+        ("a", Reply::RateLimited),
+        ("b", Reply::ModelForbidden403),
+        ("c", Reply::Success),
+    ]);
+    assert_success(&fixture.run().await);
+    fixture.assert_trace(&["a", "b", "c"]);
+    assert_eq!(
+        fixture.refresh_requests(),
+        0,
+        "a 403 model entitlement refusal must rotate directly instead of refreshing OAuth tokens"
+    );
+    fixture.assert_order(&["c", "a", "b"]);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn exhausted_queue_preserves_rate_limit_over_trailing_model_not_found() {
+    let fixture = Fixture::new(AuthMode::Multi(&["a", "b"])).await;
+    fixture.plan(&[
+        ("a", Reply::ModelNotFound404),
+        ("b", Reply::RateLimited),
+        ("a", Reply::ModelNotFound404),
+    ]);
+    let result = fixture.run().await;
+    assert_eq!(result.stop_reason, TerminalReason::Error);
+    assert_eq!(
+        fixture.auth_failure_kinds(),
+        vec!["rate_limit".to_string()],
+        "when all accounts fail, the eligible account's rate limit must survive over a lower-tier account's trailing 404"
+    );
+    fixture.assert_trace(&["a", "b", "a"]);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn non_rotatable_request_error_after_rotation_is_never_masked_by_prior_rate_limit() {
+    let fixture = Fixture::new(AuthMode::Multi(&["a", "b"])).await;
+    fixture.plan(&[("a", Reply::RateLimited), ("b", Reply::InvalidRequest400)]);
+    let result = fixture.run().await;
+    assert_eq!(result.stop_reason, TerminalReason::Error);
+    assert_eq!(
+        fixture.auth_failure_kinds(),
+        vec!["invalid_request".to_string()],
+        "a non-rotatable request error on the rotated account must surface as-is"
+    );
+    fixture.assert_trace(&["a", "b"]);
     fixture.shutdown().await;
 }
 

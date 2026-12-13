@@ -1657,13 +1657,22 @@ impl ModelProvider for AnthropicProvider {
             };
 
             let establish = async {
+                const MAX_ESTABLISH_ROTATIONS: usize = 32;
+                let mut preferred_rotation_error: Option<ProviderError> = None;
+                let mut rotations = 0usize;
                 loop {
                     let mut established =
                         with_retry(retry_opts.clone(), signal.clone(), make_attempt()).await;
                     let failed_account = ctx.credential_recovery.lock_recover().failed_account_id.clone();
                     // A revoked token may need one refresh even before its local expiry.
-                    let is_auth_err =
-                        matches!(&established, Err(RetryError::Provider(pe)) if pe.kind == ProviderErrorKind::Auth);
+                    // Skip token renewal when the refusal is a model-entitlement rejection,
+                    // because refreshing OAuth tokens cannot grant higher-tier model access.
+                    let is_auth_err = matches!(
+                        &established,
+                        Err(RetryError::Provider(pe))
+                            if pe.kind == ProviderErrorKind::Auth
+                                && !crate::provider::rotation::is_account_model_entitlement_error(pe)
+                    );
                     if is_auth_err && !signal.is_cancelled() {
                         if let Some(auth) = &auth_source {
                             let refreshed = match failed_account.as_deref() {
@@ -1676,15 +1685,28 @@ impl ModelProvider for AnthropicProvider {
                             }
                         }
                     }
-                    // An account that still cannot authenticate after renewal
-                    // must not prevent the remaining subscription accounts from
-                    // serving this request. Refresh happens before rotation.
+                    // An account whose allowance is spent, whose credentials still fail
+                    // after renewal, or whose tier does not offer the requested model
+                    // must not block remaining subscription accounts from serving the turn.
                     let failed_account = ctx.credential_recovery.lock_recover().failed_account_id.clone();
-                    let can_rotate = matches!(&established, Err(RetryError::Provider(error))
-                        if crate::provider::rotation::is_quota_rotation_error(error)
-                            || error.kind == ProviderErrorKind::Auth);
+                    let can_rotate = matches!(
+                        &established,
+                        Err(RetryError::Provider(error))
+                            if crate::provider::rotation::is_quota_rotation_error(error)
+                                || error.kind == ProviderErrorKind::Auth
+                                || crate::provider::rotation::is_account_model_entitlement_error(error)
+                    );
                     if can_rotate && !signal.is_cancelled() {
                         if let (Some(auth), Some(failed)) = (&auth_source, failed_account) {
+                            let Err(RetryError::Provider(current_error)) = established else {
+                                unreachable!("matched RetryError::Provider above");
+                            };
+                            preferred_rotation_error = Some(
+                                crate::provider::rotation::prefer_rotation_error(
+                                    preferred_rotation_error.take(),
+                                    current_error,
+                                ),
+                            );
                             let repeated = {
                                 let mut recovery = ctx.credential_recovery.lock_recover();
                                 if recovery.attempted_account_ids.contains(&failed) {
@@ -1694,9 +1716,11 @@ impl ModelProvider for AnthropicProvider {
                                     false
                                 }
                             };
-                            if repeated {
+                            if repeated || rotations >= MAX_ESTABLISH_ROTATIONS {
                                 record_credential_exhaustion(&ctx);
-                                return established;
+                                return Err(RetryError::Provider(
+                                    preferred_rotation_error.expect("recorded rotation error"),
+                                ));
                             }
                             let rotation = auth.rotate_credential(&failed).await;
                             crate::observability::provider_diagnostics::record_named(
@@ -1711,9 +1735,13 @@ impl ModelProvider for AnthropicProvider {
                                 }),
                             );
                             if rotation.as_ref().is_some_and(|outcome| outcome.retriable()) {
+                                rotations += 1;
                                 continue;
                             }
                             record_credential_exhaustion(&ctx);
+                            return Err(RetryError::Provider(
+                                preferred_rotation_error.expect("recorded rotation error"),
+                            ));
                         }
                     }
                     return established;
