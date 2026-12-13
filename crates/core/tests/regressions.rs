@@ -288,6 +288,9 @@ mod r20261010_turn_error_details_history;
 #[path = "regressions/r20261010_model_image_consumption.rs"]
 mod r20261010_model_image_consumption;
 
+#[path = "regressions/r20261214_context_overflow_and_summary_resilience.rs"]
+mod r20261214_context_overflow_and_summary_resilience;
+
 #[path = "regressions/r20261010_image_media_request_budget.rs"]
 mod r20261010_image_media_request_budget;
 

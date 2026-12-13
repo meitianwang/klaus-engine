@@ -338,12 +338,7 @@ async fn public_session_terminal_resume_and_read_keep_the_same_complete_error() 
         assert_eq!(expected["providerError"]["code"], code);
         assert_eq!(expected["requestId"], "req_original");
         assert_eq!(expected["message"], message);
-        let expected_recovery = if code == "context_length_exceeded" {
-            "context-window-full-next-turn-compaction-required"
-        } else {
-            "reactive-compaction-disabled"
-        };
-        assert_eq!(expected["recoveryReason"], expected_recovery);
+        assert_eq!(expected["recoveryReason"], "reactive-compaction-disabled");
         if let Some(status) = status {
             assert_eq!(expected["providerError"]["status"], status);
         } else {

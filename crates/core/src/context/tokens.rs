@@ -200,6 +200,78 @@ pub fn estimate_context_tokens_for_model(
     prefix_tokens + estimate_messages_tokens(messages)
 }
 
+/// Model-aware context token estimate that accounts for positive fixed-prefix
+/// growth since the last authoritative `usage` anchor.
+///
+/// - `structural_prefix_tokens`: fixed prefix tokens not already represented
+///   inside `messages` (such as the rendered system prompt and tool schemas).
+/// - `current_fixed_prefix_tokens`: full fixed prefix of the current request
+///   (system prompt, tool schemas, and any request-local workspace instruction
+///   projections).
+/// - `anchor_fixed_prefix_tokens`: full fixed prefix recorded when the latest
+///   authoritative `usage` anchor was produced, if known.
+///
+/// On a same-model turn, only the positive prefix delta
+/// `current_fixed_prefix_tokens.saturating_sub(anchor)` is added on top of the
+/// usage anchor plus unanchored tail, preventing both double-counting when the
+/// prefix is unchanged and blind spots when instructions, diffs, or tools grow
+/// mid-session. When no baseline was recorded, the estimate still never falls
+/// below the current fixed prefix plus the unanchored tail.
+pub fn estimate_context_tokens_for_model_with_prefix_growth(
+    messages: &[Message],
+    structural_prefix_tokens: u64,
+    current_fixed_prefix_tokens: u64,
+    anchor_fixed_prefix_tokens: Option<u64>,
+    model: &RuntimeString,
+) -> u64 {
+    for i in (0..messages.len()).rev() {
+        if let Message::Assistant(a) = &messages[i] {
+            if let Some(usage) = &a.usage {
+                let tail = estimate_messages_tokens(&messages[i + 1..]);
+                let anchored_base = tokens_from_usage(usage).saturating_add(tail);
+                let anchored = match anchor_fixed_prefix_tokens {
+                    Some(anchor) => anchored_base
+                        .saturating_add(current_fixed_prefix_tokens.saturating_sub(anchor)),
+                    None => anchored_base.max(current_fixed_prefix_tokens.saturating_add(tail)),
+                };
+                if a.model == *model {
+                    return anchored;
+                }
+                let structural =
+                    structural_prefix_tokens.saturating_add(estimate_messages_tokens(messages));
+                return anchored.max(structural);
+            }
+        }
+    }
+    structural_prefix_tokens.saturating_add(estimate_messages_tokens(messages))
+}
+
+/// Model-agnostic counterpart of
+/// [`estimate_context_tokens_for_model_with_prefix_growth`] for canonical
+/// histories where workspace instructions are counted inside `prefix_tokens`
+/// rather than embedded in `messages`.
+pub fn estimate_context_tokens_with_prefix_growth(
+    messages: &[Message],
+    prefix_tokens: u64,
+    anchor_prefix_tokens: Option<u64>,
+) -> u64 {
+    for i in (0..messages.len()).rev() {
+        if let Message::Assistant(a) = &messages[i] {
+            if let Some(usage) = &a.usage {
+                let tail = estimate_messages_tokens(&messages[i + 1..]);
+                let anchored_base = tokens_from_usage(usage).saturating_add(tail);
+                return match anchor_prefix_tokens {
+                    Some(anchor) => {
+                        anchored_base.saturating_add(prefix_tokens.saturating_sub(anchor))
+                    }
+                    None => anchored_base.max(prefix_tokens.saturating_add(tail)),
+                };
+            }
+        }
+    }
+    prefix_tokens.saturating_add(estimate_messages_tokens(messages))
+}
+
 /// Rough token cost of the request's fixed prefix: the rendered system prompt and
 /// the tool schemas the model is shown. Both are re-sent on every request and both
 /// are counted by the provider, so an estimate that omits them understates the
@@ -553,5 +625,125 @@ mod tests {
             assistant("second", Some(usage(9000, 50, None))),
         ];
         assert_eq!(estimate_context_tokens(&messages), 9050);
+    }
+
+    #[test]
+    fn prefix_growth_adds_only_positive_delta_on_same_model_anchor() {
+        let model = RuntimeString::from("m1");
+        let messages = vec![
+            user("seed"),
+            Message::Assistant(AssistantMessage {
+                uuid: "a".into(),
+                content: vec![ContentBlock::Text(TextBlock {
+                    text: "reply".into(),
+                    citations: None,
+                    harness_envelope: None,
+                    message_id: None,
+                    phase: None,
+                })],
+                model: model.clone(),
+                usage: Some(usage(10_000, 200, None)),
+            }),
+            user("x".repeat(400)), // +100 tail tokens
+        ];
+        // Unchanged prefix: no double-counting of baseline prefix tokens.
+        assert_eq!(
+            estimate_context_tokens_for_model_with_prefix_growth(
+                &messages,
+                1_500,
+                1_500,
+                Some(1_500),
+                &model,
+            ),
+            10_200 + 100
+        );
+        // Shrinking prefix: never reduces below usage anchor + tail.
+        assert_eq!(
+            estimate_context_tokens_for_model_with_prefix_growth(
+                &messages,
+                800,
+                800,
+                Some(1_500),
+                &model,
+            ),
+            10_200 + 100
+        );
+        // Growing prefix (e.g. expanded workspace instructions or dynamic tools): adds exact delta.
+        assert_eq!(
+            estimate_context_tokens_for_model_with_prefix_growth(
+                &messages,
+                21_500,
+                21_500,
+                Some(1_500),
+                &model,
+            ),
+            10_200 + 100 + 20_000
+        );
+    }
+
+    #[test]
+    fn missing_anchor_baseline_floors_at_current_prefix_plus_tail() {
+        let model = RuntimeString::from("m1");
+        let messages = vec![
+            user("seed"),
+            Message::Assistant(AssistantMessage {
+                uuid: "a".into(),
+                content: vec![ContentBlock::Text(TextBlock {
+                    text: "reply".into(),
+                    citations: None,
+                    harness_envelope: None,
+                    message_id: None,
+                    phase: None,
+                })],
+                model: model.clone(),
+                usage: Some(usage(2_000, 100, None)),
+            }),
+            user("y".repeat(400)), // +100 tail tokens
+        ];
+        // When anchor_fixed_prefix_tokens is unknown (None), a prefix much larger than the old
+        // usage anchor still bounds the estimate safely from below.
+        assert_eq!(
+            estimate_context_tokens_for_model_with_prefix_growth(
+                &messages, 15_000, 15_000, None, &model,
+            ),
+            15_000 + 100
+        );
+        // When current prefix is modest, the usage anchor + tail still governs.
+        assert_eq!(
+            estimate_context_tokens_for_model_with_prefix_growth(&messages, 500, 500, None, &model,),
+            2_100 + 100
+        );
+    }
+
+    #[test]
+    fn cross_model_switch_takes_upper_bound_with_prefix_growth() {
+        let model_a = RuntimeString::from("m1");
+        let model_b = RuntimeString::from("m2");
+        let messages = vec![
+            user("seed"),
+            Message::Assistant(AssistantMessage {
+                uuid: "a".into(),
+                content: vec![ContentBlock::Text(TextBlock {
+                    text: "reply".into(),
+                    citations: None,
+                    harness_envelope: None,
+                    message_id: None,
+                    phase: None,
+                })],
+                model: model_a,
+                usage: Some(usage(10_000, 100, None)),
+            }),
+            user("z".repeat(400)),
+        ];
+        // Switching to a different model still captures prefix growth and never drops below
+        // structural estimation.
+        let estimated = estimate_context_tokens_for_model_with_prefix_growth(
+            &messages,
+            18_000,
+            18_000,
+            Some(2_000),
+            &model_b,
+        );
+        assert_eq!(estimated, 10_100 + 100 + 16_000);
     }
 }

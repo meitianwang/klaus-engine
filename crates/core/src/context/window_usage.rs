@@ -11,6 +11,7 @@ pub struct WindowUsageState {
     pub active_tokens: Option<u64>,
     pub prefill_input_tokens: Option<u64>,
     pub window_number: u64,
+    pub anchor_prefix_tokens: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -52,6 +53,10 @@ impl ContextWindowUsage {
         self.state.lock().unwrap().prefill_input_tokens
     }
 
+    pub fn anchor_prefix(&self) -> Option<u64> {
+        self.state.lock().unwrap().anchor_prefix_tokens
+    }
+
     pub async fn mark_full(&self, capacity: u64) {
         self.update(|state| state.active_tokens = Some(capacity))
             .await;
@@ -61,6 +66,7 @@ impl ContextWindowUsage {
         self.update(|state| {
             state.active_tokens = Some(active_tokens);
             state.prefill_input_tokens = None;
+            state.anchor_prefix_tokens = None;
             state.window_number = state.window_number.saturating_add(1);
         })
         .await;
@@ -70,6 +76,27 @@ impl ContextWindowUsage {
         self.update(|state| {
             state.prefill_input_tokens.get_or_insert(input_tokens);
             state.active_tokens = Some(active_tokens);
+        })
+        .await;
+    }
+
+    pub async fn observe_with_prefix(
+        &self,
+        input_tokens: u64,
+        active_tokens: u64,
+        anchor_prefix_tokens: u64,
+    ) {
+        self.update(|state| {
+            state.prefill_input_tokens.get_or_insert(input_tokens);
+            state.active_tokens = Some(active_tokens);
+            state.anchor_prefix_tokens = Some(anchor_prefix_tokens);
+        })
+        .await;
+    }
+
+    pub async fn observe_anchor_prefix(&self, anchor_prefix_tokens: u64) {
+        self.update(|state| {
+            state.anchor_prefix_tokens = Some(anchor_prefix_tokens);
         })
         .await;
     }
@@ -109,6 +136,12 @@ pub fn encode(state: &WindowUsageState) -> RuntimeJson {
             RuntimeJson::String(tokens.to_string().into()),
         );
     }
+    if let Some(tokens) = state.anchor_prefix_tokens {
+        value.insert(
+            "anchorPrefixTokens",
+            RuntimeJson::String(tokens.to_string().into()),
+        );
+    }
     RuntimeJson::Object(value)
 }
 
@@ -137,6 +170,7 @@ pub fn restore(items: &[RolloutItem], capacity: u64) -> WindowUsageState {
                 active_tokens: number("activeTokens"),
                 prefill_input_tokens: number("prefillInputTokens"),
                 window_number: number("windowNumber").unwrap_or(0),
+                anchor_prefix_tokens: number("anchorPrefixTokens"),
             };
         }
         // Upgrade the previous checkpoint format without retaining a second pressure policy.
@@ -193,6 +227,7 @@ mod tests {
             active_tokens: Some(9_007_199_254_740_993),
             prefill_input_tokens: Some(9_007_199_254_740_991),
             window_number: 12,
+            anchor_prefix_tokens: Some(9_007_199_254_740_989),
         };
         let item = RolloutItem::Event(EventItem {
             event: WINDOW_USAGE_EVENT.into(),

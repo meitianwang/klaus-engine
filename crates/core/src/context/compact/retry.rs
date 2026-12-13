@@ -37,7 +37,11 @@ where
         }
         let Some(delay) = result.diagnostics.iter().find_map(|diagnostic| {
             if diagnostic.stage != CompactionDiagnosticStage::Summary
-                || diagnostic.kind == CompactionDiagnosticKind::PromptTooLong
+                || matches!(
+                    diagnostic.kind,
+                    CompactionDiagnosticKind::PromptTooLong
+                        | CompactionDiagnosticKind::OutputTruncated
+                )
             {
                 return None;
             }

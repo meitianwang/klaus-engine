@@ -381,7 +381,7 @@ fn failed(events: &[EngineEvent]) -> bool {
 }
 
 #[tokio::test]
-async fn an_upstream_overflow_ends_the_turn_and_forces_the_next_turn_to_compact() {
+async fn an_upstream_overflow_recovers_in_place_within_the_same_turn() {
     let fixture = Fixture::new(
         State {
             reject_normal: true,
@@ -391,24 +391,7 @@ async fn an_upstream_overflow_ends_the_turn_and_forces_the_next_turn_to_compact(
     )
     .await;
     let first = fixture.run().await;
-    assert!(failed(&first));
-    assert_eq!(fixture.trace(), ["normal"]);
-    assert_eq!(
-        fixture.session.context_snapshot().window_state,
-        ContextWindowState::OverLimit
-    );
-    let full = fixture.session.context_snapshot();
-    assert_eq!(
-        full.total_tokens, full.context_window,
-        "A provider overflow marks the current window full"
-    );
-    assert_eq!(
-        full.token_totals,
-        Default::default(),
-        "The active-window marker must not invent billed usage"
-    );
-    let next = fixture.run().await;
-    assert!(!failed(&next), "{next:?}");
+    assert!(!failed(&first), "{first:?}");
     assert_eq!(fixture.trace(), ["normal", "summary", "normal"]);
     assert_ne!(
         fixture.session.context_snapshot().window_state,
@@ -422,6 +405,7 @@ async fn overflow_pressure_survives_restart_and_clears_only_after_a_committed_su
     let mut fixture = Fixture::new(
         State {
             reject_normal: true,
+            summary_failures: usize::MAX,
             ..Default::default()
         },
         true,
@@ -433,6 +417,7 @@ async fn overflow_pressure_survives_restart_and_clears_only_after_a_committed_su
         fixture.session.context_snapshot().window_state,
         ContextWindowState::OverLimit
     );
+    fixture.state.lock().unwrap().summary_failures = 0;
     assert!(!failed(&fixture.run().await));
     fixture.resume().await;
     assert_ne!(
@@ -466,13 +451,12 @@ async fn transient_summary_failures_retry_finitely_before_normal_inference() {
     let fixture = Fixture::new(
         State {
             reject_normal: true,
+            summary_failures: 2,
             ..Default::default()
         },
         true,
     )
     .await;
-    assert!(failed(&fixture.run().await));
-    fixture.state.lock().unwrap().summary_failures = 2;
     let events = fixture.run().await;
     assert!(!failed(&events), "{events:?}");
     assert_eq!(
@@ -487,16 +471,18 @@ async fn exhausted_summary_attempts_end_the_unfinished_turn_and_keep_pressure() 
     let fixture = Fixture::new(
         State {
             reject_normal: true,
+            summary_failures: usize::MAX,
             ..Default::default()
         },
         true,
     )
     .await;
-    assert!(failed(&fixture.run().await));
-    fixture.state.lock().unwrap().summary_failures = usize::MAX;
     let original = fixture.session.history();
     let events = fixture.run().await;
-    assert!(events.iter().any(|e| matches!(e, EngineEvent::TurnFailed { error, .. } if error.message.contains("Context compaction failed"))), "{events:?}");
+    assert!(
+        events.iter().any(|e| matches!(e, EngineEvent::TurnFailed { error, .. } if error.provider_kind == Some(ProviderErrorKind::PromptTooLong))),
+        "{events:?}"
+    );
     let trace = fixture.trace();
     assert_eq!(trace.iter().filter(|kind| **kind == "normal").count(), 1);
     assert!(trace.iter().filter(|kind| **kind == "summary").count() <= 6);
@@ -518,13 +504,12 @@ async fn an_incomplete_summary_never_allows_an_ordinary_retry() {
     let fixture = Fixture::new(
         State {
             reject_normal: true,
+            summary_pending: true,
             ..Default::default()
         },
         true,
     )
     .await;
-    assert!(failed(&fixture.run().await));
-    fixture.state.lock().unwrap().summary_pending = true;
     let events = fixture.run().await;
     assert!(failed(&events));
     assert_eq!(
@@ -582,20 +567,23 @@ async fn rollback_invalidates_persisted_pressure_for_the_discarded_input() {
     let mut fixture = Fixture::new(
         State {
             reject_normal: true,
+            summary_failures: usize::MAX,
             ..Default::default()
         },
         true,
     )
     .await;
     assert!(failed(&fixture.run().await));
+    fixture.state.lock().unwrap().summary_failures = 0;
     fixture.session.rollback(1).await.unwrap();
     fixture.resume().await;
     assert_ne!(
         fixture.session.context_snapshot().window_state,
         ContextWindowState::OverLimit
     );
+    let before = fixture.trace().len();
     assert!(!failed(&fixture.run().await));
-    assert_eq!(fixture.trace(), ["normal", "normal"]);
+    assert_eq!(&fixture.trace()[before..], ["normal"]);
     fixture.close().await;
 }
 
@@ -604,12 +592,14 @@ async fn a_successful_manual_summary_clears_the_overflow_pressure() {
     let fixture = Fixture::new(
         State {
             reject_normal: true,
+            summary_failures: usize::MAX,
             ..Default::default()
         },
         true,
     )
     .await;
     assert!(failed(&fixture.run().await));
+    fixture.state.lock().unwrap().summary_failures = 0;
     let result = fixture.session.compact(None).await.unwrap();
     assert!(result.compacted, "{result:?}");
     assert_ne!(
@@ -633,7 +623,6 @@ async fn a_pending_foreground_compaction_hook_remains_cancellable() {
         true,
     )
     .await;
-    assert!(failed(&fixture.run().await));
     let original = fixture.session.history();
     let started = fixture.state.lock().unwrap().hook_started.clone();
     let turn = fixture.session.run_streamed(
@@ -652,6 +641,10 @@ async fn a_pending_foreground_compaction_hook_remains_cancellable() {
         .unwrap();
     assert!(
         events.iter().any(|event| matches!(
+            event,
+            EngineEvent::TurnFailed { error, .. }
+                if error.provider_kind == Some(ProviderErrorKind::PromptTooLong)
+        ) || matches!(
             event,
             EngineEvent::TurnCompleted {
                 stop_reason: TerminalReason::Aborted,

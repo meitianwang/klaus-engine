@@ -77,7 +77,8 @@ use super::MAX_TURN_PDF_DOCUMENTS;
 use crate::context::instruction_policy::is_workspace_instruction_projection;
 use crate::context::tokens::invalidate_context_usage;
 use crate::context::tokens::{
-    estimate_context_tokens_for_model, estimate_context_tokens_with_prefix,
+    estimate_context_tokens_for_model_with_prefix_growth, estimate_context_tokens_with_prefix,
+    estimate_context_tokens_with_prefix_growth,
 };
 use crate::context::total_tokens_reminder::render_total_tokens_reminder;
 use crate::engine::async_queue::AsyncQueue;
@@ -729,6 +730,11 @@ async fn run_turn(
         _ => None,
     });
     let mut has_attempted_reactive_compact = false;
+    let mut last_anchor_prefix_tokens = shared
+        .params
+        .context_window
+        .as_ref()
+        .and_then(|state| state.anchor_prefix());
     let mut turn_count: u32 = 0;
     // Successful tool continuations only: retries and text-only resamples do
     // not mean work has begun. This survives compaction and resets each run.
@@ -1205,6 +1211,7 @@ async fn run_turn(
             _ => None,
         });
         if !prediction_query
+            && !has_attempted_reactive_compact
             && !run_turn_compaction_check(
                 &shared,
                 &cwd,
@@ -1216,6 +1223,7 @@ async fn run_turn(
                 effective_max_output,
                 &mut messages,
                 &mut prepared,
+                &mut last_anchor_prefix_tokens,
             )
             .await
         {
@@ -1381,11 +1389,13 @@ async fn run_turn(
                         &prepared.profile,
                         &mut messages,
                         fixed_prefix_tokens(&prepared.request),
+                        effective_anchor_prefix_tokens(&shared, last_anchor_prefix_tokens),
                         CompactionPhase::Recovery,
                     )
                     .await
                     {
                         Ok(_) => {
+                            last_anchor_prefix_tokens = None;
                             if !refresh_captured_system_prompt(&shared, &mut system_prompt).await {
                                 emit_preparation_aborted(&shared, final_usage.clone());
                                 return;
@@ -1500,11 +1510,15 @@ async fn run_turn(
                         );
                         return;
                     }
-                    if !private_review && e.kind == ProviderErrorKind::PromptTooLong {
+                    let config = shared.config();
+                    if !private_review
+                        && e.kind == ProviderErrorKind::PromptTooLong
+                        && (config.compaction_disabled || !config.auto_compaction)
+                    {
                         emit_provider_failure(
                             &shared,
-                            e,
-                            "context-window-full-next-turn-compaction-required",
+                            enrich_prompt_too_long_error(e, &prepared.request, &config),
+                            "reactive-compaction-disabled",
                         );
                         return;
                     }
@@ -1513,13 +1527,30 @@ async fn run_turn(
                     } else {
                         has_attempted_reactive_compact
                     } {
-                        emit_provider_failure(&shared, e, "reactive-attempt-exhausted");
+                        emit_provider_failure(
+                            &shared,
+                            enrich_prompt_too_long_error(e, &prepared.request, &config),
+                            "reactive-attempt-exhausted",
+                        );
                         return;
                     }
                     if !shared.deps().compactor.reactive_enabled() {
-                        emit_provider_failure(&shared, e, "reactive-compaction-disabled");
+                        emit_provider_failure(
+                            &shared,
+                            enrich_prompt_too_long_error(e, &prepared.request, &config),
+                            "reactive-compaction-disabled",
+                        );
                         return;
                     }
+                    let before_recovery_total = crate::context::tokens::estimate_prefix_tokens(
+                        &prepared.request.system,
+                        &prepared.request.tools,
+                    )
+                    .saturating_add(
+                        crate::context::tokens::estimate_messages_tokens(
+                            &prepared.request.messages,
+                        ),
+                    );
                     if cold_switch_rate_limit_recovery {
                         shared
                             .deps()
@@ -1547,6 +1578,7 @@ async fn run_turn(
                         &prepared.profile,
                         &mut messages,
                         fixed_prefix_tokens(&prepared.request),
+                        effective_anchor_prefix_tokens(&shared, last_anchor_prefix_tokens),
                         CompactionPhase::Recovery,
                     )
                     .await;
@@ -1555,14 +1587,15 @@ async fn run_turn(
                         return;
                     }
                     if let Err(reason) = recovered {
+                        let error = enrich_prompt_too_long_error(e, &prepared.request, &config);
                         match reason {
                             CompactionFailure::Aborted => {
                                 emit_compaction_failure(&shared, CompactionFailure::Aborted);
                             }
                             CompactionFailure::Local(reason) => {
-                                emit_provider_failure(&shared, e, reason)
+                                emit_provider_failure(&shared, error, reason)
                             }
-                            CompactionFailure::Service(error) => {
+                            CompactionFailure::Service(service_error) => {
                                 if shared
                                     .params
                                     .agent_type
@@ -1571,20 +1604,65 @@ async fn run_turn(
                                 {
                                     shared.q.push(EngineEvent::TurnFailed {
                                         inference: None,
-                                        error,
+                                        error: service_error,
                                     });
                                 } else {
-                                    emit_provider_failure(&shared, e, error.message);
+                                    emit_provider_failure(&shared, error, service_error.message);
                                 }
                             }
                         }
                         return;
                     }
+                    last_anchor_prefix_tokens = None;
                     if !refresh_captured_system_prompt(&shared, &mut system_prompt).await {
                         emit_preparation_aborted(&shared, final_usage.clone());
                         return;
                     }
-                    // A 413 is recovery inside this step, not a fresh admission.
+                    if !private_review && e.kind == ProviderErrorKind::PromptTooLong {
+                        let post_recovery = shared.prepare(
+                            &messages,
+                            &system_prompt,
+                            effective_max_output,
+                            &tool_specs,
+                            Some(&turn_override),
+                        );
+                        let after_recovery_total = crate::context::tokens::estimate_prefix_tokens(
+                            &post_recovery.request.system,
+                            &post_recovery.request.tools,
+                        )
+                        .saturating_add(
+                            crate::context::tokens::estimate_messages_tokens(
+                                &post_recovery.request.messages,
+                            ),
+                        );
+                        let current_config = shared.config();
+                        let usable_window =
+                            crate::context::compact::policy::usable_context_window(&current_config);
+                        if after_recovery_total >= before_recovery_total
+                            && after_recovery_total >= usable_window
+                        {
+                            if let Some(window) = &shared.params.context_window {
+                                window
+                                    .mark_full(
+                                        crate::context::compact::window::actual_model_window(
+                                            &current_config,
+                                        ),
+                                    )
+                                    .await;
+                            }
+                            emit_provider_failure(
+                                &shared,
+                                enrich_prompt_too_long_error(
+                                    e,
+                                    &post_recovery.request,
+                                    &current_config,
+                                ),
+                                "reactive-compaction-insufficient-space",
+                            );
+                            return;
+                        }
+                    }
+                    // A 413 or PromptTooLong recovery retries inside this step, not a fresh admission.
                     retrying_step = true;
                     continue;
                 }
@@ -1667,12 +1745,22 @@ async fn run_turn(
         // The authoritative usage is carried on the assistant message itself.
         if let Some(usage) = &usage {
             final_usage = Some(usage.clone());
-            if !prediction_query && shared.params.on_message.is_none() {
+            if !prediction_query {
+                let current_prefix = fixed_prefix_tokens(&prepared.request);
+                last_anchor_prefix_tokens = Some(current_prefix);
                 if let Some(window) = &shared.params.context_window {
-                    let active = crate::context::tokens::tokens_from_usage(usage);
-                    window
-                        .observe(active.saturating_sub(usage.output_tokens), active)
-                        .await;
+                    if shared.params.on_message.is_none() {
+                        let active = crate::context::tokens::tokens_from_usage(usage);
+                        window
+                            .observe_with_prefix(
+                                active.saturating_sub(usage.output_tokens),
+                                active,
+                                current_prefix,
+                            )
+                            .await;
+                    } else {
+                        window.observe_anchor_prefix(current_prefix).await;
+                    }
                 }
             }
         }
@@ -2217,8 +2305,15 @@ async fn run_turn(
         // race the next user turn or replace a conversation after cancellation.
         let config = shared.config();
         let prefix_tokens = fixed_prefix_tokens(&prepared.request);
-        let estimate =
-            estimate_context_tokens_for_model(&messages, prefix_tokens, &prepared.request.model);
+        let anchor_prefix_tokens =
+            effective_anchor_prefix_tokens(&shared, last_anchor_prefix_tokens);
+        let estimate = estimate_context_tokens_for_model_with_prefix_growth(
+            &messages,
+            prefix_tokens,
+            prefix_tokens,
+            anchor_prefix_tokens,
+            &prepared.request.model,
+        );
         let active = shared
             .params
             .context_window
@@ -2280,6 +2375,7 @@ async fn run_turn(
                 &summary_request.profile,
                 &mut messages,
                 fixed_prefix_tokens(&summary_request.request),
+                effective_anchor_prefix_tokens(&shared, last_anchor_prefix_tokens),
                 CompactionPhase::AfterTurn,
             )
             .await
@@ -2744,6 +2840,56 @@ fn emit_preflight_compaction_failure(shared: &Arc<Shared>, reason: RuntimeString
     });
 }
 
+fn enrich_prompt_too_long_error(
+    mut error: crate::types::errors::ProviderError,
+    request: &crate::types::provider::ModelRequest,
+    config: &crate::schemas::config::ResolvedConfig,
+) -> crate::types::errors::ProviderError {
+    if error.kind != ProviderErrorKind::PromptTooLong {
+        return error;
+    }
+    let instruction_tokens = super::request::workspace_instruction_tokens(request);
+    if instruction_tokens == 0 {
+        return error;
+    }
+    let usable = crate::context::compact::policy::usable_context_window(config);
+    let non_instruction_tokens: u64 = request
+        .messages
+        .iter()
+        .filter(|message| !is_workspace_instruction_projection(message))
+        .map(crate::context::tokens::estimate_message_tokens)
+        .sum();
+    let fixed_prefix = fixed_prefix_tokens(request);
+    let instructions_fill_window = instruction_tokens.saturating_mul(2) >= usable
+        || (instruction_tokens >= non_instruction_tokens && fixed_prefix >= usable);
+    if !instructions_fill_window {
+        return error;
+    }
+    const HINT: &str = "Workspace instruction files (such as AGENTS.md) occupy most of the context window and are re-sent after compaction; shorten them before retrying.";
+    if error
+        .message
+        .try_to_utf8()
+        .is_ok_and(|text| text.contains(HINT))
+    {
+        return error;
+    }
+    error.message = if error.message.is_empty() {
+        RuntimeString::from(HINT)
+    } else {
+        concat_runtime_strings(&[error.message, " ".into(), HINT.into()])
+    };
+    error
+}
+
+fn effective_anchor_prefix_tokens(shared: &Shared, turn_anchor_prefix: Option<u64>) -> Option<u64> {
+    shared
+        .params
+        .context_window
+        .as_ref()
+        .and_then(|state| state.anchor_prefix())
+        .or(turn_anchor_prefix)
+}
+
 /// Prepare the current conversation before every normal sampling request.
 #[allow(clippy::too_many_arguments)]
 async fn run_turn_compaction_check(
@@ -2757,6 +2903,7 @@ async fn run_turn_compaction_check(
     effective_max_output: u64,
     messages: &mut Vec<Message>,
     prepared: &mut PreparedModelRequest,
+    last_anchor_prefix_tokens: &mut Option<u64>,
 ) -> bool {
     let migration = tokio::select! {
         biased;
@@ -2773,9 +2920,16 @@ async fn run_turn_compaction_check(
             return false;
         }
     };
+    if migrated {
+        *last_anchor_prefix_tokens = None;
+    }
 
     let prefix_tokens = fixed_prefix_tokens(&prepared.request);
-    let estimate = super::request::rendered_context_tokens(&prepared.request);
+    let anchor_prefix_tokens = effective_anchor_prefix_tokens(shared, *last_anchor_prefix_tokens);
+    let estimate = super::request::rendered_context_tokens_with_prefix_growth(
+        &prepared.request,
+        anchor_prefix_tokens,
+    );
     let active = shared
         .params
         .context_window
@@ -2815,6 +2969,7 @@ async fn run_turn_compaction_check(
                 messages,
                 &prepared.request,
                 prefix_tokens,
+                anchor_prefix_tokens,
                 cwd,
                 thread_id,
             );
@@ -2832,7 +2987,9 @@ async fn run_turn_compaction_check(
             )
             .await
             {
-                Some(Ok(())) => {}
+                Some(Ok(())) => {
+                    *last_anchor_prefix_tokens = None;
+                }
                 Some(Err(failure)) => {
                     emit_compaction_failure(shared, failure);
                     return false;
@@ -2854,6 +3011,7 @@ async fn run_turn_compaction_check(
                         &prepared.profile,
                         messages,
                         prefix_tokens,
+                        anchor_prefix_tokens,
                         CompactionPhase::BeforeRequest,
                     )
                     .await
@@ -2861,6 +3019,7 @@ async fn run_turn_compaction_check(
                         emit_compaction_failure(shared, error);
                         return false;
                     }
+                    *last_anchor_prefix_tokens = None;
                 }
             }
             if !refresh_captured_system_prompt(shared, system_prompt).await {
@@ -2877,6 +3036,7 @@ async fn run_turn_compaction_check(
         }
     }
     let prefix_tokens = fixed_prefix_tokens(&prepared.request);
+    let reminder_anchor_prefix = effective_anchor_prefix_tokens(shared, *last_anchor_prefix_tokens);
     apply_total_tokens_reminder(
         shared,
         system_prompt,
@@ -2886,6 +3046,7 @@ async fn run_turn_compaction_check(
         messages,
         prepared,
         prefix_tokens,
+        reminder_anchor_prefix,
     );
     true
 }
@@ -2909,11 +3070,17 @@ fn apply_total_tokens_reminder(
     messages: &[Message],
     prepared: &mut PreparedModelRequest,
     prefix_tokens: u64,
+    anchor_prefix_tokens: Option<u64>,
 ) {
     let config = &shared.config();
     system_prompt.retain(|part| part.name != TOTAL_TOKENS_PART);
-    let estimate =
-        estimate_context_tokens_for_model(messages, prefix_tokens, &prepared.request.model);
+    let estimate = estimate_context_tokens_for_model_with_prefix_growth(
+        messages,
+        prefix_tokens,
+        prefix_tokens,
+        anchor_prefix_tokens,
+        &prepared.request.model,
+    );
     let used = shared
         .params
         .context_window
@@ -3718,6 +3885,7 @@ async fn run_turn_compact(
     profile: &ProviderBehaviorProfile,
     messages: &mut Vec<Message>,
     prefix_tokens: u64,
+    anchor_prefix_tokens: Option<u64>,
     phase: CompactionPhase,
 ) -> Result<(), CompactionFailure> {
     if shared.params.signal.is_cancelled() {
@@ -3781,7 +3949,11 @@ async fn run_turn_compact(
             match phase {
                 CompactionPhase::BeforeRequest => preflight_compaction::compact(
                     shared, &compactable, instructions.as_ref(),
-                    estimate_context_tokens_with_prefix(messages, prefix_tokens),
+                    estimate_context_tokens_with_prefix_growth(
+                        messages,
+                        prefix_tokens,
+                        anchor_prefix_tokens,
+                    ),
                 ).await,
                 CompactionPhase::Recovery => shared.deps().compactor.reactive_compact(
                     &compactable, &config, instructions.as_ref(),
@@ -4209,6 +4381,7 @@ fn maybe_arm_compaction_precompute(
     messages: &[Message],
     request: &crate::types::provider::ModelRequest,
     prefix_tokens: u64,
+    anchor_prefix_tokens: Option<u64>,
     cwd: &RuntimePath,
     thread_id: &RuntimeString,
 ) {
@@ -4302,9 +4475,11 @@ fn maybe_arm_compaction_precompute(
         agent_key,
         session_id: thread_id.clone(),
         pre_compact_tokens: crate::context::tokens::estimate_context_tokens(&compactable),
-        estimated_tokens: estimate_context_tokens_for_model(
+        estimated_tokens: estimate_context_tokens_for_model_with_prefix_growth(
             messages,
             prefix_tokens,
+            prefix_tokens,
+            anchor_prefix_tokens,
             &request.model,
         ),
         snapshot: compactable,

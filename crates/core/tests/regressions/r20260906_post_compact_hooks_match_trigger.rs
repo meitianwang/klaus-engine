@@ -322,29 +322,14 @@ async fn assert_session_hooks(path: Path, succeed: bool) {
     );
     let (manual_outcome, turn_outcome) = match path {
         Path::Manual => (Some(session.compact(None).await), None),
-        Path::Proactive | Path::Reactive => {
-            if matches!(path, Path::Reactive) {
-                let first = session
-                    .run(Input::Text("begin".into()), TurnOptions::default())
-                    .await;
-                assert_eq!(
-                    first.error.as_ref().unwrap().provider_kind,
-                    Some(ProviderErrorKind::PromptTooLong)
-                );
-                assert!(
-                    calls.lock().unwrap().is_empty(),
-                    "No compaction runs in the rejected turn"
-                );
-            }
-            (
-                None,
-                Some(
-                    session
-                        .run(Input::Text("continue".into()), TurnOptions::default())
-                        .await,
-                ),
-            )
-        }
+        Path::Proactive | Path::Reactive => (
+            None,
+            Some(
+                session
+                    .run(Input::Text("continue".into()), TurnOptions::default())
+                    .await,
+            ),
+        ),
     };
     session.shutdown_and_wait().await.unwrap();
     process.shutdown().await.unwrap();
@@ -355,12 +340,19 @@ async fn assert_session_hooks(path: Path, succeed: bool) {
     }
     if let Some(outcome) = turn_outcome {
         let expected_stop = if !succeed {
-            assert!(outcome
-                .error
-                .as_ref()
-                .unwrap()
-                .message
-                .contains("Context compaction failed"));
+            if matches!(path, Path::Proactive) {
+                assert!(outcome
+                    .error
+                    .as_ref()
+                    .unwrap()
+                    .message
+                    .contains("Context compaction failed"));
+            } else {
+                assert_eq!(
+                    outcome.error.as_ref().unwrap().provider_kind,
+                    Some(ProviderErrorKind::PromptTooLong)
+                );
+            }
             TerminalReason::Error
         } else {
             TerminalReason::Completed
@@ -375,7 +367,7 @@ async fn assert_session_hooks(path: Path, succeed: bool) {
     let expected_compactor_calls = match path {
         Path::Manual => [1, 0, 0],
         Path::Proactive => [0, 1, 0],
-        Path::Reactive => [0, 1, 0],
+        Path::Reactive => [0, 0, 1],
     };
     assert_eq!(compactor_calls, expected_compactor_calls, "{path:?}");
     let expected_provider_calls = match path {

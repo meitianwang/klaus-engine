@@ -649,7 +649,7 @@ impl Compactor for RecoveryCompactor {
 }
 
 #[tokio::test]
-async fn payload_413_defers_compaction_until_the_next_turn_on_the_smaller_target() {
+async fn payload_413_recovers_in_place_on_pinned_snapshot_before_next_turn_switches_target() {
     let compactor = Arc::new(RecoveryCompactor::default());
     let fixture = Fixture::new(Some(compactor.clone()));
     fixture.a.enqueue(Reply::Text, None);
@@ -657,6 +657,7 @@ async fn payload_413_defers_compaction_until_the_next_turn_on_the_smaller_target
     fixture.requests.lock().unwrap().clear();
     let failed = Arc::new(Gate::default());
     fixture.a.enqueue(Reply::TooLarge, Some(failed.clone()));
+    fixture.a.enqueue(Reply::Text, None);
     let task = fixture.start(None);
     failed.wait().await;
     fixture.begin("payload-b");
@@ -674,64 +675,32 @@ async fn payload_413_defers_compaction_until_the_next_turn_on_the_smaller_target
         )
         .unwrap();
     failed.release.notify_one();
-    let rejected = fixture.finish(task).await;
-    assert!(
-        rejected.iter().any(|event| matches!(event,
-            EngineEvent::TurnFailed { error, .. }
-                if error.provider_kind == Some(ProviderErrorKind::PromptTooLong)
-        )),
-        "{rejected:?}"
-    );
-    assert!(
-        !rejected.iter().any(|event| matches!(
-            event,
-            EngineEvent::TurnCompleted {
-                stop_reason: TerminalReason::Completed,
-                ..
-            }
-        )),
-        "an upstream overflow must finish the unfinished turn: {rejected:?}"
-    );
-    assert_eq!(fixture.requests.lock().unwrap().len(), 1);
-    assert!(
-        compactor.observed.lock().unwrap().is_empty(),
-        "the rejected request must not trigger a same-turn summary or resend"
-    );
-    let first_starts = starts(&rejected);
-    assert_eq!(first_starts.len(), 1);
-    identity(&first_starts[0], 0, "snapshot-a", "custom", None);
+    let recovered = fixture.finish(task).await;
+    completed(&recovered);
+    let first_starts = starts(&recovered);
+    assert_eq!(first_starts.len(), 2);
+    for request in &first_starts {
+        identity(request, 0, "snapshot-a", "custom", None);
+    }
+    let observed = compactor.observed.lock().unwrap().clone();
+    assert_eq!(observed.len(), 1);
+    assert_eq!(observed[0].model, "snapshot-a");
 
-    fixture.b.enqueue(Reply::Tool, None);
-    fixture.b.enqueue(Reply::Text, None);
-    let next = fixture.start(None);
-    fixture.tool.gate.wait().await;
+    let sent_after_recovery = fixture.requests.lock().unwrap().clone();
     assert_eq!(
-        fixture
-            .requests
-            .lock()
-            .unwrap()
+        sent_after_recovery
             .iter()
             .map(|(label, _)| label.as_str())
             .collect::<Vec<_>>(),
-        vec!["a", "b"]
+        vec!["a", "a"]
     );
-    fixture.tool.gate.release.notify_one();
-    let events = fixture.finish(next).await;
-    completed(&events);
-    let sent = fixture.requests.lock().unwrap().clone();
-    assert_eq!(
-        sent.iter()
-            .map(|(label, _)| label.as_str())
-            .collect::<Vec<_>>(),
-        vec!["a", "b", "b"]
-    );
-    let before = sent[0]
+    let before = sent_after_recovery[0]
         .1
         .messages
         .iter()
         .filter(|message| !is_skill_catalog_context(message))
         .collect::<Vec<_>>();
-    let resumed = sent[1]
+    let resumed = sent_after_recovery[1]
         .1
         .messages
         .iter()
@@ -744,10 +713,7 @@ async fn payload_413_defers_compaction_until_the_next_turn_on_the_smaller_target
     assert_eq!(boundary.summary, "Continue this exact turn");
     let old_users = before
         .iter()
-        .filter(|message| {
-            matches!(message,
-        Message::User(user) if user.is_meta != Some(true))
-        })
+        .filter(|message| matches!(message, Message::User(user) if user.is_meta != Some(true)))
         .collect::<Vec<_>>();
     assert!(!old_users.is_empty());
     for message in &old_users {
@@ -756,14 +722,6 @@ async fn payload_413_defers_compaction_until_the_next_turn_on_the_smaller_target
             "retained user identity must survive: {message:?}"
         );
     }
-    assert_eq!(
-        resumed
-            .iter()
-            .filter(|message| matches!(message,
-        Message::User(user) if user.is_meta != Some(true)))
-            .count(),
-        old_users.len() + 1
-    );
     assert!(before
         .iter()
         .any(|message| matches!(message, Message::Assistant(_))));
@@ -771,7 +729,7 @@ async fn payload_413_defers_compaction_until_the_next_turn_on_the_smaller_target
         .iter()
         .filter(|message| matches!(message, Message::Assistant(_)))
         .all(|message| !resumed.contains(message)));
-    let catalog_contexts = sent[1]
+    let catalog_contexts = sent_after_recovery[1]
         .1
         .messages
         .iter()
@@ -786,15 +744,33 @@ async fn payload_413_defers_compaction_until_the_next_turn_on_the_smaller_target
     assert!(catalog_text
         .text
         .ends_with("No skills are currently available. Previous skill listings no longer apply."));
-    assert_eq!(sent[1].1.model, "snapshot-b");
-    assert_eq!(sent[1].1.max_output_tokens, 1_536);
-    let observed = compactor.observed.lock().unwrap().clone();
-    assert_eq!(observed.len(), 1);
-    assert_eq!(observed[0].model, "snapshot-b");
+
+    fixture.b.enqueue(Reply::Tool, None);
+    fixture.b.enqueue(Reply::Text, None);
+    let next = fixture.start(None);
+    fixture.tool.gate.wait().await;
     assert_eq!(
-        observed[0].model_source.as_ref().unwrap().source.as_deref(),
-        Some("local")
+        fixture
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(label, _)| label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a", "a", "b"]
     );
+    fixture.tool.gate.release.notify_one();
+    let events = fixture.finish(next).await;
+    completed(&events);
+    let sent = fixture.requests.lock().unwrap().clone();
+    assert_eq!(
+        sent.iter()
+            .map(|(label, _)| label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a", "a", "b", "b"]
+    );
+    assert_eq!(sent[2].1.model, "snapshot-b");
+    assert_eq!(sent[2].1.max_output_tokens, 1_536);
     let requests = starts(&events);
     assert_eq!(requests.len(), 2);
     for request in &requests {

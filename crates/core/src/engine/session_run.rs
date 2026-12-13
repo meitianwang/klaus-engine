@@ -1928,6 +1928,7 @@ impl Session {
                             rec.prefix_tokens,
                         ));
                         window.prefill_input_tokens = None;
+                        window.anchor_prefix_tokens = None;
                         window.window_number = window.window_number.saturating_add(1);
                         records.push(crate::schemas::rollout::RolloutItem::Event(
                             crate::schemas::rollout::EventItem {

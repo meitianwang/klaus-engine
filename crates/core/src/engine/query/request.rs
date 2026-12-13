@@ -1274,19 +1274,38 @@ pub(super) fn rendered_context_tokens(request: &ModelRequest) -> u64 {
     )
 }
 
-/// Workspace instructions are deliberately projected into request-local user
-/// messages. Their role does not make them removable conversation history.
-pub(super) fn fixed_prefix_tokens(request: &ModelRequest) -> u64 {
-    let instructions = request
+/// Count the fully rendered request including any positive fixed-prefix growth
+/// since the last authoritative `usage` anchor.
+pub(super) fn rendered_context_tokens_with_prefix_growth(
+    request: &ModelRequest,
+    anchor_prefix_tokens: Option<u64>,
+) -> u64 {
+    crate::context::tokens::estimate_context_tokens_for_model_with_prefix_growth(
+        &request.messages,
+        crate::context::tokens::estimate_prefix_tokens(&request.system, &request.tools),
+        fixed_prefix_tokens(request),
+        anchor_prefix_tokens,
+        &request.model,
+    )
+}
+
+/// Token estimate for request-local workspace instruction projections only.
+pub(super) fn workspace_instruction_tokens(request: &ModelRequest) -> u64 {
+    request
         .messages
         .iter()
         .filter(|message| {
             crate::context::instruction_policy::is_workspace_instruction_projection(message)
         })
         .map(crate::context::tokens::estimate_message_tokens)
-        .sum::<u64>();
+        .sum()
+}
+
+/// Workspace instructions are deliberately projected into request-local user
+/// messages. Their role does not make them removable conversation history.
+pub(super) fn fixed_prefix_tokens(request: &ModelRequest) -> u64 {
     crate::context::tokens::estimate_prefix_tokens(&request.system, &request.tools)
-        .saturating_add(instructions)
+        .saturating_add(workspace_instruction_tokens(request))
 }
 
 /// Project capability omissions only into the request, never rewrite history.

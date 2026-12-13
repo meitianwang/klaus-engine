@@ -347,6 +347,7 @@ impl Session {
                 let mut state = self.turn.context_window_usage.lock_recover();
                 state.active_tokens = Some(active_tokens);
                 state.prefill_input_tokens = None;
+                state.anchor_prefix_tokens = None;
                 state.window_number = state.window_number.saturating_add(1);
                 state.clone()
             };

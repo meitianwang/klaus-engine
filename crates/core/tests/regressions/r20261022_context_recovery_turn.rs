@@ -426,22 +426,24 @@ async fn a_refreshed_prefix_reaches_the_provider_after_a_completed_checkpoint() 
 }
 
 #[tokio::test]
-async fn authoritative_usage_and_prefix_growth_do_not_manufacture_a_window_failure() {
+async fn authoritative_usage_and_prefix_growth_trigger_compaction_without_manufacturing_a_window_failure(
+) {
     let (events, requests, _, summary_calls) = run(Case::AnchoredPrefixGrowth).await;
     assert_eq!(requests.len(), 2);
-    assert_eq!(summary_calls, 0);
+    assert_eq!(summary_calls, 1);
     assert!(estimate_prefix_tokens(&requests[0].system, &requests[0].tools) < BUDGET);
     assert!(estimate_prefix_tokens(&requests[1].system, &requests[1].tools) > BUDGET);
     assert!(requests[1]
         .messages
         .iter()
-        .any(|message| matches!(message, Message::Assistant(assistant)
-        if assistant.usage.as_ref().is_some_and(|usage| usage.input_tokens == 100))));
+        .any(|message| matches!(message, Message::CompactBoundary(_))));
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, EngineEvent::Compaction { .. })));
     assert!(
-        !events.iter().any(|event| matches!(
-            event,
-            EngineEvent::TurnFailed { .. } | EngineEvent::Compaction { .. }
-        )),
+        !events
+            .iter()
+            .any(|event| matches!(event, EngineEvent::TurnFailed { .. })),
         "{events:?}"
     );
 }

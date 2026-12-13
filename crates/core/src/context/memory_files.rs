@@ -38,6 +38,55 @@ const MEMORY_INSTRUCTION_PROMPT: &str =
 /// The including file is depth 0; an include at depth ≥ 5 is refused.
 const MAX_INCLUDE_DEPTH: usize = 5;
 
+/// Maximum characters retained from a single instruction file when assembling
+/// the session instruction block. Oversized files keep their head and point
+/// the model at `read` for the remainder.
+pub const MAX_INSTRUCTION_FILE_CHARS: usize = 40_000;
+
+/// Maximum cumulative characters retained across all instruction files in one
+/// session instruction block.
+pub const MAX_TOTAL_INSTRUCTION_CHARS: usize = 64_000;
+
+/// Character budgets applied when assembling instruction files into context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InstructionBudget {
+    pub max_file_chars: usize,
+    pub max_total_chars: usize,
+}
+
+impl Default for InstructionBudget {
+    fn default() -> Self {
+        Self {
+            max_file_chars: MAX_INSTRUCTION_FILE_CHARS,
+            max_total_chars: MAX_TOTAL_INSTRUCTION_CHARS,
+        }
+    }
+}
+
+/// Reason an instruction file was truncated or omitted during assembly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstructionTruncationReason {
+    FileLimit,
+    TotalBudget,
+}
+
+/// Diagnostic warning emitted when an instruction file exceeds a budget limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstructionTruncationWarning {
+    pub path: RuntimePath,
+    pub kept_chars: usize,
+    pub total_chars: usize,
+    pub next_line: usize,
+    pub reason: InstructionTruncationReason,
+}
+
+/// Assembled instruction text together with any truncation warnings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssembledMemory {
+    pub text: RuntimeString,
+    pub warnings: Vec<InstructionTruncationWarning>,
+}
+
 fn decode_provider_unit_enum<T: Copy>(
     value: &RuntimeJson,
     variants: &[RuntimeEnumVariant<'_>],
@@ -1920,14 +1969,13 @@ pub async fn get_memory_file_list_with_timeout(
     // `find_git_roots` owns the large `run_git` process future. Keep that state
     // off the caller's async stack: `load_memory_files` is awaited directly by
     // session/test futures that otherwise inherit the whole process buffer.
-    let roots = bounded_step!("git_roots", Box::pin(find_git_roots(process, cwd_runtime))).map(
-        |roots| {
+    let roots =
+        bounded_step!("git_roots", Box::pin(find_git_roots(process, cwd_runtime))).map(|roots| {
             (
                 runtime_path_to_memory_host(&roots.toplevel),
                 runtime_path_to_memory_host(&roots.canonical),
             )
-        },
-    );
+        });
     let is_nested_worktree = match &roots {
         Some((toplevel, canonical)) => {
             normalize_path_for_comparison(toplevel) != normalize_path_for_comparison(canonical)
@@ -2018,27 +2066,191 @@ fn describe(memory_type: MemoryType) -> &'static str {
     }
 }
 
-/// Assemble the loaded files into one block: preamble + per-file headers.
-pub fn assemble_memory(files: &[MemoryFileInfo]) -> RuntimeString {
+/// Keep at most `max_chars` leading characters without splitting a UTF-8
+/// scalar value (or a valid UTF-16 surrogate pair when the string contains
+/// lone surrogates). Returns `(head, kept_chars, total_chars, next_line)`.
+fn truncate_instruction_head(
+    content: &RuntimeString,
+    max_chars: usize,
+) -> (RuntimeString, usize, usize, usize) {
+    if let Ok(utf8) = content.try_to_utf8() {
+        let total_chars = utf8.chars().count();
+        if total_chars <= max_chars {
+            return (content.clone(), total_chars, total_chars, 1);
+        }
+        if max_chars == 0 {
+            return (RuntimeString::default(), 0, total_chars, 1);
+        }
+        let cut_byte = utf8
+            .char_indices()
+            .nth(max_chars)
+            .map_or(utf8.len(), |(idx, _)| idx);
+        let head = &utf8[..cut_byte];
+        let next_line = head.bytes().filter(|&b| b == b'\n').count() + 1;
+        return (RuntimeString::from(head), max_chars, total_chars, next_line);
+    }
+
+    let units = content.as_utf16();
+    let total_units = units.len();
+    if total_units <= max_chars {
+        return (content.clone(), total_units, total_units, 1);
+    }
+    if max_chars == 0 {
+        return (RuntimeString::default(), 0, total_units, 1);
+    }
+    let mut cut = max_chars;
+    if cut > 0
+        && cut < total_units
+        && (0xD800..=0xDBFF).contains(&units[cut - 1])
+        && (0xDC00..=0xDFFF).contains(&units[cut])
+    {
+        cut -= 1;
+    }
+    let head_units = &units[..cut];
+    let next_line = head_units
+        .iter()
+        .filter(|&&unit| unit == u16::from(b'\n'))
+        .count()
+        + 1;
+    (
+        RuntimeString::from_utf16(head_units.to_vec()),
+        cut,
+        total_units,
+        next_line,
+    )
+}
+
+fn format_truncation_notice(
+    path: &RuntimePath,
+    kept_chars: usize,
+    total_chars: usize,
+    next_line: usize,
+    budget: InstructionBudget,
+    reason: InstructionTruncationReason,
+) -> RuntimeString {
+    if kept_chars == 0 {
+        RuntimeString::from(format!(
+            "[Instruction file omitted ({total_chars} chars; session instruction budget of {} chars reached). Use `read` on ",
+            budget.max_total_chars
+        ))
+        .concat(path.as_runtime_string())
+        .concat(&RuntimeString::from(
+            " with `offset: 1` and a `limit` to inspect it in segments if needed.]",
+        ))
+    } else {
+        let limit_detail = match reason {
+            InstructionTruncationReason::FileLimit => {
+                format!("per-file limit {} chars", budget.max_file_chars)
+            }
+            InstructionTruncationReason::TotalBudget => {
+                format!(
+                    "session instruction budget of {} chars reached",
+                    budget.max_total_chars
+                )
+            }
+        };
+        RuntimeString::from(format!(
+            "[Instruction file truncated: kept first {kept_chars} of {total_chars} chars ({limit_detail}). Use `read` on "
+        ))
+        .concat(path.as_runtime_string())
+        .concat(&RuntimeString::from(format!(
+            " with `offset: {next_line}` and a `limit` to inspect the remaining sections if needed.]"
+        )))
+    }
+}
+
+/// Assemble the loaded files into one block while enforcing per-file and
+/// session-total character budgets. Oversized files keep their head on safe
+/// character boundaries and include a segmented `read` hint plus warnings.
+pub fn assemble_memory_with_budget(
+    files: &[MemoryFileInfo],
+    budget: InstructionBudget,
+) -> AssembledMemory {
     let mut memories: Vec<RuntimeString> = Vec::new();
+    let mut warnings: Vec<InstructionTruncationWarning> = Vec::new();
+    let mut remaining = budget.max_total_chars;
+
     for file in files {
         if file.content.is_empty() {
             continue;
         }
+        let trimmed = trim_runtime(&file.content);
+        let remaining_before = remaining;
+        let cap = budget.max_file_chars.min(remaining_before);
+        let (head, kept_chars, total_chars, next_line) = truncate_instruction_head(&trimmed, cap);
+        remaining = remaining.saturating_sub(kept_chars);
+
+        let body = if kept_chars < total_chars {
+            let reason =
+                if remaining_before < budget.max_file_chars && total_chars > remaining_before {
+                    InstructionTruncationReason::TotalBudget
+                } else {
+                    InstructionTruncationReason::FileLimit
+                };
+            let path_display = file
+                .path
+                .as_runtime_string()
+                .try_to_utf8()
+                .unwrap_or_else(|_| "<non-utf8-path>".to_string());
+            tracing::warn!(
+                path = %path_display,
+                kept_chars,
+                total_chars,
+                next_line,
+                max_file_chars = budget.max_file_chars,
+                max_total_chars = budget.max_total_chars,
+                reason = ?reason,
+                "instruction file exceeded context budget; truncated head"
+            );
+            warnings.push(InstructionTruncationWarning {
+                path: file.path.clone(),
+                kept_chars,
+                total_chars,
+                next_line,
+                reason,
+            });
+            let notice = format_truncation_notice(
+                &file.path,
+                kept_chars,
+                total_chars,
+                next_line,
+                budget,
+                reason,
+            );
+            if kept_chars == 0 {
+                notice
+            } else {
+                head.concat(&RuntimeString::from("\n\n")).concat(&notice)
+            }
+        } else {
+            head
+        };
+
         memories.push(
             RuntimeString::from("Contents of ")
                 .concat(file.path.as_runtime_string())
                 .concat(&RuntimeString::from(describe(file.memory_type)))
                 .concat(&RuntimeString::from(":\n\n"))
-                .concat(&trim_runtime(&file.content)),
+                .concat(&body),
         );
     }
     if memories.is_empty() {
-        return RuntimeString::default();
+        return AssembledMemory {
+            text: RuntimeString::default(),
+            warnings,
+        };
     }
-    RuntimeString::from(MEMORY_INSTRUCTION_PROMPT)
-        .concat(&RuntimeString::from("\n\n"))
-        .concat(&runtime_join(memories, "\n\n"))
+    AssembledMemory {
+        text: RuntimeString::from(MEMORY_INSTRUCTION_PROMPT)
+            .concat(&RuntimeString::from("\n\n"))
+            .concat(&runtime_join(memories, "\n\n")),
+        warnings,
+    }
+}
+
+/// Assemble the loaded files into one block: preamble + per-file headers.
+pub fn assemble_memory(files: &[MemoryFileInfo]) -> RuntimeString {
+    assemble_memory_with_budget(files, InstructionBudget::default()).text
 }
 
 /// Load + assemble the tiered memory block for a session (the system-prompt `memory` part).
@@ -2559,5 +2771,112 @@ mod tests {
             get_memory_file_list_with_timeout(&process, &cwd, &opts, std::time::Duration::ZERO)
                 .await;
         assert!(list.is_empty());
+    }
+
+    #[test]
+    fn assemble_memory_within_budget_emits_no_warnings_or_notices() {
+        let files = vec![MemoryFileInfo {
+            path: RuntimePath::from("/proj/AGENTS.md"),
+            memory_type: MemoryType::Project,
+            content: RuntimeString::from("Keep responses concise."),
+            globs: None,
+            parent: None,
+        }];
+        let assembled = assemble_memory_with_budget(
+            &files,
+            InstructionBudget {
+                max_file_chars: 1_000,
+                max_total_chars: 2_000,
+            },
+        );
+        assert!(assembled.warnings.is_empty());
+        let text = assembled.text.try_to_utf8().unwrap();
+        assert!(text.contains("Keep responses concise."));
+        assert!(!text.contains("truncated"));
+    }
+
+    #[test]
+    fn assemble_memory_truncates_oversized_single_file_preserving_utf8_cjk_boundaries() {
+        let line = "中文指令内容测试😀\n";
+        let content = line.repeat(20); // 200 Unicode scalar values, 20 lines
+        let files = vec![MemoryFileInfo {
+            path: RuntimePath::from("/proj/AGENTS.md"),
+            memory_type: MemoryType::Project,
+            content: RuntimeString::from(content.as_str()),
+            globs: None,
+            parent: None,
+        }];
+        let assembled = assemble_memory_with_budget(
+            &files,
+            InstructionBudget {
+                max_file_chars: 55,
+                max_total_chars: 500,
+            },
+        );
+        assert_eq!(assembled.warnings.len(), 1);
+        let warning = &assembled.warnings[0];
+        assert_eq!(warning.reason, InstructionTruncationReason::FileLimit);
+        assert_eq!(warning.total_chars, 199);
+        assert_eq!(warning.kept_chars, 55);
+        assert_eq!(warning.next_line, 6);
+        let text = assembled.text.try_to_utf8().expect("valid UTF-8");
+        assert!(text.contains("中文指令内容测试😀"));
+        assert!(text.contains("read"));
+        assert!(text.contains("offset: 6"));
+        assert!(text.contains("/proj/AGENTS.md"));
+        assert!(!text.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn assemble_memory_enforces_total_budget_and_emits_omission_stub_for_overflow_files() {
+        let files = vec![
+            MemoryFileInfo {
+                path: RuntimePath::from("/proj/a/AGENTS.md"),
+                memory_type: MemoryType::Project,
+                content: RuntimeString::from("A".repeat(40)),
+                globs: None,
+                parent: None,
+            },
+            MemoryFileInfo {
+                path: RuntimePath::from("/proj/b/AGENTS.md"),
+                memory_type: MemoryType::Project,
+                content: RuntimeString::from("第一行\n第二行\n第三行\n第四行\n第五行\n".repeat(4)),
+                globs: None,
+                parent: None,
+            },
+            MemoryFileInfo {
+                path: RuntimePath::from("/proj/c/AGENTS.md"),
+                memory_type: MemoryType::Project,
+                content: RuntimeString::from("SHOULD-BE-OMITTED"),
+                globs: None,
+                parent: None,
+            },
+        ];
+        let assembled = assemble_memory_with_budget(
+            &files,
+            InstructionBudget {
+                max_file_chars: 100,
+                max_total_chars: 60,
+            },
+        );
+        assert_eq!(assembled.warnings.len(), 2);
+        assert_eq!(
+            assembled.warnings[0].reason,
+            InstructionTruncationReason::TotalBudget
+        );
+        assert_eq!(assembled.warnings[0].kept_chars, 20);
+        assert_eq!(
+            assembled.warnings[1].reason,
+            InstructionTruncationReason::TotalBudget
+        );
+        assert_eq!(assembled.warnings[1].kept_chars, 0);
+        assert_eq!(assembled.warnings[1].next_line, 1);
+
+        let text = assembled.text.try_to_utf8().unwrap();
+        assert!(text.contains(&"A".repeat(40)));
+        assert!(text.contains("第一行\n第二行"));
+        assert!(!text.contains("SHOULD-BE-OMITTED"));
+        assert!(text.contains("/proj/c/AGENTS.md"));
+        assert!(text.contains("offset: 1"));
     }
 }

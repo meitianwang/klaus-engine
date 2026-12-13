@@ -13457,6 +13457,7 @@ async fn precompute_arms_invisibly_and_applies_at_the_boundary() {
         active_tokens: Some(8_000),
         prefill_input_tokens: None,
         window_number: 0,
+        anchor_prefix_tokens: None,
     }));
     let window = precompute_window(window_state.clone());
     let mut config = crate::schemas::config::default_config();
@@ -13581,6 +13582,7 @@ async fn precompute_falls_back_to_synchronous_when_the_boundary_is_gone() {
         active_tokens: Some(8_000),
         prefill_input_tokens: None,
         window_number: 0,
+        anchor_prefix_tokens: None,
     }));
     let window = precompute_window(window_state.clone());
     let mut config = crate::schemas::config::default_config();
@@ -13670,6 +13672,7 @@ async fn precompute_stays_inert_until_the_config_enables_it() {
         active_tokens: Some(8_000),
         prefill_input_tokens: None,
         window_number: 0,
+        anchor_prefix_tokens: None,
     }));
     let window = precompute_window(window_state.clone());
     let mut config = crate::schemas::config::default_config();

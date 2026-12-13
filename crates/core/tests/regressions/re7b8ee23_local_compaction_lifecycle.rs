@@ -530,7 +530,12 @@ async fn failed_or_unterminated_text_never_replaces_original_history() {
         assert_eq!(result.messages, original, "{failure}");
         assert_eq!(result.freed_tokens, 0, "{failure}");
         assert!(!result.diagnostics.is_empty(), "{failure}");
-        assert_eq!(requests.lock().unwrap().len(), 1, "{failure}");
+        let expected_requests = if failure == "empty-limit" { 2 } else { 1 };
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            expected_requests,
+            "{failure}"
+        );
     }
 }
 
@@ -564,7 +569,7 @@ async fn output_limited_text_replaces_history_with_an_explicit_degradation() {
         result.diagnostics[0].kind,
         CompactionDiagnosticKind::OutputTruncated
     );
-    assert_eq!(requests.lock().unwrap().len(), 1);
+    assert_eq!(requests.lock().unwrap().len(), 3);
 }
 
 #[tokio::test(start_paused = true)]
