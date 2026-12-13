@@ -411,6 +411,7 @@ mod tests {
             tool_use_id: id.into(),
             content: vec![OutputBlock::Text(text(body))],
             is_error: false,
+            skipped: false,
             tool_kind: None,
             native_tool_output: None,
             output: None,

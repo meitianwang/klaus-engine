@@ -505,6 +505,7 @@ fn initial_history(many_users: bool) -> Vec<Message> {
             tool_use_id: "prior-tool".into(),
             content: vec![OutputBlock::Text(text(RETAINED_TOOL))],
             is_error: false,
+            skipped: false,
             tool_kind: None,
             native_tool_output: None,
             output: None,

@@ -381,6 +381,7 @@ pub(super) async fn dispatch_tool_calls(
     let mut results: Vec<ToolResultMessage> = Vec::new();
     let mut post_result_notices: Vec<RuntimeString> = Vec::new();
     let mut handled: HashSet<RuntimeString> = HashSet::new();
+    let mut paused_for_user_input = false;
 
     for group in &groups {
         if let Some(request) = shared.advisor_request.lock_recover().as_mut() {
@@ -410,6 +411,12 @@ pub(super) async fn dispatch_tool_calls(
             handled.insert(call.visible.id.clone());
             results.push(dispatched.message);
             post_result_notices.extend(dispatched.post_result_notices);
+            if is_blocking_question_tool(&call.internal_name)
+                && !shared.params.signal.is_cancelled()
+            {
+                paused_for_user_input = true;
+                break;
+            }
         } else {
             // Promise.all starts every sibling before observing the first
             // rejection, and rejecting one promise does not cancel the rest.
@@ -515,12 +522,17 @@ pub(super) async fn dispatch_tool_calls(
         }
     }
 
-    // Synthesize tool_result for any tool_use left unhandled (abort).
+    // Synthesize tool_result for any tool_use left unhandled (either skipped
+    // after a blocking user-input pause, or interrupted by turn cancellation).
     for call in calls {
         if handled.contains(&call.visible.id) {
             continue;
         }
-        results.push(interrupted_tool_result(shared, call).await);
+        if paused_for_user_input && !shared.params.signal.is_cancelled() {
+            results.push(skipped_after_question_tool_result(shared, call).await);
+        } else {
+            results.push(interrupted_tool_result(shared, call).await);
+        }
     }
 
     let profile = &calls
@@ -634,6 +646,7 @@ async fn recorded_server_tool_search_result(
         tool_use_id: call.visible.id.clone(),
         content: vec![text_out_exact(note)],
         is_error: false,
+        skipped: false,
         tool_kind: Some(crate::types::provider::ProviderToolCallKind::ServerToolSearch),
         native_tool_output: call.server_output.clone(),
         output: None,
@@ -664,9 +677,67 @@ async fn interrupted_tool_result(
         tool_use_id: call.visible.id.clone(),
         content: render_interrupted_tool_result_content(&call.visible.name, &call.profile),
         is_error: true,
+        skipped: false,
         tool_kind: call.visible.tool_kind,
         native_tool_output: None,
         output: None,
+        extra_user_blocks: None,
+    }
+}
+
+pub(crate) const SKIPPED_AFTER_USER_INPUT_MESSAGE: &str = "Tool call skipped because the turn paused for user input before this call ran. It was not executed and had no side effects; review the user's response and call it again if still needed.";
+
+/// Blocking question tools pause the turn for an interactive user answer and
+/// must stop any remaining sibling tool calls emitted in the same assistant
+/// response. Non-blocking background question tools (`ask_user_async`) are
+/// deliberately excluded so independent sibling work continues uninterrupted.
+pub(super) fn is_blocking_question_tool(internal_name: &RuntimeString) -> bool {
+    internal_name == "ask_user" || internal_name == "request_user_input"
+}
+
+async fn skipped_after_question_tool_result(
+    shared: &Arc<Shared>,
+    call: &ResolvedToolCall,
+) -> ToolResultMessage {
+    let note = RuntimeString::from(SKIPPED_AFTER_USER_INPUT_MESSAGE);
+    let mut output_object = RuntimeObject::new();
+    output_object.insert("skipped", RuntimeJson::Bool(true));
+    output_object.insert("message", RuntimeJson::String(note.clone()));
+    let structured_output = RuntimeJson::Object(output_object);
+    if !call.suppresses_own_lifecycle() {
+        let persistence = record_tool_lifecycle(
+            shared,
+            call,
+            ToolLifecyclePhase::Completed,
+            Some(call.initial_internal_input.clone()),
+            Some(false),
+            None,
+        )
+        .await;
+        if let Err(error) = persistence {
+            report_tool_persistence_failure(shared, &error);
+        }
+        shared.q.push(EngineEvent::ItemCompleted {
+            inference: None,
+            item: ThreadItem::ToolCall {
+                id: call.visible.id.clone(),
+                tool_name: call.internal_name.clone(),
+                arguments: call.initial_internal_input.clone(),
+                result: Some(structured_output.clone()),
+                error: None,
+                status: ItemStatus::Completed,
+            },
+        });
+    }
+    ToolResultMessage {
+        uuid: (shared.deps.uuid)().into(),
+        tool_use_id: call.visible.id.clone(),
+        content: vec![text_out_exact(note)],
+        is_error: false,
+        skipped: true,
+        tool_kind: call.visible.tool_kind,
+        native_tool_output: None,
+        output: Some(structured_output),
         extra_user_blocks: None,
     }
 }
@@ -720,9 +791,10 @@ fn group_by_concurrency(
     let mut groups: Vec<Vec<ResolvedToolCall>> = Vec::new();
     let mut current: Vec<ResolvedToolCall> = Vec::new();
     for call in calls {
-        let safe = find_runtime_tool(tools, &call.internal_name)
-            .map(|tool| safe_is_concurrency_safe(tool.as_ref(), &call.initial_internal_input))
-            .unwrap_or(false);
+        let safe = !is_blocking_question_tool(&call.internal_name)
+            && find_runtime_tool(tools, &call.internal_name)
+                .map(|tool| safe_is_concurrency_safe(tool.as_ref(), &call.initial_internal_input))
+                .unwrap_or(false);
         if safe {
             current.push(call.clone());
         } else {
@@ -1882,6 +1954,7 @@ fn execute_tool_call_body(
                         tool_use_id: call.visible.id.clone(),
                         content,
                         is_error,
+                        skipped: false,
                         tool_kind: result_tool_kind,
                         native_tool_output,
                         output: Some(result.serializable.output.clone()),
@@ -2741,6 +2814,7 @@ pub(super) async fn error_result(
         tool_use_id: call.visible.id.clone(),
         content,
         is_error: true,
+        skipped: false,
         tool_kind: call.visible.tool_kind,
         native_tool_output: None,
         output: None,

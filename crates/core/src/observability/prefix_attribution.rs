@@ -367,6 +367,7 @@ mod tests {
                     tool_use_id: "call-1".into(),
                     content: Vec::new(),
                     is_error: false,
+                    skipped: false,
                     tool_kind: None,
                     native_tool_output: None,
                     output: None,

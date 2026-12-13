@@ -1207,6 +1207,7 @@ async fn anthropic_defer_loading_400_downgrades_to_direct_tools_and_omits_search
                 },
             )],
             is_error: false,
+            skipped: false,
             tool_kind: Some(ProviderToolCallKind::ToolSearch),
             native_tool_output: Some(
                 runtime_json::parse(&RuntimeString::from("{\"matched\":[\"deferred_probe\"]}"))

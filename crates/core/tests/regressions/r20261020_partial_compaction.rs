@@ -164,6 +164,7 @@ async fn empty_invalid_or_split_exchange_selections_keep_history_without_a_reque
             tool_use_id: "read".into(),
             content: vec![OutputBlock::Text(text("Read output."))],
             is_error: false,
+            skipped: false,
             tool_kind: None,
             native_tool_output: None,
             output: None,

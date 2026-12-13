@@ -1415,11 +1415,15 @@ fn project_messages(
             }
             "tool_result" => {
                 let tool_id = scalar(field(message, "toolUseId"))?.unwrap_or_default();
-                output.push(object! {
+                let mut item = object! {
                     "type" => "functionCallOutput", "id" => id, "callId" => &tool_id, "name" => calls.get(&tool_id),
                     "namespace" => RuntimeJson::Null, "output" => result_output(message)?, "content" => field(message, "content"),
                     "extraUserBlocks" => field(message, "extraUserBlocks"), "isError" => field(message, "isError"),
-                });
+                };
+                if field(message, "skipped").as_bool() == Some(true) {
+                    set(&mut item, "skipped", RuntimeJson::Bool(true));
+                }
+                output.push(item);
             }
             "_item" => output.push(field(message, "item").clone()),
             "compact_boundary" => output.push(object! { "type" => "contextCompaction", "id" => id, "summary" => field(message, "summary") }),
@@ -1460,9 +1464,19 @@ fn project_call(
     cwd: &RuntimeString,
     turn_status: &str,
 ) -> Result<RuntimeJson, String> {
-    let success = result.map(|result| field(result, "isError").as_bool() != Some(true));
+    let skipped = result.is_some_and(|result| {
+        field(result, "skipped").as_bool() == Some(true)
+            || field(field(result, "_inspectionOutput"), "skipped").as_bool() == Some(true)
+    });
+    let success = if skipped {
+        None
+    } else {
+        result.map(|result| field(result, "isError").as_bool() != Some(true))
+    };
     let phase = lifecycle.map(|row| field(row, "phase"));
-    let status = if phase.is_some_and(|phase| is(phase, "cancelled")) {
+    let status = if skipped {
+        "skipped"
+    } else if phase.is_some_and(|phase| is(phase, "cancelled")) {
         "interrupted"
     } else if success == Some(false) {
         "failed"
@@ -1577,7 +1591,14 @@ fn project_live_item(item: &RuntimeJson, cwd: &RuntimeString) -> Result<RuntimeJ
             Ok(item)
         }
         "tool_call" => {
-            let result = object! { "isError" => is(field(item, "status"), "failed"), "_inspectionOutput" => field(item, "result"), "content" => Vec::<RuntimeJson>::new() };
+            let skipped = !is(field(item, "status"), "failed")
+                && field(field(item, "result"), "skipped").as_bool() == Some(true);
+            let result = object! {
+                "isError" => is(field(item, "status"), "failed"),
+                "skipped" => skipped,
+                "_inspectionOutput" => field(item, "result"),
+                "content" => Vec::<RuntimeJson>::new(),
+            };
             let has_result =
                 is(field(item, "status"), "completed") || is(field(item, "status"), "failed");
             let scalar_id = id.try_to_utf8().map_err(|error| error.to_string())?;
@@ -2263,5 +2284,63 @@ mod live_output_tests {
         assert!(snapshot["s"].iter().any(|row| row["text"]
             .as_string()
             .is_some_and(|text| text == "complete reasoning")));
+    }
+
+    #[test]
+    fn thread_read_projects_skipped_tool_results_and_live_items_neutrally() {
+        let skipped_result = runtime(json!({
+            "type": "tool_result",
+            "uuid": "r1",
+            "toolUseId": "c1",
+            "content": [{"type": "text", "text": "Tool call skipped."}],
+            "isError": false,
+            "skipped": true,
+        }));
+        let projected_call = project_call(
+            "c1",
+            &"edit".into(),
+            &runtime(json!({"file_path": "a.rs"})),
+            Some(&skipped_result),
+            None,
+            &"/tmp".into(),
+            "completed",
+        )
+        .unwrap();
+        assert_eq!(projected_call["status"].as_string().unwrap(), "skipped");
+        assert!(projected_call["success"].is_null());
+
+        let live_item = runtime(json!({
+            "id": "c2",
+            "type": "tool_call",
+            "toolName": "bash",
+            "arguments": {"command": "echo hi"},
+            "result": {"skipped": true, "message": "Tool call skipped."},
+            "status": "completed",
+        }));
+        let projected_live = project_live_item(&live_item, &"/tmp".into()).unwrap();
+        assert_eq!(projected_live["status"].as_string().unwrap(), "skipped");
+
+        let assistant = runtime(json!({
+            "type": "assistant",
+            "uuid": "a1",
+            "content": [
+                {"type": "tool_use", "id": "c1", "name": "edit", "input": {"file_path": "a.rs"}}
+            ],
+        }));
+        let tools = HashMap::new();
+        let projected_messages = project_messages(
+            &[assistant, skipped_result],
+            &tools,
+            &"/tmp".into(),
+            "completed",
+            None,
+        )
+        .unwrap();
+        let output_item = projected_messages
+            .iter()
+            .find(|row| row["type"].as_string().is_some_and(|t| t == "functionCallOutput"))
+            .expect("functionCallOutput item");
+        assert_eq!(output_item["isError"], RuntimeJson::Bool(false));
+        assert_eq!(output_item["skipped"], RuntimeJson::Bool(true));
     }
 }

@@ -1816,6 +1816,7 @@ mod tests {
             tool_use_id: format!("call-{id}").into(),
             content: vec![OutputBlock::Text(block)],
             is_error: false,
+            skipped: false,
             tool_kind: None,
             native_tool_output: None,
             output: None,

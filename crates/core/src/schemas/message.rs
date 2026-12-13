@@ -183,6 +183,11 @@ pub struct ToolResultMessage {
     pub tool_use_id: RuntimeString,
     pub content: Vec<OutputBlock>,
     pub is_error: bool,
+    /// True when the engine deliberately skipped this tool call without running
+    /// it (for example, after an earlier blocking question tool in the same
+    /// assistant message paused the turn for user input). Omitted on disk when
+    /// false so existing rollouts stay unchanged.
+    pub skipped: bool,
     pub tool_kind: Option<ProviderToolCallKind>,
     pub native_tool_output: Option<RuntimeJson>,
     /// Non-persisted structured output kept in-memory so reentrant tool bridges
@@ -328,6 +333,7 @@ impl ToolResultMessage {
             tool_use_id,
             content,
             is_error,
+            skipped,
             tool_kind,
             native_tool_output,
             output: _,
@@ -338,6 +344,9 @@ impl ToolResultMessage {
         object.field("toolUseId", tool_use_id)?;
         object.field("content", content)?;
         object.field("isError", is_error)?;
+        if *skipped {
+            object.field("skipped", skipped)?;
+        }
         if !ProviderToolCallKind::is_implicit(tool_kind) {
             object.field("toolKind", tool_kind)?;
         }
@@ -356,6 +365,7 @@ impl ToolResultMessage {
             tool_use_id: object.required("toolUseId", &[])?,
             content: object.required("content", &[])?,
             is_error: object.required("isError", &[])?,
+            skipped: object.optional::<bool>("skipped", &[])?.unwrap_or(false),
             tool_kind: object.optional("toolKind", &[])?,
             native_tool_output: object.optional("nativeToolOutput", &[])?,
             output: None,
@@ -581,6 +591,7 @@ mod tests {
                 phase: None,
             })],
             is_error: false,
+            skipped: false,
             tool_kind,
             native_tool_output: None,
             output: None,
@@ -694,6 +705,28 @@ mod tests {
                 present
             );
         }
+    }
+
+    #[test]
+    fn tool_result_skipped_flag_round_trips_and_omits_false() {
+        let normal = result(None);
+        let normal_encoded = runtime_codec::encode_value(&normal).unwrap();
+        assert!(normal_encoded.get("skipped").is_none());
+        let normal_decoded =
+            runtime_codec::decode_value::<ToolResultMessage>(&normal_encoded).unwrap();
+        assert!(!normal_decoded.skipped);
+
+        let skipped = ToolResultMessage {
+            skipped: true,
+            ..result(None)
+        };
+        let skipped_encoded = runtime_codec::encode_value(&skipped).unwrap();
+        assert_eq!(skipped_encoded.get("skipped"), Some(&RuntimeJson::Bool(true)));
+        let skipped_decoded =
+            runtime_codec::decode_value::<ToolResultMessage>(&skipped_encoded).unwrap();
+        assert!(skipped_decoded.skipped);
+        assert!(!skipped_decoded.is_error);
+        assert_eq!(skipped_decoded, skipped);
     }
 
     #[test]

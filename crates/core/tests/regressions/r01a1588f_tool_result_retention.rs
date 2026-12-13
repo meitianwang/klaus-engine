@@ -47,6 +47,7 @@ fn result(id: &str, body: impl Into<RuntimeString>) -> Message {
         tool_use_id: id.into(),
         content: content(body),
         is_error: false,
+        skipped: false,
         output: None,
         extra_user_blocks: None,
         tool_kind: None,

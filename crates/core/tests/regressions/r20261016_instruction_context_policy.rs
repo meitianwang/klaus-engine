@@ -71,6 +71,7 @@ fn history() -> Vec<Message> {
             tool_use_id: "read-call".into(),
             content: vec![OutputBlock::Text(text("original result".into()))],
             is_error: false,
+            skipped: false,
             tool_kind: None,
             native_tool_output: None,
             output: None,

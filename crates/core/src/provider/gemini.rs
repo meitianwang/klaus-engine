@@ -4782,6 +4782,7 @@ mod tests {
                 uuid: "r1".into(),
                 tool_use_id: "tu_1".into(),
                 is_error: false,
+                skipped: false,
                 tool_kind: None,
                 native_tool_output: None,
                 content: vec![OutputBlock::Text(TextBlock {

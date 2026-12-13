@@ -683,6 +683,7 @@ mod tests {
             tool_use_id: "call-id".into(),
             content: vec![OutputBlock::Text(cited_text())],
             is_error: false,
+            skipped: false,
             tool_kind: None,
             native_tool_output: Some(RuntimeJson::String("opaque-output".into())),
             output: None,

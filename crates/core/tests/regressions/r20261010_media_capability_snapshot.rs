@@ -424,6 +424,7 @@ fn summary_media_request() -> ModelRequest {
             output: None,
             native_tool_output: None,
             is_error: false,
+            skipped: false,
             content: vec![OutputBlock::Image(image.clone())],
             extra_user_blocks: Some(vec![ContentBlock::Image(image)]),
         }),

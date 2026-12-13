@@ -896,6 +896,7 @@ async fn tool_result_and_deferred_document_coordinates_preserve_unrejected_media
             output: None,
             native_tool_output: None,
             is_error: false,
+            skipped: false,
             content: vec![OutputBlock::Image(image())],
             extra_user_blocks: Some(vec![ContentBlock::Document(DocumentBlock {
                 mime_type: "application/pdf".into(),

@@ -77,6 +77,7 @@ fn pair(id: &str) -> [Message; 2] {
             tool_use_id: id.into(),
             content: vec![OutputBlock::Text(text("Recorded tool output."))],
             is_error: false,
+            skipped: false,
             tool_kind: None,
             native_tool_output: None,
             output: None,

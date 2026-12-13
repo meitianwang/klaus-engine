@@ -14,10 +14,12 @@ use super::push_tool_call_started;
 use super::record_tool_lifecycle_parts;
 use super::request::tool_over_limit_halve_text;
 use super::request::tool_over_limit_raise_text;
+use super::resolve_internal_tool_name;
 use super::safe_is_concurrency_safe;
 use super::safe_is_read_only;
 use super::support::notify;
 use super::support::trim_ecmascript_whitespace;
+use super::tool_dispatch::is_blocking_question_tool;
 use super::tool_lifecycle_source_for_tool;
 use super::Assembly;
 use super::Outcome;
@@ -1167,6 +1169,8 @@ async fn stream_and_dispatch_inner(
                 if resolved_calls.contains_key(&id) {
                     continue;
                 }
+                let blocked_by_prior_question =
+                    has_prior_blocking_question_tool(&assembly, &partial, profile, &id);
                 if let Some(p) = partial.get_mut(&id) {
                     p.finalize_input();
                     let mut call = ResolvedToolCall::new(p.to_tool_use_block(&id), profile.clone());
@@ -1205,7 +1209,9 @@ async fn stream_and_dispatch_inner(
                             ld.observe_tool_call();
                         }
                         if let Some(tool) = tool {
-                            if p.arguments_are_parseable()
+                            if !blocked_by_prior_question
+                                && !is_blocking_question_tool(&call.internal_name)
+                                && p.arguments_are_parseable()
                                 && !call.not_loaded
                                 && tool.mcp_server().is_none()
                                 && call.internal_name != "advisor"
@@ -1900,7 +1906,12 @@ async fn stream_and_dispatch_inner(
             .await;
     }
     messages.extend(tool_results.iter().cloned().map(Message::ToolResult));
-    let sleep_ran = calls.iter().any(|call| call.internal_name == "sleep");
+    let sleep_ran = calls.iter().any(|call| {
+        call.internal_name == "sleep"
+            && tool_results
+                .iter()
+                .any(|result| result.tool_use_id == call.visible.id && !result.skipped)
+    });
     Outcome::Ok {
         messages,
         usage,
@@ -1912,6 +1923,32 @@ async fn stream_and_dispatch_inner(
         post_result_notices,
         truncated_tool_calls,
     }
+}
+
+/// Returns true when an earlier tool block in the same assistant response
+/// resolves to a blocking question tool (`ask_user` or `request_user_input`),
+/// which acts as a streaming prestart barrier for all later siblings.
+fn has_prior_blocking_question_tool(
+    assembly: &[Assembly],
+    partial: &HashMap<RuntimeString, PartialTool>,
+    profile: &ProviderBehaviorProfile,
+    current_id: &RuntimeString,
+) -> bool {
+    for item in assembly {
+        let Assembly::Tool { id } = item else {
+            continue;
+        };
+        if id == current_id {
+            break;
+        }
+        if let Some(prior) = partial.get(id) {
+            let internal_name = resolve_internal_tool_name(&prior.name, profile);
+            if is_blocking_question_tool(&internal_name) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 async fn truncated_write_mode_is_known(

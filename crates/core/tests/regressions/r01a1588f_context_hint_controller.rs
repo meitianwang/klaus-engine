@@ -85,6 +85,7 @@ fn history(tokens: usize, nested: bool) -> Vec<Message> {
                         tool_use_id: id,
                         content,
                         is_error: false,
+                        skipped: false,
                         tool_kind: None,
                         native_tool_output: None,
                         output: None,

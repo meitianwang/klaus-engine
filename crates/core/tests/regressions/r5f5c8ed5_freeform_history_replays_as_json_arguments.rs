@@ -80,6 +80,7 @@ fn freeform_history() -> Vec<Message> {
                 phase: None,
             })],
             is_error: false,
+            skipped: false,
             tool_kind: Some(ProviderToolCallKind::Custom),
             native_tool_output: None,
             output: None,

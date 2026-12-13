@@ -1,6 +1,8 @@
 use super::RetainedToolTasks;
 use crate::types::events::ToolDomainEvent;
 
+#[path = "blocking_question_sibling_tests.rs"]
+mod blocking_question_sibling_tests;
 #[path = "compaction_steer_tests.rs"]
 mod compaction_steer_tests;
 #[path = "subagent_mailbox_tests.rs"]
@@ -3452,6 +3454,7 @@ fn blind_request_projection_omits_all_image_shapes_but_keeps_canonical_history()
                 OutputBlock::Image(image.clone()),
             ],
             is_error: false,
+            skipped: false,
             tool_kind: None,
             native_tool_output: None,
             output: None,
@@ -12645,6 +12648,7 @@ async fn request_view_budget_persists_an_over_budget_historical_result() {
                 phase: None,
             })],
             is_error: false,
+            skipped: false,
             tool_kind: None,
             native_tool_output: None,
             output: None,
@@ -12756,6 +12760,7 @@ async fn cold_window_reclaim_persists_aged_keeps_the_budget_once_held() {
                 phase: None,
             })],
             is_error: false,
+            skipped: false,
             tool_kind: None,
             native_tool_output: None,
             output: None,

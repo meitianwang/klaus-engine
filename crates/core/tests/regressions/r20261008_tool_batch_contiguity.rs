@@ -109,6 +109,7 @@ fn tool_result(call_id: &str, text: &str) -> Message {
             phase: None,
         })],
         is_error: false,
+        skipped: false,
         tool_kind: None,
         native_tool_output: None,
         output: None,

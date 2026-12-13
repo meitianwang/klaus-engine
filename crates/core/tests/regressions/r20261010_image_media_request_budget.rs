@@ -231,6 +231,7 @@ fn tool_carrier(id: &str, images: &[usize], extra: Option<Vec<ContentBlock>>) ->
         tool_use_id: id.into(),
         content,
         is_error: false,
+        skipped: false,
         tool_kind: None,
         native_tool_output: None,
         output: None,

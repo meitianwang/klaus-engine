@@ -4216,6 +4216,7 @@ async fn automatic_failover_isolates_wire_conversation_session_id_and_foreign_si
                 phase: None,
             })],
             is_error: false,
+            skipped: false,
             tool_kind: None,
             native_tool_output: None,
             output: None,

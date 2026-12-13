@@ -1119,6 +1119,7 @@ mod tests {
                 },
             )],
             is_error,
+            skipped: false,
             tool_kind: None,
             native_tool_output: None,
             output: None,

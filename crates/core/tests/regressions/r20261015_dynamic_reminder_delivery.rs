@@ -125,6 +125,7 @@ fn history() -> Vec<Message> {
                 tool_use_id: call.id,
                 content: vec![OutputBlock::Text(text("fixture file contents"))],
                 is_error: false,
+                skipped: false,
                 tool_kind: None,
                 native_tool_output: None,
                 output: None,

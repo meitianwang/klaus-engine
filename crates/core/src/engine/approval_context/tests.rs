@@ -859,6 +859,7 @@ fn tool_result(
         tool_use_id: "call".into(),
         content: vec![OutputBlock::Text(text)],
         is_error: false,
+        skipped: false,
         tool_kind: kind,
         native_tool_output: native,
         output: None,

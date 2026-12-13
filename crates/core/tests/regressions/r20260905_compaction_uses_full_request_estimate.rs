@@ -81,6 +81,7 @@ fn task_result(uuid: &str, tool_use_id: &str, text: &str) -> Message {
             phase: None,
         })],
         is_error: false,
+        skipped: false,
         tool_kind: None,
         native_tool_output: None,
         output: None,
