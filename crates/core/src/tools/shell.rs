@@ -18,7 +18,8 @@
 //! These are all standard, documented OS idioms.
 
 use crate::context::env_info::{current_platform, Platform};
-use crate::runtime_process::{RuntimeProcessController, RuntimeSignal};
+use crate::runtime_process::{RuntimeEnv, RuntimeProcessController, RuntimeSignal};
+use crate::runtime_values::RuntimeString;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -54,6 +55,9 @@ pub const WINDOWS_BASH_COMMAND_ENV_VAR: &str = "KLAUS_SHELL_COMMAND";
 /// and child processes do not inherit the variable; `--` prevents a leading `-`
 /// in the command from being parsed as an `eval` option.
 pub const WINDOWS_BASH_ENV_RUNNER: &str = ": \"${KLAUS_SHELL_COMMAND?klaus: missing KLAUS_SHELL_COMMAND}\"; eval -- \"unset KLAUS_SHELL_COMMAND; $KLAUS_SHELL_COMMAND\"";
+
+/// Environment variable that disables PowerShell 7 (`pwsh`) startup telemetry.
+pub const POWERSHELL_TELEMETRY_OPTOUT_ENV_VAR: &str = "POWERSHELL_TELEMETRY_OPTOUT";
 
 /// Well-known absolute fallbacks when a shell is not found on PATH.
 fn well_known(bin: &str) -> &'static [&'static str] {
@@ -107,6 +111,38 @@ fn classify_shell(p: &str) -> ShellKind {
 /// A snapshot of the current process environment.
 pub fn process_env() -> Env {
     std::env::vars().collect()
+}
+
+/// True when `env` already defines `name` under ASCII case-insensitive lookup.
+pub(crate) fn env_has_key_ignore_ascii_case(env: &Env, name: &str) -> bool {
+    env.keys().any(|key| key.eq_ignore_ascii_case(name))
+}
+
+/// True when `env` already defines `name` under ASCII case-insensitive lookup.
+pub(crate) fn runtime_env_has_key_ignore_ascii_case(env: &RuntimeEnv, name: &str) -> bool {
+    let target = name.as_bytes();
+    env.entries().any(|(key, _)| {
+        let units = key.as_utf16();
+        units.len() == target.len()
+            && units.iter().zip(target.iter()).all(|(&unit, &expected)| {
+                unit <= u16::from(u8::MAX) && (unit as u8).eq_ignore_ascii_case(&expected)
+            })
+    })
+}
+
+/// Default shell environment variable to inject for `shell_kind` when the host
+/// environment does not already define it (case-insensitively).
+pub(crate) fn shell_default_env_var(
+    shell_kind: ShellKind,
+    host_env: &Env,
+) -> Option<(&'static str, &'static str)> {
+    if shell_kind == ShellKind::Pwsh
+        && !env_has_key_ignore_ascii_case(host_env, POWERSHELL_TELEMETRY_OPTOUT_ENV_VAR)
+    {
+        Some((POWERSHELL_TELEMETRY_OPTOUT_ENV_VAR, "1"))
+    } else {
+        None
+    }
 }
 
 /// Locate a native POSIX bash (Git for Windows / MSYS) on Windows, or `None`.
@@ -329,11 +365,34 @@ pub struct BuildShellOptions {
     pub env: Option<Env>,
 }
 
-/// Concrete shell argv plus any environment variable required to transport the command.
+/// Concrete shell argv plus any environment variable required for invocation
+/// (such as command transport for native Windows bash or default flags like
+/// `POWERSHELL_TELEMETRY_OPTOUT=1` for PowerShell 7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellInvocationPlan {
     pub argv: Vec<String>,
     pub env_var: Option<(&'static str, String)>,
+}
+
+impl ShellInvocationPlan {
+    /// Apply any planned environment variable to `env`.
+    ///
+    /// Command-transport variables always overwrite, while shell defaults such
+    /// as [`POWERSHELL_TELEMETRY_OPTOUT_ENV_VAR`] preserve any existing entry
+    /// under case-insensitive lookup.
+    pub fn apply_to_runtime_env(&self, env: &mut RuntimeEnv) {
+        if let Some((key, value)) = &self.env_var {
+            if *key == POWERSHELL_TELEMETRY_OPTOUT_ENV_VAR
+                && runtime_env_has_key_ignore_ascii_case(env, key)
+            {
+                return;
+            }
+            env.insert(
+                RuntimeString::from(*key),
+                RuntimeString::from(value.as_str()),
+            );
+        }
+    }
 }
 
 /// Build the argv and optional environment payload that runs `command` through
@@ -375,6 +434,8 @@ pub fn build_shell_invocation_plan(command: &str, opts: BuildShellOptions) -> Sh
         // append the exit-code resolver so a failing command's code propagates.
         ShellKind::Pwsh | ShellKind::Powershell => {
             let script = format!("{POWERSHELL_UTF8_PREFIX}{command}{POWERSHELL_EXITCODE_SUFFIX}");
+            let env_var = shell_default_env_var(shell.kind, &host_env)
+                .map(|(key, value)| (key, value.to_string()));
             ShellInvocationPlan {
                 argv: vec![
                     shell.path,
@@ -383,7 +444,7 @@ pub fn build_shell_invocation_plan(command: &str, opts: BuildShellOptions) -> Sh
                     "-Command".to_string(),
                     script,
                 ],
-                env_var: None,
+                env_var,
             }
         }
     }
@@ -485,6 +546,12 @@ mod tests {
         ShellResolution {
             path: "C:\\pwsh.exe".to_string(),
             kind: ShellKind::Pwsh,
+        }
+    }
+    fn powershell_51_shell() -> ShellResolution {
+        ShellResolution {
+            path: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe".to_string(),
+            kind: ShellKind::Powershell,
         }
     }
     fn cmd_shell() -> ShellResolution {
@@ -616,6 +683,117 @@ mod tests {
             },
         );
         assert_eq!(argv, sv(&["C:\\Windows\\System32\\cmd.exe", "/c", "dir"]));
+    }
+
+    #[test]
+    fn pwsh_sets_telemetry_optout_when_unset() {
+        let plan = build_shell_invocation_plan(
+            "Get-Date",
+            BuildShellOptions {
+                platform: Some(Platform::Win32),
+                resolve_shell: Some(Box::new(pwsh_shell)),
+                env: Some(Env::new()),
+            },
+        );
+        assert_eq!(
+            plan.env_var,
+            Some((POWERSHELL_TELEMETRY_OPTOUT_ENV_VAR, "1".to_string()))
+        );
+    }
+
+    #[test]
+    fn pwsh_preserves_existing_telemetry_optout_across_casings() {
+        for (key, value) in [
+            ("POWERSHELL_TELEMETRY_OPTOUT", "0"),
+            ("powershell_telemetry_optout", "0"),
+            ("PowerShell_Telemetry_OptOut", "custom"),
+            ("powershell_telemetry_optout", ""),
+        ] {
+            let plan = build_shell_invocation_plan(
+                "Get-Date",
+                BuildShellOptions {
+                    platform: Some(Platform::Win32),
+                    resolve_shell: Some(Box::new(pwsh_shell)),
+                    env: Some(env(&[(key, value)])),
+                },
+            );
+            assert_eq!(
+                plan.env_var, None,
+                "existing host var {key}={value} must not be overridden"
+            );
+        }
+
+        // Explicit child RuntimeEnv entries must also survive case-insensitively.
+        let plan = build_shell_invocation_plan(
+            "Get-Date",
+            BuildShellOptions {
+                platform: Some(Platform::Win32),
+                resolve_shell: Some(Box::new(pwsh_shell)),
+                env: Some(Env::new()),
+            },
+        );
+        let mut child_env = RuntimeEnv::new();
+        child_env.insert(
+            RuntimeString::from("powershell_telemetry_optout"),
+            RuntimeString::from("0"),
+        );
+        plan.apply_to_runtime_env(&mut child_env);
+        assert_eq!(
+            child_env.get(&RuntimeString::from("powershell_telemetry_optout")),
+            Some(&RuntimeString::from("0"))
+        );
+        assert_eq!(
+            child_env.get(&RuntimeString::from(POWERSHELL_TELEMETRY_OPTOUT_ENV_VAR)),
+            None
+        );
+    }
+
+    #[test]
+    fn non_pwsh_shells_do_not_inject_powershell_telemetry_optout() {
+        let ps51 = build_shell_invocation_plan(
+            "Get-Date",
+            BuildShellOptions {
+                platform: Some(Platform::Win32),
+                resolve_shell: Some(Box::new(powershell_51_shell)),
+                env: Some(Env::new()),
+            },
+        );
+        assert_eq!(ps51.env_var, None);
+
+        let cmd = build_shell_invocation_plan(
+            "dir",
+            BuildShellOptions {
+                platform: Some(Platform::Win32),
+                resolve_shell: Some(Box::new(cmd_shell)),
+                env: Some(Env::new()),
+            },
+        );
+        assert_eq!(cmd.env_var, None);
+
+        let git_bash = build_shell_invocation_plan(
+            "echo hi",
+            BuildShellOptions {
+                platform: Some(Platform::Win32),
+                resolve_shell: Some(Box::new(bash_shell)),
+                env: Some(Env::new()),
+            },
+        );
+        assert_eq!(
+            git_bash.env_var,
+            Some((WINDOWS_BASH_COMMAND_ENV_VAR, "echo hi".to_string()))
+        );
+
+        for platform in [Platform::Darwin, Platform::Linux] {
+            let unix = build_shell_invocation_plan(
+                "echo hi",
+                BuildShellOptions {
+                    platform: Some(platform),
+                    resolve_shell: Some(Box::new(pwsh_shell)),
+                    env: Some(Env::new()),
+                },
+            );
+            assert_eq!(unix.env_var, None);
+        }
     }
 
     // ---- use_detached_process_group ----

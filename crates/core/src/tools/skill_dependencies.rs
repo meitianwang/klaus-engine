@@ -342,12 +342,7 @@ async fn check_with_environment(
         &probe_script(bins),
         BuildShellOptions::default(),
     );
-    if let Some((key, value)) = &plan.env_var {
-        environment.insert(
-            RuntimeString::from(*key),
-            RuntimeString::from(value.as_str()),
-        );
-    }
+    plan.apply_to_runtime_env(&mut environment);
     let invocation = plan.argv;
     let output = context
         .exec_completed(

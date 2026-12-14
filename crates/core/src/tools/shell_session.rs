@@ -1882,6 +1882,47 @@ mod tests {
     }
 
     #[test]
+    fn session_env_with_pwsh_invocation_respects_existing_telemetry_optout() {
+        use crate::command_runtime::build_windows_runtime_shell_invocation;
+        use crate::tools::shell::{
+            Env, ShellKind, ShellResolution, POWERSHELL_TELEMETRY_OPTOUT_ENV_VAR,
+        };
+
+        let pwsh = ShellResolution {
+            path: r"C:\Program Files\PowerShell\7\pwsh.exe".to_string(),
+            kind: ShellKind::Pwsh,
+        };
+        let invocation = build_windows_runtime_shell_invocation(
+            &RuntimeString::from("Get-Date"),
+            &pwsh,
+            &Env::new(),
+        );
+
+        let mut env_default = session_env(None);
+        invocation.apply_to_env(&mut env_default);
+        assert_eq!(
+            env_default.get(&RuntimeString::from(POWERSHELL_TELEMETRY_OPTOUT_ENV_VAR)),
+            Some(&RuntimeString::from("1"))
+        );
+
+        let mut caller_env = RuntimeEnv::new();
+        caller_env.insert(
+            RuntimeString::from("powershell_telemetry_optout"),
+            RuntimeString::from("0"),
+        );
+        let mut env_preserved = session_env(Some(caller_env));
+        invocation.apply_to_env(&mut env_preserved);
+        assert_eq!(
+            env_preserved.get(&RuntimeString::from("powershell_telemetry_optout")),
+            Some(&RuntimeString::from("0"))
+        );
+        assert_eq!(
+            env_preserved.get(&RuntimeString::from(POWERSHELL_TELEMETRY_OPTOUT_ENV_VAR)),
+            None
+        );
+    }
+
+    #[test]
     fn chunk_ids_are_six_distinct_hex_chars() {
         let first = generate_chunk_id().try_to_utf8().expect("scalar text");
         let second = generate_chunk_id().try_to_utf8().expect("scalar text");

@@ -6,7 +6,8 @@ use crate::runtime_values::{
     RuntimeEncoder, RuntimeJson, RuntimeObjectEncoder, RuntimePath, RuntimeString,
 };
 use crate::tools::shell::{
-    process_env, resolve_windows_shell, uses_windows_bash_env_transport, ShellKind,
+    process_env, resolve_windows_shell, runtime_env_has_key_ignore_ascii_case,
+    shell_default_env_var, uses_windows_bash_env_transport, Env, ShellKind, ShellResolution,
     WINDOWS_BASH_COMMAND_ENV_VAR, WINDOWS_BASH_ENV_RUNNER,
 };
 use crate::types::sandbox::{ExecRequest, SandboxBackend, SandboxPolicy, SpawnSpec};
@@ -486,6 +487,15 @@ pub struct CommandSpawnRequest {
 
 impl CommandSpawnRequest {
     pub fn to_spawn_spec(&self, sandbox: &dyn SandboxBackend) -> SpawnSpec {
+        let invocation = build_runtime_shell_invocation(&self.command);
+        self.to_spawn_spec_with_invocation(sandbox, invocation)
+    }
+
+    pub(crate) fn to_spawn_spec_with_invocation(
+        &self,
+        sandbox: &dyn SandboxBackend,
+        invocation: RuntimeShellInvocation,
+    ) -> SpawnSpec {
         let policy = SandboxPolicy {
             writable_roots: self.writable_roots.clone(),
             unconfined_writes: self.unconfined_writes.then_some(true),
@@ -519,7 +529,6 @@ impl CommandSpawnRequest {
                 .map(|network| network.allow_local_binding),
             ..Default::default()
         };
-        let invocation = build_runtime_shell_invocation(&self.command);
         let env = invocation.overlay_env(self.env.as_ref());
         let req = ExecRequest {
             argv: invocation.argv,
@@ -531,9 +540,11 @@ impl CommandSpawnRequest {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RuntimeShellInvocation {
     pub(crate) argv: Vec<RuntimeString>,
     pub(crate) env_var: Option<(&'static str, RuntimeString)>,
+    pub(crate) default_env_var: Option<(&'static str, &'static str)>,
 }
 
 impl RuntimeShellInvocation {
@@ -541,18 +552,30 @@ impl RuntimeShellInvocation {
         if let Some((key, value)) = &self.env_var {
             env.insert(RuntimeString::from(*key), value.clone());
         }
+        if let Some((key, value)) = self.default_env_var {
+            if !runtime_env_has_key_ignore_ascii_case(env, key) {
+                env.insert(RuntimeString::from(key), RuntimeString::from(value));
+            }
+        }
     }
 
     pub(crate) fn overlay_env(&self, base: Option<&RuntimeEnv>) -> Option<RuntimeEnv> {
-        match (&self.env_var, base) {
-            (None, None) => None,
-            (None, Some(existing)) => Some(existing.clone()),
-            (Some((key, value)), existing) => {
-                let mut merged = existing.cloned().unwrap_or_default();
-                merged.insert(RuntimeString::from(*key), value.clone());
-                Some(merged)
+        let should_insert_default = self.default_env_var.is_some_and(|(key, _)| {
+            !base.is_some_and(|existing| runtime_env_has_key_ignore_ascii_case(existing, key))
+        });
+        if self.env_var.is_none() && !should_insert_default {
+            return base.cloned();
+        }
+        let mut merged = base.cloned().unwrap_or_default();
+        if let Some((key, value)) = &self.env_var {
+            merged.insert(RuntimeString::from(*key), value.clone());
+        }
+        if should_insert_default {
+            if let Some((key, value)) = self.default_env_var {
+                merged.insert(RuntimeString::from(key), RuntimeString::from(value));
             }
         }
+        Some(merged)
     }
 }
 
@@ -565,13 +588,22 @@ pub(crate) fn build_runtime_shell_invocation(command: &RuntimeString) -> Runtime
                 command.clone(),
             ],
             env_var: None,
+            default_env_var: None,
         };
     }
     let host_env = process_env();
     let shell = resolve_windows_shell(&host_env);
+    build_windows_runtime_shell_invocation(command, &shell, &host_env)
+}
+
+pub(crate) fn build_windows_runtime_shell_invocation(
+    command: &RuntimeString,
+    shell: &ShellResolution,
+    host_env: &Env,
+) -> RuntimeShellInvocation {
     let use_bash_env =
-        shell.kind == ShellKind::Bash && uses_windows_bash_env_transport(&shell.path, &host_env);
-    let file = RuntimeString::from(shell.path);
+        shell.kind == ShellKind::Bash && uses_windows_bash_env_transport(&shell.path, host_env);
+    let file = RuntimeString::from(shell.path.as_str());
     match shell.kind {
         ShellKind::Bash if use_bash_env => RuntimeShellInvocation {
             argv: vec![
@@ -580,14 +612,17 @@ pub(crate) fn build_runtime_shell_invocation(command: &RuntimeString) -> Runtime
                 RuntimeString::from(WINDOWS_BASH_ENV_RUNNER),
             ],
             env_var: Some((WINDOWS_BASH_COMMAND_ENV_VAR, command.clone())),
+            default_env_var: None,
         },
         ShellKind::Bash => RuntimeShellInvocation {
             argv: vec![file, RuntimeString::from("-c"), command.clone()],
             env_var: None,
+            default_env_var: None,
         },
         ShellKind::Cmd => RuntimeShellInvocation {
             argv: vec![file, RuntimeString::from("/c"), command.clone()],
             env_var: None,
+            default_env_var: None,
         },
         ShellKind::Pwsh | ShellKind::Powershell => {
             let script = RuntimeString::from(POWERSHELL_UTF8_PREFIX)
@@ -602,6 +637,7 @@ pub(crate) fn build_runtime_shell_invocation(command: &RuntimeString) -> Runtime
                     script,
                 ],
                 env_var: None,
+                default_env_var: shell_default_env_var(shell.kind, host_env),
             }
         }
     }
@@ -860,5 +896,161 @@ mod tests {
             policy.allow_unix_sockets,
             Some(vec![RuntimeString::from("/tmp/docker.sock")])
         );
+    }
+
+    #[test]
+    fn runtime_pwsh_invocation_injects_telemetry_optout_when_unset() {
+        let captured = Arc::new(Mutex::new(None));
+        let sandbox = CaptureSandbox {
+            captured: Arc::clone(&captured),
+        };
+        let pwsh = ShellResolution {
+            path: r"C:\Program Files\PowerShell\7\pwsh.exe".to_string(),
+            kind: ShellKind::Pwsh,
+        };
+        let invocation = build_windows_runtime_shell_invocation(
+            &RuntimeString::from("Get-Date"),
+            &pwsh,
+            &Env::new(),
+        );
+        assert_eq!(
+            invocation.default_env_var,
+            Some((
+                crate::tools::shell::POWERSHELL_TELEMETRY_OPTOUT_ENV_VAR,
+                "1"
+            ))
+        );
+
+        let request = CommandSpawnRequest {
+            command: RuntimeString::from("Get-Date"),
+            cwd: RuntimePath::from("/tmp"),
+            env: None,
+            writable_roots: vec![RuntimeString::from("/tmp")],
+            network_allowed: false,
+            managed_network: None,
+            unconfined_writes: false,
+        };
+        let spec = request.to_spawn_spec_with_invocation(&sandbox, invocation);
+        assert_eq!(
+            spec.env.get(&RuntimeString::from(
+                crate::tools::shell::POWERSHELL_TELEMETRY_OPTOUT_ENV_VAR
+            )),
+            Some(&RuntimeString::from("1"))
+        );
+    }
+
+    #[test]
+    fn runtime_pwsh_invocation_preserves_existing_host_and_explicit_optout() {
+        let pwsh = ShellResolution {
+            path: r"C:\Program Files\PowerShell\7\pwsh.exe".to_string(),
+            kind: ShellKind::Pwsh,
+        };
+        for (host_key, host_val) in [
+            ("POWERSHELL_TELEMETRY_OPTOUT", "0"),
+            ("powershell_telemetry_optout", "0"),
+            ("PowerShell_Telemetry_OptOut", "custom"),
+        ] {
+            let mut host_env = Env::new();
+            host_env.insert(host_key.to_string(), host_val.to_string());
+            let invocation = build_windows_runtime_shell_invocation(
+                &RuntimeString::from("Get-Date"),
+                &pwsh,
+                &host_env,
+            );
+            assert_eq!(
+                invocation.default_env_var, None,
+                "existing host env {host_key}={host_val} must suppress default injection"
+            );
+            assert_eq!(invocation.overlay_env(None), None);
+        }
+
+        // When host env is unset but explicit child env defines the var in any casing,
+        // neither overlay_env nor apply_to_env may overwrite or duplicate it.
+        let invocation = build_windows_runtime_shell_invocation(
+            &RuntimeString::from("Get-Date"),
+            &pwsh,
+            &Env::new(),
+        );
+        for (child_key, child_val) in [
+            ("POWERSHELL_TELEMETRY_OPTOUT", "0"),
+            ("powershell_telemetry_optout", "custom"),
+        ] {
+            let mut explicit = RuntimeEnv::new();
+            explicit.insert(
+                RuntimeString::from(child_key),
+                RuntimeString::from(child_val),
+            );
+
+            let overlaid = invocation
+                .overlay_env(Some(&explicit))
+                .expect("explicit env must be preserved");
+            assert_eq!(
+                overlaid.get(&RuntimeString::from(child_key)),
+                Some(&RuntimeString::from(child_val))
+            );
+            if child_key != crate::tools::shell::POWERSHELL_TELEMETRY_OPTOUT_ENV_VAR {
+                assert_eq!(
+                    overlaid.get(&RuntimeString::from(
+                        crate::tools::shell::POWERSHELL_TELEMETRY_OPTOUT_ENV_VAR
+                    )),
+                    None
+                );
+            }
+
+            let mut applied = explicit.clone();
+            invocation.apply_to_env(&mut applied);
+            assert_eq!(
+                applied.get(&RuntimeString::from(child_key)),
+                Some(&RuntimeString::from(child_val))
+            );
+            if child_key != crate::tools::shell::POWERSHELL_TELEMETRY_OPTOUT_ENV_VAR {
+                assert_eq!(
+                    applied.get(&RuntimeString::from(
+                        crate::tools::shell::POWERSHELL_TELEMETRY_OPTOUT_ENV_VAR
+                    )),
+                    None
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn runtime_non_pwsh_invocations_do_not_inject_powershell_telemetry_optout() {
+        for shell in [
+            ShellResolution {
+                path: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_string(),
+                kind: ShellKind::Powershell,
+            },
+            ShellResolution {
+                path: r"C:\Windows\System32\cmd.exe".to_string(),
+                kind: ShellKind::Cmd,
+            },
+            ShellResolution {
+                path: r"C:\Program Files\Git\bin\bash.exe".to_string(),
+                kind: ShellKind::Bash,
+            },
+            ShellResolution {
+                path: r"C:\Windows\System32\bash.exe".to_string(),
+                kind: ShellKind::Bash,
+            },
+        ] {
+            let invocation = build_windows_runtime_shell_invocation(
+                &RuntimeString::from("echo hi"),
+                &shell,
+                &Env::new(),
+            );
+            assert_eq!(
+                invocation.default_env_var, None,
+                "shell {:?} must not inject PowerShell 7 telemetry opt-out",
+                shell.kind
+            );
+            let env = invocation.overlay_env(None);
+            assert!(env.as_ref().is_none_or(|map| {
+                !runtime_env_has_key_ignore_ascii_case(
+                    map,
+                    crate::tools::shell::POWERSHELL_TELEMETRY_OPTOUT_ENV_VAR,
+                )
+            }));
+        }
     }
 }
