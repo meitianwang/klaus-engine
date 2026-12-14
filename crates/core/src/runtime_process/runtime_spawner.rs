@@ -57,9 +57,10 @@ use super::windows_platform::ProductionWindowsEnvironmentPlatform;
 #[cfg(windows)]
 use super::windows_spawn::{
     WindowsConPtyMaster, WindowsConPtyReader, WindowsConPtySize, WindowsConPtyWriter,
-    WindowsControlAction, WindowsControlStart, WindowsInheritedControlPipe, WindowsParentFiles,
-    WindowsProcessController, WindowsSpawnBundle, WindowsSpawnPlan, WindowsSpawnSupervisor,
-    WindowsStdioDisposition, WindowsStdioPlan,
+    WindowsControlAction, WindowsControlStart, WindowsInheritedControlPipe, WindowsJobResources,
+    WindowsKillStart, WindowsParentFiles, WindowsProcessController, WindowsSpawnBundle,
+    WindowsSpawnPlan, WindowsSpawnSupervisor, WindowsStdioDisposition, WindowsStdioPlan,
+    WindowsTerminateResult,
 };
 use super::{
     EnvironmentImageDialect, KillTarget, LogicalSpawnRequest, ProcessAtom, ProcessEnvironmentGuard,
@@ -313,10 +314,19 @@ impl RuntimeSpawnRequest {
         #[cfg(windows)]
         let windows_sandbox_request =
             crate::sandbox::windows::take_request_from_spawn_args(&mut args);
+        #[cfg(windows)]
+        let uses_windows_private_job = !matches!(surface, RuntimeProcessSurface::GitExecFile)
+            && windows_sandbox_request.is_none();
+        #[cfg(not(windows))]
+        let uses_windows_private_job = false;
         let (topology, kill_target) = if matches!(surface, RuntimeProcessSurface::GitExecFile) {
             (ProcessTopology::Inherit, KillTarget::Child)
         } else if cfg!(windows) {
-            (ProcessTopology::Inherit, KillTarget::WindowsProcessTree)
+            if uses_windows_private_job {
+                (ProcessTopology::Inherit, KillTarget::WindowsPrivateJob)
+            } else {
+                (ProcessTopology::Inherit, KillTarget::WindowsProcessTree)
+            }
         } else {
             match surface {
                 RuntimeProcessSurface::GitExecFile => unreachable!("handled above"),
@@ -416,7 +426,11 @@ impl RuntimeSpawnRequest {
             environment_dialect: EnvironmentImageDialect::Node20ParentSnapshot,
             environment_guard: ProcessEnvironmentGuard::None,
             windows_job_policy: if cfg!(windows) {
-                WindowsJobPolicy::LibuvGlobal
+                if uses_windows_private_job {
+                    WindowsJobPolicy::PrivateProcessTree
+                } else {
+                    WindowsJobPolicy::LibuvGlobal
+                }
             } else {
                 WindowsJobPolicy::None
             },
@@ -429,7 +443,7 @@ impl RuntimeSpawnRequest {
             unix_extra_stdio: Vec::new(),
             pty,
             #[cfg(windows)]
-            windows_hide: true,
+            windows_hide: pty.is_none(),
             #[cfg(windows)]
             windows_browser_bootstrap_seed: None,
             #[cfg(windows)]
@@ -3559,7 +3573,24 @@ async fn shutdown_process_context(
         let mut may_progress = false;
         for (id, registration) in &registrations {
             match registration.controller.try_wait_terminal()? {
-                Some(_) => completed.push(*id),
+                Some(_)
+                    if !cfg!(windows)
+                        || registration.shutdown_action
+                            == ContextShutdownAction::RequireCompleted
+                        || !registration.controller.owned_process_group_alive() =>
+                {
+                    completed.push(*id);
+                }
+                Some(_) => {
+                    if registration
+                        .deadline()
+                        .is_some_and(|deadline| now >= deadline)
+                    {
+                        retained.push(registration.policy_id.name());
+                    } else {
+                        may_progress = true;
+                    }
+                }
                 None if registration.shutdown_action == ContextShutdownAction::RequireCompleted => {
                     retained.push(registration.policy_id.name());
                 }
@@ -4063,9 +4094,24 @@ impl RuntimePlatformSpawner {
             .inner
             .spawn(&image, spawn_plan)
             .map_err(|error| RuntimeSpawnError::new(RuntimeSpawnStage::Spawn, error.to_string()))?;
+        let effective_kill_target = if kill_target == KillTarget::WindowsPrivateJob
+            && child.job_resources() != WindowsJobResources::PrivateAtomic
+        {
+            KillTarget::WindowsProcessTree
+        } else {
+            kill_target
+        };
+        let drop_action = match drop_action {
+            RuntimeDropAction::HardKill(KillTarget::WindowsPrivateJob)
+                if effective_kill_target != KillTarget::WindowsPrivateJob =>
+            {
+                RuntimeDropAction::HardKill(effective_kill_target)
+            }
+            other => other,
+        };
         let controller = RuntimeProcessController {
             inner: child.controller(),
-            target: kill_target,
+            target: effective_kill_target,
             conpty_direct_kill: pty_size.is_some(),
             windows_sandbox_runtime_control: windows_sandbox_runtime_control.clone(),
         };
@@ -4570,17 +4616,39 @@ impl RuntimeProcessController {
                     let _ = self.inner.terminate_child();
                 }
                 KillTarget::WindowsProcessTree => {
-                    let repeatable = signal == RuntimeSignal::Interrupt;
-                    if let WindowsControlStart::Execute(action) =
-                        self.inner.begin_control(repeatable)
-                    {
-                        let helper_failed =
-                            spawn_windows_taskkill_control(&self.inner, action).is_err();
-                        if helper_failed || self.conpty_direct_kill {
-                            // Node's fixed tree-kill path falls back only when
-                            // the hidden helper cannot be spawned. ConPTY also
-                            // invokes its cloned direct-child killer.
-                            let _ = self.inner.terminate_child();
+                    if signal == RuntimeSignal::Kill {
+                        match self.inner.begin_kill_control() {
+                            WindowsKillStart::First(action) => {
+                                let helper_failed =
+                                    spawn_windows_taskkill_control(&self.inner, action).is_err();
+                                if helper_failed || self.conpty_direct_kill {
+                                    // Direct handle termination runs when the hidden
+                                    // tree-kill helper fails to start or for ConPTY.
+                                    let _ = self.inner.terminate_child();
+                                }
+                            }
+                            WindowsKillStart::Escalated(action) => {
+                                let _ = spawn_windows_taskkill_control(&self.inner, action);
+                                // Prior Terminate already gave taskkill a window to
+                                // walk the tree; backstop the escalation with direct
+                                // handle termination so a stubborn root cannot hang.
+                                let _ = self.inner.terminate_child();
+                            }
+                            WindowsKillStart::DirectFallback => {
+                                let _ = self.inner.terminate_child();
+                            }
+                            WindowsKillStart::AlreadySettled => {}
+                        }
+                    } else {
+                        let repeatable = signal == RuntimeSignal::Interrupt;
+                        if let WindowsControlStart::Execute(action) =
+                            self.inner.begin_control(repeatable)
+                        {
+                            let helper_failed =
+                                spawn_windows_taskkill_control(&self.inner, action).is_err();
+                            if helper_failed || self.conpty_direct_kill {
+                                let _ = self.inner.terminate_child();
+                            }
                         }
                     }
                 }
@@ -4603,15 +4671,22 @@ impl RuntimeProcessController {
         {
             self.inner.owned_process_group_alive()
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(windows)]
+        {
+            self.inner.owned_process_tree_alive()
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             false
         }
     }
 
-    /// Terminate surviving members that remained in the child's process group
-    /// (`pgid == leader_pid`) after the foreground leader exits, leaving any
-    /// descendant that explicitly created its own session (`setsid`) untouched.
+    /// Terminate surviving descendants after the foreground leader exits.
+    ///
+    /// On Unix this sweeps members remaining in the child's process group
+    /// (`pgid == leader_pid`) while leaving descendants that explicitly started
+    /// a new session (`setsid`) untouched. On Windows this terminates the
+    /// child's private Job Object (or escalates tree cleanup in fallback mode).
     pub(crate) fn kill_process_group_survivors(&self) -> SignalDelivery {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
@@ -4621,10 +4696,36 @@ impl RuntimeProcessController {
                 SignalDelivery::NotDelivered
             }
         }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        #[cfg(windows)]
+        {
+            match self.target {
+                KillTarget::WindowsPrivateJob => match self.inner.terminate_private_job() {
+                    WindowsTerminateResult::Delivered => SignalDelivery::Delivered,
+                    WindowsTerminateResult::AlreadyTerminal | WindowsTerminateResult::Failed(_) => {
+                        SignalDelivery::NotDelivered
+                    }
+                },
+                KillTarget::WindowsProcessTree => {
+                    if self.inner.try_wait().is_none() {
+                        self.signal(RuntimeSignal::Kill)
+                    } else {
+                        SignalDelivery::NotDelivered
+                    }
+                }
+                KillTarget::Child | KillTarget::UnixProcessGroup => SignalDelivery::NotDelivered,
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
         {
             SignalDelivery::NotDelivered
         }
+    }
+
+    /// Wait up to `timeout` for Windows process-tree cleanup (private Job
+    /// active-process-zero or fallback `taskkill` helper exit) to settle.
+    #[cfg(windows)]
+    pub(crate) async fn wait_tree_cleanup(&self, timeout: Duration) -> bool {
+        self.inner.wait_tree_cleanup(timeout).await
     }
 
     fn try_wait_terminal(
@@ -5579,8 +5680,495 @@ mod windows_sandbox_single_pty_tests {
             })
         );
         assert!(spawn.windows_sandbox_request.is_some());
+        assert_eq!(spawn.windows_job_policy, WindowsJobPolicy::LibuvGlobal);
+        assert_eq!(spawn.kill_target, KillTarget::WindowsProcessTree);
         assert_eq!(spawn.stdin, RuntimeStdio::Pipe);
         assert_eq!(spawn.stdout, RuntimeStdio::Pipe);
         assert_eq!(spawn.stderr, RuntimeStdio::Pipe);
+    }
+
+    #[test]
+    fn windows_from_spawn_spec_selects_private_process_tree_for_non_sandboxed_shells() {
+        let cwd = std::env::current_dir().expect("current directory");
+        let base_spec = || SpawnSpec {
+            file: RuntimeString::from_utf8("cmd.exe"),
+            args: vec![
+                RuntimeString::from_utf8("/c"),
+                RuntimeString::from_utf8("echo ok"),
+            ],
+            cwd: RuntimePath::from(cwd.to_string_lossy().into_owned()),
+            env: ParentEnvSnapshot::capture(),
+        };
+
+        for surface in [
+            RuntimeProcessSurface::ForegroundShell,
+            RuntimeProcessSurface::BackgroundShell,
+            RuntimeProcessSurface::ShellSession,
+            RuntimeProcessSurface::InteractivePty {
+                rows: 24,
+                columns: 80,
+            },
+            RuntimeProcessSurface::DirectExec {
+                tty: false,
+                rows: 24,
+                columns: 80,
+                pipe_stdin: false,
+            },
+            RuntimeProcessSurface::DirectExec {
+                tty: true,
+                rows: 24,
+                columns: 80,
+                pipe_stdin: true,
+            },
+        ] {
+            let spawn = RuntimeSpawnRequest::from_spawn_spec(base_spec(), surface);
+            assert_eq!(
+                spawn.windows_job_policy,
+                WindowsJobPolicy::PrivateProcessTree,
+                "expected PrivateProcessTree for {surface:?}"
+            );
+            assert_eq!(
+                spawn.kill_target,
+                KillTarget::WindowsPrivateJob,
+                "expected WindowsPrivateJob kill target for {surface:?}"
+            );
+        }
+
+        let pty_spawn = RuntimeSpawnRequest::from_spawn_spec(
+            base_spec(),
+            RuntimeProcessSurface::InteractivePty {
+                rows: 24,
+                columns: 80,
+            },
+        );
+        assert_eq!(
+            pty_spawn.drop_action,
+            RuntimeDropAction::HardKill(KillTarget::WindowsPrivateJob)
+        );
+
+        let git_spawn =
+            RuntimeSpawnRequest::from_spawn_spec(base_spec(), RuntimeProcessSurface::GitExecFile);
+        assert_eq!(git_spawn.windows_job_policy, WindowsJobPolicy::LibuvGlobal);
+        assert_eq!(git_spawn.kill_target, KillTarget::Child);
+    }
+
+    fn assert_windows_pid_terminated(pid: u32, label: &str) {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, WaitForSingleObject,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        };
+        assert_ne!(pid, 0, "{label}: grandchild PID must be non-zero");
+        let started = std::time::Instant::now();
+        // SAFETY: OpenProcess/WaitForSingleObject/GetExitCodeProcess/CloseHandle
+        // are standard Win32 process-liveness queries on a numeric PID.
+        unsafe {
+            let handle = OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            );
+            if handle.is_null() {
+                eprintln!(
+                    "[verified] {label}: grandchild PID {pid} already reaped (OpenProcess null)"
+                );
+                return;
+            }
+            // Wait up to 1s for kernel teardown after TerminateJobObject /
+            // ACTIVE_PROCESS_ZERO; a genuinely leaked `sleep 300` stays alive
+            // for 300s and always times out here.
+            let wait = WaitForSingleObject(handle, 1_000);
+            let mut exit_code: u32 = 0;
+            let got_code = GetExitCodeProcess(handle, &mut exit_code) != 0;
+            CloseHandle(handle);
+            assert_eq!(
+                wait, WAIT_OBJECT_0,
+                "{label}: grandchild PID {pid} leaked (still alive after {:?}, wait={wait}, exit_code={exit_code})",
+                started.elapsed()
+            );
+            eprintln!(
+                "[verified] {label}: grandchild PID {pid} terminated in {:?} (exit_code={:?})",
+                started.elapsed(),
+                got_code.then_some(exit_code)
+            );
+        }
+    }
+
+    fn locate_git_bash() -> Option<String> {
+        for candidate in [
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+            r"C:\Program Files (x86)\Git\bin\bash.exe",
+        ] {
+            if std::path::Path::new(candidate).is_file() {
+                return Some(candidate.to_string());
+            }
+        }
+        None
+    }
+
+    fn parse_tagged_pid(output: &str, tag: &str) -> Option<u32> {
+        output.lines().find_map(|line| {
+            let pos = line.find(tag)?;
+            let digits: String = line[pos + tag.len()..]
+                .trim()
+                .chars()
+                .take_while(|ch| ch.is_ascii_digit())
+                .collect();
+            digits.parse::<u32>().ok()
+        })
+    }
+
+    struct DirectBashSandbox {
+        bash_path: String,
+    }
+
+    impl SandboxBackend for DirectBashSandbox {
+        fn kind(&self) -> crate::types::sandbox::SandboxKind {
+            crate::types::sandbox::SandboxKind::Process
+        }
+
+        fn is_available(&self) -> bool {
+            true
+        }
+
+        fn transform(&self, req: &ExecRequest, _policy: &SandboxPolicy) -> SpawnSpec {
+            let script = req
+                .argv
+                .last()
+                .cloned()
+                .unwrap_or_else(|| RuntimeString::from_utf8(""));
+            SpawnSpec {
+                file: RuntimeString::from_utf8(&self.bash_path),
+                args: vec![RuntimeString::from_utf8("-c"), script],
+                cwd: req.cwd.clone(),
+                env: req.env.clone().unwrap_or_else(ParentEnvSnapshot::capture),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_private_job_sweeps_git_bash_grandchild_on_exit_timeout_and_abort() {
+        use crate::command_runtime::foreground::{run_shell, RunShellOptions};
+        use tokio_util::sync::CancellationToken;
+
+        let Some(bash_path) = locate_git_bash() else {
+            return;
+        };
+        let cwd = RuntimePath::from(
+            std::env::current_dir()
+                .expect("current directory")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let sandbox = DirectBashSandbox {
+            bash_path: bash_path.clone(),
+        };
+        let context = test_runtime_process_context();
+
+        // 0) Verify ForegroundShell actually binds PrivateAtomic Job on this host.
+        {
+            let probe_spec = SpawnSpec {
+                file: RuntimeString::from_utf8(&bash_path),
+                args: vec![
+                    RuntimeString::from_utf8("-c"),
+                    RuntimeString::from_utf8("echo PROBE_OK"),
+                ],
+                cwd: cwd.clone(),
+                env: ParentEnvSnapshot::capture(),
+            };
+            let probe_req = RuntimeSpawnRequest::from_spawn_spec(
+                probe_spec,
+                RuntimeProcessSurface::ForegroundShell,
+            );
+            let mut probe_child = context
+                .spawner()
+                .spawn(probe_req)
+                .await
+                .expect("spawn ForegroundShell Git Bash probe");
+            assert_eq!(
+                probe_child.child.job_resources(),
+                WindowsJobResources::PrivateAtomic,
+                "ForegroundShell Git Bash should bind PrivateAtomic Job on standard Windows hosts"
+            );
+            let _ = tokio::time::timeout(Duration::from_secs(10), probe_child.wait_terminal())
+                .await
+                .expect("probe wait timeout")
+                .expect("probe wait error");
+            probe_child.disarm();
+        }
+
+        // 1) Outer bash exits immediately while a redirected grandchild sleeps.
+        let early_exit_cmd = RuntimeString::from_utf8(
+            "sleep 300 >/dev/null 2>&1 & pid=$!; winpid=$(cat /proc/$pid/winpid 2>/dev/null || echo $pid); echo \"GRANDCHILD_MSYSPID=$pid GRANDCHILD_WINPID=$winpid\"; exit 0",
+        );
+        let result = run_shell(RunShellOptions {
+            process_context: context.clone(),
+            command: early_exit_cmd,
+            cwd: cwd.clone(),
+            sandbox: &sandbox,
+            signal: CancellationToken::new(),
+            timeout_ms: 15_000,
+            max_output_bytes: 64 * 1024,
+            env: None,
+            network_allowed: None,
+            managed_network: None,
+            writable_roots: None,
+            unconfined_writes: false,
+            on_chunk: None,
+        })
+        .await;
+        let output = String::from_utf16_lossy(result.output.as_utf16());
+        assert_eq!(result.exit_code, Some(0), "early-exit output: {output}");
+        assert!(!result.timed_out && !result.aborted);
+        let grandchild_pid = parse_tagged_pid(&output, "GRANDCHILD_WINPID=")
+            .unwrap_or_else(|| panic!("missing GRANDCHILD_WINPID in early-exit output: {output}"));
+        assert_windows_pid_terminated(grandchild_pid, "git-bash-early-exit");
+
+        // 2) Foreground timeout sweeps both bash and its sleeping grandchild.
+        let timeout_cmd = RuntimeString::from_utf8(
+            "sleep 300 >/dev/null 2>&1 & pid=$!; winpid=$(cat /proc/$pid/winpid 2>/dev/null || echo $pid); echo \"GRANDCHILD_WINPID=$winpid\"; wait",
+        );
+        let timeout_result = run_shell(RunShellOptions {
+            process_context: context.clone(),
+            command: timeout_cmd,
+            cwd: cwd.clone(),
+            sandbox: &sandbox,
+            signal: CancellationToken::new(),
+            timeout_ms: 3_000,
+            max_output_bytes: 64 * 1024,
+            env: None,
+            network_allowed: None,
+            managed_network: None,
+            writable_roots: None,
+            unconfined_writes: false,
+            on_chunk: None,
+        })
+        .await;
+        let timeout_output = String::from_utf16_lossy(timeout_result.output.as_utf16());
+        assert!(
+            timeout_result.timed_out,
+            "expected timeout: {timeout_output}"
+        );
+        let timeout_pid =
+            parse_tagged_pid(&timeout_output, "GRANDCHILD_WINPID=").unwrap_or_else(|| {
+                panic!("missing GRANDCHILD_WINPID in timeout output: {timeout_output}")
+            });
+        assert_windows_pid_terminated(timeout_pid, "git-bash-timeout");
+
+        // 3) Foreground abort sweeps both bash and its sleeping grandchild.
+        let abort_token = CancellationToken::new();
+        let abort_trigger = abort_token.clone();
+        let abort_cmd = RuntimeString::from_utf8(
+            "sleep 300 >/dev/null 2>&1 & pid=$!; winpid=$(cat /proc/$pid/winpid 2>/dev/null || echo $pid); echo \"GRANDCHILD_WINPID=$winpid\"; wait",
+        );
+        let abort_result = run_shell(RunShellOptions {
+            process_context: context,
+            command: abort_cmd,
+            cwd,
+            sandbox: &sandbox,
+            signal: abort_token,
+            timeout_ms: 15_000,
+            max_output_bytes: 64 * 1024,
+            env: None,
+            network_allowed: None,
+            managed_network: None,
+            writable_roots: None,
+            unconfined_writes: false,
+            on_chunk: Some(Box::new(move |_stream, chunk| {
+                if chunk.contains("GRANDCHILD_WINPID=") {
+                    abort_trigger.cancel();
+                }
+                Box::pin(async {})
+            })),
+        })
+        .await;
+        let abort_output = String::from_utf16_lossy(abort_result.output.as_utf16());
+        assert!(abort_result.aborted, "expected abort: {abort_output}");
+        let abort_pid = parse_tagged_pid(&abort_output, "GRANDCHILD_WINPID=")
+            .unwrap_or_else(|| panic!("missing GRANDCHILD_WINPID in abort output: {abort_output}"));
+        assert_windows_pid_terminated(abort_pid, "git-bash-abort");
+    }
+
+    #[tokio::test]
+    async fn windows_private_job_conpty_interactive_pty_lifecycle_and_cleanup() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let cwd = RuntimePath::from(
+            std::env::current_dir()
+                .expect("current directory")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let spec = SpawnSpec {
+            file: RuntimeString::from_utf8("cmd.exe"),
+            args: vec![],
+            cwd,
+            env: ParentEnvSnapshot::capture(),
+        };
+        let request = RuntimeSpawnRequest::from_spawn_spec(
+            spec,
+            RuntimeProcessSurface::InteractivePty {
+                rows: 24,
+                columns: 80,
+            },
+        );
+        assert_eq!(
+            request.windows_job_policy,
+            WindowsJobPolicy::PrivateProcessTree
+        );
+        assert_eq!(request.kill_target, KillTarget::WindowsPrivateJob);
+
+        let context = test_runtime_process_context();
+        let mut child = context
+            .spawner()
+            .spawn(request)
+            .await
+            .expect("spawn ConPTY under PrivateProcessTree");
+        let controller = child.controller();
+        assert_eq!(
+            child.child.job_resources(),
+            WindowsJobResources::PrivateAtomic,
+            "ConPTY should bind PrivateAtomic Job on standard Windows hosts"
+        );
+        let pty = child.take_pty().expect("ConPTY master");
+        let (mut reader, mut writer) = pty.split().expect("split ConPTY");
+
+        writer.resize(30, 100, 0, 0).expect("resize ConPTY");
+        writer
+            .write_all(b"echo CONPTY_PRIVATE_JOB_OK\r\n")
+            .await
+            .expect("write ConPTY command");
+        writer.flush().await.expect("flush ConPTY");
+
+        let mut collected = String::new();
+        let mut buf = [0u8; 4096];
+        let mut read_end_reason = "deadline";
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && !collected.contains("CONPTY_PRIVATE_JOB_OK")
+        {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, reader.read(&mut buf)).await {
+                Ok(Ok(0)) => {
+                    read_end_reason = "eof";
+                    break;
+                }
+                Ok(Ok(n)) => collected.push_str(&String::from_utf8_lossy(&buf[..n])),
+                Ok(Err(_)) => {
+                    read_end_reason = "io-err";
+                    break;
+                }
+                Err(_) => {
+                    read_end_reason = "timeout";
+                    break;
+                }
+            }
+        }
+        assert!(
+            collected.contains("CONPTY_PRIVATE_JOB_OK"),
+            "expected ConPTY echo (reason={read_end_reason}, try_wait={:?}), got: {collected:?}",
+            controller.inner.try_wait()
+        );
+
+        // Terminate via PrivateProcessTree and verify clean exit + active_zero cleanup.
+        assert_eq!(
+            controller.signal(RuntimeSignal::Kill),
+            SignalDelivery::Delivered
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait_terminal())
+            .await
+            .expect("ConPTY child exit deadline")
+            .expect("ConPTY child wait");
+        assert!(
+            controller.wait_tree_cleanup(Duration::from_secs(2)).await,
+            "ConPTY private Job did not settle to active_zero"
+        );
+        assert!(!controller.owned_process_group_alive());
+        drop(reader);
+        drop(writer);
+        child.disarm();
+        drop(child);
+        drop(controller);
+    }
+
+    #[tokio::test]
+    async fn windows_fallback_process_tree_kill_escalation_kills_surviving_target() {
+        let cwd = RuntimePath::from(
+            std::env::current_dir()
+                .expect("current directory")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let mut request = RuntimeSpawnRequest::from_spawn_spec(
+            SpawnSpec {
+                file: RuntimeString::from_utf8("cmd.exe"),
+                args: vec![
+                    RuntimeString::from_utf8("/c"),
+                    RuntimeString::from_utf8("ping -n 120 127.0.0.1 >nul"),
+                ],
+                cwd,
+                env: ParentEnvSnapshot::capture(),
+            },
+            RuntimeProcessSurface::ForegroundShell,
+        );
+        // Simulate degraded fallback mode (LibuvGlobal + WindowsProcessTree).
+        request.windows_job_policy = WindowsJobPolicy::LibuvGlobal;
+        request.kill_target = KillTarget::WindowsProcessTree;
+
+        let context = test_runtime_process_context();
+        let mut child = context
+            .spawner()
+            .spawn(request)
+            .await
+            .expect("spawn fallback WindowsProcessTree child");
+        let pid = child.child.identity().pid();
+        let controller = child.controller();
+        assert_eq!(child.child.job_resources(), WindowsJobResources::Global);
+
+        // Consume the primary one-shot receipt (simulating a first Terminate that did not kill the child).
+        let consumed = controller.inner.begin_control(false);
+        assert!(matches!(consumed, WindowsControlStart::Execute(_)));
+        drop(consumed);
+        // Re-keep a quick liveness helper for the fallback escalation test below.
+        let pid_is_alive = |target_pid: u32| -> bool {
+            use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
+            use windows_sys::Win32::System::Threading::{
+                OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_SYNCHRONIZE,
+            };
+            unsafe {
+                let handle = OpenProcess(
+                    PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    target_pid,
+                );
+                if handle.is_null() {
+                    return false;
+                }
+                let wait = WaitForSingleObject(handle, 0);
+                CloseHandle(handle);
+                wait == WAIT_TIMEOUT
+            }
+        };
+        assert!(
+            pid_is_alive(pid),
+            "target PID {pid} should still be alive before Kill escalation"
+        );
+
+        // Escalated Kill must not no-op on Join: it must terminate the surviving process.
+        assert_eq!(
+            controller.signal(RuntimeSignal::Kill),
+            SignalDelivery::Delivered
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(5), child.wait_terminal())
+            .await
+            .expect("escalated Kill did not terminate fallback child")
+            .expect("fallback child wait");
+        assert!(
+            controller.wait_tree_cleanup(Duration::from_secs(3)).await,
+            "fallback taskkill helper and child did not settle"
+        );
+        assert_windows_pid_terminated(pid, "fallback-kill-escalation");
+        child.disarm();
     }
 }

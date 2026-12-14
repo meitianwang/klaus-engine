@@ -252,13 +252,22 @@ impl WindowsSpawnPlan {
     }
 
     const fn effective_creation_flags(self) -> u32 {
-        self.creation_flags | CREATE_SUSPENDED
+        // `CREATE_NO_WINDOW` (0x0800_0000) conflicts with attaching a child
+        // process to a ConPTY via `PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let base = if self.conpty.is_some() {
+            self.creation_flags & !CREATE_NO_WINDOW
+        } else {
+            self.creation_flags
+        };
+        base | CREATE_SUSPENDED
     }
 
     fn requires_private_job(self) -> bool {
         matches!(
             self.job_policy,
             WindowsJobPolicy::BrowserSidecarPrivate
+                | WindowsJobPolicy::PrivateProcessTree
                 | WindowsJobPolicy::LibuvGlobalWithControlTracker
         )
     }
@@ -273,6 +282,43 @@ impl WindowsSpawnPlan {
     fn requires_target_sentinel(self) -> bool {
         self.job_policy == WindowsJobPolicy::LibuvGlobalWithControlTracker
     }
+
+    const fn degraded_to_global_tree(mut self) -> Self {
+        self.job_policy = WindowsJobPolicy::LibuvGlobal;
+        self.retain_target_identity = true;
+        self
+    }
+
+    fn should_fallback_private_job_error(self, error: &WindowsSpawnError) -> bool {
+        if self.job_policy != WindowsJobPolicy::PrivateProcessTree {
+            return false;
+        }
+        match error {
+            WindowsSpawnError::PreSpawn { stage, .. } => matches!(
+                stage,
+                WindowsSpawnStage::CreatePrivateJob
+                    | WindowsSpawnStage::ConfigurePrivateJob
+                    | WindowsSpawnStage::BuildJobListAttribute
+            ),
+            WindowsSpawnError::CreateProcess { message } => {
+                is_private_job_create_process_error(message)
+            }
+            WindowsSpawnError::PostCreate { .. } | WindowsSpawnError::RetainedHidden { .. } => {
+                false
+            }
+        }
+    }
+}
+
+fn is_private_job_create_process_error(message: &str) -> bool {
+    // Restricted nested-job environments reject PROC_THREAD_ATTRIBUTE_JOB_LIST
+    // at CreateProcessW with ERROR_ACCESS_DENIED (5), ERROR_NOT_SUPPORTED (50),
+    // or ERROR_INVALID_PARAMETER (87). Match exact win32 tokens so unrelated
+    // codes (e.g. win32:500) do not trigger fallback.
+    const FALLBACK_CODES: &[&str] = &["win32:5", "win32:50", "win32:87"];
+    message
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == ':'))
+        .any(|token| FALLBACK_CODES.contains(&token))
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -916,15 +962,18 @@ impl WindowsParentStdio {
 struct JobCompletionCell {
     id: u64,
     active_zero_seen: std::sync::atomic::AtomicBool,
+    active_zero_tx: watch::Sender<bool>,
     worker_failed: std::sync::atomic::AtomicBool,
     registration: OnceLock<Weak<WindowsRegistration>>,
 }
 
 impl JobCompletionCell {
     fn new(id: u64) -> Self {
+        let (active_zero_tx, _active_zero_rx) = watch::channel(false);
         Self {
             id,
             active_zero_seen: std::sync::atomic::AtomicBool::new(false),
+            active_zero_tx,
             worker_failed: std::sync::atomic::AtomicBool::new(false),
             registration: OnceLock::new(),
         }
@@ -983,6 +1032,7 @@ struct RegistrationLifecycle {
     identity_leases: usize,
     terminal_target_identity: Option<WindowsTargetIdentityLease>,
     terminal_control_action: Option<WindowsControlAction>,
+    control_waiters: Vec<watch::Receiver<Option<u32>>>,
     terminate_consumed: bool,
     terminate_result: Option<WindowsTerminateResult>,
 }
@@ -1367,6 +1417,14 @@ impl WindowsSpawnShared {
         self.acquire_internal_outstanding(WindowsSpawnStage::AcquireRepeatableControlPermit, true)
     }
 
+    fn acquire_escalation_control(
+        self: &Arc<Self>,
+    ) -> Result<WindowsInternalControlPermit, KernelFailure> {
+        self.kernel
+            .checkpoint(WindowsSpawnStage::AcquireRepeatableControlPermit)?;
+        self.acquire_internal_outstanding(WindowsSpawnStage::AcquireRepeatableControlPermit, false)
+    }
+
     fn acquire_internal_outstanding(
         self: &Arc<Self>,
         stage: WindowsSpawnStage,
@@ -1476,6 +1534,7 @@ impl WindowsSpawnShared {
                 self.kernel
                     .record_infallible(WindowsSpawnStage::ObserveJobActiveZero);
                 cell.active_zero_seen.store(true, Ordering::Release);
+                cell.active_zero_tx.send_replace(true);
             }
             Ok(_) => {}
             Err(error) => {
@@ -1519,6 +1578,7 @@ impl WindowsSpawnShared {
             self.kernel
                 .record_infallible(WindowsSpawnStage::ObserveJobActiveZero);
         }
+        cell.active_zero_tx.send_replace(true);
         let ready = registration_resources_ready(&lifecycle);
         let completion_id = lifecycle.completion_cell.as_ref().map(|cell| cell.id);
         if ready {
@@ -1849,6 +1909,7 @@ fn close_registration_resources(lifecycle: &mut RegistrationLifecycle) {
         job.close_invariant();
     }
     lifecycle.private_job = None;
+    lifecycle.control_waiters.clear();
 }
 
 #[derive(Clone)]
@@ -1908,7 +1969,21 @@ impl WindowsSpawnSupervisor {
             .shared
             .acquire_external_permit()
             .map_err(pre_spawn_error)?;
-        self.spawn_image(image, plan, None, None)
+        self.spawn_with_private_job_fallback(image, plan)
+    }
+
+    fn spawn_with_private_job_fallback(
+        &self,
+        image: &dyn WindowsSpawnImage,
+        plan: WindowsSpawnPlan,
+    ) -> Result<WindowsSpawnBundle, WindowsSpawnError> {
+        match self.spawn_image(image, plan, None, None) {
+            Ok(bundle) => Ok(bundle),
+            Err(error) if plan.should_fallback_private_job_error(&error) => {
+                self.spawn_image(image, plan.degraded_to_global_tree(), None, None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(super) fn spawn_control(
@@ -2064,7 +2139,7 @@ impl WindowsSpawnSupervisor {
             .shared
             .acquire_external_permit()
             .map_err(pre_spawn_error)?;
-        self.spawn_image(&TestWindowsImage::new(), plan, None, None)
+        self.spawn_with_private_job_fallback(&TestWindowsImage::new(), plan)
     }
 
     #[cfg(test)]
@@ -2283,7 +2358,10 @@ impl WindowsSpawnSupervisor {
         ));
         let shutdown_action = if plan.retain_target_identity {
             WindowsShutdownActionKind::ProcessTree
-        } else if plan.job_policy == WindowsJobPolicy::BrowserSidecarPrivate {
+        } else if matches!(
+            plan.job_policy,
+            WindowsJobPolicy::BrowserSidecarPrivate | WindowsJobPolicy::PrivateProcessTree
+        ) {
             WindowsShutdownActionKind::PrivateJob
         } else {
             WindowsShutdownActionKind::None
@@ -2310,6 +2388,7 @@ impl WindowsSpawnSupervisor {
                 identity_leases: 1,
                 terminal_target_identity,
                 terminal_control_action,
+                control_waiters: Vec::new(),
                 terminate_consumed: false,
                 terminate_result: None,
             }),
@@ -2512,7 +2591,9 @@ impl WindowsSpawnSupervisor {
             job_resources: match plan.job_policy {
                 WindowsJobPolicy::None => WindowsJobResources::None,
                 WindowsJobPolicy::LibuvGlobal => WindowsJobResources::Global,
-                WindowsJobPolicy::BrowserSidecarPrivate => WindowsJobResources::PrivateAtomic,
+                WindowsJobPolicy::BrowserSidecarPrivate | WindowsJobPolicy::PrivateProcessTree => {
+                    WindowsJobResources::PrivateAtomic
+                }
                 WindowsJobPolicy::LibuvGlobalWithControlTracker => {
                     WindowsJobResources::GlobalAndPrivateAtomic
                 }
@@ -3173,6 +3254,141 @@ impl WindowsProcessController {
         }
     }
 
+    /// Begin tree termination for a forced-kill escalation (`RuntimeSignal::Kill`).
+    ///
+    /// If the primary one-shot receipt is still `Armed`, this consumes it as the
+    /// first termination attempt. If a prior `Terminate` already consumed the
+    /// receipt while the target process is still live, this allocates a fresh
+    /// control action (or falls back to direct handle termination if internal
+    /// admission is already closed) so delayed kill escalation never becomes a
+    /// silent no-op.
+    pub(super) fn begin_kill_control(&self) -> WindowsKillStart {
+        match self.termination_machine.begin() {
+            WindowsControlStart::Execute(action) => WindowsKillStart::First(action),
+            WindowsControlStart::Join { .. } | WindowsControlStart::Disarmed => {
+                if self.try_wait().is_some() {
+                    return WindowsKillStart::AlreadySettled;
+                }
+                let Ok(permit) = self.shared.acquire_escalation_control() else {
+                    return WindowsKillStart::DirectFallback;
+                };
+                let machine = Arc::new(WindowsTerminationMachine::new(self.shared.clone(), None));
+                let WindowsControlStart::Execute(mut action) = machine.begin() else {
+                    std::process::abort();
+                };
+                action.permit = Some(permit);
+                action.bind_target_identity(self.target_identity.clone());
+                WindowsKillStart::Escalated(action)
+            }
+        }
+    }
+
+    fn record_control_waiter(&self, waiter: WindowsProcessWaiter) {
+        let mut lifecycle = self
+            .registration
+            .lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        lifecycle
+            .control_waiters
+            .retain(|existing| existing.borrow().is_none());
+        lifecycle.control_waiters.push(waiter.terminal_rx);
+    }
+
+    pub(super) fn owned_process_tree_alive(&self) -> bool {
+        let mut lifecycle = self
+            .registration
+            .lifecycle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(cell) = lifecycle.completion_cell.clone() {
+            if cell.active_zero_seen.load(Ordering::Acquire) {
+                return false;
+            }
+            self.shared.refresh_job_accounting_locked(&mut lifecycle);
+            return !cell.active_zero_seen.load(Ordering::Acquire);
+        }
+        lifecycle.terminal.is_none()
+            || lifecycle
+                .control_waiters
+                .iter()
+                .any(|waiter| waiter.borrow().is_none())
+    }
+
+    pub(super) async fn wait_tree_cleanup(&self, timeout: Duration) -> bool {
+        let (completion_cell, control_waiters) = {
+            let mut lifecycle = self
+                .registration
+                .lifecycle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(cell) = lifecycle.completion_cell.clone() {
+                if cell.active_zero_seen.load(Ordering::Acquire) {
+                    return true;
+                }
+                self.shared.refresh_job_accounting_locked(&mut lifecycle);
+                if cell.active_zero_seen.load(Ordering::Acquire) {
+                    return true;
+                }
+                (Some(cell), Vec::new())
+            } else {
+                let waiters = lifecycle
+                    .control_waiters
+                    .iter()
+                    .filter(|waiter| waiter.borrow().is_none())
+                    .cloned()
+                    .collect::<Vec<_>>();
+                (None, waiters)
+            }
+        };
+
+        if let Some(cell) = completion_cell {
+            let mut rx = cell.active_zero_tx.subscribe();
+            let settled = tokio::time::timeout(timeout, async {
+                loop {
+                    if *rx.borrow_and_update() || cell.active_zero_seen.load(Ordering::Acquire) {
+                        return true;
+                    }
+                    if rx.changed().await.is_err() {
+                        return cell.active_zero_seen.load(Ordering::Acquire);
+                    }
+                }
+            })
+            .await
+            .unwrap_or(false);
+            if settled {
+                return true;
+            }
+            let mut lifecycle = self
+                .registration
+                .lifecycle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.shared.refresh_job_accounting_locked(&mut lifecycle);
+            return cell.active_zero_seen.load(Ordering::Acquire);
+        }
+
+        if control_waiters.is_empty() {
+            return self.try_wait().is_some();
+        }
+        let mut waiters = control_waiters;
+        let helpers_done = tokio::time::timeout(timeout, async {
+            for waiter in &mut waiters {
+                loop {
+                    if waiter.borrow_and_update().is_some() {
+                        break;
+                    }
+                    if waiter.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .is_ok();
+        helpers_done && self.try_wait().is_some()
+    }
+
     pub(super) fn disarm(&self) {
         self.termination_machine.disarm();
     }
@@ -3203,6 +3419,7 @@ impl WindowsProcessController {
         action: WindowsControlAction,
     ) -> Result<(), WindowsSpawnError> {
         let helper = self.spawn_control_bundle(image, plan, action)?;
+        self.record_control_waiter(helper.waiter());
         // The helper registration, not this facade bundle, owns completion.
         // Dropping the bundle releases only its ordinary identity lease; the
         // registration retains the target lease until terminal cleanup.
@@ -3246,35 +3463,54 @@ impl WindowsProcessController {
     /// Unlike direct-child termination this remains meaningful after the Job's
     /// leader exits, because descendants can keep the completion lease alive.
     pub(super) fn terminate_private_job(&self) -> WindowsTerminateResult {
-        let mut lifecycle = self
-            .registration
-            .lifecycle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if lifecycle.terminal_control_action.is_some() {
-            return WindowsTerminateResult::AlreadyTerminal;
-        }
-        let action = match self.termination_machine.begin() {
-            WindowsControlStart::Execute(action) => action,
-            WindowsControlStart::Join { .. } => {
-                return lifecycle
-                    .terminate_result
-                    .unwrap_or(WindowsTerminateResult::AlreadyTerminal);
+        let mut deferred_action_drop = None;
+        let result = {
+            let mut lifecycle = self
+                .registration
+                .lifecycle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if lifecycle.terminal_control_action.is_some() {
+                return WindowsTerminateResult::AlreadyTerminal;
             }
-            WindowsControlStart::Disarmed => return WindowsTerminateResult::AlreadyTerminal,
+            if lifecycle
+                .completion_cell
+                .as_ref()
+                .is_some_and(|cell| cell.active_zero_seen.load(Ordering::Acquire))
+            {
+                return WindowsTerminateResult::AlreadyTerminal;
+            }
+            let action = match self.termination_machine.begin() {
+                WindowsControlStart::Execute(action) => action,
+                WindowsControlStart::Join { .. } => {
+                    return lifecycle
+                        .terminate_result
+                        .unwrap_or(WindowsTerminateResult::AlreadyTerminal);
+                }
+                WindowsControlStart::Disarmed => return WindowsTerminateResult::AlreadyTerminal,
+            };
+            let Some(job) = lifecycle.private_job.as_ref() else {
+                return WindowsTerminateResult::AlreadyTerminal;
+            };
+            assert!(
+                !lifecycle.terminate_consumed,
+                "Windows private Job termination consumed twice"
+            );
+            let result = self.shared.kernel.terminate_job(job.raw(), 1);
+            lifecycle.terminate_consumed = true;
+            lifecycle.terminate_result = Some(result);
+            action.mark_settling();
+            if lifecycle.wait_closed {
+                // Leader cleanup already drained before post-exit survivor
+                // sweeping ran, so complete the action immediately after
+                // releasing the lifecycle lock instead of stranding it.
+                deferred_action_drop = Some(action);
+            } else {
+                lifecycle.terminal_control_action = Some(action);
+            }
+            result
         };
-        let Some(job) = lifecycle.private_job.as_ref() else {
-            return WindowsTerminateResult::AlreadyTerminal;
-        };
-        assert!(
-            !lifecycle.terminate_consumed,
-            "Windows private Job termination consumed twice"
-        );
-        let result = self.shared.kernel.terminate_job(job.raw(), 1);
-        lifecycle.terminate_consumed = true;
-        lifecycle.terminate_result = Some(result);
-        action.mark_settling();
-        lifecycle.terminal_control_action = Some(action);
+        drop(deferred_action_drop);
         result
     }
 }
@@ -3472,6 +3708,13 @@ pub(super) enum WindowsControlStart {
     Disarmed,
 }
 
+pub(super) enum WindowsKillStart {
+    First(WindowsControlAction),
+    Escalated(WindowsControlAction),
+    DirectFallback,
+    AlreadySettled,
+}
+
 pub(super) struct WindowsControlAction {
     machine: Arc<WindowsTerminationMachine>,
     receipt: u64,
@@ -3629,6 +3872,7 @@ struct FakeProcess {
 struct FakeState {
     events: Vec<WindowsSpawnStage>,
     fault: Option<WindowsSpawnStage>,
+    fault_once_message: Option<(WindowsSpawnStage, String)>,
     next_handle: usize,
     open_handles: HashMap<KernelHandle, (HandleKind, Option<WindowsRegistrationIdentity>)>,
     open_waits: HashMap<ThreadpoolWaitHandle, Option<WindowsRegistrationIdentity>>,
@@ -3663,6 +3907,7 @@ impl Default for FakeState {
         Self {
             events: Vec::new(),
             fault: None,
+            fault_once_message: None,
             next_handle: 1,
             open_handles: HashMap::new(),
             open_waits: HashMap::new(),
@@ -3731,12 +3976,38 @@ impl FakeWindowsKernel {
         }
     }
 
+    pub(super) fn with_fault_once_message(
+        stage: WindowsSpawnStage,
+        message: impl Into<String>,
+    ) -> Self {
+        let state = FakeState {
+            fault_once_message: Some((stage, message.into())),
+            ..FakeState::default()
+        };
+        Self {
+            state: Mutex::new(state),
+            changed: Condvar::new(),
+        }
+    }
+
     fn stage(&self, stage: WindowsSpawnStage, fallible: bool) -> Result<(), KernelFailure> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.events.push(stage);
         self.changed.notify_all();
         if fallible && state.resumed && state.fallible_after_resume.is_none() {
             state.fallible_after_resume = Some(stage);
+        }
+        if fallible
+            && state
+                .fault_once_message
+                .as_ref()
+                .is_some_and(|(fault_stage, _)| *fault_stage == stage)
+        {
+            let (_, message) = state
+                .fault_once_message
+                .take()
+                .expect("checked fault_once_message");
+            return Err(KernelFailure::new(stage, message));
         }
         if fallible && state.fault == Some(stage) {
             return Err(KernelFailure::new(stage, "injected Windows kernel failure"));
@@ -4372,10 +4643,11 @@ impl WindowsSpawnKernel for FakeWindowsKernel {
         self.record_infallible(WindowsSpawnStage::TerminatePrivateJob);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let outcome = state.hidden_cleanup;
-        if state
-            .processes
-            .values()
-            .all(|process| process.exit_code.is_some())
+        if state.job_active_processes == 0
+            && state
+                .processes
+                .values()
+                .all(|process| process.exit_code.is_some())
         {
             return WindowsTerminateResult::AlreadyTerminal;
         }

@@ -1490,17 +1490,29 @@ impl LocalExecProcessRegistry {
             let alive_controllers = {
                 let processes = self.processes();
                 delivered
-                    .into_iter()
+                    .iter()
                     .filter(|(id, _, _)| {
                         processes
                             .get(id)
                             .is_some_and(|entry| !entry.exited && !entry.closed)
                     })
-                    .map(|(_, controller, _)| controller)
+                    .map(|(_, controller, _)| controller.clone())
                     .collect::<Vec<_>>()
             };
             for controller in alive_controllers {
                 controller.signal(RuntimeSignal::Kill);
+            }
+        }
+        #[cfg(windows)]
+        {
+            const WINDOWS_TREE_CLEANUP_WAIT: Duration = Duration::from_millis(500);
+            let deadline = tokio::time::Instant::now() + WINDOWS_TREE_CLEANUP_WAIT;
+            for (_, controller, _) in delivered {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let _ = controller.wait_tree_cleanup(remaining).await;
             }
         }
     }

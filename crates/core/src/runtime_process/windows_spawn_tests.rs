@@ -3,9 +3,9 @@ use std::time::Duration;
 
 use super::windows_spawn::{
     startup_info_size, CreateProcessOutcome, FakeWindowsKernel, HiddenCleanupOutcome,
-    WindowsConPtySize, WindowsControlStart, WindowsJobResources, WindowsSpawnError,
-    WindowsSpawnFault, WindowsSpawnPlan, WindowsSpawnStage, WindowsSpawnSupervisor,
-    WindowsStdioPlan, CREATE_SUSPENDED,
+    WindowsConPtySize, WindowsControlStart, WindowsJobResources, WindowsKillStart,
+    WindowsSpawnError, WindowsSpawnFault, WindowsSpawnPlan, WindowsSpawnStage,
+    WindowsSpawnSupervisor, WindowsStdioPlan, WindowsTerminateResult, CREATE_SUSPENDED,
 };
 use super::WindowsJobPolicy;
 
@@ -955,4 +955,254 @@ fn backend_source_has_real_win32_surface_and_no_command_delegation() {
             "delegated Windows spawn to {forbidden}"
         );
     }
+}
+
+#[tokio::test]
+async fn private_process_tree_policy_sweeps_survivors_after_leader_exit() {
+    let kernel = Arc::new(FakeWindowsKernel::new());
+    kernel.set_job_active_processes(1);
+    let supervisor = WindowsSpawnSupervisor::with_kernel_for_test(kernel.clone());
+    let spawned = supervisor
+        .spawn_test_image(private_job_plan(WindowsJobPolicy::PrivateProcessTree))
+        .expect("PrivateProcessTree spawn");
+    let identity = spawned.identity();
+    let controller = spawned.controller();
+    let completion_id = spawned
+        .completion_id()
+        .expect("PrivateProcessTree registers a job completion cell");
+
+    assert_eq!(spawned.job_resources(), WindowsJobResources::PrivateAtomic);
+    assert_eq!(kernel.count(WindowsSpawnStage::CreatePrivateJob), 1);
+    assert_eq!(kernel.count(WindowsSpawnStage::ConfigurePrivateJob), 1);
+    assert_eq!(kernel.count(WindowsSpawnStage::BuildJobListAttribute), 1);
+    assert_eq!(kernel.count(WindowsSpawnStage::AssignLibuvGlobalJob), 0);
+
+    // Leader exits while a descendant still keeps the private Job alive.
+    kernel.signal_process(identity, 0);
+    supervisor.dispatch_wait_for_test(identity);
+    supervisor.drain_cleanup_for_test();
+    assert!(
+        controller.owned_process_tree_alive(),
+        "descendant inside private Job must keep process-tree liveness true"
+    );
+
+    // Post-exit survivor sweep terminates the private Job even after leader cleanup drained.
+    assert_eq!(
+        controller.terminate_private_job(),
+        WindowsTerminateResult::Delivered
+    );
+    assert_eq!(kernel.count(WindowsSpawnStage::TerminatePrivateJob), 1);
+    assert_eq!(
+        controller.termination_state_for_test().0,
+        "Consumed",
+        "post-drain private Job termination must not strand the control action"
+    );
+
+    // Descendant exits -> IOCP reports active_zero -> wait_tree_cleanup resolves cleanly.
+    kernel.set_job_active_processes(0);
+    assert!(supervisor.observe_job_active_zero_for_test(completion_id));
+    assert!(!controller.owned_process_tree_alive());
+    assert!(
+        controller
+            .wait_tree_cleanup(Duration::from_millis(50))
+            .await
+    );
+
+    drop(spawned);
+    drop(controller);
+    assert!(!supervisor.contains_registration(identity));
+    assert_eq!(kernel.open_handle_count(), 0);
+    assert_eq!(supervisor.reservation_counts_for_test(), (0, 0, 0));
+    assert_eq!(supervisor.shutdown().await, Ok(()));
+}
+
+#[test]
+fn private_process_tree_skips_terminate_once_active_zero_is_observed() {
+    let kernel = Arc::new(FakeWindowsKernel::new());
+    kernel.set_job_active_processes(0);
+    let supervisor = WindowsSpawnSupervisor::with_kernel_for_test(kernel.clone());
+    let spawned = supervisor
+        .spawn_test_image(private_job_plan(WindowsJobPolicy::PrivateProcessTree))
+        .expect("PrivateProcessTree spawn");
+    let identity = spawned.identity();
+    let controller = spawned.controller();
+
+    kernel.signal_process(identity, 0);
+    supervisor.dispatch_wait_for_test(identity);
+    supervisor.drain_cleanup_for_test();
+    assert!(!controller.owned_process_tree_alive());
+    assert_eq!(
+        controller.terminate_private_job(),
+        WindowsTerminateResult::AlreadyTerminal
+    );
+    assert_eq!(kernel.count(WindowsSpawnStage::TerminatePrivateJob), 0);
+}
+
+#[tokio::test]
+async fn private_process_tree_degrades_to_global_job_on_nested_job_restrictions() {
+    // Failure at pre-spawn private Job setup stages degrades cleanly to LibuvGlobal + taskkill lease.
+    for stage in [
+        WindowsSpawnStage::CreatePrivateJob,
+        WindowsSpawnStage::ConfigurePrivateJob,
+        WindowsSpawnStage::BuildJobListAttribute,
+    ] {
+        let kernel = Arc::new(FakeWindowsKernel::with_fault(WindowsSpawnFault::At(stage)));
+        let supervisor = WindowsSpawnSupervisor::with_kernel_for_test(kernel.clone());
+        let spawned = supervisor
+            .spawn_test_image(private_job_plan(WindowsJobPolicy::PrivateProcessTree))
+            .unwrap_or_else(|error| {
+                panic!("PrivateProcessTree should degrade when {stage:?} fails: {error}")
+            });
+        let identity = spawned.identity();
+        assert_eq!(spawned.job_resources(), WindowsJobResources::Global);
+        assert!(spawned.controller().target_identity_lease().is_some());
+        assert_eq!(kernel.count(WindowsSpawnStage::AssignLibuvGlobalJob), 1);
+
+        kernel.signal_process(identity, 0);
+        supervisor.dispatch_wait_for_test(identity);
+        supervisor.drain_cleanup_for_test();
+        spawned.controller().disarm();
+        drop(spawned);
+        assert_eq!(kernel.open_handle_count(), 0);
+        assert_eq!(supervisor.reservation_counts_for_test(), (0, 0, 0));
+        assert_eq!(supervisor.shutdown().await, Ok(()));
+    }
+
+    // CreateProcessW rejecting PROC_THREAD_ATTRIBUTE_JOB_LIST (win32:5 / 50 / 87) also degrades.
+    for code in ["win32:5", "win32:50", "win32:87"] {
+        let kernel = Arc::new(FakeWindowsKernel::with_fault_once_message(
+            WindowsSpawnStage::CreateProcessW,
+            format!("CreateProcessW failed with {code}"),
+        ));
+        let supervisor = WindowsSpawnSupervisor::with_kernel_for_test(kernel.clone());
+        let spawned = supervisor
+            .spawn_test_image(private_job_plan(WindowsJobPolicy::PrivateProcessTree))
+            .unwrap_or_else(|error| {
+                panic!("PrivateProcessTree should degrade on CreateProcessW {code}: {error}")
+            });
+        let identity = spawned.identity();
+        assert_eq!(spawned.job_resources(), WindowsJobResources::Global);
+        assert!(spawned.controller().target_identity_lease().is_some());
+        assert_eq!(kernel.count(WindowsSpawnStage::CreateProcessW), 2);
+        assert_eq!(kernel.count(WindowsSpawnStage::AssignLibuvGlobalJob), 1);
+
+        kernel.signal_process(identity, 0);
+        supervisor.dispatch_wait_for_test(identity);
+        supervisor.drain_cleanup_for_test();
+        spawned.controller().disarm();
+        drop(spawned);
+        assert_eq!(kernel.open_handle_count(), 0);
+        assert_eq!(supervisor.shutdown().await, Ok(()));
+    }
+
+    // Genuine executable-missing error (win32:2) does not retry.
+    let missing_kernel = Arc::new(FakeWindowsKernel::with_fault_once_message(
+        WindowsSpawnStage::CreateProcessW,
+        "CreateProcessW failed with win32:2",
+    ));
+    let missing_supervisor = WindowsSpawnSupervisor::with_kernel_for_test(missing_kernel.clone());
+    assert!(matches!(
+        missing_supervisor.spawn_test_image(private_job_plan(WindowsJobPolicy::PrivateProcessTree)),
+        Err(WindowsSpawnError::CreateProcess { .. })
+    ));
+    assert_eq!(missing_kernel.count(WindowsSpawnStage::CreateProcessW), 1);
+    assert_eq!(missing_kernel.open_handle_count(), 0);
+
+    // BrowserSidecarPrivate stays strictly fail-closed on nested-job rejection.
+    let browser_kernel = Arc::new(FakeWindowsKernel::with_fault_once_message(
+        WindowsSpawnStage::CreateProcessW,
+        "CreateProcessW failed with win32:5",
+    ));
+    let browser_supervisor = WindowsSpawnSupervisor::with_kernel_for_test(browser_kernel.clone());
+    assert!(matches!(
+        browser_supervisor
+            .spawn_test_image(private_job_plan(WindowsJobPolicy::BrowserSidecarPrivate)),
+        Err(WindowsSpawnError::CreateProcess { .. })
+    ));
+    assert_eq!(browser_kernel.count(WindowsSpawnStage::CreateProcessW), 1);
+    assert_eq!(browser_kernel.open_handle_count(), 0);
+}
+
+#[tokio::test]
+async fn windows_kill_escalation_recovers_after_consumed_terminate_receipt() {
+    let kernel = Arc::new(FakeWindowsKernel::new());
+    let supervisor = WindowsSpawnSupervisor::with_kernel_for_test(kernel.clone());
+    let spawned = supervisor
+        .spawn_test_image(
+            WindowsSpawnPlan::for_test(
+                0,
+                WindowsJobPolicy::LibuvGlobal,
+                WindowsStdioPlan::pipes(),
+                None,
+            )
+            .with_target_identity_lease(true),
+        )
+        .expect("fallback tree target spawn");
+    let target_identity = spawned.identity();
+    let controller = spawned.controller();
+
+    // First Terminate consumes the one-shot receipt and launches helper 1.
+    let action1 = match controller.begin_control(false) {
+        WindowsControlStart::Execute(action) => action,
+        other => panic!(
+            "expected first Terminate to execute, got {:?}",
+            std::mem::discriminant(&other)
+        ),
+    };
+    let helper1 = supervisor
+        .spawn_test_action_control_image(ordinary_plan(), action1)
+        .expect("first taskkill helper");
+    let helper1_id = helper1.identity();
+    drop(helper1);
+
+    // Duplicate Terminate still joins (one-shot deduplication preserved).
+    assert!(matches!(
+        controller.begin_control(false),
+        WindowsControlStart::Join { .. }
+    ));
+
+    // Helper 1 finishes without terminating the target.
+    kernel.signal_process(helper1_id, 0);
+    supervisor.dispatch_wait_for_test(helper1_id);
+    supervisor.drain_cleanup_for_test();
+    assert!(controller.try_wait().is_none());
+
+    // Delayed Kill escalation must NOT no-op on Join: it issues a fresh control action.
+    let action2 = match controller.begin_kill_control() {
+        WindowsKillStart::Escalated(action) => action,
+        WindowsKillStart::First(_) => panic!("expected escalation after consumed receipt"),
+        WindowsKillStart::DirectFallback => {
+            panic!("expected escalation action while admission open")
+        }
+        WindowsKillStart::AlreadySettled => panic!("live target must not report AlreadySettled"),
+    };
+    assert_eq!(action2.pid(), Some(target_identity.pid()));
+    let helper2 = supervisor
+        .spawn_test_action_control_image(ordinary_plan(), action2)
+        .expect("escalated taskkill helper");
+    let helper2_id = helper2.identity();
+    drop(helper2);
+
+    // Target and helper 2 both exit cleanly.
+    kernel.signal_process(helper2_id, 0);
+    kernel.signal_process(target_identity, 0);
+    supervisor.dispatch_wait_for_test(helper2_id);
+    supervisor.dispatch_wait_for_test(target_identity);
+    supervisor.drain_cleanup_for_test();
+
+    // Once target has exited, further Kill escalation reports AlreadySettled.
+    assert!(matches!(
+        controller.begin_kill_control(),
+        WindowsKillStart::AlreadySettled
+    ));
+    assert!(
+        controller
+            .wait_tree_cleanup(Duration::from_millis(50))
+            .await
+    );
+
+    drop(spawned);
+    drop(controller);
+    assert_eq!(kernel.open_handle_count(), 0);
+    assert_eq!(supervisor.shutdown().await, Ok(()));
 }

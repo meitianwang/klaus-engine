@@ -622,10 +622,7 @@ pub async fn run_shell(opts: RunShellOptions<'_>) -> RunShellResult {
             }
             _ = &mut post_exit_drain_fut, if post_exit_drain_stage > 0 && (!out_done || !err_done) => {
                 if post_exit_drain_stage == 1 {
-                    #[cfg(any(target_os = "linux", target_os = "macos"))]
                     let _ = controller.kill_process_group_survivors();
-                    #[cfg(windows)]
-                    let _ = controller.signal(RuntimeSignal::Kill);
                     post_exit_drain_fut
                         .as_mut()
                         .reset(Instant::now() + POST_SWEEP_PIPE_CLOSE_CAP);
@@ -653,6 +650,12 @@ pub async fn run_shell(opts: RunShellOptions<'_>) -> RunShellResult {
     };
 
     cleanup_guard.finish();
+    #[cfg(windows)]
+    {
+        let _ = controller
+            .wait_tree_cleanup(Duration::from_millis(500))
+            .await;
+    }
     child.disarm();
     RunShellResult {
         output: agg.render(),

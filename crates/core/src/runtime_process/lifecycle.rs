@@ -54,6 +54,7 @@ pub enum WindowsJobPolicy {
     LibuvGlobal,
     LibuvGlobalWithControlTracker,
     BrowserSidecarPrivate,
+    PrivateProcessTree,
     None,
 }
 
@@ -166,9 +167,11 @@ impl PreSpawnPolicy {
             _ => {}
         }
 
-        if (self.windows_job_policy == WindowsJobPolicy::BrowserSidecarPrivate)
-            != (self.kill_target == KillTarget::WindowsPrivateJob)
-        {
+        let uses_private_job = matches!(
+            self.windows_job_policy,
+            WindowsJobPolicy::BrowserSidecarPrivate | WindowsJobPolicy::PrivateProcessTree
+        );
+        if uses_private_job != (self.kill_target == KillTarget::WindowsPrivateJob) {
             return Err(PreSpawnValidationError::PrivateJobMismatch {
                 kill_target: self.kill_target,
                 guard: self.environment_guard,
@@ -182,6 +185,19 @@ impl PreSpawnPolicy {
                 || self.image_dialect != ProcessImageDialect::Rust193
                 || environment_kind != ProcessEnvironmentKind::Rust193Overlay
                 || self.environment_guard != ProcessEnvironmentGuard::SealedNodeNoPreloadV1
+                || self.topology != ProcessTopology::Inherit
+                || plan.detached())
+        {
+            return Err(PreSpawnValidationError::PrivateJobMismatch {
+                kill_target: self.kill_target,
+                guard: self.environment_guard,
+                environment: environment_kind,
+                topology: self.topology,
+            });
+        }
+
+        if self.windows_job_policy == WindowsJobPolicy::PrivateProcessTree
+            && (self.target != ProcessTarget::Windows
                 || self.topology != ProcessTopology::Inherit
                 || plan.detached())
         {
@@ -693,6 +709,71 @@ mod tests {
         assert!(matches!(
             wrong_detached.validate(&native_plan(true)),
             Err(PreSpawnValidationError::DetachedTopologyMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn windows_private_process_tree_job_policy_allows_node_shell_surfaces() {
+        let node_plan = |detached| {
+            plan(
+                ProcessEnvironmentPlan::NodeRuntime(empty_runtime_env()),
+                detached,
+            )
+        };
+        let valid_node = policy(
+            ProcessTarget::Windows,
+            ProcessImageDialect::Node20Libuv146,
+            EnvironmentImageDialect::Node20ParentSnapshot,
+            ProcessEnvironmentGuard::None,
+            WindowsJobPolicy::PrivateProcessTree,
+            ProcessTopology::Inherit,
+            KillTarget::WindowsPrivateJob,
+        );
+        assert_eq!(valid_node.validate(&node_plan(false)), Ok(()));
+
+        let wrong_target = policy(
+            ProcessTarget::Linux,
+            ProcessImageDialect::Node20Libuv146,
+            EnvironmentImageDialect::Node20ParentSnapshot,
+            ProcessEnvironmentGuard::None,
+            WindowsJobPolicy::PrivateProcessTree,
+            ProcessTopology::Inherit,
+            KillTarget::WindowsPrivateJob,
+        );
+        assert!(matches!(
+            wrong_target.validate(&node_plan(false)),
+            Err(PreSpawnValidationError::WindowsJobTargetMismatch {
+                policy: WindowsJobPolicy::PrivateProcessTree,
+                ..
+            })
+        ));
+
+        let wrong_kill_target = policy(
+            ProcessTarget::Windows,
+            ProcessImageDialect::Node20Libuv146,
+            EnvironmentImageDialect::Node20ParentSnapshot,
+            ProcessEnvironmentGuard::None,
+            WindowsJobPolicy::PrivateProcessTree,
+            ProcessTopology::Inherit,
+            KillTarget::WindowsProcessTree,
+        );
+        assert!(matches!(
+            wrong_kill_target.validate(&node_plan(false)),
+            Err(PreSpawnValidationError::PrivateJobMismatch { .. })
+        ));
+
+        let wrong_topology = policy(
+            ProcessTarget::Windows,
+            ProcessImageDialect::Node20Libuv146,
+            EnvironmentImageDialect::Node20ParentSnapshot,
+            ProcessEnvironmentGuard::None,
+            WindowsJobPolicy::PrivateProcessTree,
+            ProcessTopology::WindowsDetached,
+            KillTarget::WindowsPrivateJob,
+        );
+        assert!(matches!(
+            wrong_topology.validate(&node_plan(true)),
+            Err(PreSpawnValidationError::PrivateJobMismatch { .. })
         ));
     }
 }

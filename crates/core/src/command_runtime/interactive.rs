@@ -138,6 +138,11 @@ impl SessionTerminator {
             controller.signal(runtime_signal(signal)) == SignalDelivery::Delivered
         })
     }
+
+    #[cfg(windows)]
+    fn controller(&self) -> Option<RuntimeProcessController> {
+        self.controller.clone()
+    }
 }
 
 type SharedTerminator = Arc<Mutex<SessionTerminator>>;
@@ -1182,9 +1187,24 @@ impl InteractiveCommandRegistry {
             }
         };
         if tokio::time::timeout(grace, wait_all).await.is_err() {
-            for (shared, terminator) in delivered {
+            for (shared, terminator) in &delivered {
                 if !shared.inner.lock_recover().exited {
-                    let _ = signal_session(&terminator, Signal::Kill);
+                    let _ = signal_session(terminator, Signal::Kill);
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            const WINDOWS_TREE_CLEANUP_WAIT: Duration = Duration::from_millis(500);
+            let deadline = tokio::time::Instant::now() + WINDOWS_TREE_CLEANUP_WAIT;
+            for (_, terminator) in delivered {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let controller = terminator.lock().ok().and_then(|guard| guard.controller());
+                if let Some(controller) = controller {
+                    let _ = controller.wait_tree_cleanup(remaining).await;
                 }
             }
         }
