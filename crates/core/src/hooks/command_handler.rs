@@ -10,26 +10,116 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const MAX_HOOK_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_HOOK_STDERR_BYTES: usize = 4 * 1024;
 pub const MAX_HOOK_ADDITIONAL_CONTEXT_CHARS: usize = 40_000;
 pub const MAX_HOOK_MESSAGE_CHARS: usize = 40_000;
 
+const STDERR_TRUNCATED_SUFFIX: &str = " [stderr truncated]";
+
 async fn read_bounded_and_drain(
     reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    max_bytes: usize,
 ) -> (Vec<u8>, bool) {
     let mut output = Vec::new();
     let mut overflowed = false;
     let mut chunk = [0; 8192];
     while let Ok(n @ 1..) = reader.read(&mut chunk).await {
-        let keep = n.min(MAX_HOOK_STDOUT_BYTES - output.len());
+        let keep = n.min(max_bytes - output.len());
         output.extend_from_slice(&chunk[..keep]);
         overflowed |= keep < n;
     }
     (output, overflowed)
 }
 
-async fn drain_pipe(reader: &mut (impl tokio::io::AsyncRead + Unpin)) {
-    let mut chunk = [0; 8192];
-    while let Ok(1..) = reader.read(&mut chunk).await {}
+/// Strip a trailing incomplete UTF-8 sequence left behind when a byte cap
+/// cuts through a multi-byte character.
+fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
+    let mut cont = 0usize;
+    while cont < bytes.len()
+        && cont < 3
+        && (bytes[bytes.len() - 1 - cont] & 0b1100_0000) == 0b1000_0000
+    {
+        cont += 1;
+    }
+    if cont == bytes.len() {
+        return bytes;
+    }
+    let lead_idx = bytes.len() - 1 - cont;
+    let lead = bytes[lead_idx];
+    let expected_len = if lead & 0b1000_0000 == 0 {
+        1
+    } else if lead & 0b1110_0000 == 0b1100_0000 {
+        2
+    } else if lead & 0b1111_0000 == 0b1110_0000 {
+        3
+    } else if lead & 0b1111_1000 == 0b1111_0000 {
+        4
+    } else {
+        return bytes;
+    };
+    if cont + 1 < expected_len {
+        &bytes[..lead_idx]
+    } else {
+        bytes
+    }
+}
+
+/// Decode captured stderr bytes within `MAX_HOOK_STDERR_BYTES` without splitting
+/// multi-byte UTF-8 characters. Returns `None` when empty or whitespace-only.
+pub(crate) fn decode_bounded_stderr(bytes: &[u8], overflowed: bool) -> Option<RuntimeString> {
+    let clean = if overflowed {
+        trim_incomplete_utf8_tail(bytes)
+    } else {
+        bytes
+    };
+    let mut decoder = WhatwgUtf8::new();
+    let decoded = decoder.feed(clean).concat(&decoder.finish());
+    let trimmed = trim_hook_text(&decoded);
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !overflowed {
+        return Some(trimmed);
+    }
+    let text = trimmed
+        .try_to_utf8()
+        .expect("WhatwgUtf8 output contains only Unicode scalar values");
+    let max_prefix_bytes = MAX_HOOK_STDERR_BYTES.saturating_sub(STDERR_TRUNCATED_SUFFIX.len());
+    let prefix = if text.len() > max_prefix_bytes {
+        let mut end = max_prefix_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text[..end].trim_end()
+    } else {
+        text.as_str()
+    };
+    if prefix.is_empty() {
+        return None;
+    }
+    Some(RuntimeString::from(format!(
+        "{prefix}{STDERR_TRUNCATED_SUFFIX}"
+    )))
+}
+
+fn format_exit_failure_detail(
+    code: Option<i32>,
+    signal: Option<i32>,
+    stderr: Option<&RuntimeString>,
+) -> RuntimeString {
+    let base = match (code, signal) {
+        (Some(code), _) => format!("hook exited with code {code}"),
+        (None, Some(signal)) => format!("hook terminated by signal {signal}"),
+        (None, None) => "hook exited abnormally".to_string(),
+    };
+    match stderr {
+        Some(stderr) => RuntimeString::from(format!("{base}: ")).concat(stderr),
+        None => RuntimeString::from(base),
+    }
+}
+
+fn looks_like_json_object(text: &RuntimeString) -> bool {
+    trim_hook_text(text).as_utf16().first() == Some(&(b'{' as u16))
 }
 
 pub(crate) fn truncate_hook_text(text: &RuntimeString, max_chars: usize) -> RuntimeString {
@@ -92,6 +182,7 @@ pub(crate) fn bound_hook_outcome(mut outcome: HookOutcome) -> HookOutcome {
         (&mut outcome.permission_reason, MAX_HOOK_MESSAGE_CHARS),
         (&mut outcome.continue_reason, MAX_HOOK_MESSAGE_CHARS),
         (&mut outcome.system_message, MAX_HOOK_MESSAGE_CHARS),
+        (&mut outcome.failure_detail, MAX_HOOK_MESSAGE_CHARS),
     ] {
         if let Some(text) = field.as_mut().filter(|text| text.len_utf16() > limit) {
             *text = truncate_hook_text(text, limit);
@@ -101,8 +192,10 @@ pub(crate) fn bound_hook_outcome(mut outcome: HookOutcome) -> HookOutcome {
 }
 
 /// Run a command hook: the HookInput JSON is written to the command's stdin, and
-/// its stdout (if JSON) is translated into a HookOutcome. Tolerant — a failing or
-/// non-JSON command degrades to `failed_continue` rather than erroring.
+/// its stdout (if JSON) is translated into a HookOutcome. Exit code 2 with
+/// non-empty stderr explicitly blocks the action using stderr as the reason;
+/// execution errors and malformed JSON degrade to `failed_continue` with
+/// diagnostic details rather than failing the turn.
 pub async fn run_command_hook(
     process_context: &RuntimeProcessContext,
     command: &str,
@@ -110,9 +203,19 @@ pub async fn run_command_hook(
     timeout_ms: Option<u64>,
 ) -> HookOutcome {
     let timeout_ms = timeout_ms.unwrap_or(30_000);
-    let failed_continue = || HookOutcome {
+    let failed_continue = |detail: RuntimeString| HookOutcome {
         result: Some(HookResult::FailedContinue),
+        failure_detail: Some(detail),
         ..HookOutcome::default()
+    };
+
+    let payload = match runtime_codec::encode_bytes(input) {
+        Ok(payload) => payload,
+        Err(err) => {
+            return failed_continue(RuntimeString::from(format!(
+                "failed to encode hook input: {err}"
+            )));
+        }
     };
 
     let spawner = process_context.spawner();
@@ -125,22 +228,22 @@ pub async fn run_command_hook(
         .with_hard_kill_on_drop(true);
     let mut child = match spawner.spawn(request).await {
         Ok(child) => child,
-        // Spawn failure (no shell, resource limits) → degrade.
-        Err(_) => return failed_continue(),
+        // Spawn failure (no shell, resource limits) → degrade with OS diagnostics.
+        Err(err) => {
+            return failed_continue(RuntimeString::from(format!(
+                "failed to spawn hook command: {err}"
+            )));
+        }
     };
 
-    let payload = match runtime_codec::encode_bytes(input) {
-        Ok(payload) => payload,
-        Err(_) => return failed_continue(),
-    };
     let stdin = child.take_stdin();
     let mut stdout = child.take_stdout();
     let mut stderr = child.take_stderr();
 
-    // Feed stdin and collect stdout concurrently (so neither pipe can stall the
-    // other), then wait for the exit status. Stdin write errors are tolerated —
-    // a hook that exits without reading its input still gets judged on its exit
-    // code and stdout.
+    // Feed stdin and collect stdout/stderr concurrently (so no pipe can stall
+    // another), then wait for the exit status. Stdin write errors are tolerated
+    // — a hook that exits without reading its input still gets judged on its
+    // exit code, stderr, and stdout.
     let work = async {
         let write = async {
             if let Some(mut stdin) = stdin {
@@ -148,35 +251,62 @@ pub async fn run_command_hook(
                 let _ = stdin.shutdown().await;
             }
         };
-        let read = async {
+        let read_stdout = async {
             if let Some(stdout) = stdout.as_mut() {
-                read_bounded_and_drain(stdout).await
+                read_bounded_and_drain(stdout, MAX_HOOK_STDOUT_BYTES).await
             } else {
                 (Vec::new(), false)
             }
         };
-        let drain_stderr = async {
+        let read_stderr = async {
             if let Some(stderr) = stderr.as_mut() {
-                drain_pipe(stderr).await;
+                read_bounded_and_drain(stderr, MAX_HOOK_STDERR_BYTES).await
+            } else {
+                (Vec::new(), false)
             }
         };
-        let ((), out, ()) = tokio::join!(write, read, drain_stderr);
+        let ((), out, err_out) = tokio::join!(write, read_stdout, read_stderr);
         let status = child.wait().await;
-        (out, status)
+        (out, err_out, status)
     };
     let raced = tokio::time::timeout(Duration::from_millis(timeout_ms), work).await;
-    let ((out, overflowed), status) = match raced {
+    let ((out, stdout_overflowed), (err_bytes, stderr_overflowed), status) = match raced {
         Ok(result) => result,
         Err(_) => {
             // Dropping the owned runtime child executes its closed hard-kill policy.
             drop(child);
-            return failed_continue();
+            return failed_continue(RuntimeString::from(format!(
+                "hook timed out after {timeout_ms}ms"
+            )));
         }
     };
     let status = match status {
         Ok(status) => status,
-        Err(_) => return failed_continue(),
+        Err(err) => {
+            return failed_continue(RuntimeString::from(format!(
+                "failed to wait for hook process: {err}"
+            )));
+        }
     };
+
+    let stderr_summary = decode_bounded_stderr(&err_bytes, stderr_overflowed);
+
+    // Exit code 2 is an explicit blocking signal when paired with a non-empty
+    // stderr reason; without a stderr message it degrades safely to
+    // `failed_continue` with diagnostic context.
+    if status.code() == Some(2) {
+        if let Some(reason) = stderr_summary {
+            return bound_hook_outcome(HookOutcome {
+                result: Some(HookResult::Success),
+                decision: Some(HookDecision::Block),
+                permission_reason: Some(reason),
+                ..HookOutcome::default()
+            });
+        }
+        return failed_continue(RuntimeString::from(
+            "hook exited with code 2 without stderr blocking reason",
+        ));
+    }
 
     // Base result comes from the exit code (a signal-killed hook has no code →
     // failed_continue); a parseable JSON object on stdout refines it.
@@ -185,9 +315,21 @@ pub async fn run_command_hook(
     } else {
         HookResult::FailedContinue
     };
-    if overflowed {
+    let exit_failure = (base_result != HookResult::Success).then(|| {
+        format_exit_failure_detail(status.code(), status.signal(), stderr_summary.as_ref())
+    });
+
+    if stdout_overflowed {
+        let overflow_msg = format!("hook stdout exceeded {MAX_HOOK_STDOUT_BYTES} bytes");
+        let detail = match exit_failure {
+            Some(exit_detail) => exit_detail
+                .concat(&RuntimeString::from("; "))
+                .concat(&RuntimeString::from(overflow_msg)),
+            None => RuntimeString::from(overflow_msg),
+        };
         return HookOutcome {
             result: Some(base_result),
+            failure_detail: Some(detail),
             ..HookOutcome::default()
         };
     }
@@ -204,12 +346,45 @@ pub async fn run_command_hook(
             if outcome.result.is_none() {
                 outcome.result = Some(base_result);
             }
+            if matches!(
+                outcome.result,
+                Some(HookResult::FailedContinue | HookResult::FailedAbort)
+            ) && outcome.system_message.is_none()
+                && outcome.permission_reason.is_none()
+            {
+                outcome.failure_detail = exit_failure.or(stderr_summary);
+            }
             outcome
         }
-        _ => HookOutcome {
+        Ok(_) => HookOutcome {
             result: Some(base_result),
+            failure_detail: exit_failure,
             ..HookOutcome::default()
         },
+        Err(parse_err) => {
+            if looks_like_json_object(&out) {
+                let parse_msg =
+                    RuntimeString::from(format!("hook returned invalid JSON output: {parse_err}"));
+                let detail = match exit_failure {
+                    Some(exit_detail) => exit_detail
+                        .concat(&RuntimeString::from("; "))
+                        .concat(&parse_msg),
+                    None => match stderr_summary.as_ref() {
+                        Some(stderr) => parse_msg
+                            .concat(&RuntimeString::from("; stderr: "))
+                            .concat(stderr),
+                        None => parse_msg,
+                    },
+                };
+                failed_continue(detail)
+            } else {
+                HookOutcome {
+                    result: Some(base_result),
+                    failure_detail: exit_failure,
+                    ..HookOutcome::default()
+                }
+            }
+        }
     }
 }
 
@@ -728,6 +903,274 @@ mod tests {
             .await
             .result,
             Some(HookResult::FailedContinue)
+        );
+    }
+
+    #[test]
+    fn decode_bounded_stderr_trims_incomplete_multibyte_tail_and_caps_at_4kib() {
+        // 3-byte UTF-8 character cut after 1 or 2 bytes must drop the partial sequence.
+        let mut cut_one = b"ok:".to_vec();
+        cut_one.extend_from_slice(&"中".as_bytes()[..1]);
+        let decoded = decode_bounded_stderr(&cut_one, true)
+            .expect("non-empty prefix")
+            .try_to_utf8()
+            .unwrap();
+        assert_eq!(decoded, "ok: [stderr truncated]");
+        assert!(!decoded.contains('\u{FFFD}'));
+
+        let mut cut_two = b"ok:".to_vec();
+        cut_two.extend_from_slice(&"中".as_bytes()[..2]);
+        let decoded = decode_bounded_stderr(&cut_two, true)
+            .expect("non-empty prefix")
+            .try_to_utf8()
+            .unwrap();
+        assert_eq!(decoded, "ok: [stderr truncated]");
+        assert!(!decoded.contains('\u{FFFD}'));
+
+        // 4-byte emoji cut after 3 bytes must drop the partial sequence.
+        let mut cut_emoji = b"warn:".to_vec();
+        cut_emoji.extend_from_slice(&"😀".as_bytes()[..3]);
+        let decoded = decode_bounded_stderr(&cut_emoji, true)
+            .expect("non-empty prefix")
+            .try_to_utf8()
+            .unwrap();
+        assert_eq!(decoded, "warn: [stderr truncated]");
+        assert!(!decoded.contains('\u{FFFD}'));
+
+        // Oversized multi-byte stderr stays within 4 KiB on a valid UTF-8 boundary.
+        let oversized_cjk = "中".repeat(2000);
+        let capped = &oversized_cjk.as_bytes()[..MAX_HOOK_STDERR_BYTES];
+        let decoded = decode_bounded_stderr(capped, true)
+            .expect("bounded cjk stderr")
+            .try_to_utf8()
+            .unwrap();
+        assert!(decoded.len() <= MAX_HOOK_STDERR_BYTES);
+        assert!(decoded.ends_with(STDERR_TRUNCATED_SUFFIX));
+        assert!(!decoded.contains('\u{FFFD}'));
+
+        let oversized_emoji = "😀".repeat(1500);
+        let capped = &oversized_emoji.as_bytes()[..MAX_HOOK_STDERR_BYTES];
+        let decoded = decode_bounded_stderr(capped, true)
+            .expect("bounded emoji stderr")
+            .try_to_utf8()
+            .unwrap();
+        assert!(decoded.len() <= MAX_HOOK_STDERR_BYTES);
+        assert!(decoded.ends_with(STDERR_TRUNCATED_SUFFIX));
+        assert!(!decoded.contains('\u{FFFD}'));
+
+        // Pure whitespace overflow remains empty rather than synthesizing a truncation marker.
+        let spaces = vec![b' '; MAX_HOOK_STDERR_BYTES];
+        assert_eq!(decode_bounded_stderr(&spaces, true), None);
+    }
+
+    #[tokio::test]
+    async fn exit_2_with_non_empty_stderr_blocks_and_passes_reason() {
+        let outcome = run_command_hook(
+            &crate::runtime_process::test_runtime_process_context(),
+            "printf '  policy denied: unsafe command  \\n' >&2; exit 2",
+            &input(),
+            None,
+        )
+        .await;
+        assert_eq!(outcome.result, Some(HookResult::Success));
+        assert_eq!(outcome.decision, Some(HookDecision::Block));
+        assert_eq!(
+            outcome.permission_reason,
+            Some(RuntimeString::from("policy denied: unsafe command"))
+        );
+        assert_eq!(outcome.system_message, None);
+        assert_eq!(outcome.failure_detail, None);
+    }
+
+    #[tokio::test]
+    async fn exit_2_with_empty_or_whitespace_stderr_degrades_to_failed_continue() {
+        for command in [
+            "exit 2",
+            "printf '   \\t\\n  ' >&2; exit 2",
+            r#"printf '{"decision":"block"}\n'; printf '  \n' >&2; exit 2"#,
+        ] {
+            let outcome = run_command_hook(
+                &crate::runtime_process::test_runtime_process_context(),
+                command,
+                &input(),
+                None,
+            )
+            .await;
+            assert_eq!(outcome.result, Some(HookResult::FailedContinue));
+            assert_eq!(outcome.decision, None);
+            assert_eq!(outcome.permission_reason, None);
+            assert_eq!(outcome.system_message, None);
+            let detail = outcome
+                .failure_detail
+                .expect("exit 2 without stderr must record diagnostic detail")
+                .try_to_utf8()
+                .unwrap();
+            assert!(
+                detail.contains("code 2") && detail.contains("stderr"),
+                "unexpected exit 2 diagnostic: {detail}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn captures_bounded_multibyte_stderr_from_command_hook_exceeding_4kib() {
+        let cjk_chunk = "中".repeat(2000);
+        let cmd_fail = format!("printf '%s' '{cjk_chunk}' >&2; exit 1");
+        let failed = run_command_hook(
+            &crate::runtime_process::test_runtime_process_context(),
+            &cmd_fail,
+            &input(),
+            None,
+        )
+        .await;
+        assert_eq!(failed.result, Some(HookResult::FailedContinue));
+        assert_eq!(failed.decision, None);
+        let detail = failed
+            .failure_detail
+            .expect("exit 1 diagnostic detail")
+            .try_to_utf8()
+            .unwrap();
+        let stderr_part = detail
+            .strip_prefix("hook exited with code 1: ")
+            .expect("exit code prefix");
+        assert!(stderr_part.len() <= MAX_HOOK_STDERR_BYTES);
+        assert!(stderr_part.ends_with(STDERR_TRUNCATED_SUFFIX));
+        assert!(!stderr_part.contains('\u{FFFD}'));
+
+        let cmd_block = format!("printf '%s' '{cjk_chunk}' >&2; exit 2");
+        let blocked = run_command_hook(
+            &crate::runtime_process::test_runtime_process_context(),
+            &cmd_block,
+            &input(),
+            None,
+        )
+        .await;
+        assert_eq!(blocked.result, Some(HookResult::Success));
+        assert_eq!(blocked.decision, Some(HookDecision::Block));
+        let reason = blocked
+            .permission_reason
+            .expect("exit 2 blocking reason")
+            .try_to_utf8()
+            .unwrap();
+        assert!(reason.len() <= MAX_HOOK_STDERR_BYTES);
+        assert!(reason.ends_with(STDERR_TRUNCATED_SUFFIX));
+        assert!(!reason.contains('\u{FFFD}'));
+    }
+
+    #[tokio::test]
+    async fn records_diagnostics_for_timeout_nonzero_exit_missing_command_and_invalid_json() {
+        let ctx = crate::runtime_process::test_runtime_process_context();
+
+        // Timeout
+        let timed_out = run_command_hook(&ctx, "sleep 5", &input(), Some(100)).await;
+        assert_eq!(timed_out.result, Some(HookResult::FailedContinue));
+        assert_eq!(timed_out.decision, None);
+        assert_eq!(timed_out.system_message, None);
+        assert_eq!(
+            timed_out.failure_detail,
+            Some(RuntimeString::from("hook timed out after 100ms"))
+        );
+
+        // Non-zero exit with stderr
+        let exited_with_stderr = run_command_hook(
+            &ctx,
+            "echo 'connection refused' >&2; exit 1",
+            &input(),
+            None,
+        )
+        .await;
+        assert_eq!(exited_with_stderr.result, Some(HookResult::FailedContinue));
+        assert_eq!(exited_with_stderr.decision, None);
+        assert_eq!(exited_with_stderr.system_message, None);
+        assert_eq!(
+            exited_with_stderr.failure_detail,
+            Some(RuntimeString::from(
+                "hook exited with code 1: connection refused"
+            ))
+        );
+
+        // Non-zero exit without stderr
+        let exited_quiet = run_command_hook(&ctx, "exit 3", &input(), None).await;
+        assert_eq!(exited_quiet.result, Some(HookResult::FailedContinue));
+        assert_eq!(
+            exited_quiet.failure_detail,
+            Some(RuntimeString::from("hook exited with code 3"))
+        );
+
+        // Missing command inside shell (exit 127 + shell stderr)
+        let missing =
+            run_command_hook(&ctx, "definitely_missing_hook_cmd_9f8e7d6c", &input(), None).await;
+        assert_eq!(missing.result, Some(HookResult::FailedContinue));
+        let missing_detail = missing
+            .failure_detail
+            .expect("missing command diagnostic")
+            .try_to_utf8()
+            .unwrap();
+        assert!(
+            missing_detail.starts_with("hook exited with code 127: "),
+            "expected exit 127 with stderr, got: {missing_detail}"
+        );
+
+        // Malformed JSON object on stdout with exit 0 degrades safely and reports parse error
+        let bad_json = run_command_hook(
+            &ctx,
+            r#"printf '%s\n' '{"decision":"block"'"#,
+            &input(),
+            None,
+        )
+        .await;
+        assert_eq!(bad_json.result, Some(HookResult::FailedContinue));
+        assert_eq!(bad_json.decision, None);
+        assert_eq!(bad_json.system_message, None);
+        let bad_json_detail = bad_json
+            .failure_detail
+            .expect("malformed JSON diagnostic")
+            .try_to_utf8()
+            .unwrap();
+        assert!(
+            bad_json_detail.starts_with("hook returned invalid JSON output: "),
+            "unexpected malformed JSON diagnostic: {bad_json_detail}"
+        );
+
+        // Malformed JSON combined with non-zero exit + stderr preserves both causes
+        let bad_json_nonzero = run_command_hook(
+            &ctx,
+            r#"printf '{broken'; echo 'partial trace' >&2; exit 1"#,
+            &input(),
+            None,
+        )
+        .await;
+        assert_eq!(bad_json_nonzero.result, Some(HookResult::FailedContinue));
+        let combined_detail = bad_json_nonzero
+            .failure_detail
+            .expect("combined failure diagnostic")
+            .try_to_utf8()
+            .unwrap();
+        assert!(
+            combined_detail.contains("hook exited with code 1: partial trace")
+                && combined_detail.contains("hook returned invalid JSON output:"),
+            "unexpected combined diagnostic: {combined_detail}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stdout_overflow_records_diagnostic_while_preserving_exit_status() {
+        let outcome = run_command_hook(
+            &crate::runtime_process::test_runtime_process_context(),
+            "cat >/dev/null; head -c 2621440 /dev/zero; exit 1",
+            &input(),
+            None,
+        )
+        .await;
+        assert_eq!(outcome.result, Some(HookResult::FailedContinue));
+        let detail = outcome
+            .failure_detail
+            .expect("stdout overflow diagnostic")
+            .try_to_utf8()
+            .unwrap();
+        assert!(
+            detail.contains("hook exited with code 1") && detail.contains("hook stdout exceeded"),
+            "unexpected overflow diagnostic: {detail}"
         );
     }
 }

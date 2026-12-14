@@ -378,6 +378,10 @@ pub struct HookOutcome {
     /// For `WorktreeCreate`: the path a host-managed (non-git) worktree was
     /// created at.
     pub worktree_path: Option<RuntimeString>,
+    /// Internal failure diagnostics (spawn failure, timeout, exit status,
+    /// bounded stderr summary, or malformed JSON output) surfaced only to the
+    /// failure sink without polluting user-facing notifications.
+    pub failure_detail: Option<RuntimeString>,
 }
 
 impl RuntimeEncode for HookOutcome {
@@ -410,6 +414,9 @@ impl RuntimeEncode for HookOutcome {
         if let Some(value) = &self.worktree_path {
             object.field("worktreePath", value)?;
         }
+        if let Some(value) = &self.failure_detail {
+            object.field("failureDetail", value)?;
+        }
         out.emit(RuntimeJson::Object(object.finish()))
     }
 }
@@ -427,6 +434,7 @@ impl RuntimeDecode for HookOutcome {
                 permission_reason: object.optional("permissionReason", &[])?,
                 continue_reason: object.optional("continueReason", &[])?,
                 worktree_path: object.optional("worktreePath", &[])?,
+                failure_detail: object.optional("failureDetail", &[])?,
             })
         })
     }

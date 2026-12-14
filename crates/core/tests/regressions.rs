@@ -10,6 +10,9 @@
 //! - The file header records what broke, the one-line root cause, and the
 //!   fixing commit / work item for traceability.
 
+#[path = "regressions/r20261214_command_hook_diagnostics_and_exit2_block.rs"]
+mod r20261214_command_hook_diagnostics_and_exit2_block;
+
 #[cfg(feature = "testing")]
 #[path = "regressions/r20261213_responses_ws_cooldown_and_prewarm.rs"]
 mod r20261213_responses_ws_cooldown_and_prewarm;

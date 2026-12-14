@@ -48,14 +48,26 @@ fn command_hook_timeout(event: HookEvent, configured: Option<u64>) -> Option<u64
     })
 }
 
-/// A failed hook's own words if it gave any, otherwise the terminal result.
-/// Never a fabricated diagnosis — the host shows this verbatim.
+/// A failed hook's diagnostics or own message if it gave any, otherwise the
+/// terminal result. Never a fabricated diagnosis — the host logs this verbatim.
 fn failure_message(outcome: &HookOutcome) -> RuntimeString {
     outcome
-        .system_message
-        .clone()
-        .or_else(|| outcome.permission_reason.clone())
+        .failure_detail
+        .as_ref()
         .filter(|text| !text.is_empty())
+        .or_else(|| {
+            outcome
+                .system_message
+                .as_ref()
+                .filter(|text| !text.is_empty())
+        })
+        .or_else(|| {
+            outcome
+                .permission_reason
+                .as_ref()
+                .filter(|text| !text.is_empty())
+        })
+        .cloned()
         .unwrap_or_else(|| {
             RuntimeString::from(if outcome.result == Some(HookResult::FailedAbort) {
                 "hook aborted the turn"
@@ -490,6 +502,19 @@ fn matches_query(matcher: Option<&str>, value: Option<&str>) -> bool {
     }
 }
 
+fn format_panic_detail(payload: &(dyn std::any::Any + Send)) -> RuntimeString {
+    if let Some(msg) = payload.downcast_ref::<&str>() {
+        if !msg.is_empty() {
+            return RuntimeString::from(format!("hook panicked: {msg}"));
+        }
+    } else if let Some(msg) = payload.downcast_ref::<String>() {
+        if !msg.is_empty() {
+            return RuntimeString::from(format!("hook panicked: {msg}"));
+        }
+    }
+    RuntimeString::from("hook panicked")
+}
+
 async fn run_hook(
     process_context: &RuntimeProcessContext,
     hook: &Hook,
@@ -501,8 +526,9 @@ async fn run_hook(
             // dispatch.
             match AssertUnwindSafe(f.run(input.clone())).catch_unwind().await {
                 Ok(outcome) => outcome,
-                Err(_) => HookOutcome {
+                Err(payload) => HookOutcome {
                     result: Some(HookResult::FailedContinue),
+                    failure_detail: Some(format_panic_detail(payload.as_ref())),
                     ..HookOutcome::default()
                 },
             }
@@ -1244,5 +1270,99 @@ mod tests {
                 "unexpected context for {event:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn command_hook_failures_report_concrete_diagnostics_without_polluting_notices() {
+        let seen = Arc::new(Mutex::new(Vec::<ExtensionFailure>::new()));
+        let sink_log = Arc::clone(&seen);
+
+        let cmd_hook = |command: &str, timeout_ms: Option<u64>| Hook {
+            event: HookEvent::PreToolUse,
+            matcher: None,
+            handler: HookHandler::Command {
+                command: command.to_string(),
+                timeout_ms,
+            },
+            is_async: false,
+        };
+
+        let bus = test_bus(vec![
+            cmd_hook("echo 'boom from stderr' >&2; exit 1", None),
+            cmd_hook("sleep 5", Some(100)),
+            cmd_hook(r#"printf '{"decision":"block"'"#, None),
+            cmd_hook("printf '   \\n' >&2; exit 2", None),
+            fn_hook(HookEvent::PreToolUse, |_| -> HookOutcome {
+                panic!("unexpected hook panic");
+            }),
+        ]);
+        bus.set_failure_sink(Arc::new(move |failure| {
+            sink_log.lock().unwrap().push(failure);
+        }));
+
+        let out = bus
+            .dispatch(HookEvent::PreToolUse, &base_input(HookEvent::PreToolUse))
+            .await;
+        assert!(!out.blocked, "failing hooks must fail open");
+        assert!(!out.aborted, "failing hooks must not abort the turn");
+        assert!(
+            out.system_messages.is_empty(),
+            "failure diagnostics must not leak into user-facing system messages"
+        );
+
+        let messages: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|f| f.message.try_to_utf8().unwrap())
+            .collect();
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[0], "hook exited with code 1: boom from stderr");
+        assert_eq!(messages[1], "hook timed out after 100ms");
+        assert!(
+            messages[2].starts_with("hook returned invalid JSON output: "),
+            "unexpected json failure message: {}",
+            messages[2]
+        );
+        assert!(
+            messages[3].contains("code 2") && messages[3].contains("stderr"),
+            "unexpected empty exit 2 message: {}",
+            messages[3]
+        );
+        assert_eq!(messages[4], "hook panicked: unexpected hook panic");
+    }
+
+    #[tokio::test]
+    async fn exit_2_with_stderr_blocks_via_bus_without_reporting_hook_failure() {
+        let seen = Arc::new(Mutex::new(Vec::<ExtensionFailure>::new()));
+        let sink_log = Arc::clone(&seen);
+
+        let bus = test_bus(vec![Hook {
+            event: HookEvent::PreToolUse,
+            matcher: None,
+            handler: HookHandler::Command {
+                command: "echo 'blocked by exit 2 rule' >&2; exit 2".to_string(),
+                timeout_ms: None,
+            },
+            is_async: false,
+        }]);
+        bus.set_failure_sink(Arc::new(move |failure| {
+            sink_log.lock().unwrap().push(failure);
+        }));
+
+        let out = bus
+            .dispatch(HookEvent::PreToolUse, &base_input(HookEvent::PreToolUse))
+            .await;
+        assert!(out.blocked);
+        assert!(!out.aborted);
+        assert_eq!(
+            out.block_reason,
+            Some(RuntimeString::from("blocked by exit 2 rule"))
+        );
+        assert!(out.system_messages.is_empty());
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "an intentional exit 2 block must not be reported as a hook failure"
+        );
     }
 }
