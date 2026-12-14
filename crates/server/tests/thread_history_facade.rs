@@ -3,10 +3,32 @@
 
 use super::*;
 use crate::app_server::wire;
+use klaus_agent_core::runtime_process::{
+    remove_process_environment_var, set_process_environment_var,
+};
 use klaus_agent_core::store::jsonl_store::{JsonlSessionStore, JsonlSessionStoreOptions};
 use klaus_agent_core::store::rollout::parse_rollout_line;
 use klaus_agent_core::store::session_store::SessionStore;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+static HISTORY_CONFIG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct HistoryConfigGuard(Option<std::ffi::OsString>);
+impl HistoryConfigGuard {
+    fn new(path: &std::path::Path) -> Self {
+        let previous = std::env::var_os("KLAUS_CONFIG_DIR");
+        set_process_environment_var("KLAUS_CONFIG_DIR", path);
+        Self(previous)
+    }
+}
+impl Drop for HistoryConfigGuard {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(previous) => set_process_environment_var("KLAUS_CONFIG_DIR", previous),
+            None => remove_process_environment_var("KLAUS_CONFIG_DIR"),
+        }
+    }
+}
 
 #[tokio::test]
 async fn paged_history_hook_errors_never_retry_the_whole_file() {
@@ -209,7 +231,10 @@ async fn saved_history_head_matches_item_pages_without_provider_activation() {
 #[tokio::test]
 async fn paged_history_large_image_references_are_substituted_before_the_page_guard() {
     use std::io::Write;
+    let _lock = HISTORY_CONFIG_LOCK.lock().await;
     let dir = tempfile::tempdir().unwrap();
+    let _config_guard = HistoryConfigGuard::new(dir.path());
+
     let image = dir.path().join("saved.png");
     std::fs::write(&image, b"source bytes").unwrap();
     let path = dir.path().join("1700000000000-history.jsonl");
@@ -238,8 +263,45 @@ async fn paged_history_large_image_references_are_substituted_before_the_page_gu
         json!({"type":"image","mimeType":"image/png","path":image.to_string_lossy()}),
         "{reply}"
     );
+    // When the original source file is gone, display projection pools the inline
+    // base64 payload into the shared media directory instead of hitting the 16 MiB guard.
     std::fs::remove_file(&image).unwrap();
     let reply = read(&mut client, 921, "engine/readThreadItems", request).await;
+    assert!(reply.get("error").is_none(), "{reply}");
+    let pooled_path = reply["result"]["history"][0]["content"][0]["path"]
+        .as_str()
+        .expect("pooled path");
+    assert!(
+        pooled_path.starts_with(dir.path().join("media").to_string_lossy().as_ref()),
+        "{pooled_path}"
+    );
+    assert!(std::path::Path::new(pooled_path).is_file());
+    assert!(reply["result"]["history"][0]["content"][0]
+        .get("base64")
+        .is_none());
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), before);
+
+    // An unpoolable >16 MiB message (non-base64 payload) still hits the page guard.
+    let mut bad_file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    bad_file
+        .write_all(b"{\"kind\":\"message\",\"message\":{\"type\":\"user\",\"uuid\":\"bad-image\",\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"base64\":\"")
+        .unwrap();
+    let invalid_chunk = vec![b'!'; 64 * 1024];
+    for _ in 0..257 {
+        bad_file.write_all(&invalid_chunk).unwrap();
+    }
+    writeln!(bad_file, "\"}}]}}}}").unwrap();
+    bad_file.flush().unwrap();
+    let reply = read(
+        &mut client,
+        922,
+        "engine/readThreadItems",
+        json!({"threadId":"history","turnId":"one","limit":1}),
+    )
+    .await;
     assert_eq!(reply["error"]["code"], wire::INVALID_PARAMS, "{reply}");
     assert!(
         reply["error"]["message"]
@@ -248,7 +310,173 @@ async fn paged_history_large_image_references_are_substituted_before_the_page_gu
             .contains("decoded message length too large"),
         "{reply}"
     );
-    assert_eq!(std::fs::metadata(&path).unwrap().len(), before);
+    client.close().await;
+}
+
+#[tokio::test]
+async fn paged_history_bounds_oversized_mcp_inputs_errors_and_images_without_mutating_rollout() {
+    use base64::Engine as _;
+
+    let _lock = HISTORY_CONFIG_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let _config_guard = HistoryConfigGuard::new(dir.path());
+
+    let mut raw_png = Vec::with_capacity(64 * 1024);
+    raw_png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    raw_png.resize(64 * 1024, 0x5A);
+    let large_png = base64::engine::general_purpose::STANDARD.encode(&raw_png);
+    let huge_mcp_arg = "m".repeat(17 * 1024 * 1024);
+    let huge_err = format!(
+        "{}{}",
+        "错误前缀🔥".repeat(8_000),
+        "结尾追踪🎯".repeat(8_000)
+    );
+    let data_url = format!("data:image/png;base64,{large_png}");
+    let rows = vec![
+        json!({"kind":"session_meta","schemaVersion":2,"meta":{"id":"bounded","createdAt":1700000000000i64,"cwd":"/tmp","model":"fixture-model","title":"Bounded"}}),
+        json!({"kind":"turn_context","ctx":{"cwd":"/tmp","model":"fixture-model","permissionMode":"default","turnId":"t1","startedAtMs":1700000000100i64}}),
+        json!({"kind":"message","message":{"type":"user","uuid":"u1","content":[{"type":"image","mimeType":"image/png","base64":large_png}]}}),
+        json!({"kind":"message","message":{"type":"assistant","uuid":"a1","model":"fixture-model","usage":{"inputTokens":1,"outputTokens":1,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"totalTokens":2},"content":[{"type":"tool_use","id":"call-1","name":"mcp__demo__bulk","input":{"blob":huge_mcp_arg}}]}}),
+        json!({"kind":"message","message":{"type":"tool_result","uuid":"r1","toolUseId":"call-1","isError":true,"content":[{"type":"text","text":huge_err}]}}),
+        json!({"kind":"event","event":"tool_result_output","turnId":"t1","payload":{"toolUseId":"call-1","output":{"ok":true,"contentItems":[{"type":"input_image","image_url":data_url}]}}}),
+    ];
+    let rollout_path = dir.path().join("1700000000000-bounded.jsonl");
+    write_rows(&rollout_path, &rows);
+    let raw_bytes_before = std::fs::read(&rollout_path).unwrap();
+
+    let mut client = read_only_client(dir.path(), Arc::new(AtomicUsize::new(0)));
+    client.initialize().await;
+
+    let page_reply = read(
+        &mut client,
+        940,
+        "engine/readThreadHistory",
+        json!({"threadId":"bounded","limit":10,"itemsView":"full"}),
+    )
+    .await;
+    assert!(page_reply.get("error").is_none(), "{page_reply}");
+    let history = page_reply["result"]["history"].as_array().unwrap();
+    assert_eq!(history.len(), 3);
+    let user_img_path = history[0]["content"][0]["path"].as_str().unwrap();
+    assert!(std::path::Path::new(user_img_path).is_file());
+    assert!(history[0]["content"][0].get("base64").is_none());
+    assert_eq!(history[1]["content"][0]["input"]["_truncated"], json!(true));
+    assert!(
+        history[1]["content"][0]["input"]["_originalBytes"]
+            .as_u64()
+            .unwrap()
+            > 17 * 1024 * 1024
+    );
+    let err_text = history[2]["content"][0]["text"].as_str().unwrap();
+    assert!(err_text.len() <= 64 * 1024);
+    assert!(err_text.starts_with("错误前缀🔥"));
+    assert!(err_text.ends_with("结尾追踪🎯"));
+    assert!(err_text.contains("[... truncated "));
+    assert_eq!(
+        history[2]["output"]["contentItems"][0]["path"]
+            .as_str()
+            .unwrap(),
+        user_img_path,
+        "same image bytes deduplicate to one media-pool file"
+    );
+
+    let items_reply = read(
+        &mut client,
+        941,
+        "engine/readThreadItems",
+        json!({"threadId":"bounded","turnId":"t1","limit":10}),
+    )
+    .await;
+    assert!(items_reply.get("error").is_none(), "{items_reply}");
+    assert_eq!(
+        items_reply["result"]["history"].as_array().unwrap().len(),
+        3
+    );
+
+    // Rollout file on disk and full session reload (resume path) stay untouched.
+    assert_eq!(std::fs::read(&rollout_path).unwrap(), raw_bytes_before);
+    let store = JsonlSessionStore::new(JsonlSessionStoreOptions {
+        dir: Some(dir.path().to_string_lossy().into_owned()),
+        archive_dir: None,
+    });
+    let loaded = store.read_thread("bounded").await.unwrap();
+    let assistant_raw = loaded
+        .raw_items
+        .iter()
+        .find_map(|item| match item {
+            klaus_agent_core::schemas::rollout::RolloutItem::Message {
+                message: klaus_agent_core::schemas::message::Message::Assistant(msg),
+            } => Some(msg),
+            _ => None,
+        })
+        .unwrap();
+    let assistant_json = klaus_agent_core::runtime_values::runtime_json::stringify(
+        &klaus_agent_core::runtime_values::runtime_codec::encode_value(assistant_raw).unwrap(),
+    )
+    .try_to_utf8()
+    .unwrap();
+    assert!(
+        assistant_json.len() > 17 * 1024 * 1024,
+        "raw rollout read retains the complete uncropped tool input"
+    );
+    let resumed = store.resume("bounded").await.unwrap();
+    let resumed_assistant = resumed
+        .messages
+        .iter()
+        .find_map(|msg| match msg {
+            klaus_agent_core::schemas::message::Message::Assistant(msg) => Some(msg),
+            _ => None,
+        })
+        .unwrap();
+    let resumed_json = klaus_agent_core::runtime_values::runtime_json::stringify(
+        &klaus_agent_core::runtime_values::runtime_codec::encode_value(resumed_assistant).unwrap(),
+    )
+    .try_to_utf8()
+    .unwrap();
+    assert!(
+        resumed_json.len() > 17 * 1024 * 1024,
+        "model resume context retains the complete uncropped tool input"
+    );
+    client.close().await;
+}
+
+#[tokio::test]
+async fn unindexed_history_fallback_enforces_page_byte_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let giant_text = "x".repeat(17 * 1024 * 1024);
+    let rows = vec![
+        json!({"kind":"session_meta","schemaVersion":2,"meta":{"id":"unindexed","createdAt":1700000000000i64,"cwd":"/tmp","model":"fixture-model","title":"Unindexed"}}),
+        json!({"kind":"turn_context","ctx":{"cwd":"/tmp","model":"fixture-model","permissionMode":"default","turnId":"t1","startedAtMs":1700000000100i64}}),
+        json!({"kind":"message","message":{"type":"user","uuid":"u1","content":[{"type":"text","text":giant_text}]}}),
+    ];
+    write_rows(&dir.path().join("1700000000000-unindexed.jsonl"), &rows);
+    let store: Arc<dyn SessionStore> = Arc::new(JsonlSessionStore::new(JsonlSessionStoreOptions {
+        dir: Some(dir.path().to_string_lossy().into_owned()),
+        archive_dir: None,
+    }));
+    let mut lifecycle =
+        crate::lifecycle::protocol_lifecycle(make_agent_for_tests(vec![]), Some(store));
+    // Simulate an unindexed fallback where read_thread_page is unavailable.
+    lifecycle.read_thread_page = None;
+    let create: CreateSession = Arc::new(|_| Box::pin(async { Err("must not activate".into()) }));
+    let mut client = TestClient::start_with(create, Some(lifecycle));
+    client.initialize().await;
+
+    let reply = read(
+        &mut client,
+        950,
+        "engine/readThreadHistory",
+        json!({"threadId":"unindexed","limit":10,"itemsView":"full"}),
+    )
+    .await;
+    assert_eq!(reply["error"]["code"], wire::INVALID_PARAMS, "{reply}");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("decoded message length too large"),
+        "{reply}"
+    );
     client.close().await;
 }
 

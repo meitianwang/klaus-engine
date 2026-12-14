@@ -5,6 +5,7 @@ pub mod external_import;
 pub mod header_index;
 pub mod history_rewind;
 pub mod jsonl_store;
+pub mod media_pool;
 pub(crate) mod portable_history;
 pub mod profile_activity;
 pub mod projection;

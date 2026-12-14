@@ -1725,7 +1725,7 @@ pub(super) fn project_history_page(
         backwards_cursor,
     };
     let window: Vec<(String, Vec<RuntimeJson>)> = groups.drain(start..end).collect();
-    let projected = apply_view_rows(window, view)?;
+    let projected = apply_view_rows(window, view, !whole)?;
     Ok((page, projected, shells))
 }
 
@@ -1759,11 +1759,14 @@ fn group_turn_rows(
     Ok(groups)
 }
 
-/// Apply an items view to whole turn groups and run the display-only image
-/// substitution over every served row.
+/// Apply an items view to whole turn groups and run display-only projection
+/// over every served row. Whole-read paths keep only image-source substitution;
+/// paged display reads also bound oversized tool arguments, error text, and
+/// inline base64 images before page-size guards run.
 fn apply_view_rows(
     groups: Vec<(String, Vec<RuntimeJson>)>,
     view: &str,
+    bound_display: bool,
 ) -> Result<Vec<RuntimeJson>, String> {
     let mut projected = Vec::new();
     for (_, turn_rows) in groups {
@@ -1786,7 +1789,11 @@ fn apply_view_rows(
             _ => turn_rows,
         };
         for mut row in rows {
-            substitute_image_sources(&mut row)?;
+            if bound_display {
+                bound_display_row(&mut row)?;
+            } else {
+                substitute_image_sources(&mut row)?;
+            }
             projected.push(row);
         }
     }
@@ -1802,13 +1809,19 @@ pub(super) fn project_indexed_rows(
     view: &str,
 ) -> Result<Vec<RuntimeJson>, String> {
     let groups = group_turn_rows(rows, history, thread_id)?;
-    apply_view_rows(groups, view)
+    apply_view_rows(groups, view, true)
 }
 
 /// Display-only substitution of an image block's inline bytes for the source
 /// file it was saved from, when that file still exists on disk.
 fn substitute_image_sources(row: &mut RuntimeJson) -> Result<(), String> {
     klaus_agent_core::store::thread_history::substitute_image_sources(row);
+    Ok(())
+}
+
+/// Display-only bounding for paged history rows before IPC page-size guards.
+fn bound_display_row(row: &mut RuntimeJson) -> Result<(), String> {
+    klaus_agent_core::store::thread_history::bound_history_row_for_display(row);
     Ok(())
 }
 
@@ -1888,7 +1901,7 @@ pub(super) fn project_indexed_items_rows(
     mut rows: Vec<RuntimeJson>,
 ) -> Result<Vec<RuntimeJson>, String> {
     for row in &mut rows {
-        substitute_image_sources(row)?;
+        bound_display_row(row)?;
     }
     let decoded = projected_byte_len(&rows);
     if decoded > MAX_DECODED_ITEMS_PAGE_BYTES {
@@ -1987,7 +2000,7 @@ pub(super) fn project_turn_items_page(
     };
     let mut projected = Vec::new();
     for mut row in turn_rows.drain(start..end) {
-        substitute_image_sources(&mut row)?;
+        bound_display_row(&mut row)?;
         projected.push(row);
     }
     let decoded = projected_byte_len(&projected);

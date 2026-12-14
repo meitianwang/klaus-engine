@@ -19,6 +19,11 @@ pub fn config_home() -> String {
     base.nfc().collect()
 }
 
+/// Shared content-addressed media directory: `<home>/media`.
+pub fn media_pool_dir() -> String {
+    join(&[&config_home(), "media"])
+}
+
 /// Replace every char outside `[A-Za-z0-9_-]` with `-`, so an id can't escape
 /// its directory (path-traversal guard).
 ///

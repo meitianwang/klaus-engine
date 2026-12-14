@@ -1158,6 +1158,10 @@ async fn read_thread_history(
         )
         .map_err(|message| crate::lifecycle::BoxError::from(HistoryPagingError(message)))?;
         let presentations = super::thread_read::presentation_records(&display_source, &rows);
+        if !paging.whole {
+            super::thread_read::guard_presentation_page(&rows, &presentations)
+                .map_err(|message| crate::lifecycle::BoxError::from(HistoryPagingError(message)))?;
+        }
         let object = reply
             .as_object_mut()
             .ok_or("history codec did not return an object")?;
@@ -1486,6 +1490,8 @@ fn indexed_history_payload(
     let projected =
         super::thread_read::project_indexed_rows(&snapshot.history, thread_id, rows, view)
             .map_err(|message| crate::lifecycle::BoxError::from(HistoryPagingError(message)))?;
+    super::thread_read::guard_presentation_page(&projected, &snapshot.presentation_records)
+        .map_err(|message| crate::lifecycle::BoxError::from(HistoryPagingError(message)))?;
     let object = reply
         .as_object_mut()
         .ok_or("history codec did not return an object")?;

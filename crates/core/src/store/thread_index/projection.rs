@@ -746,7 +746,7 @@ impl TurnIndexDb {
             let mut bytes = 0u64;
             if let Some(rows) = value.get_mut("history").and_then(RuntimeJson::as_array_mut) {
                 for row in rows {
-                    crate::store::thread_history::substitute_image_sources(row);
+                    crate::store::thread_history::bound_history_row_for_display(row);
                     bytes = bytes.saturating_add(
                         runtime_json::stringify(row)
                             .try_to_utf8()

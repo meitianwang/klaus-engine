@@ -267,7 +267,7 @@ impl TurnIndexDb {
             let mut bytes = 0u64;
             for message in &history.history {
                 let mut value = runtime_codec::encode_value(message).map_err(io::Error::other)?;
-                crate::store::thread_history::substitute_image_sources(&mut value);
+                crate::store::thread_history::bound_history_row_for_display(&mut value);
                 bytes = bytes.saturating_add(
                     runtime_json::stringify(&value)
                         .try_to_utf8()
