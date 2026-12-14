@@ -86,6 +86,7 @@ pub enum CatalogRead {
 struct Cached {
     account_id: String,
     client_version: String,
+    plan_type: Option<String>,
     expires_at: i64,
     models: Vec<Value>,
 }
@@ -105,10 +106,20 @@ fn disk_cache_path(config_root: &Path) -> PathBuf {
     config_root.join("codex-model-catalog.json")
 }
 
+#[cfg(test)]
 fn read_disk_cache(
     config_root: &Path,
     account_id: &str,
     client_version: &str,
+) -> Option<Vec<Value>> {
+    read_disk_cache_for_plan(config_root, account_id, client_version, None)
+}
+
+fn read_disk_cache_for_plan(
+    config_root: &Path,
+    account_id: &str,
+    client_version: &str,
+    plan_type: Option<&str>,
 ) -> Option<Vec<Value>> {
     let raw = std::fs::read_to_string(disk_cache_path(config_root)).ok()?;
     let value: Value = serde_json::from_str(&raw).ok()?;
@@ -116,6 +127,14 @@ fn read_disk_cache(
         return None;
     }
     if value.get("clientVersion").and_then(Value::as_str) != Some(client_version) {
+        return None;
+    }
+    let cached_plan = value
+        .get("planType")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|plan| !plan.is_empty());
+    if cached_plan != plan_type {
         return None;
     }
     let mut models = value.get("models").and_then(Value::as_array)?.clone();
@@ -131,14 +150,37 @@ fn read_disk_cache(
     (!models.is_empty()).then_some(models)
 }
 
+fn read_disk_cache_models_for_account(config_root: &Path, account_id: &str) -> Option<Vec<Value>> {
+    let raw = std::fs::read_to_string(disk_cache_path(config_root)).ok()?;
+    let value: Value = serde_json::from_str(&raw).ok()?;
+    if value.get("accountId").and_then(Value::as_str) != Some(account_id) {
+        return None;
+    }
+    let models = value.get("models").and_then(Value::as_array)?.clone();
+    (!models.is_empty()).then_some(models)
+}
+
+#[cfg(test)]
 fn write_disk_cache(config_root: &Path, account_id: &str, client_version: &str, models: &[Value]) {
-    let value = json!({
-        "schemaVersion": NORMALIZED_CATALOG_VERSION,
-        "accountId": account_id,
-        "clientVersion": client_version,
-        "models": models,
-    });
-    let Ok(raw) = serde_json::to_string(&value) else {
+    write_disk_cache_for_plan(config_root, account_id, client_version, None, models);
+}
+
+fn write_disk_cache_for_plan(
+    config_root: &Path,
+    account_id: &str,
+    client_version: &str,
+    plan_type: Option<&str>,
+    models: &[Value],
+) {
+    let mut envelope = Map::new();
+    envelope.insert("schemaVersion".into(), json!(NORMALIZED_CATALOG_VERSION));
+    envelope.insert("accountId".into(), json!(account_id));
+    envelope.insert("clientVersion".into(), json!(client_version));
+    if let Some(plan) = plan_type.map(str::trim).filter(|plan| !plan.is_empty()) {
+        envelope.insert("planType".into(), json!(plan));
+    }
+    envelope.insert("models".into(), json!(models));
+    let Ok(raw) = serde_json::to_string(&Value::Object(envelope)) else {
         return;
     };
     let _ = std::fs::write(disk_cache_path(config_root), raw);
@@ -311,7 +353,13 @@ fn reverify_state() -> &'static Mutex<Reverify> {
 
 /// Refresh both caches behind the caller. Never awaited by a read: the catalog
 /// that answered stays authoritative until this lands.
-fn schedule_reverify(config_root: &Path, account_id: &str, client_version: &str, endpoint: &str) {
+fn schedule_reverify(
+    config_root: &Path,
+    account_id: &str,
+    client_version: &str,
+    plan_type: Option<String>,
+    endpoint: &str,
+) {
     if !fetch_allowed(endpoint) {
         return;
     }
@@ -332,7 +380,10 @@ fn schedule_reverify(config_root: &Path, account_id: &str, client_version: &str,
                 .await
                 .filter(|token| token.account_id == account)
                 .ok_or_else(|| "not signed in to a ChatGPT/Codex subscription".to_string())?;
-            fetch_live(&root, &token, &version, &endpoint).await
+            let live_plan = model_sources::codex_account(&root)
+                .and_then(|record| model_sources::codex_account_plan_type(&record))
+                .or(plan_type);
+            fetch_live(&root, &token, live_plan.as_deref(), &version, &endpoint).await
         }
         .await;
         let mut guard = reverify_state()
@@ -381,24 +432,32 @@ fn picker_visible(model: &Value) -> bool {
 /// Read the current account's complete local catalog without revalidation or I/O
 /// to a remote service. An account change invalidates the admitted source.
 pub(crate) fn all_models_offline(config_root: &Path, account_id: &str) -> Vec<Value> {
-    let current = model_sources::codex_account(config_root).and_then(|account| {
-        account
-            .get("accountId")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    });
+    let Some(account) = model_sources::codex_account(config_root) else {
+        return Vec::new();
+    };
+    let current = account
+        .get("accountId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     if current.as_deref() != Some(account_id) {
         return Vec::new();
     }
+    let plan_type = model_sources::codex_account_plan_type(&account);
     let version = model_sources::codex_client_version();
     let cached = cache()
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .as_ref()
-        .filter(|entry| entry.account_id == account_id && entry.client_version == version)
+        .filter(|entry| {
+            entry.account_id == account_id
+                && entry.client_version == version
+                && entry.plan_type == plan_type
+        })
         .map(|entry| entry.models.clone());
     cached
-        .or_else(|| read_disk_cache(config_root, account_id, &version))
+        .or_else(|| {
+            read_disk_cache_for_plan(config_root, account_id, &version, plan_type.as_deref())
+        })
         .unwrap_or_else(bundled_review_models)
 }
 
@@ -408,7 +467,15 @@ pub(crate) async fn models_with_read(
     config_root: &Path,
     read: CatalogRead,
 ) -> Result<Vec<Value>, String> {
-    models_with_read_at(config_root, read, &models_endpoint())
+    models_with_options(config_root, read, false).await
+}
+
+pub(crate) async fn models_with_options(
+    config_root: &Path,
+    read: CatalogRead,
+    force_refresh: bool,
+) -> Result<Vec<Value>, String> {
+    models_with_options_at(config_root, read, force_refresh, &models_endpoint())
         .await
         .map(|models| models.into_iter().filter(picker_visible).collect())
 }
@@ -424,24 +491,68 @@ pub(crate) async fn models_with_read(
 /// answers, while a blocked start corrects nothing.
 pub(crate) async fn models_with_read_at(
     config_root: &Path,
+    read: CatalogRead,
+    endpoint: &str,
+) -> Result<Vec<Value>, String> {
+    models_with_options_at(config_root, read, false, endpoint).await
+}
+
+pub(crate) async fn models_with_options_at(
+    config_root: &Path,
     _read: CatalogRead,
+    force_refresh: bool,
     endpoint: &str,
 ) -> Result<Vec<Value>, String> {
     let client_version = model_sources::codex_client_version();
     let now = now_ms();
-    let account_id = model_sources::codex_account(config_root).and_then(|account| {
-        account
+    let account = model_sources::codex_account(config_root);
+    let account_id = account.as_ref().and_then(|record| {
+        record
             .get("accountId")
             .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
             .map(str::to_string)
     });
+    let plan_type = account
+        .as_ref()
+        .and_then(model_sources::codex_account_plan_type);
+    let Some(account_id) = account_id else {
+        invalidate();
+        if force_refresh {
+            let _ = std::fs::remove_file(disk_cache_path(config_root));
+        }
+        return Err("not signed in to a ChatGPT/Codex subscription".to_string());
+    };
+    if force_refresh {
+        {
+            let mut reverify = reverify_state()
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            reverify.retry_at = 0;
+        }
+        if fetch_allowed(endpoint) {
+            let token = token(config_root)
+                .await
+                .ok_or_else(|| "not signed in to a ChatGPT/Codex subscription".to_string())?;
+            return fetch_live(
+                config_root,
+                &token,
+                plan_type.as_deref(),
+                &client_version,
+                endpoint,
+            )
+            .await;
+        }
+        invalidate();
+    }
     let cached = {
         let guard = cache().lock().unwrap_or_else(|poison| poison.into_inner());
         guard
             .as_ref()
             .filter(|entry| {
-                Some(entry.account_id.as_str()) == account_id.as_deref()
+                entry.account_id == account_id
                     && entry.client_version == client_version
+                    && entry.plan_type == plan_type
                     && entry.expires_at > now
             })
             .map(|entry| entry.models.clone())
@@ -449,16 +560,30 @@ pub(crate) async fn models_with_read_at(
     if let Some(models) = cached {
         return Ok(models);
     }
-    let Some(account_id) = account_id else {
-        return Err("not signed in to a ChatGPT/Codex subscription".to_string());
-    };
-    if let Some(stale) = read_disk_cache(config_root, &account_id, &client_version) {
-        schedule_reverify(config_root, &account_id, &client_version, endpoint);
+    if let Some(stale) = read_disk_cache_for_plan(
+        config_root,
+        &account_id,
+        &client_version,
+        plan_type.as_deref(),
+    ) {
+        schedule_reverify(
+            config_root,
+            &account_id,
+            &client_version,
+            plan_type,
+            endpoint,
+        );
         return Ok(stale);
     }
     let bundled = bundled_models();
     if !bundled.is_empty() {
-        schedule_reverify(config_root, &account_id, &client_version, endpoint);
+        schedule_reverify(
+            config_root,
+            &account_id,
+            &client_version,
+            plan_type,
+            endpoint,
+        );
         return Ok(bundled);
     }
     if !fetch_allowed(endpoint) {
@@ -467,24 +592,51 @@ pub(crate) async fn models_with_read_at(
     let token = token(config_root)
         .await
         .ok_or_else(|| "not signed in to a ChatGPT/Codex subscription".to_string())?;
-    fetch_live(config_root, &token, &client_version, endpoint).await
+    fetch_live(
+        config_root,
+        &token,
+        plan_type.as_deref(),
+        &client_version,
+        endpoint,
+    )
+    .await
 }
 
 async fn fetch_live(
     config_root: &Path,
     token: &Token,
+    plan_type: Option<&str>,
     client_version: &str,
     endpoint: &str,
 ) -> Result<Vec<Value>, String> {
     let models = fetch(token, client_version, endpoint).await?;
-    let mut guard = cache().lock().unwrap_or_else(|poison| poison.into_inner());
-    *guard = Some(Cached {
-        account_id: token.account_id.clone(),
-        client_version: client_version.to_string(),
-        expires_at: now_ms() + CATALOG_TTL_MS,
-        models: models.clone(),
-    });
-    write_disk_cache(config_root, &token.account_id, client_version, &models);
+    let previous = {
+        let mut guard = cache().lock().unwrap_or_else(|poison| poison.into_inner());
+        let previous = guard
+            .as_ref()
+            .filter(|entry| entry.account_id == token.account_id)
+            .map(|entry| entry.models.clone());
+        *guard = Some(Cached {
+            account_id: token.account_id.clone(),
+            client_version: client_version.to_string(),
+            plan_type: plan_type.map(str::to_string),
+            expires_at: now_ms() + CATALOG_TTL_MS,
+            models: models.clone(),
+        });
+        previous
+    };
+    let previous =
+        previous.or_else(|| read_disk_cache_models_for_account(config_root, &token.account_id));
+    write_disk_cache_for_plan(
+        config_root,
+        &token.account_id,
+        client_version,
+        plan_type,
+        &models,
+    );
+    if previous.as_deref() != Some(models.as_slice()) {
+        model_sources::notify_catalog_changed(config_root.to_path_buf(), "codex");
+    }
     Ok(models)
 }
 
@@ -911,7 +1063,15 @@ fn declared_media_input_mime_types(entry: &Value) -> Vec<String> {
 /// instead of an empty list, so a picker can tell "no subscription" from "the
 /// service did not answer".
 pub async fn list(config_root: &Path, read: CatalogRead) -> Value {
-    match models_with_read(config_root, read).await {
+    list_with_refresh(config_root, read, false).await
+}
+
+pub async fn list_with_refresh(
+    config_root: &Path,
+    read: CatalogRead,
+    force_refresh: bool,
+) -> Value {
+    match models_with_options(config_root, read, force_refresh).await {
         Ok(models) => {
             let account = model_sources::codex_account(config_root)
                 .and_then(|account| {
@@ -2053,10 +2213,23 @@ mod tests {
     }
 
     async fn wait_for_persisted_refresh(root: &Path, expected: &str) {
+        wait_for_persisted_refresh_for(root, "acct-1", None, expected).await;
+    }
+
+    async fn wait_for_persisted_refresh_for(
+        root: &Path,
+        account_id: &str,
+        plan_type: Option<&str>,
+        expected: &str,
+    ) {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
-                let persisted =
-                    read_disk_cache(root, "acct-1", &model_sources::codex_client_version());
+                let persisted = read_disk_cache_for_plan(
+                    root,
+                    account_id,
+                    &model_sources::codex_client_version(),
+                    plan_type,
+                );
                 let refreshing = reverify_state()
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner())
@@ -2097,6 +2270,7 @@ mod tests {
             Path::new("/unused-catalog-fixture"),
             "fixture-account",
             "fixture-version",
+            None,
             endpoint,
         );
         let state = reverify_state()
@@ -2378,5 +2552,215 @@ mod tests {
         assert_eq!(sol["upgrade"]["model"], json!("gpt-6.2-sol"));
         assert!(!picker_visible(terra));
         assert_eq!(terra["upgrade"]["model"], json!("gpt-6.1-terra"));
+    }
+
+    fn signed_in_store_with_plan(account_id: &str, plan: &str) -> Value {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let header = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(
+            json!({
+                "https://api.openai.com/auth": {
+                    "chatgpt_account_id": account_id,
+                    "chatgpt_plan_type": plan,
+                }
+            })
+            .to_string(),
+        );
+        let jwt = format!("{header}.{payload}.sig");
+        json!({
+            "defaultAccountId": account_id,
+            "accounts": {
+                account_id: {
+                    "accountId": account_id,
+                    "accessToken": jwt,
+                    "accessTokenExpiresAt": now_ms() + 3_600_000
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn plan_change_invalidates_memory_and_disk_cache_for_same_account() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let store_path = model_sources::codex_store_path(root.path());
+        std::fs::write(
+            &store_path,
+            serde_json::to_string(&signed_in_store_with_plan("acct-plan", "free"))
+                .expect("free store"),
+        )
+        .expect("write free store");
+        invalidate();
+
+        let free_lineup = json!({ "models": [{ "id": "gpt-6-luna", "priority": 1 }] });
+        let (url1, release1, server1) = one_shot_server(free_lineup.to_string()).await;
+        release1.send(()).expect("release free response");
+        let models = models_with_options_at(root.path(), CatalogRead::Warm, true, &url1)
+            .await
+            .expect("initial force refresh");
+        server1.await.expect("server1 join");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["id"], json!("gpt-6-luna"));
+
+        // Same account upgrades from free to prolite without changing accountId.
+        std::fs::write(
+            &store_path,
+            serde_json::to_string(&signed_in_store_with_plan("acct-plan", "prolite"))
+                .expect("prolite store"),
+        )
+        .expect("write prolite store");
+
+        let version = model_sources::codex_client_version();
+        assert!(
+            read_disk_cache_for_plan(root.path(), "acct-plan", &version, Some("free")).is_some(),
+            "old disk cache stays tagged with free"
+        );
+        assert!(
+            read_disk_cache_for_plan(root.path(), "acct-plan", &version, Some("prolite")).is_none(),
+            "upgraded plan must miss the old disk cache"
+        );
+
+        let prolite_lineup = json!({
+            "models": [
+                { "id": "gpt-6.3-astra", "priority": 1 },
+                { "id": "gpt-6-luna", "priority": 2 }
+            ]
+        });
+        let (url2, release2, server2) = one_shot_server(prolite_lineup.to_string()).await;
+        release2.send(()).expect("release prolite response");
+        // Regular read misses warm free memory cache & disk cache and triggers reverify.
+        let immediate = models_with_options_at(root.path(), CatalogRead::Warm, false, &url2)
+            .await
+            .expect("bundled fallback while reverify runs");
+        assert_ne!(
+            immediate, models,
+            "upgraded plan must not return the stale free memory cache"
+        );
+        server2.await.expect("server2 join");
+        wait_for_persisted_refresh_for(root.path(), "acct-plan", Some("prolite"), "gpt-6.3-astra")
+            .await;
+        let upgraded = models_with_options_at(root.path(), CatalogRead::Warm, false, &url2)
+            .await
+            .expect("warm upgraded cache");
+        assert_eq!(upgraded[0]["id"], json!("gpt-6.3-astra"));
+    }
+
+    #[tokio::test]
+    async fn force_refresh_bypasses_warm_cache_and_emits_catalog_changed_notification() {
+        let root = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            model_sources::codex_store_path(root.path()),
+            serde_json::to_string(&signed_in_store_with_plan("acct-force", "prolite"))
+                .expect("store json"),
+        )
+        .expect("store write");
+        invalidate();
+
+        let mut changes = model_sources::subscribe_catalog_changes();
+
+        let first_payload = json!({ "models": [{ "id": "gpt-6-luna", "priority": 1 }] });
+        let (url1, release1, server1) = one_shot_server(first_payload.to_string()).await;
+        release1.send(()).expect("release first");
+        let first = models_with_options_at(root.path(), CatalogRead::Warm, true, &url1)
+            .await
+            .expect("first force refresh");
+        server1.await.expect("server1 join");
+        assert_eq!(first[0]["id"], json!("gpt-6-luna"));
+
+        let first_change = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let change = changes.recv().await.expect("catalog change");
+                if change.config_root == root.path() && change.source == "codex" {
+                    return change;
+                }
+            }
+        })
+        .await
+        .expect("initial force refresh notifies subscribers");
+        assert_eq!(first_change.source, "codex");
+
+        // Second force refresh with a different lineup bypasses the warm memory cache.
+        let second_payload = json!({
+            "models": [
+                { "id": "gpt-6.3-astra", "priority": 1 },
+                { "id": "gpt-6-luna", "priority": 2 }
+            ]
+        });
+        let (url2, release2, server2) = one_shot_server(second_payload.to_string()).await;
+        release2.send(()).expect("release second");
+        let second = models_with_options_at(root.path(), CatalogRead::Warm, true, &url2)
+            .await
+            .expect("second force refresh");
+        server2.await.expect("server2 join");
+        assert_eq!(second[0]["id"], json!("gpt-6.3-astra"));
+
+        let second_change = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let change = changes.recv().await.expect("catalog change");
+                if change.config_root == root.path() && change.source == "codex" {
+                    return change;
+                }
+            }
+        })
+        .await
+        .expect("changed lineup notifies subscribers");
+        assert_eq!(second_change.source, "codex");
+
+        // Third force refresh with an identical lineup stays quiet.
+        let (url3, release3, server3) = one_shot_server(second_payload.to_string()).await;
+        release3.send(()).expect("release third");
+        let third = models_with_options_at(root.path(), CatalogRead::Warm, true, &url3)
+            .await
+            .expect("third force refresh");
+        server3.await.expect("server3 join");
+        assert_eq!(third, second);
+        let unchanged = tokio::time::timeout(std::time::Duration::from_millis(120), async {
+            loop {
+                let change = changes.recv().await.ok()?;
+                if change.config_root == root.path() && change.source == "codex" {
+                    return Some(change);
+                }
+            }
+        })
+        .await;
+        assert!(unchanged.is_err(), "identical lineup must not re-notify");
+    }
+
+    #[tokio::test]
+    async fn signed_out_force_refresh_clears_memory_and_disk_cache() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let store_path = model_sources::codex_store_path(root.path());
+        std::fs::write(
+            &store_path,
+            serde_json::to_string(&signed_in_store_with_plan("acct-logout", "prolite"))
+                .expect("store json"),
+        )
+        .expect("store write");
+        invalidate();
+
+        let payload = json!({ "models": [{ "id": "gpt-6.3-astra", "priority": 1 }] });
+        let (url, release, server) = one_shot_server(payload.to_string()).await;
+        release.send(()).expect("release");
+        models_with_options_at(root.path(), CatalogRead::Warm, true, &url)
+            .await
+            .expect("populate cache");
+        server.await.expect("server join");
+        assert!(disk_cache_path(root.path()).exists());
+
+        std::fs::remove_file(&store_path).expect("remove store");
+        let err = models_with_options_at(root.path(), CatalogRead::Cached, true, &url)
+            .await
+            .expect_err("signed out returns error");
+        assert!(err.contains("not signed in"), "{err}");
+        assert!(
+            !disk_cache_path(root.path()).exists(),
+            "signed-out force refresh removes stale disk cache"
+        );
+        assert!(
+            cache()
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .is_none(),
+            "signed-out read clears memory cache"
+        );
     }
 }

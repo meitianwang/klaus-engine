@@ -657,7 +657,7 @@ facade_methods! {
     AntigravityAdoptCredential => "antigravity/adoptCredential" (wire::AntigravityAdoptParams) -> Value;
     AntigravitySwitchAccount => "antigravity/switchAccount" (wire::AntigravitySwitchAccountParams) -> Value;
     AntigravityLogout => "antigravity/logout" (wire::AntigravityLogoutParams) -> Value;
-    AntigravityModels => "antigravity/models" (wire::QoderModelsParams) -> Value;
+    AntigravityModels => "antigravity/models" (wire::AntigravityModelsParams) -> Value;
     AntigravityUsage => "antigravity/usage" (wire::AntigravityUsageParams) -> Value;
     AntigravityCapabilities => "antigravity/capabilities" (wire::QoderParams) -> Value;
     AntigravityGenerateImage => "antigravity/generateImage" (wire::AntigravityImageParams) -> Value;

@@ -1510,6 +1510,17 @@ pub struct AntigravitySwitchAccountParams {
 
 #[derive(Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AntigravityModelsParams {
+    #[serde(default)]
+    pub read: QoderCatalogRead,
+    #[serde(default)]
+    pub force_refresh: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_id: Option<String>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AntigravityUsageParams {
     #[serde(default)]
     pub submission_id: Option<String>,
@@ -1715,12 +1726,15 @@ pub struct QoderModelsParams {
 
 /// `codex/models` params. Endpoint state like the Qoder ones: a settings page
 /// reads the catalog with no session bound.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CodexModelsParams {
     /// Which freshness the caller needs; defaults to the picker's warm read.
     #[serde(default)]
     pub read: QoderCatalogRead,
+    /// Bypass warm memory and disk caches to fetch the live lineup immediately.
+    #[serde(default)]
+    pub force_refresh: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub submission_id: Option<String>,
 }

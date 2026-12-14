@@ -3636,17 +3636,20 @@ async fn handle_request(state: Arc<AppServerState>, id: Value, method: String, p
         }
         "codex/models" => {
             // A settings page's read answers from the catalog at hand and
-            // refreshes behind itself; a picker's read waits for the live one.
-            let read = params
+            // refreshes behind itself; explicit force-refresh requests fetch live.
+            let decoded = params
                 .deserialize::<wire::CodexModelsParams>()
-                .map(|params| match params.read {
-                    wire::QoderCatalogRead::Warm => super::codex_catalog::CatalogRead::Warm,
-                    wire::QoderCatalogRead::Cached => super::codex_catalog::CatalogRead::Cached,
-                })
-                .unwrap_or(super::codex_catalog::CatalogRead::Warm);
+                .unwrap_or_default();
+            let read = match decoded.read {
+                wire::QoderCatalogRead::Warm => super::codex_catalog::CatalogRead::Warm,
+                wire::QoderCatalogRead::Cached => super::codex_catalog::CatalogRead::Cached,
+            };
+            let force_refresh = decoded.force_refresh;
             tokio::spawn(async move {
                 let config_root = super::model_sources::config_root_of(&state.config_path);
-                let catalog = super::codex_catalog::list(&config_root, read).await;
+                let catalog =
+                    super::codex_catalog::list_with_refresh(&config_root, read, force_refresh)
+                        .await;
                 state.send(wire::response(&id, catalog)).await;
             });
         }
@@ -7162,9 +7165,13 @@ async fn dispatch_antigravity(state: Arc<AppServerState>, id: Value, method: &st
                 }
                 Err(error) => Err(error),
             },
-            "antigravity/models" => match decode_qoder::<wire::QoderModelsParams>(&params) {
+            "antigravity/models" => match decode_qoder::<wire::AntigravityModelsParams>(&params) {
                 Ok(params) => {
-                    super::antigravity::models(params.read == wire::QoderCatalogRead::Warm).await
+                    super::antigravity::models_with_refresh(
+                        params.read == wire::QoderCatalogRead::Warm,
+                        params.force_refresh,
+                    )
+                    .await
                 }
                 Err(error) => Err(error),
             },

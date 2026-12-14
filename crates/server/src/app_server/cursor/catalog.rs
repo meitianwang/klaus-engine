@@ -356,6 +356,7 @@ async fn fetch_models_inner(force_refresh: bool) -> Result<Vec<Value>, String> {
     if state.generation != generation {
         return Err("cursor_credential_changed".into());
     }
+    let previous = state.catalog.as_ref().map(|(_, existing)| existing.clone());
     super::diagnostics::event(
         "cache_commit",
         json!({"generation":generation,"count":models.len()}),
@@ -366,8 +367,16 @@ async fn fetch_models_inner(force_refresh: bool) -> Result<Vec<Value>, String> {
         .ok()
         .map(|stored| stored.credential_id);
     drop(state);
+    let prior = previous.or_else(|| {
+        fingerprint
+            .as_deref()
+            .and_then(|fp| read_owned_catalog(&root, fp))
+    });
     if let Some(fingerprint) = fingerprint {
         write_owned_catalog(&root, &models, &fingerprint);
+    }
+    if prior.as_deref() != Some(models.as_slice()) {
+        super::super::model_sources::notify_catalog_changed(root, "cursor");
     }
     Ok(models)
 }

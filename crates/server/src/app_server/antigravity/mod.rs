@@ -770,10 +770,11 @@ pub(super) fn refresh_completions() -> usize {
 /// whether the picker may use it. With neither local source, the sanitized
 /// bundled catalog supplies model identities and their capabilities while the
 /// account's entitlement remains unknown until the service answers.
-async fn catalog_payload(_warm: bool) -> Result<Value, String> {
+async fn catalog_payload(_warm: bool, force_refresh: bool) -> Result<Value, String> {
     let generation = auth::generation().ok_or("antigravity_not_signed_in")?;
     if let Some(cached) = cached_payload(&generation) {
-        if cached.from_disk
+        if force_refresh
+            || cached.from_disk
             || chrono::Utc::now().timestamp_millis() - cached.fetched_at > CATALOG_TTL_MS
         {
             schedule_refresh(generation);
@@ -794,11 +795,15 @@ async fn catalog_payload(_warm: bool) -> Result<Value, String> {
 }
 
 pub async fn models(warm: bool) -> Result<Value, String> {
+    models_with_refresh(warm, false).await
+}
+
+pub async fn models_with_refresh(warm: bool, force_refresh: bool) -> Result<Value, String> {
     // Snapshot staleness compares the recorded client identity synchronously;
     // resolve it off the async worker pool before any catalog read.
     cloud::ensure_identity().await;
     let generation = auth::generation().ok_or("antigravity_not_signed_in")?;
-    let payload = catalog_payload(warm).await?;
+    let payload = catalog_payload(warm, force_refresh).await?;
     if !auth::is_current(&generation) {
         return Err("antigravity_credential_changed".into());
     }
@@ -816,7 +821,7 @@ pub async fn capabilities() -> Result<Value, String> {
     if auth::generation().is_none() {
         return Ok(json!({"signedIn":false,"reason":"antigravity_not_signed_in"}));
     }
-    let mut capabilities = catalog::native_capabilities(&catalog_payload(true).await?);
+    let mut capabilities = catalog::native_capabilities(&catalog_payload(true, false).await?);
     if capabilities
         .pointer("/transcription/models")
         .and_then(Value::as_array)
@@ -1034,7 +1039,7 @@ pub async fn main_model(
         return Ok(model);
     }
     cloud::ensure_identity().await;
-    default_chat_model(&catalog_payload(true).await?)
+    default_chat_model(&catalog_payload(true, false).await?)
 }
 
 pub async fn resolve(

@@ -107,9 +107,11 @@ const CODEX_LEGACY_MAIN_MODEL: &str = "gpt-6-sol";
 /// This is a GATE, not a label. The service advertises only the models whose
 /// `minimal_client_version` the announced version meets, so this value decides
 /// which lineup the picker can show at all. Pinned below `0.166.0` the account's
-/// `gpt-6.2-sol` and `gpt-6.2-astra` rows are withheld, so follow the current
-/// service gate rather than waiting for requests to fail.
-const CODEX_CLIENT_VERSION: &str = "0.173.0";
+/// Client version announced to the Codex backend. The service gates newer model
+/// catalog entries by client version, so keep this aligned with the current
+/// supported release so newly released models (such as `gpt-6.3-astra`) are not
+/// withheld from the live lineup.
+const CODEX_CLIENT_VERSION: &str = "0.177.4";
 
 /// The client version every Codex call announces: the override when it looks like
 /// a version, else the pinned fallback. One reader, because the session's request
@@ -677,6 +679,19 @@ fn codex_auth_claim<'a>(claims: &'a Map<String, Value>, key: &str) -> Option<&'a
         .and_then(|auth| non_empty_str(auth, key))
 }
 
+pub(super) fn codex_account_plan_type(account: &Map<String, Value>) -> Option<String> {
+    let access_claims = non_empty_str(account, "accessToken")
+        .map(decode_jwt_claims)
+        .unwrap_or_default();
+    let id_claims = non_empty_str(account, "idToken")
+        .map(decode_jwt_claims)
+        .unwrap_or_default();
+    codex_auth_claim(&access_claims, "chatgpt_plan_type")
+        .or_else(|| codex_auth_claim(&id_claims, "chatgpt_plan_type"))
+        .map(|plan| plan.trim().to_ascii_lowercase())
+        .filter(|plan| !plan.is_empty())
+}
+
 fn codex_local_account_identity(tokens: &Map<String, Value>) -> (String, String) {
     let access_claims = non_empty_str(tokens, "access_token")
         .map(decode_jwt_claims)
@@ -845,6 +860,11 @@ fn sync_codex_local_from_path(
     accounts.insert(local_account_id.clone(), Value::Object(next.clone()));
     current_store["defaultAccountId"] = json!(local_account_id);
     write_private_json(&path, &current_store).ok()?;
+    if local_account_id != stored_account_id
+        || codex_account_plan_type(&next) != codex_account_plan_type(stored)
+    {
+        super::codex_catalog::invalidate();
+    }
     Some(next)
 }
 
