@@ -252,10 +252,36 @@ pub const TURN_LIFECYCLE_ROLLOUT_EVENT: &str = "turn_lifecycle";
 /// `get_file_changes`.
 pub const FILE_CHANGE_ROLLOUT_EVENT: &str = "file_change";
 
-/// Keep the complete edit event so read-only conversation inspection can serve
-/// its original diff after the turn finishes or the session is archived.
-fn file_change_rollout_payload(change: &crate::types::events::FileChange) -> Option<RuntimeJson> {
-    crate::runtime_values::runtime_codec::encode_value(change).ok()
+/// Persist per-edit metadata and bounded per-edit preview without repeating
+/// the cumulative `turnDiff` on every intermediate edit in the same turn.
+fn intermediate_file_change_rollout_payload(
+    change: &crate::types::events::FileChange,
+) -> Option<RuntimeJson> {
+    let slim = crate::types::events::FileChange {
+        path: change.path.clone(),
+        kind: change.kind,
+        diff: change.diff.clone(),
+        turn_diff: None,
+        added: change.added,
+        removed: change.removed,
+    };
+    crate::runtime_values::runtime_codec::encode_value(&slim).ok()
+}
+
+/// Persist the turn's final consolidated cumulative diff once per file at turn
+/// end, without re-encoding a per-edit `diff`.
+fn final_turn_file_change_rollout_payload(
+    file: &crate::engine::session::SessionFileChange,
+) -> Option<RuntimeJson> {
+    let summary = crate::types::events::FileChange {
+        path: file.path.clone(),
+        kind: file.kind,
+        diff: None,
+        turn_diff: file.turn_diff.clone(),
+        added: file.added,
+        removed: file.removed,
+    };
+    crate::runtime_values::runtime_codec::encode_value(&summary).ok()
 }
 use crate::engine::session::is_session_shutdown_refusal;
 use crate::goal::runtime::{GoalContinuation, GoalStopReason};
@@ -3064,7 +3090,7 @@ impl Session {
                             FILE_CHANGE_ROLLOUT_EVENT.into(),
                             Some(AppendEventOptions {
                                 turn_id: Some(turn_id.clone()),
-                                payload: file_change_rollout_payload(change),
+                                payload: intermediate_file_change_rollout_payload(change),
                             }),
                         ).await;
                     }
@@ -3216,6 +3242,18 @@ impl Session {
                         _ => {}
                     }
                     if let Some(r) = this.persistence.rollout() {
+                        for file in this.turn_file_changes_snapshot(turn_id) {
+                            if file.turn_diff.is_some() {
+                                r.append_event(
+                                    FILE_CHANGE_ROLLOUT_EVENT.into(),
+                                    Some(AppendEventOptions {
+                                        turn_id: Some(turn_id.clone()),
+                                        payload: final_turn_file_change_rollout_payload(&file),
+                                    }),
+                                )
+                                .await;
+                            }
+                        }
                         let mut payload = RuntimeObject::new();
                         payload.insert("status", RuntimeJson::String(status.into()));
                         if let Some(metadata)=this.turn_index.lock_recover().turn_goal_metadata.get(turn_id) { payload.insert("goalContinuation",RuntimeJson::Bool(metadata.goal_continuation)); payload.insert("inputOrigin",RuntimeJson::String(metadata.input_origin.clone())); payload.insert("goalId",metadata.goal_id.clone().map(RuntimeJson::String).unwrap_or(RuntimeJson::Null)); }

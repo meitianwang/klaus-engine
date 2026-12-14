@@ -548,7 +548,7 @@ impl Tool for EditTool {
         );
         (ctx.emit)(ToolDomainEvent::FileChange {
             change: FileChange {
-                turn_diff: baseline.as_ref().map(|before| {
+                turn_diff: baseline.as_deref().and_then(|before| {
                     crate::context::edited_files_diff::full_turn_file_diff(
                         before,
                         &replaced,
@@ -558,9 +558,7 @@ impl Tool for EditTool {
                 }),
                 path: posix_rendered_runtime(&abs).as_runtime_string().clone(),
                 kind: FileChangeKind::Modify,
-                diff: Some(crate::context::edited_files_diff::full_file_diff(
-                    &content, &replaced,
-                )),
+                diff: crate::context::edited_files_diff::full_file_diff(&content, &replaced),
                 added: counts.map(|(added, _)| added),
                 removed: counts.map(|(_, removed)| removed),
             },

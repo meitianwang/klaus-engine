@@ -1644,6 +1644,22 @@ impl Session {
         self.file_changes.lock_recover().clone()
     }
 
+    /// Final merged file-change entries for one turn, used when flushing
+    /// consolidated turn diffs to rollout at the turn boundary.
+    pub(crate) fn turn_file_changes_snapshot(
+        &self,
+        turn_id: &RuntimeString,
+    ) -> Vec<SessionFileChange> {
+        self.file_changes
+            .lock_recover()
+            .turns
+            .iter()
+            .rev()
+            .find(|turn| turn.turn_id.as_ref() == Some(turn_id))
+            .map(|turn| turn.files.clone())
+            .unwrap_or_default()
+    }
+
     /// Install the set rebuilt from a resumed rollout.
     ///
     /// Resume reconstruction happens in the store (it owns the item stream), and

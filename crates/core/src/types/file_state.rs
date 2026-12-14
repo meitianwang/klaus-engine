@@ -2,6 +2,7 @@
 //! detection.
 
 use crate::runtime_values::{RuntimePath, RuntimeString};
+use std::sync::Arc;
 
 /// Text encoding a file was last read/written as (the subset of text
 /// encodings the engine uses).
@@ -96,8 +97,8 @@ pub trait FileStateCache: Send + Sync {
         &self,
         _path: &RuntimePath,
         content: Option<&RuntimeString>,
-    ) -> Option<RuntimeString> {
-        content.cloned()
+    ) -> Option<Arc<RuntimeString>> {
+        content.cloned().map(Arc::new)
     }
     /// Whether this turn first found a file at `path`. Shared with child turn
     /// metadata, separately from content so an empty file differs from absence.

@@ -600,19 +600,19 @@ impl Tool for WriteTool {
         };
         let baseline = ctx.file_state.turn_baseline(&abs, candidate.as_ref());
         let diff = if existed {
-            candidate
-                .as_ref()
-                .map(|before| crate::context::edited_files_diff::full_file_diff(before, &content))
+            candidate.as_ref().and_then(|before| {
+                crate::context::edited_files_diff::full_file_diff(before, &content)
+            })
         } else {
-            Some(content.clone())
+            crate::context::edited_files_diff::bounded_raw_file_diff(&content)
         };
         let existed_before = ctx.file_state.turn_existed(&abs, existed);
-        let counts = baseline.as_ref().and_then(|baseline| {
+        let counts = baseline.as_deref().and_then(|baseline| {
             crate::context::edited_files_diff::line_change_counts(baseline, &content)
         });
         (ctx.emit)(ToolDomainEvent::FileChange {
             change: FileChange {
-                turn_diff: baseline.as_ref().map(|before| {
+                turn_diff: baseline.as_deref().and_then(|before| {
                     crate::context::edited_files_diff::full_turn_file_diff(
                         before,
                         &content,

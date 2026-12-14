@@ -10333,6 +10333,7 @@ fn validate_code_mode_hidden_contract(
                 (Some(before), None) => before.clone(),
                 (Some(before), Some(after)) => {
                     crate::context::edited_files_diff::full_file_diff(before, after)
+                        .unwrap_or_default()
                 }
                 (None, None) => {
                     return Err(ProviderBehaviorEvalError::Task(format!(

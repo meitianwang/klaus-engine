@@ -204,7 +204,10 @@ impl Tool for ApplyPatchTool {
                     change: FileChange {
                         path: posix_rendered_runtime(&source).into_runtime_string(),
                         kind: FileChangeKind::Delete,
-                        diff: r.before_content.clone(),
+                        diff: r
+                            .before_content
+                            .as_ref()
+                            .and_then(crate::context::edited_files_diff::bounded_raw_file_diff),
                         turn_diff: source_turn_diff,
                         added: source_counts.map(|(added, _)| added),
                         removed: source_counts.map(|(_, removed)| removed),
@@ -224,7 +227,10 @@ impl Tool for ApplyPatchTool {
                     change: FileChange {
                         path: posix_rendered_runtime(&destination).into_runtime_string(),
                         kind: FileChangeKind::Create,
-                        diff: r.after_content.clone(),
+                        diff: r
+                            .after_content
+                            .as_ref()
+                            .and_then(crate::context::edited_files_diff::bounded_raw_file_diff),
                         turn_diff,
                         added: counts.map(|(added, _)| added),
                         removed: counts.map(|(_, removed)| removed),
@@ -238,11 +244,15 @@ impl Tool for ApplyPatchTool {
                     path: posix_rendered_runtime(&source).into_runtime_string(),
                     kind: kind_to_file_change(&r.kind),
                     diff: match (&r.before_content, &r.after_content) {
-                        (Some(before), Some(after)) => Some(
-                            crate::context::edited_files_diff::full_file_diff(before, after),
-                        ),
-                        (Some(before), None) => Some(before.clone()),
-                        (None, Some(after)) => Some(after.clone()),
+                        (Some(before), Some(after)) => {
+                            crate::context::edited_files_diff::full_file_diff(before, after)
+                        }
+                        (Some(before), None) => {
+                            crate::context::edited_files_diff::bounded_raw_file_diff(before)
+                        }
+                        (None, Some(after)) => {
+                            crate::context::edited_files_diff::bounded_raw_file_diff(after)
+                        }
                         (None, None) => None,
                     },
                     turn_diff: source_turn_diff,
@@ -302,18 +312,19 @@ fn turn_change_metrics(
     let baseline = ctx.file_state.turn_baseline(path, before);
     let existed_before = ctx.file_state.turn_existed(path, observed_before);
     let exists_after = after.is_some();
-    let after = after.cloned().unwrap_or_default();
-    let diff = baseline.as_ref().map(|before| {
+    let empty = RuntimeString::default();
+    let after = after.unwrap_or(&empty);
+    let diff = baseline.as_deref().and_then(|before| {
         crate::context::edited_files_diff::full_turn_file_diff(
             before,
-            &after,
+            after,
             existed_before,
             exists_after,
         )
     });
     let counts = baseline
-        .as_ref()
-        .and_then(|before| crate::context::edited_files_diff::line_change_counts(before, &after));
+        .as_deref()
+        .and_then(|before| crate::context::edited_files_diff::line_change_counts(before, after));
     (diff, counts)
 }
 

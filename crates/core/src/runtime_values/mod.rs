@@ -157,7 +157,9 @@ pub use scalar::{
     try_to_scalar_json, ConfigJson, ProvenanceJson, ScalarJson, ScalarJsonError,
     ScalarJsonErrorKind,
 };
-pub use string::{BomPolicy, NonScalarStringError, RuntimeCodePoints, RuntimeString};
+pub use string::{
+    utf16_slice_utf8_byte_len, BomPolicy, NonScalarStringError, RuntimeCodePoints, RuntimeString,
+};
 
 /// Exact JSON parser and writer for runtime values.
 pub mod runtime_json {
@@ -242,6 +244,21 @@ mod tests {
             RuntimeNumber::from_f64(1.0).numeric_cmp(RuntimeNumber::from_f64(2.0)),
             Some(Ordering::Less)
         );
+    }
+
+    #[test]
+    fn runtime_string_utf8_byte_len_matches_node_utf8_across_encodings() {
+        let samples = [
+            RuntimeString::default(),
+            RuntimeString::from_utf8("ascii-only-123"),
+            RuntimeString::from_utf8("café résumé"),
+            RuntimeString::from_utf8("中文测试🦀🎉"),
+            RuntimeString::from_utf16(vec![b'a' as u16, 0xd800, b'b' as u16, 0xdfff]),
+            RuntimeString::from_utf16(vec![0xd83d, 0xde00, 0xd83d]),
+        ];
+        for sample in &samples {
+            assert_eq!(sample.utf8_byte_len(), sample.to_node_utf8().len());
+        }
     }
 
     #[test]

@@ -417,12 +417,12 @@ impl Tool for MultiEditTool {
         // already edited is not charged for those lines again.
         let turn_baseline = ctx.file_state.turn_baseline(&abs, Some(&baseline));
         let existed_before = ctx.file_state.turn_existed(&abs, true);
-        let counts = turn_baseline.as_ref().and_then(|baseline| {
+        let counts = turn_baseline.as_deref().and_then(|baseline| {
             crate::context::edited_files_diff::line_change_counts(baseline, &buffer)
         });
         (ctx.emit)(ToolDomainEvent::FileChange {
             change: FileChange {
-                turn_diff: turn_baseline.as_ref().map(|before| {
+                turn_diff: turn_baseline.as_deref().and_then(|before| {
                     crate::context::edited_files_diff::full_turn_file_diff(
                         before,
                         &buffer,
@@ -432,9 +432,7 @@ impl Tool for MultiEditTool {
                 }),
                 path: posix_rendered_runtime(&abs).as_runtime_string().clone(),
                 kind: FileChangeKind::Modify,
-                diff: Some(crate::context::edited_files_diff::full_file_diff(
-                    &baseline, &buffer,
-                )),
+                diff: crate::context::edited_files_diff::full_file_diff(&baseline, &buffer),
                 added: counts.map(|(added, _)| added),
                 removed: counts.map(|(_, removed)| removed),
             },

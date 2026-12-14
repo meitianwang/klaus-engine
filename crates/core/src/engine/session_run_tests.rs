@@ -15097,28 +15097,174 @@ async fn a_turns_edits_record_per_file_within_that_turn_replacing_not_summing() 
         Some("turn-diff:docs/notes.md:4".into()),
         "forwarded child event is grouped under the parent turn"
     );
-    // Persisted per edit (three, including the sub-agent's), so a resume replays
-    // the same fold instead of reading a stale total. Read into locals so the
-    // guard is gone before the shutdown await.
-    let (persisted_count, last_path) = {
-        let persisted = rollout.file_changes.lock().unwrap();
-        (
-            persisted.len(),
-            persisted.last().map(|change| change.path.clone()),
-        )
-    };
-    assert_eq!(persisted_count, 3);
-    assert_eq!(last_path, Some(RuntimeString::from("docs/notes.md")));
+    // Intermediate per-edit rollout records omit cumulative turn_diff so repeated
+    // edits in one turn do not write N redundant copies; turn completion flushes
+    // one final turn_diff record per touched file, and replaying all persisted
+    // rows reproduces the exact same folded SessionFileChanges.
+    let persisted = rollout.file_changes.lock().unwrap().clone();
     assert_eq!(
-        rollout
-            .file_changes
-            .lock()
-            .unwrap()
-            .last()
-            .unwrap()
-            .turn_diff,
+        persisted.len(),
+        5,
+        "3 per-edit rows + 2 final turn_diff rows"
+    );
+    assert!(
+        persisted[..3]
+            .iter()
+            .all(|change| change.turn_diff.is_none()),
+        "intermediate rollout rows omit cumulative turn_diff"
+    );
+    assert_eq!(persisted[3].path, RuntimeString::from("src/new.rs"));
+    assert_eq!(
+        persisted[3].turn_diff,
+        Some("turn-diff:src/new.rs:2".into())
+    );
+    assert_eq!(persisted[4].path, RuntimeString::from("docs/notes.md"));
+    assert_eq!(
+        persisted[4].turn_diff,
         Some("turn-diff:docs/notes.md:4".into())
     );
+    let mut replayed = crate::engine::session::SessionFileChanges::default();
+    let turn_id = changes.turns[0].turn_id.as_ref();
+    for change in &persisted {
+        replayed.record_change(turn_id, change);
+    }
+    assert_eq!(replayed, changes);
+    session.shutdown_and_wait().await.unwrap();
+}
+
+struct RepeatedLargeTurnDiffTool {
+    schema: JsonSchema,
+    edits: usize,
+    turn_diff_bytes: usize,
+}
+
+#[async_trait::async_trait]
+impl Tool for RepeatedLargeTurnDiffTool {
+    fn static_name(&self) -> &str {
+        "edit"
+    }
+    fn static_description(&self) -> &str {
+        "emit repeated file changes in one turn"
+    }
+    fn static_input_schema(&self) -> &JsonSchema {
+        &self.schema
+    }
+    fn is_enabled(&self) -> bool {
+        true
+    }
+    fn is_concurrency_safe(&self, _input: &Json) -> bool {
+        true
+    }
+    fn is_read_only(&self, _input: &Json) -> bool {
+        true
+    }
+    async fn call(
+        &self,
+        _input: Json,
+        ctx: &ToolContext,
+        _on_progress: Option<ToolProgress>,
+    ) -> Result<ToolResult, crate::types::errors::ToolError> {
+        let padding = "x".repeat(self.turn_diff_bytes);
+        for step in 0..self.edits {
+            (ctx.emit)(ToolDomainEvent::FileChange {
+                change: crate::types::events::FileChange {
+                    path: "src/large.txt".into(),
+                    kind: if step == 0 {
+                        crate::types::events::FileChangeKind::Create
+                    } else {
+                        crate::types::events::FileChangeKind::Modify
+                    },
+                    diff: Some(format!("@@ -1 +1 @@\n-old-{step}\n+new-{step}\n").into()),
+                    turn_diff: Some(format!("turn-diff-{step}:{padding}").into()),
+                    added: Some((step + 1) as u64),
+                    removed: Some(0),
+                },
+            })
+            .await;
+        }
+        Ok(text_result(Json::Null, "edited", false))
+    }
+}
+
+#[tokio::test]
+async fn repeated_edits_in_one_turn_persist_turn_diff_once_at_turn_end() {
+    let rollout = RecordingTurnRollout::new();
+    let rollout_sink: RolloutSink = rollout.clone();
+    let mut editing_turn = vec![ev::message_start(None)];
+    editing_turn.extend(exact_tool_use_events(
+        "edit-many",
+        "edit",
+        &exact_json!({"path": "src/large.txt"}),
+    ));
+    editing_turn.push(ev::stop(Some(ModelStopReason::ToolUse), None));
+    let session = mk_session_with_provider_memory_store_and_agents(
+        Arc::new(fake_provider()),
+        mk_deps(vec![editing_turn, text_turn("done")]),
+        default_config(),
+        vec![Arc::new(RepeatedLargeTurnDiffTool {
+            schema: JsonSchema::new(),
+            edits: 20,
+            turn_diff_bytes: 200 * 1024,
+        })],
+        None,
+        Some(rollout_sink),
+        None,
+        None,
+        None,
+    );
+
+    session
+        .run(
+            Input::Text("edit twenty times".into()),
+            TurnOptions::default(),
+        )
+        .await;
+
+    let changes = session.file_changes_snapshot();
+    assert_eq!(changes.turns.len(), 1);
+    assert_eq!(changes.turns[0].files.len(), 1);
+    assert_eq!(
+        changes.turns[0].files[0].kind,
+        crate::types::events::FileChangeKind::Create
+    );
+    let final_turn_diff = changes.turns[0].files[0]
+        .turn_diff
+        .as_ref()
+        .expect("live snapshot holds final turn_diff");
+    assert!(final_turn_diff
+        .try_to_utf8()
+        .unwrap()
+        .starts_with("turn-diff-19:"));
+
+    let persisted = rollout.file_changes.lock().unwrap().clone();
+    assert_eq!(
+        persisted.len(),
+        21,
+        "20 lightweight per-edit records + 1 consolidated turn_diff record"
+    );
+    assert!(
+        persisted[..20]
+            .iter()
+            .all(|change| change.turn_diff.is_none()),
+        "intermediate rollout records never repeat cumulative turn_diff"
+    );
+    assert_eq!(persisted[20].diff, None);
+    assert_eq!(persisted[20].turn_diff.as_ref(), Some(final_turn_diff));
+    let total_turn_diff_bytes: usize = persisted
+        .iter()
+        .filter_map(|change| change.turn_diff.as_ref())
+        .map(RuntimeString::utf8_byte_len)
+        .sum();
+    assert!(
+        total_turn_diff_bytes < 250 * 1024,
+        "rollout stores turn_diff once (~200 KiB), not 20x (~4 MiB); got {total_turn_diff_bytes}"
+    );
+    let mut replayed = crate::engine::session::SessionFileChanges::default();
+    let turn_id = changes.turns[0].turn_id.as_ref();
+    for change in &persisted {
+        replayed.record_change(turn_id, change);
+    }
+    assert_eq!(replayed, changes);
     session.shutdown_and_wait().await.unwrap();
 }
 

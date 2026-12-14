@@ -941,8 +941,23 @@ pub(super) fn project_with_tail_cache(
                             entry.set_inspection_output(field(payload, "output").clone());
                         }
                     } else if event == "file_change" {
-                        turn.entries
-                            .push(TurnEntry::DiskFileChange { position, payload });
+                        let is_turn_diff_summary = payload.get("diff").is_none()
+                            && payload.get("turnDiff").is_some()
+                            && payload.get("path").is_some_and(|path| {
+                                turn.entries.iter().any(|entry| {
+                                    matches!(
+                                        entry,
+                                        TurnEntry::DiskFileChange {
+                                            payload: existing,
+                                            ..
+                                        } if existing.get("path") == Some(path)
+                                    )
+                                })
+                            });
+                        if !is_turn_diff_summary {
+                            turn.entries
+                                .push(TurnEntry::DiskFileChange { position, payload });
+                        }
                     } else {
                         turn.entries.push(TurnEntry::DiskEvent { position, raw });
                     }

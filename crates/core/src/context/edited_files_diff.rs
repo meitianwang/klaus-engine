@@ -5,13 +5,23 @@
 //! Deleted lines are dropped; a change is surfaced by the surrounding
 //! context.
 
-use crate::runtime_values::RuntimeString;
+use crate::runtime_values::{utf16_slice_utf8_byte_len, RuntimeString};
 use std::time::{Duration, Instant};
 
 const DEFAULT_CONTEXT_LINES: usize = 3;
 const DEFAULT_MAX_BYTES: usize = 8_000;
 /// Above this, skip the O(n·m) LCS and fall back to a whole-middle replacement.
 const LCS_CELL_BUDGET: usize = 4_000_000;
+
+/// Maximum UTF-8 byte length of either input side accepted by [`full_file_diff`]
+/// and [`full_turn_file_diff`]. Files past this threshold degrade to `None`
+/// rather than holding multi-megabyte diff buffers in memory.
+pub const MAX_FULL_DIFF_INPUT_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum UTF-8 byte length of a rendered unified diff or raw snapshot diff,
+/// matching the desktop patch display limit.
+pub const MAX_FULL_DIFF_BYTES: usize = 1024 * 1024;
+/// Maximum wall-clock budget spent computing a unified diff before aborting.
+pub const MAX_FULL_DIFF_DURATION: Duration = Duration::from_millis(150);
 
 /// Counting has its own budgets, deliberately not the snippet's.
 ///
@@ -214,22 +224,166 @@ fn join_runtime_strings(values: &[RuntimeString], separator: &str) -> RuntimeStr
 /// a creation report a removed line (the phantom empty baseline line has nothing
 /// to align with unless the new content happens to end in a newline), so the
 /// same edit counted differently depending on whether the file ended with `\n`.
-fn counted_lines(content: &RuntimeString) -> Vec<RuntimeString> {
-    let mut lines = split_lines(content);
-    if lines.last().is_some_and(|line| line.as_utf16().is_empty()) {
+fn counted_line_slices(content: &RuntimeString) -> Vec<&[u16]> {
+    let mut lines: Vec<&[u16]> = content
+        .as_utf16()
+        .split(|unit| *unit == u16::from(b'\n'))
+        .collect();
+    if lines.last().is_some_and(|line| line.is_empty()) {
         lines.pop();
     }
     lines
 }
 
-/// Complete unified diff for durable conversation inspection. Myers operates on
-/// exact UTF-16 lines; hunks retain all changes and final-newline markers without
-/// a time limit or output budget. The caller alone decides how much to display.
-pub fn full_file_diff(before: &RuntimeString, after: &RuntimeString) -> RuntimeString {
-    use similar::{capture_diff_slices, group_diff_ops, Algorithm, ChangeTag};
-    if before == after {
-        return RuntimeString::default();
+#[derive(Debug)]
+struct DiffBudgetExceeded;
+
+struct BoundedDiffHook<'a, D> {
+    inner: D,
+    old: &'a [&'a [u16]],
+    new: &'a [&'a [u16]],
+    deadline: Instant,
+    changed_utf8_bytes: usize,
+    max_diff_bytes: usize,
+}
+
+impl<'a, D> BoundedDiffHook<'a, D> {
+    fn check_deadline(&self) -> Result<(), DiffBudgetExceeded> {
+        if Instant::now() >= self.deadline {
+            return Err(DiffBudgetExceeded);
+        }
+        Ok(())
     }
+
+    fn account_lines(&mut self, lines: &[&[u16]]) -> Result<(), DiffBudgetExceeded> {
+        for (index, line) in lines.iter().enumerate() {
+            if index.is_multiple_of(256) {
+                self.check_deadline()?;
+            }
+            // Account for the leading `+`/`-` prefix byte plus the line's UTF-8 bytes.
+            self.changed_utf8_bytes = self
+                .changed_utf8_bytes
+                .saturating_add(1)
+                .saturating_add(utf16_slice_utf8_byte_len(line));
+            if self.changed_utf8_bytes > self.max_diff_bytes {
+                return Err(DiffBudgetExceeded);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'a, D> similar::algorithms::DiffHook for BoundedDiffHook<'a, D>
+where
+    D: similar::algorithms::DiffHook<Error = std::convert::Infallible>,
+{
+    type Error = DiffBudgetExceeded;
+
+    fn equal(&mut self, old_index: usize, new_index: usize, len: usize) -> Result<(), Self::Error> {
+        self.check_deadline()?;
+        let Ok(()) = self.inner.equal(old_index, new_index, len);
+        Ok(())
+    }
+
+    fn delete(
+        &mut self,
+        old_index: usize,
+        old_len: usize,
+        new_index: usize,
+    ) -> Result<(), Self::Error> {
+        self.check_deadline()?;
+        self.account_lines(&self.old[old_index..old_index + old_len])?;
+        let Ok(()) = self.inner.delete(old_index, old_len, new_index);
+        Ok(())
+    }
+
+    fn insert(
+        &mut self,
+        old_index: usize,
+        new_index: usize,
+        new_len: usize,
+    ) -> Result<(), Self::Error> {
+        self.check_deadline()?;
+        self.account_lines(&self.new[new_index..new_index + new_len])?;
+        let Ok(()) = self.inner.insert(old_index, new_index, new_len);
+        Ok(())
+    }
+
+    fn replace(
+        &mut self,
+        old_index: usize,
+        old_len: usize,
+        new_index: usize,
+        new_len: usize,
+    ) -> Result<(), Self::Error> {
+        self.check_deadline()?;
+        self.account_lines(&self.old[old_index..old_index + old_len])?;
+        self.account_lines(&self.new[new_index..new_index + new_len])?;
+        let Ok(()) = self.inner.replace(old_index, old_len, new_index, new_len);
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), Self::Error> {
+        self.check_deadline()?;
+        let Ok(()) = self.inner.finish();
+        Ok(())
+    }
+}
+
+/// Retain a raw file snapshot as a diff preview only when it fits within
+/// [`MAX_FULL_DIFF_BYTES`].
+pub fn bounded_raw_file_diff(content: &RuntimeString) -> Option<RuntimeString> {
+    if content.as_utf16().len() > MAX_FULL_DIFF_BYTES
+        || content.utf8_byte_len() > MAX_FULL_DIFF_BYTES
+    {
+        return None;
+    }
+    Some(content.clone())
+}
+
+/// Unified diff for durable conversation inspection, bounded by input size,
+/// rendered UTF-8 byte budget, and wall-clock compute budget. Returns `None`
+/// when any limit is exceeded so large or expensive edits degrade cleanly.
+pub fn full_file_diff(before: &RuntimeString, after: &RuntimeString) -> Option<RuntimeString> {
+    full_file_diff_with_limits(
+        before,
+        after,
+        MAX_FULL_DIFF_INPUT_BYTES,
+        MAX_FULL_DIFF_BYTES,
+        MAX_FULL_DIFF_DURATION,
+    )
+}
+
+pub(crate) fn full_file_diff_with_limits(
+    before: &RuntimeString,
+    after: &RuntimeString,
+    max_input_bytes: usize,
+    max_diff_bytes: usize,
+    max_duration: Duration,
+) -> Option<RuntimeString> {
+    use similar::algorithms::{diff_slices_deadline, Algorithm, Capture, Compact, Replace};
+    use similar::{group_diff_ops, ChangeTag};
+
+    // UTF-16 code-unit length is always a lower bound on UTF-8 byte length,
+    // allowing an O(1) rejection before scanning multi-megabyte strings.
+    if before.as_utf16().len() > max_input_bytes || after.as_utf16().len() > max_input_bytes {
+        return None;
+    }
+    if before.utf8_byte_len() > max_input_bytes || after.utf8_byte_len() > max_input_bytes {
+        return None;
+    }
+    if before == after {
+        return Some(RuntimeString::default());
+    }
+    if max_duration.is_zero() {
+        return None;
+    }
+    let header = "--- before\n+++ after\n";
+    if header.len() > max_diff_bytes {
+        return None;
+    }
+
+    let deadline = Instant::now() + max_duration;
     let old: Vec<&[u16]> = before
         .as_utf16()
         .split_inclusive(|unit| *unit == u16::from(b'\n'))
@@ -238,63 +392,132 @@ pub fn full_file_diff(before: &RuntimeString, after: &RuntimeString) -> RuntimeS
         .as_utf16()
         .split_inclusive(|unit| *unit == u16::from(b'\n'))
         .collect();
-    let mut output: Vec<u16> = "--- before\n+++ after\n".encode_utf16().collect();
-    for group in group_diff_ops(capture_diff_slices(Algorithm::Myers, &old, &new), 3) {
+    let mut hook = BoundedDiffHook {
+        inner: Compact::new(Replace::new(Capture::new()), &old, &new),
+        old: &old,
+        new: &new,
+        deadline,
+        changed_utf8_bytes: header.len(),
+        max_diff_bytes,
+    };
+    diff_slices_deadline(Algorithm::Myers, &mut hook, &old, &new, Some(deadline)).ok()?;
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let ops = hook.inner.into_inner().into_inner().into_ops();
+
+    let no_newline_marker = "\n\\ No newline at end of file\n";
+    let mut output_utf8_bytes = header.len();
+    let mut output: Vec<u16> = header.encode_utf16().collect();
+    let mut emitted_lines = 0usize;
+    for group in group_diff_ops(ops, 3) {
+        if Instant::now() >= deadline {
+            return None;
+        }
         let old_start = group.first().unwrap().old_range().start;
         let old_end = group.last().unwrap().old_range().end;
         let new_start = group.first().unwrap().new_range().start;
         let new_end = group.last().unwrap().new_range().end;
         let old_count = old_end - old_start;
         let new_count = new_end - new_start;
-        output.extend(
-            format!(
-                "@@ -{},{} +{},{} @@\n",
-                old_start + usize::from(old_count > 0),
-                old_count,
-                new_start + usize::from(new_count > 0),
-                new_count
-            )
-            .encode_utf16(),
+        let hunk_header = format!(
+            "@@ -{},{} +{},{} @@\n",
+            old_start + usize::from(old_count > 0),
+            old_count,
+            new_start + usize::from(new_count > 0),
+            new_count
         );
+        output_utf8_bytes = output_utf8_bytes.saturating_add(hunk_header.len());
+        if output_utf8_bytes > max_diff_bytes {
+            return None;
+        }
+        output.extend(hunk_header.encode_utf16());
         for op in group {
             for change in op.iter_changes(&old, &new) {
+                emitted_lines += 1;
+                if emitted_lines.is_multiple_of(256) && Instant::now() >= deadline {
+                    return None;
+                }
+                let line = change.value();
+                let needs_no_newline = line.last() != Some(&u16::from(b'\n'));
+                let line_bytes = 1usize
+                    .saturating_add(utf16_slice_utf8_byte_len(line))
+                    .saturating_add(if needs_no_newline {
+                        no_newline_marker.len()
+                    } else {
+                        0
+                    });
+                output_utf8_bytes = output_utf8_bytes.saturating_add(line_bytes);
+                if output_utf8_bytes > max_diff_bytes {
+                    return None;
+                }
                 output.push(u16::from(match change.tag() {
                     ChangeTag::Equal => b' ',
                     ChangeTag::Insert => b'+',
                     ChangeTag::Delete => b'-',
                 }));
-                let line = change.value();
                 output.extend_from_slice(line);
-                if line.last() != Some(&u16::from(b'\n')) {
-                    output.extend("\n\\ No newline at end of file\n".encode_utf16());
+                if needs_no_newline {
+                    output.extend(no_newline_marker.encode_utf16());
                 }
             }
         }
     }
-    RuntimeString::from_utf16(output)
+    Some(RuntimeString::from_utf16(output))
 }
 
 /// Preserve existence changes even when both text snapshots are empty. The
 /// mode headers are conventional patch markers for creation/deletion; a true
-/// content-and-existence cancellation remains an empty diff.
+/// content-and-existence cancellation remains an empty diff. Returns `None`
+/// when the combined patch exceeds the diff input, byte, or compute budgets.
 pub fn full_turn_file_diff(
     before: &RuntimeString,
     after: &RuntimeString,
     existed_before: bool,
     exists_after: bool,
-) -> RuntimeString {
-    let diff = full_file_diff(before, after);
+) -> Option<RuntimeString> {
+    full_turn_file_diff_with_limits(
+        before,
+        after,
+        existed_before,
+        exists_after,
+        MAX_FULL_DIFF_INPUT_BYTES,
+        MAX_FULL_DIFF_BYTES,
+        MAX_FULL_DIFF_DURATION,
+    )
+}
+
+pub(crate) fn full_turn_file_diff_with_limits(
+    before: &RuntimeString,
+    after: &RuntimeString,
+    existed_before: bool,
+    exists_after: bool,
+    max_input_bytes: usize,
+    max_diff_bytes: usize,
+    max_duration: Duration,
+) -> Option<RuntimeString> {
     let mode = match (existed_before, exists_after) {
-        (false, true) => "new file mode 100644\n",
-        (true, false) => "deleted file mode 100644\n",
-        _ => return diff,
+        (false, true) => Some("new file mode 100644\n"),
+        (true, false) => Some("deleted file mode 100644\n"),
+        _ => None,
+    };
+    let mode_bytes = mode.map_or(0, str::len);
+    let diff_budget = max_diff_bytes.checked_sub(mode_bytes)?;
+    let diff =
+        full_file_diff_with_limits(before, after, max_input_bytes, diff_budget, max_duration)?;
+    let Some(mode) = mode else {
+        return Some(diff);
     };
     let diff = if diff.as_utf16().is_empty() {
-        RuntimeString::from("--- before\n+++ after\n")
+        let empty_header = "--- before\n+++ after\n";
+        if mode_bytes.saturating_add(empty_header.len()) > max_diff_bytes {
+            return None;
+        }
+        RuntimeString::from(empty_header)
     } else {
         diff
     };
-    RuntimeString::from(mode).concat(&diff)
+    Some(RuntimeString::from(mode).concat(&diff))
 }
 
 /// How many lines an edit added and removed.
@@ -310,8 +533,8 @@ pub fn line_change_counts(before: &RuntimeString, after: &RuntimeString) -> Opti
     if before == after {
         return Some((0, 0));
     }
-    let a = counted_lines(before);
-    let b = counted_lines(after);
+    let a = counted_line_slices(before);
+    let b = counted_line_slices(after);
     // Only the middle needs measuring, and trimming it is what makes the budgets
     // below reachable at all: an edit inside a large file leaves the matching head
     // and tail out of the problem entirely.
@@ -348,7 +571,7 @@ pub fn line_change_counts(before: &RuntimeString, after: &RuntimeString) -> Opti
 ///
 /// Only the length is needed here, so this holds O(m) instead of the O(n·m) the
 /// op-emitting [`lcs_ops`] must keep to backtrack through.
-fn lcs_length(a: &[RuntimeString], b: &[RuntimeString], deadline: Instant) -> Option<usize> {
+fn lcs_length(a: &[&[u16]], b: &[&[u16]], deadline: Instant) -> Option<usize> {
     let mut previous = vec![0usize; b.len() + 1];
     let mut current = vec![0usize; b.len() + 1];
     for (i, a_line) in a.iter().enumerate() {
@@ -373,11 +596,7 @@ fn lcs_length(a: &[RuntimeString], b: &[RuntimeString], deadline: Instant) -> Op
 /// Myers' greedy forward pass, furthest-reaching path per diagonal. No trace is
 /// kept because the count needs the distance only, which also keeps this to O(D)
 /// memory instead of O(D²).
-fn myers_edit_distance(
-    a: &[RuntimeString],
-    b: &[RuntimeString],
-    deadline: Instant,
-) -> Option<usize> {
+fn myers_edit_distance(a: &[&[u16]], b: &[&[u16]], deadline: Instant) -> Option<usize> {
     let n = a.len() as i64;
     let m = b.len() as i64;
     let max_distance = (a.len() + b.len()).min(MAX_COUNT_EDIT_DISTANCE) as i64;
@@ -510,13 +729,15 @@ pub fn diff_snippet(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn full_diff_preserves_missing_newlines_and_distant_changes_without_snippet_limits() {
-        use super::full_file_diff;
-        use crate::runtime_values::RuntimeString;
+    fn full_diff_preserves_missing_newlines_and_distant_changes_within_budget() {
         let newline = full_file_diff(&"hello".into(), &"hello\n".into())
+            .expect("small diff fits within budget")
             .try_to_utf8()
             .unwrap();
-        assert_eq!(newline,"--- before\n+++ after\n@@ -1,1 +1,1 @@\n-hello\n\\ No newline at end of file\n+hello\n");
+        assert_eq!(
+            newline,
+            "--- before\n+++ after\n@@ -1,1 +1,1 @@\n-hello\n\\ No newline at end of file\n+hello\n"
+        );
         let before = (0..10_000)
             .map(|index| format!("line {index}\n"))
             .collect::<String>();
@@ -524,6 +745,7 @@ mod tests {
             .replace("line 2\n", "changed first\n")
             .replace("line 9998\n", "changed last\n");
         let diff = full_file_diff(&before.into(), &after.into())
+            .expect("two-line edit in 10k-line file fits within budget")
             .try_to_utf8()
             .unwrap();
         assert_eq!(diff.matches("@@ -").count(), 2);
@@ -532,9 +754,163 @@ mod tests {
         assert!(!diff.contains("line 5000"));
         let long = "🦀完整\n".repeat(6000);
         let full = full_file_diff(&RuntimeString::default(), &long.clone().into())
+            .expect("66 KiB creation diff fits within 1 MiB budget")
             .try_to_utf8()
             .unwrap();
         assert_eq!(full.matches("+🦀完整\n").count(), 6000);
+    }
+
+    #[test]
+    fn full_diff_returns_none_when_either_side_exceeds_input_limit() {
+        let oversized = RuntimeString::from("a".repeat(MAX_FULL_DIFF_INPUT_BYTES + 1));
+        assert_eq!(full_file_diff(&oversized, &RuntimeString::from("a")), None);
+        assert_eq!(full_file_diff(&RuntimeString::from("a"), &oversized), None);
+        assert_eq!(full_file_diff(&oversized, &oversized), None);
+    }
+
+    #[test]
+    fn full_diff_returns_none_when_single_line_diff_exceeds_byte_limit() {
+        // Two 2 MiB single-line files are each within the 4 MiB input limit,
+        // but a 1-char edit produces a ~4 MiB diff that trips the 1 MiB cap.
+        let mut before = "x".repeat(2 * 1024 * 1024);
+        let after = {
+            let mut copy = before.clone();
+            copy.replace_range(0..1, "y");
+            copy
+        };
+        assert_eq!(
+            full_file_diff(
+                &RuntimeString::from(before.as_str()),
+                &RuntimeString::from(after)
+            ),
+            None
+        );
+        // Creating a 2 MiB file also trips the 1 MiB output cap.
+        before.push('\n');
+        assert_eq!(
+            full_turn_file_diff(
+                &RuntimeString::default(),
+                &RuntimeString::from(before),
+                false,
+                true
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn full_diff_returns_none_when_compute_budget_expires() {
+        let before = (0..1_000).map(|i| format!("old-{i}\n")).collect::<String>();
+        let after = (0..1_000).map(|i| format!("new-{i}\n")).collect::<String>();
+        assert_eq!(
+            full_file_diff_with_limits(
+                &RuntimeString::from(before),
+                &RuntimeString::from(after),
+                MAX_FULL_DIFF_INPUT_BYTES,
+                MAX_FULL_DIFF_BYTES,
+                Duration::ZERO,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn full_diff_and_turn_diff_enforce_exact_output_byte_boundary() {
+        let before = RuntimeString::from("alpha\n");
+        let after = RuntimeString::from("beta\n");
+        let rendered = full_file_diff(&before, &after).expect("small diff");
+        let exact_bytes = rendered.utf8_byte_len();
+        assert!(full_file_diff_with_limits(
+            &before,
+            &after,
+            MAX_FULL_DIFF_INPUT_BYTES,
+            exact_bytes,
+            MAX_FULL_DIFF_DURATION,
+        )
+        .is_some());
+        assert_eq!(
+            full_file_diff_with_limits(
+                &before,
+                &after,
+                MAX_FULL_DIFF_INPUT_BYTES,
+                exact_bytes - 1,
+                MAX_FULL_DIFF_DURATION,
+            ),
+            None
+        );
+
+        let created = full_turn_file_diff(&RuntimeString::default(), &after, false, true)
+            .expect("small creation turn diff");
+        let created_bytes = created.utf8_byte_len();
+        assert!(full_turn_file_diff_with_limits(
+            &RuntimeString::default(),
+            &after,
+            false,
+            true,
+            MAX_FULL_DIFF_INPUT_BYTES,
+            created_bytes,
+            MAX_FULL_DIFF_DURATION,
+        )
+        .is_some());
+        assert_eq!(
+            full_turn_file_diff_with_limits(
+                &RuntimeString::default(),
+                &after,
+                false,
+                true,
+                MAX_FULL_DIFF_INPUT_BYTES,
+                created_bytes - 1,
+                MAX_FULL_DIFF_DURATION,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn bounded_raw_file_diff_respects_one_mib_cap() {
+        let exact = RuntimeString::from("a".repeat(MAX_FULL_DIFF_BYTES));
+        assert!(bounded_raw_file_diff(&exact).is_some());
+        let over = RuntimeString::from("a".repeat(MAX_FULL_DIFF_BYTES + 1));
+        assert_eq!(bounded_raw_file_diff(&over), None);
+    }
+
+    #[test]
+    fn large_multiline_file_small_edit_stays_within_budget_and_fast() {
+        // 60k lines (~2.5 MiB) with two changed lines: both sides fit the 4 MiB
+        // input cap and the rendered diff is tiny (< 1 KiB).
+        let before: String = (0..60_000)
+            .map(|i| format!("line-{i:06}-padding-content-for-size\n"))
+            .collect();
+        let after = before
+            .replace("line-000010-padding-content-for-size\n", "EDITED-TOP\n")
+            .replace("line-059990-padding-content-for-size\n", "EDITED-BOTTOM\n");
+        let started = Instant::now();
+        let diff = full_file_diff(&RuntimeString::from(before), &RuntimeString::from(after))
+            .expect("small edit in 2.5 MiB multiline file produces a compact diff")
+            .try_to_utf8()
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(diff.contains("+EDITED-TOP\n"));
+        assert!(diff.contains("+EDITED-BOTTOM\n"));
+        assert!(diff.len() < 4096);
+    }
+
+    #[test]
+    fn huge_unmeasurable_multiline_rewrite_bails_quickly_without_blocking() {
+        // 200k lines (~2.6 MiB) completely rewritten: trips output/time circuit
+        // breaker and returns None rapidly rather than allocating a huge diff.
+        let before: String = (0..200_000).map(|i| format!("old-{i:06}\n")).collect();
+        let after: String = (0..200_000).map(|i| format!("new-{i:06}\n")).collect();
+        let started = Instant::now();
+        assert_eq!(
+            full_file_diff(&RuntimeString::from(before), &RuntimeString::from(after)),
+            None
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "circuit breaker aborted quickly, elapsed {:?}",
+            started.elapsed()
+        );
     }
     use super::*;
 

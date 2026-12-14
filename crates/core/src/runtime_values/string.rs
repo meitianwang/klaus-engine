@@ -167,6 +167,11 @@ impl RuntimeString {
         })
     }
 
+    /// Exact byte length of [`Self::to_node_utf8`] without allocating a buffer.
+    pub fn utf8_byte_len(&self) -> usize {
+        utf16_slice_utf8_byte_len(&self.0)
+    }
+
     /// Apply Node/V8 UTF-8 projection, replacing each unpaired surrogate once.
     pub fn to_node_utf8(&self) -> Vec<u8> {
         let mut output = Vec::with_capacity(self.0.len());
@@ -190,6 +195,32 @@ impl RuntimeString {
         }
         output
     }
+}
+
+/// Exact UTF-8 byte length of a raw UTF-16 slice under Node/V8 surrogate projection.
+pub fn utf16_slice_utf8_byte_len(units: &[u16]) -> usize {
+    let mut total = 0usize;
+    let mut index = 0usize;
+    while index < units.len() {
+        let unit = units[index];
+        if unit <= 0x7f {
+            total += 1;
+            index += 1;
+        } else if unit <= 0x7ff {
+            total += 2;
+            index += 1;
+        } else if is_high_surrogate(unit)
+            && units.get(index + 1).copied().is_some_and(is_low_surrogate)
+        {
+            total += 4;
+            index += 2;
+        } else {
+            // BMP scalar >= 0x800 or unpaired surrogate replaced by U+FFFD (3 UTF-8 bytes).
+            total += 3;
+            index += 1;
+        }
+    }
+    total
 }
 
 impl fmt::Debug for RuntimeString {

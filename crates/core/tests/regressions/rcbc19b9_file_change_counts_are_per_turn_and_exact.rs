@@ -99,7 +99,9 @@ fn the_next_turn_measures_from_its_own_baseline() {
     cache.turn_baseline(&path, Some(&RuntimeString::from("a\nb\n")));
     cache.begin_turn();
     assert_eq!(
-        cache.turn_baseline(&path, Some(&RuntimeString::from("a\nB\n"))),
-        Some(RuntimeString::from("a\nB\n")),
+        cache
+            .turn_baseline(&path, Some(&RuntimeString::from("a\nB\n")))
+            .as_deref(),
+        Some(&RuntimeString::from("a\nB\n")),
     );
 }

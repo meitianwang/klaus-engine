@@ -162,16 +162,11 @@ async fn real_writers_report_the_whole_turn_and_shared_child_baseline() {
     let parent_change = last(&events);
     assert_eq!(
         parent_change.turn_diff,
-        Some(full_turn_file_diff(
-            &RuntimeString::default(),
-            &"one\nTWO\n".into(),
-            false,
-            true
-        ))
+        full_turn_file_diff(&RuntimeString::default(), &"one\nTWO\n".into(), false, true)
     );
     assert_eq!(
         parent_change.diff,
-        Some(full_file_diff(&"one\ntwo\n".into(), &"one\nTWO\n".into())),
+        full_file_diff(&"one\ntwo\n".into(), &"one\nTWO\n".into()),
         "per-edit preview remains independent"
     );
 
@@ -181,12 +176,7 @@ async fn real_writers_report_the_whole_turn_and_shared_child_baseline() {
     let child_change = last(&events);
     assert_eq!(
         child_change.turn_diff,
-        Some(full_turn_file_diff(
-            &RuntimeString::default(),
-            &"ONE\nTWO\n".into(),
-            false,
-            true
-        )),
+        full_turn_file_diff(&RuntimeString::default(), &"ONE\nTWO\n".into(), false, true),
         "child shares the parent's first-touch baseline"
     );
     assert_eq!(
@@ -224,7 +214,7 @@ async fn real_writers_report_the_whole_turn_and_shared_child_baseline() {
     call(&patch, json!({"patch":"*** Begin Patch\n*** Update File: existing.txt\n@@\n-middle\n+final\n*** End Patch"}), &parent).await;
     assert_eq!(
         last(&events).turn_diff,
-        Some(full_file_diff(&"original\n".into(), &"final\n".into()))
+        full_file_diff(&"original\n".into(), &"final\n".into())
     );
     call(
         &patch,
@@ -234,12 +224,7 @@ async fn real_writers_report_the_whole_turn_and_shared_child_baseline() {
     .await;
     assert_eq!(
         last(&events).turn_diff,
-        Some(full_turn_file_diff(
-            &"original\n".into(),
-            &RuntimeString::default(),
-            true,
-            false
-        ))
+        full_turn_file_diff(&"original\n".into(), &RuntimeString::default(), true, false)
     );
 
     std::fs::write(directory.0.join("overwritten.txt"), "previous\n").unwrap();
@@ -247,10 +232,7 @@ async fn real_writers_report_the_whole_turn_and_shared_child_baseline() {
     call(&patch, json!({"patch":"*** Begin Patch\n*** Add File: overwritten.txt\n+replacement\n*** End Patch"}), &parent).await;
     assert_eq!(
         last(&events).turn_diff,
-        Some(full_file_diff(
-            &"previous\n".into(),
-            &"replacement\n".into()
-        )),
+        full_file_diff(&"previous\n".into(), &"replacement\n".into()),
         "add over existing file preserves its real baseline"
     );
 }
@@ -389,7 +371,106 @@ async fn typed_child_keeps_parent_start_diff_with_fresh_read_guards() {
     .await;
     assert_eq!(
         last(&events).turn_diff,
-        Some(full_file_diff(&"start\n".into(), &"final\n".into())),
+        full_file_diff(&"start\n".into(), &"final\n".into()),
         "typed child reports parent-start to child-final content"
     );
+}
+
+#[tokio::test]
+async fn repeated_large_file_edits_in_one_turn_stay_bounded_and_share_baseline() {
+    use klaus_agent_core::context::edited_files_diff::MAX_FULL_DIFF_BYTES;
+    use klaus_agent_core::tools::file_state::MAX_TURN_BASELINE_BYTES;
+
+    let process = RuntimeProcessContext::initialize(
+        super::r7c876d49_spec_restores_latest_permission_policy::process_supervisor(),
+    )
+    .unwrap();
+    let directory =
+        Directory(std::env::temp_dir().join(format!("large-turn-edits-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&directory.0).unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let ctx = make_ctx(directory.0.to_str().unwrap(), process, events.clone());
+    let write = create_write_tool();
+    let edit = create_edit_tool();
+
+    // 1. Create a 2 MiB multiline file (> 1 MiB diff limit, < 4 MiB baseline limit)
+    //    and apply 20 consecutive edits in the same turn.
+    ctx.file_state.begin_turn();
+    let mut initial = String::with_capacity(2 * 1024 * 1024 + 1024);
+    for i in 0..40_000 {
+        initial.push_str(&format!(
+            "row-{i:05}-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"
+        ));
+    }
+    assert!(initial.len() > 2 * 1024 * 1024);
+    call(&write, json!({"path":"big.txt","content":initial}), &ctx).await;
+    let created = last(&events);
+    assert_eq!(
+        created.diff, None,
+        "creating a >1 MiB file must omit raw diff instead of cloning the whole body"
+    );
+    assert_eq!(
+        created.turn_diff, None,
+        "creating a >1 MiB file must omit turn_diff past the 1 MiB cap"
+    );
+    assert_eq!((created.added, created.removed), (Some(40_000), Some(0)));
+
+    let big_path = RuntimePath::from(directory.0.join("big.txt").to_str().unwrap());
+    let baseline_ref = ctx
+        .file_state
+        .turn_baseline(&big_path, None)
+        .expect("empty creation baseline fits within budget");
+
+    for step in 0..20 {
+        let old = format!("row-{step:05}-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+        let new = format!("row-{step:05}-edited-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+        call(
+            &edit,
+            json!({"path":"big.txt","oldString":old,"newString":new}),
+            &ctx,
+        )
+        .await;
+        let current = last(&events);
+        assert_eq!(
+            current.turn_diff, None,
+            "cumulative diff of a 2 MiB created file stays None on edit {step}"
+        );
+        let per_edit_diff = current
+            .diff
+            .as_ref()
+            .expect("small single-line per-edit diff still fits under 1 MiB");
+        assert!(
+            per_edit_diff.utf8_byte_len() < 4096,
+            "per-edit diff stays compact on edit {step}"
+        );
+        let shared = ctx
+            .file_state
+            .turn_baseline(&big_path, None)
+            .expect("baseline remains held");
+        assert!(
+            Arc::ptr_eq(&baseline_ref, &shared),
+            "repeated edits reuse the same Arc baseline without cloning"
+        );
+    }
+
+    // 2. Editing an existing file over the 4 MiB baseline/input limit degrades
+    //    cleanly to None for diff, turn_diff, and line counts without failing.
+    let huge_body = format!(
+        "HEADER-MARKER\n{}",
+        "y".repeat(MAX_TURN_BASELINE_BYTES + 1024)
+    );
+    assert!(huge_body.len() > MAX_TURN_BASELINE_BYTES);
+    assert!(huge_body.len() > MAX_FULL_DIFF_BYTES);
+    std::fs::write(directory.0.join("huge.txt"), &huge_body).unwrap();
+    ctx.file_state.begin_turn();
+    call(
+        &edit,
+        json!({"path":"huge.txt","oldString":"HEADER-MARKER","newString":"HEADER-EDITED"}),
+        &ctx,
+    )
+    .await;
+    let huge_change = last(&events);
+    assert_eq!(huge_change.diff, None);
+    assert_eq!(huge_change.turn_diff, None);
+    assert_eq!((huge_change.added, huge_change.removed), (None, None));
 }
