@@ -227,6 +227,8 @@ impl BoundedLineState {
 pub struct McpError {
     pub message: RuntimeString,
     pub code: Option<i64>,
+    /// Transport status is separate from the server-controlled JSON-RPC code.
+    pub http_status: Option<u16>,
     pub aborted: bool,
 }
 
@@ -235,6 +237,7 @@ impl McpError {
         McpError {
             message: message.into(),
             code: None,
+            http_status: None,
             aborted: false,
         }
     }
@@ -243,6 +246,7 @@ impl McpError {
         McpError {
             message: message.into(),
             code: Some(code),
+            http_status: None,
             aborted: false,
         }
     }
@@ -251,6 +255,7 @@ impl McpError {
         McpError {
             message: "The operation was aborted".into(),
             code: None,
+            http_status: None,
             aborted: true,
         }
     }
@@ -1384,10 +1389,13 @@ fn runtime_oauth_access_token_to_header_host(access_token: &RuntimeString) -> Mc
 /// Classify a reqwest error / HTTP status into an [`McpError`] carrying the
 /// numeric status when present (so the connect path can detect 401/403).
 fn http_error(status: reqwest::StatusCode, context: &str) -> McpError {
-    McpError::with_code(
-        format!("{context}: HTTP {}", status.as_u16()),
-        status.as_u16() as i64,
-    )
+    McpError {
+        http_status: Some(status.as_u16()),
+        ..McpError::with_code(
+            format!("{context}: HTTP {}", status.as_u16()),
+            status.as_u16() as i64,
+        )
+    }
 }
 
 fn is_rpc_request(message: &RuntimeJson) -> bool {
@@ -1793,6 +1801,7 @@ impl Transport for HttpTransport {
                                 return Err(McpError {
                                     message: msg,
                                     code: Some(rpc_code),
+                                    http_status: Some(status.as_u16()),
                                     aborted: false,
                                 }
                                 .into());

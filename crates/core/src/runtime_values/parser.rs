@@ -45,7 +45,12 @@ impl std::error::Error for RuntimeJsonError {}
 
 /// Parse exact JavaScript JSON from UTF-16 without a serde intermediate.
 pub fn parse(input: &RuntimeString) -> Result<RuntimeJson, RuntimeJsonError> {
-    Parser::new(input.as_utf16()).parse()
+    Parser::new(input.as_utf16()).parse(false)
+}
+
+/// Require unambiguous object members before suppressing a duplicate representation.
+pub(crate) fn parse_unique(input: &RuntimeString) -> Option<RuntimeJson> {
+    Parser::new(input.as_utf16()).parse(true).ok()
 }
 
 struct Parser<'a> {
@@ -72,7 +77,7 @@ impl<'a> Parser<'a> {
         Self { units, index: 0 }
     }
 
-    fn parse(mut self) -> Result<RuntimeJson, RuntimeJsonError> {
+    fn parse(mut self, reject_duplicates: bool) -> Result<RuntimeJson, RuntimeJsonError> {
         self.skip_whitespace();
         let mut frames = Vec::new();
         let mut value = self.begin_value(&mut frames)?;
@@ -110,7 +115,9 @@ impl<'a> Parser<'a> {
                     let key = pending_key
                         .take()
                         .expect("an object frame awaiting a value has a key");
-                    object.insert(key, value);
+                    if object.insert(key, value).is_some() && reject_duplicates {
+                        return Err(self.error(RuntimeJsonErrorKind::UnexpectedToken));
+                    }
                     self.skip_whitespace();
                     match self.peek() {
                         Some(unit) if unit == ascii(b',') => {

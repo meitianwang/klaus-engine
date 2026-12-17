@@ -343,6 +343,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn skill_prices_and_codes_are_not_positional_parameters() {
+        let skill = skill_full("$0 / $1 / ID$1 / $20", "/x/SKILL.md", None, None, None);
+        let out = expand_skill_body(&skill, &rs("first second"), ExpandSkillOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            strip_base_directory(out, "/x"),
+            "first / second / ID$1 / $20"
+        );
+    }
+
+    #[tokio::test]
     async fn expands_arguments_and_skill_dir() {
         let skill = skill_full(
             "Hi $ARGUMENTS in ${KLAUS_SKILL_DIR}",

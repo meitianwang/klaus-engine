@@ -163,6 +163,7 @@ pub use string::{
 
 /// Exact JSON parser and writer for runtime values.
 pub mod runtime_json {
+    pub(crate) use super::parser::parse_unique;
     pub use super::parser::{parse, RuntimeJsonError, RuntimeJsonErrorKind};
     pub use super::writer::{stringify, stringify_pretty, write_to};
 }

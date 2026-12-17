@@ -56,8 +56,9 @@ pub fn parse_argument_names(input: Option<ArgNamesInput>) -> Vec<String> {
 
 static ARGS_INDEXED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\$ARGUMENTS\[(\d+)\]").unwrap());
+// Reserve short form for a single position. Longer indices use $ARGUMENTS[n].
 static ARGS_SHORTHAND: LazyLock<FancyRegex> =
-    LazyLock::new(|| FancyRegex::new(r"\$(\d+)(?!\w)").unwrap());
+    LazyLock::new(|| FancyRegex::new(r"(?<![a-zA-Z0-9_])\$([0-9])(?!\w|[.,][0-9])").unwrap());
 
 /// Global replace with a function replacer, for a fancy-regex pattern.
 fn frx_replace(
@@ -326,6 +327,23 @@ mod tests {
         assert_eq!(
             substitute_arguments("$foo $foobar $foo[0]", Some("V"), true, &names(&["foo"])),
             "V $foobar $foo[0]"
+        );
+    }
+
+    #[test]
+    fn literal_prices_and_identifier_suffixes_survive_argument_expansion() {
+        assert_eq!(
+            substitute_arguments(
+                "$20 $2.50 $1,000 ID$1 item$1 REF_$0 $3x $0/$1 $ARGUMENTS[10]",
+                Some("a b c d e f g h i j k"),
+                true,
+                &[]
+            ),
+            "$20 $2.50 $1,000 ID$1 item$1 REF_$0 $3x a/b k"
+        );
+        assert_eq!(
+            substitute_arguments("$20 ID$1", Some("topic"), true, &[]),
+            "$20 ID$1\n\nARGUMENTS: topic"
         );
     }
 

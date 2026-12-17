@@ -391,23 +391,47 @@ impl McpConnectionManager {
         &mut self,
         publication: Arc<dyn Fn(Vec<ManagedClient>) + Send + Sync>,
     ) -> bool {
-        let cancelled: Vec<McpServerConfig> = self
+        self.redial_publishing(publication, false).await
+    }
+
+    pub(crate) async fn retry_startup_publishing(
+        &mut self,
+        publication: Arc<dyn Fn(Vec<ManagedClient>) + Send + Sync>,
+    ) -> bool {
+        self.redial_publishing(publication, true).await
+    }
+
+    async fn redial_publishing(
+        &mut self,
+        publication: Arc<dyn Fn(Vec<ManagedClient>) + Send + Sync>,
+        transient: bool,
+    ) -> bool {
+        let selected = self
             .entries
             .iter()
             .filter(|(_, entry)| {
-                entry.client.state == McpConnectionState::Cancelled && entry.config.is_enabled()
+                entry.config.is_enabled()
+                    && if transient {
+                        entry.client.startup_retry_due()
+                    } else {
+                        entry.client.state == McpConnectionState::Cancelled
+                    }
             })
             .map(|(_, entry)| entry.config.clone())
-            .collect();
-        if cancelled.is_empty() {
+            .collect::<Vec<_>>();
+        if selected.is_empty() {
             return false;
         }
-        for config in &cancelled {
+        for config in &selected {
             self.announce_state(config.name(), McpConnectionState::Connecting);
         }
-        let opts = self.connect_opts.clone();
+        let mut opts = self.connect_opts.clone();
+        if transient {
+            // A background retry must never launch an interactive authorization flow.
+            opts.mcp_authorize_handler = None;
+        }
         let mut dials = futures::stream::FuturesUnordered::new();
-        for config in cancelled {
+        for config in selected {
             let opts = opts.clone();
             dials.push(async move {
                 let outcome = std::panic::AssertUnwindSafe(connect_mcp_server(&config, &opts))
@@ -431,6 +455,11 @@ impl McpConnectionManager {
                 }
             };
             let name = config.name().to_string();
+            let client = if let Some(previous) = self.get_entry(&name) {
+                client.after_startup_retry(&previous.client)
+            } else {
+                client
+            };
             self.announce(&name, &client);
             self.set_entry(name, Entry { config, client });
             publication(self.clients());

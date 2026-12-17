@@ -382,7 +382,7 @@ impl Tool for WrappedMcpTool {
 /// resource links are homogenized into text/image rather than dumped as raw JSON — a
 /// `resource` text → a labeled text block; an image-blob resource → an image block; other
 /// blobs / audio → persisted to disk and referenced by path; `resource_link` → a
-/// reference line. `structuredContent` is appended as a text block. Image base64 is not
+/// reference line. `structuredContent` is appended unless present as a complete text block. Image base64 is not
 /// counted against the text budget. When trimming occurs, an elision note is appended.
 async fn map_content(
     result: &McpCallResult,
@@ -398,6 +398,7 @@ async fn map_content(
     let mut budget = max_result_chars.saturating_sub(elision_note.len_utf16());
     let mut trimmed = false;
 
+    let mut structured = result.structured_content.as_ref();
     for c in &result.content {
         if c.block_type == "image" {
             blocks.push(OutputBlock::Image(ImageBlock {
@@ -410,6 +411,14 @@ async fn map_content(
                 source_path: None,
             }));
         } else if c.block_type == "text" {
+            if let (Some(expected), Some(text)) = (structured, &c.text) {
+                if text.len_utf16() <= budget
+                    && runtime_json::parse_unique(text)
+                        .is_some_and(|json| json.semantic_eq_unordered(expected))
+                {
+                    structured = None;
+                }
+            }
             push_text(
                 &mut blocks,
                 &mut budget,
@@ -530,7 +539,7 @@ async fn map_content(
         }
     }
 
-    if let Some(sc) = &result.structured_content {
+    if let Some(sc) = structured {
         let json = safe_stringify(sc);
         if !json.is_empty() {
             push_text(
@@ -952,6 +961,47 @@ mod tests {
         assert!(t.contains("Resource link: doc"));
         assert!(t.contains("https://x/y"));
         assert!(t.contains("the doc"));
+    }
+
+    #[tokio::test]
+    async fn only_a_complete_json_block_can_replace_structured_output() {
+        let mut image = block("image");
+        image.data = Some("SU1H".into());
+        let mut resource = block("resource");
+        resource.resource = Some(McpEmbeddedResource {
+            uri: None,
+            text: Some("resource note".into()),
+            blob: None,
+            mime_type: None,
+        });
+        let raw = r#" { "nested": [1,2], "a": true } "#;
+        let mut response = result(vec![
+            content_text("explanation"),
+            content_text(raw),
+            image,
+            resource,
+        ]);
+        response.structured_content = Some(json!({"a":true,"nested":[1,2]}));
+        let blocks = run(response).await;
+        let text = text_of(&blocks);
+        assert!(
+            text.contains(raw) && text.contains("resource note") && text.contains("explanation")
+        );
+        assert!(!text.contains("Structured content:"));
+        assert!(blocks
+            .iter()
+            .any(|block| matches!(block, OutputBlock::Image(_))));
+        for other in [
+            r#"{"a":true,"nested":[2,1]}"#,
+            r#"{"a":false,"a":true,"nested":[1,2]}"#,
+            r#"{"a":true}"#,
+            r#"{"a":true,"nested":[1,2]} more"#,
+        ] {
+            let mut response = result(vec![content_text(other)]);
+            response.structured_content = Some(json!({"a":true,"nested":[1,2]}));
+            let text = text_of(&run(response).await);
+            assert!(text.contains(other) && text.contains("Structured content:"));
+        }
     }
 
     #[tokio::test]

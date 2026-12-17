@@ -235,6 +235,8 @@ impl Drop for ClientLease {
 #[derive(Clone)]
 pub struct ManagedClient {
     declaration: Option<McpServerConfig>,
+    // A due time lives on the failed row, so manual replacement resets its budget.
+    startup_retry: Option<(tokio::time::Instant, u8)>,
     pub name: RuntimeString,
     pub state: McpConnectionState,
     /// Resources the server advertises (empty if unsupported/none).
@@ -741,6 +743,35 @@ impl LazyStdioConnection {
 }
 
 impl ManagedClient {
+    pub(crate) fn startup_retry_due(&self) -> bool {
+        self.state == McpConnectionState::Failed
+            && self
+                .startup_retry
+                .is_some_and(|(deadline, _)| tokio::time::Instant::now() >= deadline)
+    }
+
+    fn schedule_startup_retry(&mut self, attempts: u8) {
+        self.startup_retry = (attempts < 3).then(|| {
+            let delay = Duration::from_millis(500 << attempts);
+            (tokio::time::Instant::now() + delay, attempts)
+        });
+    }
+
+    pub(crate) fn after_startup_retry(mut self, previous: &Self) -> Self {
+        let Some((_, attempts)) = previous.startup_retry else {
+            return self;
+        };
+        // Preserve the failed row when a turn is interrupted. A cancelled row
+        // otherwise takes the unconditional reconnect path on every turn.
+        if self.state == McpConnectionState::Cancelled {
+            self = previous.clone();
+        }
+        if self.startup_retry.is_some() {
+            self.schedule_startup_retry(attempts + 1);
+        }
+        self
+    }
+
     pub(crate) fn declaration(&self) -> Option<McpServerConfig> {
         self.tool_config
             .as_ref()
@@ -2176,7 +2207,7 @@ impl Client {
         loop {
             match completion.borrow_and_update().as_ref() {
                 Some(Ok(())) => return Ok(()),
-                Some(Err(error)) => return Err(clone_close_error(error)),
+                Some(Err(error)) => return Err(error.clone()),
                 None => {}
             }
             if completion.changed().await.is_err() {
@@ -2184,17 +2215,6 @@ impl Client {
             }
         }
     }
-}
-
-/// McpError is not Clone; rebuild the shared close verdict for each waiter,
-/// preserving the code and abort flag alongside the message.
-fn clone_close_error(error: &McpError) -> McpError {
-    let mut cloned = match error.code {
-        Some(code) => McpError::with_code(error.message.clone(), code),
-        None => McpError::new(error.message.clone()),
-    };
-    cloned.aborted = error.aborted;
-    cloned
 }
 
 fn timeout_opts(timeout_ms: u64) -> RequestOptions {
@@ -2293,6 +2313,7 @@ async fn dispatch(inner: &Arc<ClientInner>, v: Value) {
                     let _ = tx.send(Err(McpError {
                         message: msg,
                         code,
+                        http_status: None,
                         aborted: false,
                     }));
                 } else {
@@ -3344,6 +3365,7 @@ async fn connect_mcp_server_inner(
                 *tools_arc.lock().unwrap() = wrapped;
                 return ManagedClient {
                     declaration: None,
+                    startup_retry: None,
                     name: RuntimeString::from(name),
                     state: McpConnectionState::Ready,
                     resources: cached.resources,
@@ -3621,6 +3643,7 @@ async fn connect_mcp_server_inner(
     };
     let managed = ManagedClient {
         declaration: None,
+        startup_retry: None,
         name: RuntimeString::from(name.clone()),
         state: McpConnectionState::Ready,
         resources,
@@ -4085,6 +4108,7 @@ fn stated_client(
 ) -> ManagedClient {
     ManagedClient {
         declaration: None,
+        startup_retry: None,
         name: RuntimeString::from(name),
         state,
         resources: Vec::new(),
@@ -4140,7 +4164,11 @@ fn degraded_client_for(name: &str, err: &McpError, auth_status: McpAuthStatus) -
             auth_status,
         );
     }
-    with_auth_status(failed_client_with(name, err.message.clone()), auth_status)
+    let mut client = with_auth_status(failed_client_with(name, err.message.clone()), auth_status);
+    if matches!(err.http_status, Some(408 | 429 | 500 | 502 | 503 | 504)) && !is_auth_error(err) {
+        client.schedule_startup_retry(0);
+    }
+    client
 }
 
 /// A needs-auth client, tagged. When a credential WAS stored and the server still
@@ -4599,6 +4627,33 @@ mod tests {
         assert_eq!(out["_meta"]["progressToken"], json!(9));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn retry_requires_a_transient_transport_status_and_has_a_finite_budget() {
+        for status in [400, 401, 403, 404, 408, 429, 500, 501, 502, 503, 504] {
+            let mut err = McpError::with_code("failure", status);
+            let failed =
+                |err: &McpError| degraded_client_for("test", err, McpAuthStatus::Unsupported);
+            assert!(failed(&err).startup_retry.is_none());
+            err.http_status = Some(status as u16);
+            let mut row = failed(&err);
+            if !matches!(status, 408 | 429 | 500 | 502 | 503 | 504) {
+                assert!(row.startup_retry.is_none());
+                continue;
+            }
+            for count in 0..3 {
+                let (due, index) = row.startup_retry.unwrap();
+                assert_eq!(index, count);
+                assert!(!row.startup_retry_due());
+                let delay = Duration::from_millis(500 << count);
+                assert_eq!(due, tokio::time::Instant::now() + delay);
+                tokio::time::advance(delay).await;
+                assert!(row.startup_retry_due());
+                row = failed(&err).after_startup_retry(&row);
+            }
+            assert!(row.startup_retry.is_none());
+        }
+    }
+
     #[test]
     fn auth_error_classifier_preserves_unrelated_surrogate_units() {
         let message = RuntimeString::from_utf16(
@@ -4611,6 +4666,7 @@ mod tests {
         assert!(is_auth_error(&McpError {
             message: message.clone(),
             code: None,
+            http_status: None,
             aborted: false,
         }));
         assert_eq!(message.as_utf16().first(), Some(&0xd800));

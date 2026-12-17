@@ -33,10 +33,7 @@ use crate::types::tool::{
     ToolResultSerializable,
 };
 
-/// Hard cap on total file size for a text read (256 KB default). A file larger
-/// than this is REFUSED (an error result), not truncated. Applies to every text
-/// read, full or ranged: `offset`/`limit` do not bypass it — the cap gates on
-/// total file size for a limit-less read.
+/// Byte cap for limit-less reads and the large-range escape hatch.
 const DEFAULT_MAX_BYTES: u64 = 256 * 1024;
 /// Cap on the estimated TOKENS of a text read's output (25 000 default). A read
 /// whose numbered output would exceed this is refused with guidance to narrow it
@@ -603,12 +600,46 @@ impl Tool for ReadTool {
             ));
         }
 
-        let buf = tokio::fs::read(&os_abs)
+        let bytes_per_token: usize = if runtime_ascii_eq(&ext, ".json")
+            || runtime_ascii_eq(&ext, ".jsonl")
+            || runtime_ascii_eq(&ext, ".jsonc")
+        {
+            2
+        } else {
+            4
+        };
+        let start = (offset.unwrap_or(1) - 1) as usize;
+        let window = if offset.is_some() || limit.is_some() {
+            let budget = self
+                .max_tokens
+                .saturating_mul(bytes_per_token)
+                .max(if allow_large {
+                    self.max_bytes as usize
+                } else {
+                    0
+                });
+            read_window(
+                &os_abs,
+                start,
+                limit.map_or(usize::MAX, |n| n as usize),
+                budget,
+            )
             .await
-            .map_err(|e| ToolError::new(e.to_string()))?;
-
-        // Empty file: advise explicitly rather than return a silent empty string.
-        if buf.is_empty() {
+            .map_err(|error| ToolError::new(error.to_string()))?
+        } else {
+            let buf = tokio::fs::read(&os_abs)
+                .await
+                .map_err(|error| ToolError::new(error.to_string()))?;
+            let decoded = decode_text_buffer(&buf);
+            TextWindow {
+                binary: looks_binary_text(&decoded.content),
+                bytes: decoded.content.utf8_byte_len(),
+                lines_seen: usize::from(!buf.is_empty()),
+                encoding: decoded.encoding,
+                text: decoded.content,
+            }
+        };
+        if window.lines_seen == 0 {
             // A full read of an empty file is a COMPLETE view — record empty
             // content (not just mtime+size) so a later Write/Edit isn't wrongly
             // blocked as "not read". A partial read keeps the mtime+size baseline
@@ -643,17 +674,7 @@ impl Tool for ReadTool {
             ));
         }
 
-        // Decode with the BOM-detected encoding and normalize CRLF→LF so the model
-        // sees a single newline form — and a later Edit's LF `old_string` matches a
-        // CRLF file.
-        let decoded = decode_text_buffer(&buf);
-        let text = decoded.content;
-        let encoding = decoded.encoding;
-
-        // Binary path: refuse content we can't render as text — checked on the
-        // DECODED text so a utf16le-BOM binary with an aligned 0x0000 code unit is
-        // caught, while a genuine utf16le text file passes.
-        if looks_binary_text(&text) {
+        if window.binary {
             return Ok(text_result(
                 read_output(&abs, true, Some("binary"), []),
                 concat_runtime(&[
@@ -665,15 +686,10 @@ impl Tool for ReadTool {
             ));
         }
 
-        let all_lines = split_runtime_lines(&text);
-        let start = match offset {
-            Some(o) => (o - 1) as usize,
-            None => 0,
-        };
         // Start line past the end of the file: advise rather than return an empty
         // slice.
         if let Some(o) = offset {
-            if start >= all_lines.len() {
+            if start >= window.lines_seen {
                 return Ok(read_advisory_result(
                     read_output(
                         &abs,
@@ -690,36 +706,14 @@ impl Tool for ReadTool {
                         RuntimeString::from(" is past the end of "),
                         path.clone(),
                         RuntimeString::from(", which has "),
-                        RuntimeString::from(all_lines.len().to_string()),
+                        RuntimeString::from(window.lines_seen.to_string()),
                         RuntimeString::from(" line(s)."),
                     ]),
                 ));
             }
         }
-        let end = match limit {
-            Some(l) => (start + l as usize).min(all_lines.len()),
-            None => all_lines.len(),
-        };
-        let numbered = render_numbered_runtime_line_slice(&all_lines, start, end);
-
-        // Token cap. Estimated on the RAW slice content (not the line-numbered
-        // render), by UTF-8 BYTE length / chars-per-token; the ratio is denser for
-        // JSON.
-        let bytes_per_token: usize = if runtime_ascii_eq(&ext, ".json")
-            || runtime_ascii_eq(&ext, ".jsonl")
-            || runtime_ascii_eq(&ext, ".jsonc")
-        {
-            2
-        } else {
-            4
-        };
-        let raw_slice = join_runtime(&all_lines[start..end], "\n");
-        let output_tokens = raw_slice.to_node_utf8().len().div_ceil(bytes_per_token);
-        // Escape hatch: allow_large returns the whole file (or whole
-        // requested range) in one call, bounded by the same hard byte cap that
-        // gates a limit-less read — beyond that only shell extraction remains.
-        let whole_read_allowed =
-            allow_large && (raw_slice.to_node_utf8().len() as u64) <= self.max_bytes;
+        let output_tokens = window.bytes.div_ceil(bytes_per_token);
+        let whole_read_allowed = allow_large && window.bytes as u64 <= self.max_bytes;
         if output_tokens > self.max_tokens && !whole_read_allowed {
             let ranged = offset.is_some() || limit.is_some();
             let how = if allow_large {
@@ -752,6 +746,8 @@ impl Tool for ReadTool {
             ));
         }
 
+        let selected = split_runtime_lines(&window.text);
+        let numbered = number_lines(&selected, start);
         // Record the RAW full content as the external-edit baseline — only for a
         // complete read (no offset/limit).
         if offset.is_none() && limit.is_none() {
@@ -760,8 +756,8 @@ impl Tool for ReadTool {
                 mtime_ms,
                 RecordOptions {
                     size: Some(size),
-                    content: Some(text.clone()),
-                    encoding: Some(to_state_encoding(encoding)),
+                    content: Some(window.text),
+                    encoding: Some(to_state_encoding(window.encoding)),
                     partial_view: false,
                 },
             );
@@ -796,7 +792,7 @@ impl Tool for ReadTool {
                 &abs,
                 true,
                 Some("text"),
-                [("lines", RuntimeJson::from((end - start) as u64))],
+                [("lines", RuntimeJson::from(selected.len() as u64))],
             ),
             numbered,
             false,
@@ -806,12 +802,126 @@ impl Tool for ReadTool {
 
 // ---- small local helpers ----
 
-fn render_numbered_runtime_line_slice(
-    lines: &[RuntimeString],
+/// Only the selected range can enter the output buffer. Even an overlong
+/// single line keeps a byte count for the existing token-limit diagnostic.
+struct TextWindow {
+    text: RuntimeString,
+    encoding: FsEncoding,
+    binary: bool,
+    bytes: usize,
+    lines_seen: usize,
+}
+
+async fn read_window(
+    path: &std::path::Path,
     start: usize,
-    end: usize,
-) -> RuntimeString {
-    let rendered = lines[start..end]
+    limit: usize,
+    budget: usize,
+) -> std::io::Result<TextWindow> {
+    use crate::runtime_values::NodeStringDecoderUtf8;
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut buffer = vec![0; 64 * 1024];
+    let mut decoder = NodeStringDecoderUtf8::new();
+    let mut encoding = FsEncoding::Utf8;
+    let mut line = 0;
+    let end = start.saturating_add(limit);
+    let mut retained = Vec::new();
+    let mut bytes = 0;
+    let mut head = 0;
+    let mut binary = false;
+    let mut pending_cr = false;
+    let mut high_surrogate = false;
+    let mut empty = true;
+    loop {
+        // Fill whole blocks so UTF-16LE code units and the BOM cannot straddle reads.
+        let mut length = 0;
+        while length < buffer.len() {
+            let read = file.read(&mut buffer[length..]).await?;
+            if read == 0 {
+                break;
+            }
+            length += read;
+        }
+        let last = length < buffer.len();
+        let chunk = &buffer[..length];
+        if empty {
+            encoding = crate::fs::text_file::detect_encoding(chunk);
+            empty = chunk.is_empty();
+        }
+        let units = match encoding {
+            FsEncoding::Utf8 => {
+                let part = decoder.feed(chunk);
+                if last {
+                    part.concat(&std::mem::take(&mut decoder).finish())
+                } else {
+                    part
+                }
+            }
+            FsEncoding::Utf16Le => RuntimeString::from_utf16(
+                chunk
+                    .chunks_exact(2)
+                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                    .collect::<Vec<_>>(),
+            ),
+        };
+        // After the binary sample, blocks wholly before the range need only
+        // a newline count. The UTF-8 decoder still carries incomplete sequences.
+        if head >= 8000 && line < start && !units.as_utf16().contains(&10) && !last {
+            pending_cr = units.as_utf16().last() == Some(&13);
+            continue;
+        }
+        let mut accept = |value: u16| {
+            if head < 8000 {
+                binary |= value == 0;
+                head += 1;
+            }
+            let newline = value == 10;
+            if line >= start && line < end && !(newline && line + 1 == end) {
+                // An unmatched surrogate costs three UTF-8 bytes. A trailing
+                // low surrogate completes the pair at a total of four.
+                bytes += match value {
+                    0..=0x7f => 1,
+                    0x80..=0x7ff => 2,
+                    0xdc00..=0xdfff if high_surrogate => 1,
+                    _ => 3,
+                };
+                high_surrogate = (0xd800..=0xdbff).contains(&value);
+                if bytes <= budget {
+                    retained.push(value);
+                }
+            }
+            if newline {
+                line += 1;
+            }
+        };
+        for &unit in units.as_utf16() {
+            if pending_cr && unit != 10 {
+                accept(13);
+            }
+            pending_cr = unit == 13;
+            if !pending_cr {
+                accept(unit);
+            }
+        }
+        if last && pending_cr {
+            accept(13);
+        }
+        if last || binary || (line >= end && head >= 8000) {
+            break;
+        }
+    }
+    Ok(TextWindow {
+        text: RuntimeString::from_utf16(retained),
+        encoding,
+        binary,
+        bytes,
+        lines_seen: if empty { 0 } else { line + 1 },
+    })
+}
+
+fn number_lines(lines: &[RuntimeString], start: usize) -> RuntimeString {
+    let rendered = lines
         .iter()
         .enumerate()
         .map(|(index, line)| {
@@ -831,7 +941,7 @@ pub(crate) fn render_numbered_line_slice(
         .iter()
         .map(|line| RuntimeString::from(*line))
         .collect::<Vec<_>>();
-    render_numbered_runtime_line_slice(&exact, start, end)
+    number_lines(&exact[start..end], start)
 }
 
 /// mtime in milliseconds (whole + fractional), matching Node's `stat.mtimeMs`.
@@ -1566,6 +1676,76 @@ mod tests {
         assert_eq!(result.serializable.is_error, Some(false));
         assert_eq!(result.serializable.output.get("oversize"), None);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn ranged_read_preserves_boundaries_and_counts_oversize_bytes() {
+        let dir = temp_dir();
+        let path = dir.join("input");
+        let mut utf8 = vec![b'x'; 65535];
+        utf8.extend_from_slice("😃\r\nend\r\n".as_bytes());
+        let mut utf16 = vec![0xfeff, 0xd800];
+        utf16.resize(32767, 65);
+        utf16.extend([13, 10, 0xdc00, 0xd83d, 0xde03, 13, 10]);
+        let mut little = utf16
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        little.push(1);
+        for raw in [
+            utf8,
+            little,
+            b"a\r\nb\r\rc\r\nd\r".to_vec(),
+            b"a\n\xff\xe2".to_vec(),
+        ] {
+            std::fs::write(&path, &raw).unwrap();
+            let expected = decode_text_buffer(&raw).content;
+            let out = read_window(&path, 0, 99, usize::MAX).await.unwrap();
+            assert_eq!(out.text, expected);
+            assert_eq!(out.bytes, expected.utf8_byte_len());
+            let short = read_window(&path, 0, 99, 2).await.unwrap();
+            assert_eq!(short.bytes, out.bytes);
+            assert!(short.text.len_utf16() <= 2);
+            let second = read_window(&path, 1, 1, 100).await.unwrap();
+            assert_eq!(second.text, split_runtime_lines(&expected)[1]);
+        }
+        std::fs::write(&path, b"first\nnext\0").unwrap();
+        assert!(read_window(&path, 0, 1, 100).await.unwrap().binary);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn ranged_read_handles_a_large_single_line_before_the_selection() {
+        use std::io::Write;
+        let dir = temp_dir();
+        let path = dir.join("long.txt");
+        let mut file = std::fs::File::create(&path).unwrap();
+        let chunk = vec![b'a'; 65536];
+        for _ in 0..1024 {
+            file.write_all(&chunk).unwrap();
+        }
+        file.write_all(b"\r\nselected\r\n").unwrap();
+        drop(file);
+        let ctx = make_ctx(
+            &dir.to_string_lossy(),
+            Arc::new(RecordingFileState::default()),
+            None,
+        );
+        let result = create_read_tool()
+            .call(
+                runtime(json!({"path": path.to_string_lossy(), "offset": 2, "limit": 1})),
+                &ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(text_of(&result), "     2\tselected");
+        println!(
+            "file bytes = {}, selected = {:?}",
+            std::fs::metadata(&path).unwrap().len(),
+            text_of(&result)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

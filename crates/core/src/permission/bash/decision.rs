@@ -11,7 +11,7 @@ use crate::permission::bash::match_rule::{
 };
 use crate::permission::bash::node_path;
 use crate::permission::bash::split::{
-    extract_output_redirections, is_unsafe_compound_command, split_bash_command,
+    extract_output_redirections, is_unsafe_compound_command, literal_heredoc, split_bash_command,
 };
 use regex::Regex;
 use std::sync::LazyLock;
@@ -89,6 +89,15 @@ pub fn evaluate_bash_command(
     opts: &BashDecisionOptions,
 ) -> BashDecision {
     let home_dir = opts.home_dir.clone().unwrap_or_default();
+    let projected = literal_heredoc(command);
+    // Explicit restrictions on the original input operator still apply.
+    let header = projected
+        .as_ref()
+        .and_then(|_| command.split_once('\n').map(|(line, _)| line));
+    if let Some(rule) = header.and_then(|line| match_deny_ask(line, &rules.deny)) {
+        return BashDecision::Deny { rule: Some(rule) };
+    }
+    let command = projected.as_deref().unwrap_or(command);
 
     // STEP A2: an unsafe compound cannot be safely SPLIT for auto-allow, but it
     // CAN be over-scanned for deny/ask (a conservative over-match is fail-safe).
@@ -99,7 +108,8 @@ pub fn evaluate_bash_command(
         if let Some(rule) = denied {
             return BashDecision::Deny { rule: Some(rule) };
         }
-        if match_deny_ask(command, &rules.ask).is_some()
+        if header.is_some_and(|line| match_deny_ask(line, &rules.ask).is_some())
+            || match_deny_ask(command, &rules.ask).is_some()
             || first_rule_match(&subs, &rules.ask).is_some()
         {
             return BashDecision::Ask {
@@ -138,6 +148,12 @@ pub fn evaluate_bash_command(
         }
     }
 
+    if header.is_some_and(|line| match_deny_ask(line, &rules.ask).is_some()) {
+        return BashDecision::Ask {
+            from_rule: true,
+            dangerous_removal: false,
+        };
+    }
     // STEP D2.5: a content-specific ASK rule forces ASK and is bypass-immune.
     for sub in &subcommands {
         if match_deny_ask(sub, &rules.ask).is_some() {
@@ -226,7 +242,12 @@ pub fn evaluate_bash_command(
     }
 
     // STEP H: fold.
-    let block_allow = has_injection || redirect_ask;
+    // A following command could execute the data just written to disk.
+    let writes_then_runs = projected.is_some()
+        && subcommands.len() > 1
+        && (!redir.redirections.is_empty()
+            || command.split_ascii_whitespace().next() == Some("tee"));
+    let block_allow = has_injection || redirect_ask || writes_then_runs;
     if !saw_ask && !saw_passthrough && !block_allow {
         return BashDecision::Allow { rule: None };
     }
@@ -452,6 +473,64 @@ mod tests {
             home_dir: Some(HOME.into()),
             is_read_only_subcommand: None,
             is_cwd_bare_repo: None,
+        }
+    }
+
+    #[test]
+    fn quoted_heredoc_data_is_not_a_command_or_an_output_target() {
+        let mut options = opts();
+        options.is_read_only_subcommand = Some(Box::new(
+            crate::permission::bash::readonly::is_read_only_command,
+        ));
+        let rules = sets(&["git commit", "tee"], &["restricted"], &["review"]);
+        for header in [
+            "cat <<'END'",
+            "cat <<-\"END\"",
+            "cat > note <<'END'",
+            "cat <<'END' >> note",
+            "git commit -F - <<'END'",
+            "tee note <<\\END",
+        ] {
+            let end = if header.contains("<<-") {
+                "\tEND"
+            } else {
+                "END"
+            };
+            let command =
+                format!("{header}\nrestricted\nreview\n$(text) > /outside\nrm -rf /\n{end}");
+            assert!(
+                matches!(
+                    evaluate_bash_command(&command, &rules, &options),
+                    BashDecision::Allow { .. }
+                ),
+                "{header}"
+            );
+            let tail = format!("{command}\nrestricted");
+            assert!(matches!(
+                evaluate_bash_command(&tail, &rules, &options),
+                BashDecision::Deny { .. }
+            ));
+        }
+        for command in [
+            "cat <<EOF\ndata\nEOF",
+            "cat <<'END'\ndata",
+            "sh <<'END'\ndata\nEND",
+            "cat <<'END' > /outside\ndata\nEND",
+            "cat > file <<'END'\ndata\nEND\nsh file",
+            "tee\tfile <<'END'\ndata\nEND\nsh file",
+            "cat <<'A' <<'B'\nx\nA\ny\nB",
+        ] {
+            assert!(
+                !matches!(
+                    evaluate_bash_command(
+                        command,
+                        &sets(&["cat", "sh", "tee"], &[], &[]),
+                        &options
+                    ),
+                    BashDecision::Allow { .. }
+                ),
+                "{command}"
+            );
         }
     }
 

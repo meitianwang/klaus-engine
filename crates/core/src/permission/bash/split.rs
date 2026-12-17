@@ -217,10 +217,66 @@ fn at_trim(parts: &[Option<String>], idx: isize) -> Option<String> {
         .map(|s| s.trim().to_string())
 }
 
+/// Only consumers with a literal data channel qualify. Shells, interpreters,
+/// pipelines, multiple inputs and ambiguous headers keep the conservative path.
+/// This projection is for permission review only. Execution uses the original.
+pub(super) fn literal_heredoc(command: &str) -> Option<String> {
+    static HEADER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^[ \t]*(?P<consumer>cat|tee(?:[ \t]+-a)?[ \t]+[A-Za-z0-9_./-]+|git[ \t]+commit[ \t]+(?:-F[ \t]+-|--file=-))",
+            r"(?P<before>[ \t]*>>?[ \t]*[A-Za-z0-9_./-]+)?[ \t]*<<(?P<tabs>-?)[ \t]*",
+            r#"(?:'(?P<single>[A-Za-z0-9_]+)'|"(?P<double>[A-Za-z0-9_]+)"|\\(?P<escaped>[A-Za-z0-9_]+))"#,
+            r"(?P<after>[ \t]*>>?[ \t]*[A-Za-z0-9_./-]+)?[ \t]*$"
+        )).expect("literal input header")
+    });
+    let (header, mut body) = command.split_once('\n')?;
+    if !header.contains("<<") {
+        return None;
+    }
+    let captures = HEADER.captures(header)?;
+    let delimiter = captures
+        .name("single")
+        .or_else(|| captures.name("double"))
+        .or_else(|| captures.name("escaped"))?
+        .as_str();
+    let tabs = &captures["tabs"] == "-";
+    let before = captures.name("before");
+    let after = captures.name("after");
+    if before.is_some() && after.is_some() {
+        return None;
+    }
+    loop {
+        let (line, tail) = body.split_once('\n').unwrap_or((body, ""));
+        let candidate = if tabs {
+            line.trim_start_matches('\t')
+        } else {
+            line
+        };
+        if candidate == delimiter {
+            let mut reviewed = captures["consumer"].to_owned();
+            if let Some(output) = before.or(after) {
+                reviewed.push(' ');
+                reviewed.push_str(output.as_str().trim_start());
+            }
+            if !tail.is_empty() {
+                reviewed.push('\n');
+                reviewed.push_str(tail);
+            }
+            return Some(reviewed);
+        }
+        if tail.is_empty() {
+            return None;
+        }
+        body = tail;
+    }
+}
+
 /// Split a command into its individual subcommands (redirections stripped,
 /// control operators removed). The primary entry point for compound-command
 /// permission eval.
 pub fn split_bash_command(command: &str) -> Vec<String> {
+    let projected = literal_heredoc(command);
+    let command = projected.as_deref().unwrap_or(command);
     let mut parts: Vec<Option<String>> = split_command_with_operators(command)
         .into_iter()
         .map(Some)
@@ -368,7 +424,15 @@ pub fn is_command_list(command: &str) -> bool {
 
 /// A compound command that is NOT a plain command list (or unparseable) → ASK.
 pub fn is_unsafe_compound_command(command: &str) -> bool {
-    if try_parse(command).is_none() {
+    let projected = literal_heredoc(command);
+    let command = projected.as_deref().unwrap_or(command);
+    let Some(parsed) = try_parse(command) else {
+        return true;
+    };
+    if parsed
+        .windows(2)
+        .any(|pair| is_op(pair.first(), "<") && is_op(pair.get(1), "<"))
+    {
         return true;
     }
     split_bash_command(command).len() > 1 && !is_command_list(command)
@@ -468,6 +532,8 @@ fn is_null_device_target(target: &str) -> bool {
 /// Extract output-redirection targets from the ORIGINAL command for path
 /// validation. FAIL-CLOSED: a parse failure flags `has_dangerous_redirection`.
 pub fn extract_output_redirections(command: &str) -> OutputRedirections {
+    let projected = literal_heredoc(command);
+    let command = projected.as_deref().unwrap_or(command);
     let mut redirections: Vec<OutputRedirection> = Vec::new();
     let mut has_dangerous_redirection = false;
 

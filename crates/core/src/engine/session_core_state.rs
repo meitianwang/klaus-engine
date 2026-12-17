@@ -4864,10 +4864,47 @@ impl Session {
             }
         }
         if abort.is_cancelled() {
-            Vec::new()
-        } else {
-            self.plugin_mcp_clients_snapshot()
+            return Vec::new();
         }
+        let clients = self.plugin_mcp_clients_snapshot();
+        if clients.iter().any(|client| client.startup_retry_due()) {
+            let session = self.clone();
+            let turn = abort.clone();
+            tokio::spawn(async move {
+                // Never queue behind another dial. Eligibility is checked again
+                // under the manager lock, so overlapping turns share one attempt.
+                let Ok(mut manager) = session.mcp.manager.try_lock() else {
+                    return;
+                };
+                let signal = session.mcp.shutdown_signal().child_token();
+                if turn.is_cancelled() || signal.is_cancelled() || session.is_disposed() {
+                    return;
+                }
+                manager.set_connection_context(Some(session.cwd_now()), Some(signal.clone()));
+                let published = session.clone();
+                let changed = {
+                    let retry = manager.retry_startup_publishing(Arc::new(move |clients| {
+                        published
+                            .mcp
+                            .set_runtime_clients(clients.into_iter().map(Arc::new).collect());
+                    }));
+                    tokio::pin!(retry);
+                    tokio::select! {
+                        biased;
+                        _ = turn.cancelled() => {
+                            signal.cancel();
+                            retry.await
+                        },
+                        changed = &mut retry => changed,
+                    }
+                };
+                if changed {
+                    session.begin_mcp_registration_change();
+                    session.sync_mcp_runtime_surface(&manager);
+                }
+            });
+        }
+        clients
     }
 
     fn start_mcp_manager_initialization(self: &Arc<Self>) -> tokio::sync::watch::Receiver<bool> {
