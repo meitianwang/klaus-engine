@@ -200,6 +200,7 @@ pub(super) fn wrap_lifecycle(
 ) -> Option<ProtocolLifecycle> {
     if let Some(lifecycle) = &mut lifecycle {
         if let Some(delete) = lifecycle.delete_session.take() {
+            let store = store.clone();
             lifecycle.delete_session = Some(Arc::new(move |thread| {
                 let delete = delete.clone();
                 let store = store.clone();
@@ -218,6 +219,37 @@ pub(super) fn wrap_lifecycle(
                 })
             }));
         }
+        if let Some(archive) = lifecycle.archive_session.take() {
+            let store = store.clone();
+            lifecycle.archive_session = Some(Arc::new(move |thread| {
+                let archive = archive.clone();
+                let store = store.clone();
+                Box::pin(async move {
+                    let _lock = store
+                        .lock(&thread)
+                        .await
+                        .map_err(|error| std::io::Error::other(error.to_string()))?;
+                    let result = archive(thread.clone()).await?;
+                    if result.archived {
+                        // Freeze pending drafts on archive so they survive unarchive without
+                        // auto-dispatching; only thread deletion clears the durable queue.
+                        store
+                            .transact(&thread, |document| {
+                                let mut did_change = false;
+                                for row in &mut document.rows {
+                                    if row.dispatching.is_none() && row.paused_reason.is_none() {
+                                        row.paused_reason = Some(INTERRUPTED_REASON.into());
+                                        did_change = true;
+                                    }
+                                }
+                                Ok(((), did_change))
+                            })
+                            .map_err(|error| std::io::Error::other(error.to_string()))?;
+                    }
+                    Ok(result)
+                })
+            }));
+        }
     }
     lifecycle
 }
@@ -225,6 +257,14 @@ pub(super) fn wrap_lifecycle(
 pub(super) async fn notify_deleted(state: &AppServerState, thread: &str) {
     if let Ok(document) = store_for(state).read(thread) {
         changed(state, thread, document.revision, true).await;
+    }
+}
+
+pub(super) async fn notify_archived(state: &AppServerState, thread: &str) {
+    if let Ok(document) = store_for(state).read(thread) {
+        if document.revision > 0 {
+            changed(state, thread, document.revision, true).await;
+        }
     }
 }
 

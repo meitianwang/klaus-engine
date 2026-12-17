@@ -1876,6 +1876,12 @@ fn ensure_control_handle(state: &Arc<AppServerState>) -> Arc<SessionHandle> {
                 {
                     notify_thread_deleted(&state, &serde_json::json!({"deleted":deleted})).await;
                 }
+                if let Some(archived) = event
+                    .get("archived")
+                    .and_then(|value| exact_payload::scalar(value).ok())
+                {
+                    notify_thread_archived(&state, &serde_json::json!({"archived":archived})).await;
+                }
                 if claim_waiter(&handle, &event).await {
                     continue;
                 }
@@ -1917,6 +1923,23 @@ async fn notify_thread_deleted(state: &Arc<AppServerState>, event: &Value) {
             .unwrap(),
         )
         .await;
+}
+
+async fn notify_thread_archived(state: &Arc<AppServerState>, event: &Value) {
+    let Some(archived) = event.get("archived") else {
+        return;
+    };
+    if !archived
+        .get("archived")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let Some(thread_id) = archived.get("threadId").and_then(Value::as_str) else {
+        return;
+    };
+    queue::notify_archived(state, thread_id).await;
 }
 
 fn watch_model_catalogs(state: &Arc<AppServerState>) -> tokio::task::JoinHandle<()> {
@@ -10806,6 +10829,11 @@ async fn pump_session_events(
         if let Some(deleted) = event.get("deleted") {
             if let Ok(deleted) = exact_payload::scalar(deleted) {
                 notify_thread_deleted(&state, &serde_json::json!({"deleted":deleted})).await;
+            }
+        }
+        if let Some(archived) = event.get("archived") {
+            if let Ok(archived) = exact_payload::scalar(archived) {
+                notify_thread_archived(&state, &serde_json::json!({"archived":archived})).await;
             }
         }
         state

@@ -836,6 +836,131 @@ async fn durable_queue_thread_delete_clears_pending_input_and_receipts_inside_en
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn durable_queue_thread_archive_freezes_drafts_until_delete() {
+    let root = tempfile::tempdir().unwrap();
+    let lifecycle = klaus_agent_protocol::ProtocolLifecycle {
+        archive_session: Some(Arc::new(|thread| {
+            Box::pin(async move {
+                Ok(klaus_agent_protocol::types::ArchiveSessionResult {
+                    thread_id: thread.into(),
+                    archived: true,
+                })
+            })
+        })),
+        unarchive_session: Some(Arc::new(|thread| {
+            Box::pin(async move {
+                klaus_agent_protocol::UnarchiveSessionResult {
+                    thread_id: thread.into(),
+                    status: klaus_agent_protocol::UnarchiveSessionStatus::Restored,
+                    thread: None,
+                    error: None,
+                }
+            })
+        })),
+        delete_session: Some(Arc::new(|thread| {
+            Box::pin(async move {
+                Ok(klaus_agent_protocol::types::DeleteSessionResult {
+                    thread_id: thread.into(),
+                    deleted: true,
+                })
+            })
+        })),
+        ..Default::default()
+    };
+    let mut client = TestClient::start_full(
+        make_create_session(&[]),
+        Some(lifecycle),
+        Some(root.path().join("rules.json")),
+        Some(root.path().join("config.json")),
+    );
+    client.initialize().await;
+
+    rpc(
+        &mut client,
+        10,
+        "thread/queue/add",
+        add("archived-thread", "draft-pending"),
+    )
+    .await;
+    let mut failed_draft = add("archived-thread", "draft-failed");
+    failed_draft["pausedReason"] = "Rate limited".into();
+    rpc(&mut client, 11, "thread/queue/add", failed_draft).await;
+
+    let (_, mut seen) = rpc(
+        &mut client,
+        12,
+        "session/archiveSession",
+        json!({"threadId":"archived-thread","submissionId":"archive-thread"}),
+    )
+    .await;
+    loop {
+        if seen.iter().any(|message| {
+            message["method"] == "thread/queue/changed"
+                && message["params"]["threadId"] == "archived-thread"
+        }) {
+            break;
+        }
+        seen.push(client.next_message().await);
+    }
+
+    let after_archive = list(&mut client, 13, "archived-thread").await;
+    let archived_rows = after_archive["data"].as_array().unwrap();
+    assert_eq!(archived_rows.len(), 2, "archiving preserves queued drafts");
+    assert_eq!(
+        archived_rows[0]["pausedReason"], "Interrupted before the turn ended.",
+        "pending draft is frozen on archive"
+    );
+    assert_eq!(
+        archived_rows[1]["pausedReason"], "Rate limited",
+        "existing failure pause reason stays intact"
+    );
+
+    rpc(
+        &mut client,
+        14,
+        "session/unarchiveSession",
+        json!({"threadId":"archived-thread","submissionId":"unarchive-thread"}),
+    )
+    .await;
+    let after_unarchive = list(&mut client, 15, "archived-thread").await;
+    let restored_rows = after_unarchive["data"].as_array().unwrap();
+    assert_eq!(
+        restored_rows.len(),
+        2,
+        "unarchiving keeps frozen drafts visible for user decision"
+    );
+    assert_eq!(
+        restored_rows[0]["pausedReason"], "Interrupted before the turn ended.",
+        "unarchiving does not silently unpause frozen drafts"
+    );
+
+    let (_, mut del_seen) = rpc(
+        &mut client,
+        16,
+        "session/deleteSession",
+        json!({"threadId":"archived-thread","submissionId":"delete-archived-thread"}),
+    )
+    .await;
+    loop {
+        if del_seen
+            .iter()
+            .any(|message| message["method"] == "thread/deleted")
+        {
+            break;
+        }
+        del_seen.push(client.next_message().await);
+    }
+    assert!(
+        list(&mut client, 17, "archived-thread").await["data"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "deleting the thread clears frozen drafts"
+    );
+    client.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn durable_queue_consumed_add_replays_but_explicit_restore_is_rejected() {
     let root = tempfile::tempdir().unwrap();
     let (mut client, thread, _, _) = blocking_fixture(root.path()).await;
