@@ -1858,6 +1858,14 @@ impl Transport for HttpTransport {
                         if let Ok(v) = decode_ndjson(&ev.data) {
                             delivered |= v.get("method").is_none()
                                 && v.get("id").and_then(RuntimeJson::as_i64) == request_id;
+                            // The response stream identifies the parent even when
+                            // several calls are waiting on the same connection.
+                            let mut v = v;
+                            if let Some(id) = request_id {
+                                if v.get("method").is_some() && v.get("id").is_some() {
+                                    v["relatedRequestId"] = RuntimeJson::from(id);
+                                }
+                            }
                             if sink.send(TransportEvent::Message(v)).is_err() {
                                 break;
                             }

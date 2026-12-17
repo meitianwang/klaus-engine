@@ -147,6 +147,13 @@ impl McpElicitationResponse {
         }
     }
 
+    /// Internal resolver signal. Non-accept content is removed before the MCP reply.
+    pub fn unattended_decline() -> Self {
+        let mut response = Self::decline();
+        response.content = Some(RuntimeJson::from("unattended"));
+        response
+    }
+
     pub fn cancel() -> Self {
         Self {
             action: McpElicitationAction::Cancel,
@@ -951,6 +958,7 @@ struct PendingElicitation {
     generation: Option<u64>,
     is_url: bool,
     url_completion: Option<(RuntimeString, RuntimeString)>,
+    automatic: Option<Arc<std::sync::atomic::AtomicBool>>,
     sender: oneshot::Sender<McpElicitationResponse>,
 }
 
@@ -1285,6 +1293,19 @@ impl McpElicitationRouter {
             .unwrap()
             .remove(request_id)
             .ok_or_else(|| format!("request_not_found: MCP elicitation '{request_id_fragment}'"))?;
+        // The presenter may be installed but unable to show this specific
+        // request. Only the resolver supplies this marker, never server metadata.
+        if response.action != McpElicitationAction::Accept
+            && response
+                .content
+                .as_ref()
+                .and_then(RuntimeJson::as_str)
+                .is_some_and(|value| value == "unattended")
+        {
+            if let Some(flag) = pending.automatic {
+                flag.store(true, Ordering::Release);
+            }
+        }
         let mut response = response.normalized();
         if pending.is_url {
             response.content = None;
@@ -1359,13 +1380,32 @@ impl McpElicitationRouter {
         tokio::spawn(async move { presenter.resolved(request_id, action).await });
     }
 
-    pub(crate) async fn route(
+    #[cfg(test)]
+    async fn route(
         &self,
         server_name: RuntimeString,
         request: McpElicitationRequest,
         connection_signal: AbortSignal,
         cancel_signal: AbortSignal,
     ) -> McpElicitationResponse {
+        self.route_for_call(server_name, request, connection_signal, cancel_signal, None)
+            .await
+    }
+
+    pub(crate) async fn route_for_call(
+        &self,
+        server_name: RuntimeString,
+        request: McpElicitationRequest,
+        connection_signal: AbortSignal,
+        cancel_signal: AbortSignal,
+        automatic: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> McpElicitationResponse {
+        let without_prompt = |response| {
+            if let Some(flag) = &automatic {
+                flag.store(true, Ordering::Release);
+            }
+            response
+        };
         if self.permission_policy().auto_approves_confirmation()
             && matches!(
                 &request,
@@ -1378,10 +1418,10 @@ impl McpElicitationRouter {
                 || cancel_signal.is_cancelled()
                 || turn.as_ref().is_some_and(|turn| turn.signal.is_cancelled())
             {
-                return McpElicitationResponse::cancel();
+                return without_prompt(McpElicitationResponse::cancel());
             }
             if turn.is_none() {
-                return McpElicitationResponse::decline();
+                return without_prompt(McpElicitationResponse::decline());
             }
             return McpElicitationResponse {
                 action: McpElicitationAction::Accept,
@@ -1400,10 +1440,10 @@ impl McpElicitationRouter {
         if !(self.policy_allows_elicitation()
             || input_form && self.full_access_input_allowed(input_generation))
         {
-            return McpElicitationResponse::decline();
+            return without_prompt(McpElicitationResponse::decline());
         }
         let Some(presenter) = self.inner.presenter.clone() else {
-            return McpElicitationResponse::decline();
+            return without_prompt(McpElicitationResponse::decline());
         };
         let sequence = self.inner.sequence.fetch_add(1, Ordering::Relaxed);
         let request_id =
@@ -1428,6 +1468,7 @@ impl McpElicitationRouter {
                     generation: query.as_ref().map(|query| query.generation),
                     is_url,
                     url_completion,
+                    automatic: automatic.clone(),
                     sender: tx,
                 },
             );
@@ -1441,7 +1482,7 @@ impl McpElicitationRouter {
         if !(self.policy_allows_elicitation()
             || input_form && self.full_access_input_allowed(query_generation))
         {
-            return McpElicitationResponse::decline();
+            return without_prompt(McpElicitationResponse::decline());
         }
         let event = McpElicitationEvent {
             request_id,

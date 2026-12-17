@@ -218,6 +218,7 @@ pub struct HookInput {
     /// interrupt).
     pub is_interrupt: Option<bool>,
     pub prompt: Option<RuntimeString>,
+    pub attachments: Vec<super::attachments::HookAttachment>,
     pub message: Option<RuntimeString>,
     /// For `SubagentStart`: the sub-agent's role/type (the matcher).
     pub agent_type: Option<RuntimeString>,
@@ -251,6 +252,9 @@ impl RuntimeEncode for HookInput {
         if let Some(value) = &self.prompt {
             object.field("prompt", value)?;
         }
+        if self.event == HookEvent::UserPromptSubmit && !self.attachments.is_empty() {
+            object.field("attachments", &self.attachments)?;
+        }
         if let Some(value) = &self.message {
             object.field("message", value)?;
         }
@@ -280,6 +284,7 @@ impl RuntimeDecode for HookInput {
                 error: object.optional("error", &[])?,
                 is_interrupt: object.optional("isInterrupt", &[])?,
                 prompt: object.optional("prompt", &[])?,
+                attachments: object.optional("attachments", &[])?.unwrap_or_default(),
                 message: object.optional("message", &[])?,
                 agent_type: object.optional("agentType", &[])?,
                 agent_id: object.optional("agentId", &[])?,

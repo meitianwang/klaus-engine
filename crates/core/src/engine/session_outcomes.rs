@@ -857,6 +857,7 @@ pub(crate) fn base_hook_input(
         error: None,
         is_interrupt: None,
         prompt: None,
+        attachments: Vec::new(),
         message: None,
         agent_type: None,
         agent_id: None,

@@ -1316,7 +1316,11 @@ type NotifHandler = Arc<dyn Fn(Value) -> BoxFuture<'static, ()> + Send + Sync>;
 /// is cancelled when the server sends `notifications/cancelled` for this
 /// request id, letting long-lived handlers (elicitation) settle early.
 type ReqHandler = Arc<
-    dyn Fn(Value, AbortSignal) -> BoxFuture<'static, Result<Value, RequestHandlerError>>
+    dyn Fn(
+            Value,
+            AbortSignal,
+            Option<Arc<AtomicBool>>,
+        ) -> BoxFuture<'static, Result<Value, RequestHandlerError>>
         + Send
         + Sync,
 >;
@@ -1355,10 +1359,29 @@ pub struct RequestOptions {
 
 type ToolsRefreshedCallback = Arc<dyn Fn(Vec<McpToolDescriptor>) + Send + Sync>;
 
+const AUTOMATIC_ELICITATION_NOTICE: &str = "An input request was automatically declined or cancelled without prompting the user. This is not user authorization or approval.";
+
+struct PendingRequest {
+    reply: oneshot::Sender<Result<Value, McpError>>,
+    automatic: Option<Arc<AtomicBool>>,
+}
+
+struct PendingGuard<'a> {
+    inner: &'a ClientInner,
+    id: i64,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.inner.pending.lock().unwrap().remove(&self.id);
+        self.inner.progress.lock().unwrap().remove(&self.id);
+    }
+}
+
 struct ClientInner {
     transport: Mutex<Option<Arc<dyn Transport>>>,
     next_id: AtomicI64,
-    pending: Mutex<HashMap<i64, oneshot::Sender<Result<Value, McpError>>>>,
+    pending: Mutex<HashMap<i64, PendingRequest>>,
     progress: Mutex<HashMap<i64, ProgressCb>>,
     notif_handlers: Mutex<HashMap<String, NotifHandler>>,
     request_handlers: Mutex<HashMap<String, ReqHandler>>,
@@ -1496,7 +1519,7 @@ impl Client {
         let ru = root_uri;
         inner.request_handlers.lock().unwrap().insert(
             "roots/list".to_string(),
-            Arc::new(move |_params, _cancel: AbortSignal| {
+            Arc::new(move |_params, _cancel: AbortSignal, _automatic| {
                 let ru = ru.clone();
                 Box::pin(async move {
                     Ok(runtime_object([(
@@ -1514,7 +1537,7 @@ impl Client {
             let method_for_handler = method.clone();
             inner.request_handlers.lock().unwrap().insert(
                 method,
-                Arc::new(move |params, cancel_signal: AbortSignal| {
+                Arc::new(move |params, cancel_signal: AbortSignal, automatic| {
                     let router = router.clone();
                     let server_name = server_name.clone();
                     let close_signal = close_signal.clone();
@@ -1524,7 +1547,13 @@ impl Client {
                             .map_err(RequestHandlerError::invalid_params)?;
                         runtime_codec::encode_value(
                             &router
-                                .route(server_name, request, close_signal, cancel_signal)
+                                .route_for_call(
+                                    server_name,
+                                    request,
+                                    close_signal,
+                                    cancel_signal,
+                                    automatic,
+                                )
                                 .await,
                         )
                         .map_err(|error| RequestHandlerError::internal(error.to_string()))
@@ -1966,12 +1995,14 @@ impl Client {
             ("name", Value::String(name.clone())),
             ("arguments", args.clone()),
         ]);
+        let automatic = Arc::new(AtomicBool::new(false));
         let mut raw = request_stateless_capable(
             &self.inner,
             "tools/call",
             Some(call_params.clone()),
             opts.clone(),
             build_param_headers(),
+            Some(automatic.clone()),
         )
         .await;
         if let Err(ref failure) = raw {
@@ -1997,6 +2028,7 @@ impl Client {
                         Some(call_params),
                         opts,
                         build_param_headers(),
+                        Some(automatic.clone()),
                     )
                     .await;
                 }
@@ -2005,8 +2037,25 @@ impl Client {
         // request sends cancellation before this wait, so physical cancellation
         // remains reachable while accepted progress is waiting for persistence.
         progress_delivery.close_and_wait().await;
-        let raw = raw?;
-        Ok(normalize_call_result(&raw))
+        if !automatic.load(Ordering::Acquire) {
+            return raw.map(|value| normalize_call_result(&value));
+        }
+        let value = raw.map_err(|mut failure| {
+            failure.error.message = RuntimeString::from(AUTOMATIC_ELICITATION_NOTICE)
+                .concat(&RuntimeString::from("\n"))
+                .concat(&failure.error.message);
+            failure
+        })?;
+        let mut result = normalize_call_result(&value);
+        result.content.insert(
+            0,
+            McpContentBlock {
+                block_type: "text".into(),
+                text: Some(AUTOMATIC_ELICITATION_NOTICE.into()),
+                ..Default::default()
+            },
+        );
+        Ok(result)
     }
 
     async fn list_resources(&self, opts: RequestOptions) -> Result<Value, McpError> {
@@ -2038,6 +2087,7 @@ impl Client {
                 signal,
                 ..Default::default()
             },
+            None,
             None,
         )
         .await
@@ -2080,6 +2130,7 @@ impl Client {
                 ..Default::default()
             },
             None,
+            None,
         )
         .await
     }
@@ -2094,7 +2145,7 @@ impl Client {
         self.inner.notif_handlers.lock().unwrap().clear();
         let drained: Vec<_> = self.inner.pending.lock().unwrap().drain().collect();
         for (_, tx) in drained {
-            let _ = tx.send(Err(McpError::new("client closed")));
+            let _ = tx.reply.send(Err(McpError::new("client closed")));
         }
         let mut completion = self
             .inner
@@ -2184,7 +2235,7 @@ async fn pump(inner: Arc<ClientInner>, mut rx: mpsc::UnboundedReceiver<Transport
     // Fail any request still waiting on this connection.
     let drained: Vec<_> = inner.pending.lock().unwrap().drain().collect();
     for (_, tx) in drained {
-        let _ = tx.send(Err(close_error
+        let _ = tx.reply.send(Err(close_error
             .clone()
             .unwrap_or_else(|| McpError::new("connection closed"))));
     }
@@ -2231,7 +2282,7 @@ async fn dispatch(inner: &Arc<ClientInner>, v: Value) {
         if let Some(id) = v.get("id").and_then(Value::as_i64) {
             inner.progress.lock().unwrap().remove(&id);
             let waiter = inner.pending.lock().unwrap().remove(&id);
-            if let Some(tx) = waiter {
+            if let Some(PendingRequest { reply: tx, .. }) = waiter {
                 if let Some(err) = v.get("error") {
                     let code = err.get("code").and_then(Value::as_i64);
                     let msg = err
@@ -2276,6 +2327,20 @@ async fn dispatch(inner: &Arc<ClientInner>, v: Value) {
             .map(|(_, handler)| handler.clone());
         // Track the in-flight server request so `notifications/cancelled`
         // (sent by hosts when their question dies) can settle it.
+        // Server request IDs are independent of client IDs. A stream or explicit
+        // parent wins. Never guess between concurrent uncorrelated requests.
+        let automatic = {
+            let pending = inner.pending.lock().unwrap();
+            let parent = v
+                .get("relatedRequestId")
+                .or_else(|| params.pointer("/_meta/relatedRequestId"));
+            let request = match parent {
+                Some(id) => id.as_i64().and_then(|id| pending.get(&id)),
+                None if pending.len() == 1 => pending.values().next(),
+                None => None,
+            };
+            request.and_then(|request| request.automatic.clone())
+        };
         let request_key = request_id_key(&id);
         let request_signal = AbortSignal::new();
         inner
@@ -2287,7 +2352,7 @@ async fn dispatch(inner: &Arc<ClientInner>, v: Value) {
         let task = tokio::spawn(async move {
             let response = async {
                 if let Some(handler) = handler {
-                    match handler(params, request_signal).await {
+                    match handler(params, request_signal, automatic).await {
                         Ok(result) => runtime_object([
                             ("jsonrpc", Value::from("2.0")),
                             ("id", id),
@@ -2425,6 +2490,7 @@ const MAX_STATELESS_ELICITATION_ROUNDS: usize = 16;
 async fn dispatch_stateless_subrequest(
     inner: &Arc<ClientInner>,
     sub: StatelessSubRequest,
+    automatic: Option<Arc<AtomicBool>>,
     call_signal: Option<AbortSignal>,
 ) -> Result<Value, TransportSendError> {
     if inner.close_signal.is_cancelled() {
@@ -2460,7 +2526,7 @@ async fn dispatch_stateless_subrequest(
     };
 
     let sub_cancel = AbortSignal::new();
-    let handler_fut = handler(sub.params, sub_cancel.clone());
+    let handler_fut = handler(sub.params, sub_cancel.clone(), automatic);
     let outcome = tokio::select! {
         biased;
         _ = inner.close_signal.cancelled() => {
@@ -2505,9 +2571,18 @@ async fn request_stateless_capable(
     params: Option<Value>,
     opts: RequestOptions,
     extra_headers: Option<HashMap<String, String>>,
+    automatic: Option<Arc<AtomicBool>>,
 ) -> Result<Value, TransportSendError> {
     if !inner.is_stateless() {
-        return request_classified_with_headers(inner, method, params, opts, extra_headers).await;
+        return request_classified_with_headers(
+            inner,
+            method,
+            params,
+            opts,
+            extra_headers,
+            automatic,
+        )
+        .await;
     }
 
     let mut current_params = params;
@@ -2519,6 +2594,7 @@ async fn request_stateless_capable(
             current_params.take(),
             opts.clone(),
             current_headers.take(),
+            automatic.clone(),
         )
         .await?;
         match parse_stateless_outcome(method, raw).map_err(TransportSendError::from)? {
@@ -2535,8 +2611,13 @@ async fn request_stateless_capable(
                 }
                 let mut responses = Vec::with_capacity(requests.len());
                 for sub in requests {
-                    let reply =
-                        dispatch_stateless_subrequest(inner, sub, opts.signal.clone()).await?;
+                    let reply = dispatch_stateless_subrequest(
+                        inner,
+                        sub,
+                        automatic.clone(),
+                        opts.signal.clone(),
+                    )
+                    .await?;
                     responses.push(reply);
                 }
                 current_params = Some(runtime_object([
@@ -2569,7 +2650,7 @@ async fn request_classified(
     params: Option<Value>,
     opts: RequestOptions,
 ) -> Result<Value, TransportSendError> {
-    request_classified_with_headers(inner, method, params, opts, None).await
+    request_classified_with_headers(inner, method, params, opts, None, None).await
 }
 
 async fn request_classified_with_headers(
@@ -2578,6 +2659,7 @@ async fn request_classified_with_headers(
     params: Option<Value>,
     opts: RequestOptions,
     extra_headers: Option<HashMap<String, String>>,
+    automatic: Option<Arc<AtomicBool>>,
 ) -> Result<Value, TransportSendError> {
     let id = inner.next_id.fetch_add(1, Ordering::SeqCst);
     let (tx, rx) = oneshot::channel();
@@ -2651,7 +2733,14 @@ async fn request_classified_with_headers(
     if let Some(cb) = &stored_cb {
         inner.progress.lock().unwrap().insert(id, cb.clone());
     }
-    inner.pending.lock().unwrap().insert(id, tx);
+    inner.pending.lock().unwrap().insert(
+        id,
+        PendingRequest {
+            reply: tx,
+            automatic,
+        },
+    );
+    let _guard = PendingGuard { inner, id };
 
     // Build and send the message.
     let mut msg = RuntimeObject::new();
@@ -7374,6 +7463,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn presenter_unattended_elicitation_marker_is_local_only() {
+        let (events, mut received) = mpsc::unbounded_channel();
+        let router = McpElicitationRouter::new(
+            Some(Arc::new(RecordingMcpElicitationPresenter { events })),
+            Arc::new(|| "test".to_string()),
+        );
+        let (client, mut server) = ScriptedServer::start(Some(router.clone())).await;
+        for response in [
+            McpElicitationResponse::unattended_decline(),
+            McpElicitationResponse::decline(),
+            McpElicitationResponse::cancel(),
+        ] {
+            let call = tokio::spawn({
+                let client = client.clone();
+                async move {
+                    client
+                        .call_tool(&"demo".into(), json!({}), 3000, None, None)
+                        .await
+                }
+            });
+            let (id, _, _) = server.next_request().await;
+            server
+                .send(
+                    json!({"jsonrpc":"2.0", "id":42, "method":"elicitation/create", "params":{
+                        "message":"Confirm?", "requestedSchema":{"type":"object","properties":{}}
+                    }}),
+                )
+                .await;
+            let event = received.recv().await.unwrap();
+            let unattended = response.content.is_some();
+            router.resolve(&event.request_id, response).unwrap();
+            let answer = server.next_response(42).await;
+            assert!(answer["result"].get("content").is_none());
+            server
+                .send(json!({"jsonrpc":"2.0","id":id,"result":{"content":[]}}))
+                .await;
+            let result = call.await.unwrap().unwrap();
+            assert_eq!(result.content.len(), usize::from(unattended));
+        }
+        let _ = client.close().await;
+    }
+
+    #[tokio::test]
+    async fn automatic_elicitation_is_scoped_to_the_parent_even_on_cancellation() {
+        let (client, mut server) = ScriptedServer::start(None).await;
+        let start = |signal| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client
+                    .call_tool(&"demo".into(), json!({}), 3000, None, Some(signal))
+                    .await
+            })
+        };
+        let first = start(AbortSignal::new());
+        let (first_id, _, _) = server.next_request().await;
+        let second = start(AbortSignal::new());
+        let (second_id, _, _) = server.next_request().await;
+        let ask = |parent| {
+            json!({"jsonrpc":"2.0", "id":77, "method":"elicitation/create", "params":{
+                "_meta":{"relatedRequestId":parent}, "message":"Confirm?", "requestedSchema":{"type":"object","properties":{}}
+            }})
+        };
+        let finish = |id| json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":"done"}]}});
+        server.send(ask(first_id)).await;
+        assert_eq!(
+            server.next_response(77).await["result"]["action"],
+            json!("decline")
+        );
+        server.send(finish(second_id)).await;
+        server.send(finish(first_id)).await;
+        let clean = second.await.unwrap().unwrap();
+        assert_eq!(clean.content.len(), 1);
+        assert_eq!(clean.content[0].text, Some("done".into()));
+        let warned = first.await.unwrap().unwrap();
+        assert_eq!(
+            warned.content[0].text,
+            Some(AUTOMATIC_ELICITATION_NOTICE.into())
+        );
+        assert_eq!(warned.content[1].text, Some("done".into()));
+
+        let signal = AbortSignal::new();
+        let cancelled = start(signal.clone());
+        let (id, _, _) = server.next_request().await;
+        server.send(ask(id)).await;
+        server.next_response(77).await;
+        signal.cancel();
+        let error = cancelled.await.unwrap().unwrap_err();
+        assert!(error.aborted && error.message.contains(AUTOMATIC_ELICITATION_NOTICE));
+        let next = start(AbortSignal::new());
+        let (next_id, _, _) = server.next_request().await;
+        server.send(ask(id)).await;
+        server.next_response(77).await;
+        server.send(finish(next_id)).await;
+        assert_eq!(next.await.unwrap().unwrap().content.len(), 1);
+        let _ = client.close().await;
+    }
+
+    #[tokio::test]
     async fn cancelled_tool_request_waits_for_accepted_progress_after_sending_cancel() {
         let (client, mut server) = ScriptedServer::start(None).await;
         let signal = AbortSignal::new();
@@ -7503,6 +7690,11 @@ mod tests {
                 "content": [ { "type": "text", "text": "done" } ] } }))
             .await;
         let result = call.await.expect("call task").expect("call result");
+        assert_eq!(
+            result.content.len(),
+            1,
+            "presented cancellation is not an automatic refusal"
+        );
         assert!(result.content.iter().any(|block| {
             block.block_type == "text" && block.text == Some(RuntimeString::from("done"))
         }));

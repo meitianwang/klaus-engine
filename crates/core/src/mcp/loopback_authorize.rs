@@ -51,29 +51,54 @@ impl McpAuthorizeHandler for LoopbackAuthorizeHandler {
     }
 }
 
+// Default ports disappear during URL normalization. Require the registered
+// authority to specify a fixed port before opening a listener.
+fn loopback_endpoint(raw: &str) -> Option<(Url, &'static str, u16)> {
+    let url = Url::parse(raw).ok()?;
+    let authority = raw.split_once("://")?.1.split('/').next()?;
+    let (host, port) = authority.rsplit_once(':')?;
+    let address = match host.to_ascii_lowercase().as_str() {
+        "localhost" | "127.0.0.1" => "127.0.0.1",
+        "[::1]" => "::1",
+        _ => return None,
+    };
+    let port = port.parse::<u16>().ok()?;
+    if url.scheme() != "http"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || port == 0
+        || url.port_or_known_default() != Some(port)
+    {
+        return None;
+    }
+    Some((url, address, port))
+}
+
 async fn run(
     process_context: &RuntimeProcessContext,
     request: McpAuthorizeRequest,
     signal: AbortSignal,
     opts: LoopbackAuthorizeOptions,
 ) -> McpAuthorizeResponse {
-    let redirect = match Url::parse(&request.redirect_uri) {
-        Ok(u) => u,
-        Err(_) => {
+    let (redirect, address, port) = match loopback_endpoint(&request.redirect_uri) {
+        Some(endpoint) => endpoint,
+        None => {
             return McpAuthorizeResponse::Decline {
                 reason: Some("could not bind loopback server".to_string()),
             }
         }
     };
-    let port = redirect.port().unwrap_or(0);
     let redirect_path = redirect.path().to_string();
     // The expected state is the one the engine put in the authorization URL —
     // comparing the redirect's state to it is the CSRF check.
-    let expected_state = Url::parse(&request.authorization_url).ok().and_then(|u| {
-        u.query_pairs()
-            .find(|(k, _)| k == "state")
-            .map(|(_, v)| v.into_owned())
-    });
+    let Some(expected_state) = Url::parse(&request.authorization_url)
+        .ok()
+        .and_then(|u| query_get(u.query()?, "state"))
+    else {
+        return McpAuthorizeResponse::Decline {
+            reason: Some("missing or ambiguous state".into()),
+        };
+    };
 
     // An already-aborted signal never re-dispatches 'abort', so settle now —
     // before binding the loopback socket or opening a browser for a cancelled op.
@@ -83,7 +108,7 @@ async fn run(
         };
     }
 
-    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+    let listener = match tokio::net::TcpListener::bind((address, port)).await {
         Ok(l) => l,
         Err(_) => {
             return McpAuthorizeResponse::Decline {
@@ -124,38 +149,24 @@ async fn run(
                         };
                     }
                 };
-                match handle_connection(stream, &redirect_path).await {
-                    ConnResult::NotMatched => continue,
-                    ConnResult::Matched { code, state } => {
-                        if code.is_none() {
-                            return McpAuthorizeResponse::Decline {
-                                reason: Some("redirect missing code".to_string()),
-                            };
-                        }
-                        if let Some(exp) = &expected_state {
-                            if state.as_deref() != Some(exp.as_str()) {
-                                return McpAuthorizeResponse::Decline {
-                                    reason: Some("state mismatch".to_string()),
-                                };
-                            }
-                        }
-                        return McpAuthorizeResponse::Code { code: code.unwrap(), state };
-                    }
+                let callback = tokio::select! {
+                    _ = signal.cancelled() => return McpAuthorizeResponse::Decline { reason: Some("aborted".into()) },
+                    _ = &mut timeout => return McpAuthorizeResponse::Decline { reason: Some("timed out waiting for authorization".into()) },
+                    callback = handle_connection(stream, &redirect_path, &expected_state) => callback,
+                };
+                if let Some(result) = callback {
+                    return result;
                 }
             }
         }
     }
 }
 
-enum ConnResult {
-    NotMatched,
-    Matched {
-        code: Option<String>,
-        state: Option<String>,
-    },
-}
-
-async fn handle_connection(mut stream: tokio::net::TcpStream, redirect_path: &str) -> ConnResult {
+async fn handle_connection(
+    mut stream: tokio::net::TcpStream,
+    redirect_path: &str,
+    expected_state: &str,
+) -> Option<McpAuthorizeResponse> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut buf = Vec::new();
     let mut tmp = [0u8; 1024];
@@ -180,15 +191,33 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, redirect_path: &st
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (target, String::new()),
     };
-    if path != redirect_path {
+    if !request_line.starts_with("GET ") || path != redirect_path {
         let _ = stream
             .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await;
         let _ = stream.flush().await;
-        return ConnResult::NotMatched;
+        return None;
     }
-    let code = query_get(&query, "code");
+    let code = query_get(&query, "code")
+        .filter(|_| !url::form_urlencoded::parse(query.as_bytes()).any(|(key, _)| key == "error"));
     let state = query_get(&query, "state");
+    let result = match code {
+        None => McpAuthorizeResponse::Decline {
+            reason: Some("redirect missing code".into()),
+        },
+        Some(_) if state.as_deref() != Some(expected_state) => McpAuthorizeResponse::Decline {
+            reason: Some("state mismatch".into()),
+        },
+        Some(code) => McpAuthorizeResponse::Code { code, state },
+    };
+    if matches!(result, McpAuthorizeResponse::Decline { .. }) {
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        return Some(result);
+    }
     let body = "<html><body>Authorization complete. You may close this window.</body></html>";
     let response = format!(
         "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -197,7 +226,7 @@ async fn handle_connection(mut stream: tokio::net::TcpStream, redirect_path: &st
     );
     let _ = stream.write_all(response.as_bytes()).await;
     let _ = stream.flush().await;
-    ConnResult::Matched { code, state }
+    Some(result)
 }
 
 fn find_crlf(buf: &[u8]) -> Option<usize> {
@@ -205,9 +234,9 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
 }
 
 fn query_get(query: &str, key: &str) -> Option<String> {
-    url::form_urlencoded::parse(query.as_bytes())
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v.into_owned())
+    let mut values = url::form_urlencoded::parse(query.as_bytes()).filter(|(k, _)| k == key);
+    let (_, value) = values.next()?;
+    (!value.is_empty() && values.next().is_none()).then(|| value.into_owned())
 }
 
 /// Best-effort: open `url` in the system browser. On failure the user can copy
@@ -254,6 +283,87 @@ mod tests {
             crate::runtime_process::test_runtime_process_context(),
             LoopbackAuthorizeOptions::default(),
         );
+    }
+
+    #[test]
+    fn explicit_loopback_ports_only() {
+        for (raw, host, port) in [
+            ("http://localhost:80/a", "127.0.0.1", 80),
+            ("http://127.0.0.1:443/a", "127.0.0.1", 443),
+            ("http://[::1]:80/a", "::1", 80),
+        ] {
+            let (_, address, actual) = loopback_endpoint(raw).unwrap();
+            assert_eq!((address, actual), (host, port));
+        }
+        for raw in [
+            "https://[::1]:443/a",
+            "http://localhost/a",
+            "http://[::1]:0/a",
+            "http://[::]:9000/a",
+            "http://0.0.0.0:80/a",
+            "http://example.invalid:80/a",
+            "http://localhost:80/a?x",
+            "http://localhost:80/a#x",
+        ] {
+            assert!(loopback_endpoint(raw).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn ipv6_redirect_checks_path_and_state() {
+        for state in ["expected", "wrong", "expected&state=duplicate"] {
+            let socket = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+            let base = format!("http://{}", socket.local_addr().unwrap());
+            drop(socket);
+            let request = McpAuthorizeRequest {
+                server_name: "test".into(),
+                authorization_url: auth_url("expected"),
+                redirect_uri: format!("{base}/callback"),
+            };
+            let handler = loopback_authorize_handler(
+                crate::runtime_process::test_runtime_process_context(),
+                LoopbackAuthorizeOptions {
+                    open: Some(false),
+                    timeout_ms: Some(3000),
+                },
+            );
+            let pending =
+                tokio::spawn(async move { handler.authorize(request, AbortSignal::new()).await });
+            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            for _ in 0..50 {
+                if let Ok(response) = client.get(format!("{base}/other")).send().await {
+                    assert_eq!(response.status(), 404);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            let response = client
+                .get(format!("{base}/callback?code=abc&state={state}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                if state == "expected" { 200 } else { 400 }
+            );
+            let result = pending.await.unwrap();
+            if state == "expected" {
+                assert_eq!(
+                    result,
+                    McpAuthorizeResponse::Code {
+                        code: "abc".into(),
+                        state: Some(state.into())
+                    }
+                );
+            } else {
+                assert_eq!(
+                    result,
+                    McpAuthorizeResponse::Decline {
+                        reason: Some("state mismatch".into())
+                    }
+                );
+            }
+        }
     }
 
     #[tokio::test]

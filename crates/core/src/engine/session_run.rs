@@ -2368,12 +2368,22 @@ impl Session {
             if let Some(goal) = this2.goal_observation_runtime() { goal.testing_note_phase("setup.flush.ready"); }
             let mut params = params;
             let mut mention_inputs = Vec::new();
+            // Capture only admitted user blocks, before mention expansion or history projection.
+            let mut submitted = Vec::new();
+            let mut capture_attachments = |content: &[ContentBlock]| {
+                if params.hook_bus.as_ref().is_some_and(|bus| bus.has(crate::hooks::types::HookEvent::UserPromptSubmit)) {
+                    submitted.extend(content.iter().filter(|block| matches!(block, ContentBlock::Image(_) | ContentBlock::Document(_))).cloned());
+                }
+            };
             if let Some(batch) = pending_resume {
                 if abort2.is_cancelled() {
                     yield EngineEvent::TurnCompleted { turn_id: turn_id.clone(), usage: None, stop_reason: TerminalReason::Aborted };
                     return;
                 }
                 for (item, content) in batch.items.iter().zip(&batch.content) {
+                    if item.is_meta != Some(true) {
+                        capture_attachments(content);
+                    }
                     mention_inputs.push((
                         item.uuid.clone().expect("pending queue identity"),
                         content.clone(),
@@ -2670,6 +2680,9 @@ impl Session {
                         .goal
                         .as_ref()
                         .is_some_and(|goal| goal.is_goal_context_turn());
+                if !current_is_meta {
+                    capture_attachments(&user_content);
+                }
                 mention_inputs.push((
                     user_uuid.clone().into(),
                     active_user_content,
@@ -2909,7 +2922,7 @@ impl Session {
             }
             #[cfg(any(test, feature = "testing"))]
             if let Some(goal) = this2.goal_observation_runtime() { goal.testing_note_phase("query.dispatch"); }
-            let mut gen = crate::engine::query::query_with_inference(params, deps, inference_capture);
+            let mut gen = crate::engine::query::query_submitted(params, deps, inference_capture, submitted);
             while let Some(ev) = gen.next().await {
                 if is_main_role
                     && !abort2.is_cancelled()

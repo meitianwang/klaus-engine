@@ -579,6 +579,7 @@ mod tests {
             error: None,
             is_interrupt: None,
             prompt: None,
+            attachments: Vec::new(),
             message: None,
             agent_type: None,
             agent_id: None,

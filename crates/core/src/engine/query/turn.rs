@@ -251,7 +251,7 @@ pub fn query(
     params: QueryParams,
     deps: EngineDeps,
 ) -> Pin<Box<dyn Stream<Item = EngineEvent> + Send>> {
-    query_internal(params, deps, None)
+    query_internal(params, deps, None, Vec::new())
 }
 
 /// Run an isolated query against an already captured provider and configuration.
@@ -259,7 +259,7 @@ pub(crate) fn query_isolated(
     params: QueryParams,
     deps: EngineDeps,
 ) -> Pin<Box<dyn Stream<Item = EngineEvent> + Send>> {
-    query_internal(params, deps, None)
+    query_internal(params, deps, None, Vec::new())
 }
 
 pub(crate) fn query_with_inference(
@@ -267,13 +267,23 @@ pub(crate) fn query_with_inference(
     deps: EngineDeps,
     capture: InferenceCapture,
 ) -> Pin<Box<dyn Stream<Item = EngineEvent> + Send>> {
-    query_internal(params, deps, Some(capture))
+    query_internal(params, deps, Some(capture), Vec::new())
+}
+
+pub(crate) fn query_submitted(
+    params: QueryParams,
+    deps: EngineDeps,
+    capture: InferenceCapture,
+    submitted: Vec<ContentBlock>,
+) -> Pin<Box<dyn Stream<Item = EngineEvent> + Send>> {
+    query_internal(params, deps, Some(capture), submitted)
 }
 
 fn query_internal(
     mut params: QueryParams,
     deps: EngineDeps,
     capture: Option<InferenceCapture>,
+    submitted: Vec<ContentBlock>,
 ) -> Pin<Box<dyn Stream<Item = EngineEvent> + Send>> {
     params
         .retained_tool_tasks
@@ -407,6 +417,7 @@ fn query_internal(
                 params,
                 deps,
                 capture,
+                submitted,
                 Arc::clone(&q_run),
                 persistence_run,
             ));
@@ -485,6 +496,7 @@ async fn run_turn(
     mut params: QueryParams,
     deps: EngineDeps,
     inference: Option<InferenceCapture>,
+    submitted: Vec<ContentBlock>,
     q: Arc<EventQueue>,
     persistence_in_flight: Arc<super::tool_tasks::QueryPersistence>,
 ) {
@@ -803,7 +815,14 @@ async fn run_turn(
     let Some(hooks_allowed) = await_turn_preparation(
         &shared,
         "entry-hooks",
-        run_turn_entry_hooks(&shared, &cwd, &thread_id, &messages, &mut system_prompt),
+        run_turn_entry_hooks(
+            &shared,
+            &cwd,
+            &thread_id,
+            &messages,
+            submitted,
+            &mut system_prompt,
+        ),
     )
     .await
     else {
@@ -2660,6 +2679,7 @@ async fn run_turn_entry_hooks(
     cwd: &RuntimePath,
     thread_id: &RuntimeString,
     messages: &[Message],
+    submitted: Vec<ContentBlock>,
     system_prompt: &mut Vec<SystemPromptPart>,
 ) -> bool {
     if let Some(bus) = &shared.params.hook_bus {
@@ -2676,6 +2696,18 @@ async fn run_turn_entry_hooks(
         if bus.has(HookEvent::UserPromptSubmit) {
             let mut input = base_hook_input(HookEvent::UserPromptSubmit, cwd, thread_id);
             input.prompt = last_user_text(messages);
+            if !submitted.is_empty() && bus.has_match(HookEvent::UserPromptSubmit, &input) {
+                input.attachments = crate::hooks::attachments::prepare(submitted).await;
+                if input.attachments.iter().any(|item| item.path.is_none()) {
+                    notify(
+                        &shared.q,
+                        NotificationLevel::Warn,
+                        RuntimeString::from(
+                            "A submitted attachment was unavailable to prompt hooks.",
+                        ),
+                    );
+                }
+            }
             let u = bus.dispatch(HookEvent::UserPromptSubmit, &input).await;
             for m in u.system_messages {
                 if !persist_hook_notice(shared, m.clone()).await {

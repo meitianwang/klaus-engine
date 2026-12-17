@@ -714,6 +714,16 @@ store 本身是 `Option`：**不提供就没有持久化**，turn 结束历史�
 
 ## 五、MCP 与扩展
 
+### 本机授权与无界面交互
+
+OAuth 本机 HTTP 回调只接受显式注册的非零端口。地址为 `127.0.0.1` 或 `localhost` 时监听 IPv4 回环，`[::1]` 使用 IPv6 回环。保留原始 URI 中的 `:80`。动态分配端口的调用方应先选定实际端口再注册。HTTPS 回调需要 TLS 监听器，本机 HTTP 处理器拒绝该协议，包括显式的 `:443`。
+
+无法展示输入请求的宿主通过现有 `session/resolveMcpElicitation` 返回 `cancel` 或 `decline`，并将 `content` 设为内部标记 `"unattended"`。引擎在回送服务端前移除该标记，向对应的工具结果补充自动拒绝并非用户授权的说明。真人操作和服务端撤销沿用原有响应。无状态续轮和 HTTP 响应流保留父请求归属。复用同一双向连接并发调用时，反向请求可通过 `params._meta.relatedRequestId` 指定父请求。无标识时只有唯一在途请求可以关联。
+
+### 提交附件
+
+已配置的 `UserPromptSubmit` Hook 在本轮提交图片或文档时收到按提交顺序排列的 `attachments`。每项包含 `type`（`image` 或 `document`）、`mimeType` 和本地临时副本的绝对路径 `path`。纯文本提交省略整个字段。副本取自本次实际提交的字节，忽略来源路径、文件名、历史和提及扩展内容。Hook 沿用原有执行权限，可在执行期间读取副本。最后一个同步或后台 Hook 释放输入时清理该批副本。解码或写入失败的项携带 `unavailable: true` 并省略路径，其他附件继续交付。
+
 - `McpCatalog`（`mcp/mcp_hub.rs`）：`search`/`get`/`install`，MCP 商店。**仅宿主注入**
   （`BuiltinsOptions::mcp_catalog`）——引擎不内置任何商店端点或客户端。
 - `McpAuthorizeHandler`、`McpElicitationPresenter`、`OAuthClientProvider`：MCP 侧

@@ -137,6 +137,117 @@ fn hook_notices_in_history(history: &[Message]) -> Vec<(String, String)> {
         .collect()
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn user_prompt_submit_reads_only_current_submission_files() {
+    use klaus_agent_core::engine::session::UserContentPart;
+    let dir = context_fixture::tempdir().unwrap();
+    let cwd = dir.path().to_string_lossy().into_owned();
+    let sessions = dir.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let store = Arc::new(JsonlSessionStore::new(JsonlSessionStoreOptions {
+        dir: Some(sessions.to_string_lossy().into_owned()),
+        archive_dir: None,
+    }));
+    let process = RuntimeProcessContext::initialize(process_supervisor()).unwrap();
+    let mut opts = agent_options(process);
+    opts.provider = Arc::new(RecordingProvider::new(Default::default()));
+    let agent = Agent::new(opts);
+    let mut paths = Vec::new();
+    for pdf in ["JVBERi0xLjQK", "JVBERi0xLjcK"] {
+        let session = agent
+            .open_session(
+                store.clone(),
+                StartSessionOptions {
+                    cwd: Some(cwd.clone().into()),
+                    user_config_dir: Some(cwd.clone().into()),
+                    hooks: Some(vec![Hook {
+                        event: HookEvent::UserPromptSubmit,
+                        matcher: None,
+                        handler: HookHandler::Command {
+                            command: r#"node -e '
+const fs = require("fs");
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+const bytes = input.attachments?.map(a => fs.readFileSync(a.path, "base64"));
+fs.writeFileSync(require("path").join(input.cwd, "receipt.json"), JSON.stringify({input,bytes}));
+console.log("{}");'"#
+                                .into(),
+                            timeout_ms: Some(5000),
+                        },
+                        is_async: false,
+                    }]),
+                    system_prompt_provider: Some(Arc::new(|| Box::pin(async { Vec::new() }))),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+        let input = Input::Parts(vec![
+            UserContentPart::Text {
+                text: "inspect".into(),
+                harness_envelope: None,
+            },
+            UserContentPart::Image {
+                mime_type: "image/png".into(),
+                base64: png.into(),
+                source_path: Some("untrusted-source".into()),
+            },
+            UserContentPart::Document {
+                mime_type: "application/pdf".into(),
+                base64: pdf.into(),
+                filename: Some("../../private.pdf".into()),
+            },
+        ]);
+        let events = session
+            .run_streamed(input, TurnOptions::default())
+            .events
+            .collect::<Vec<_>>()
+            .await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, EngineEvent::TurnCompleted { .. })),
+            "{events:?}"
+        );
+        let receipt = || {
+            serde_json::from_slice::<serde_json::Value>(
+                &std::fs::read(dir.path().join("receipt.json")).unwrap(),
+            )
+            .unwrap()
+        };
+        let result = receipt();
+        assert_eq!(result["bytes"], serde_json::json!([png, pdf]));
+        let input = &result["input"];
+        assert_eq!(input["sessionId"], session.id.try_to_utf8().unwrap());
+        let mut normalized = input.clone();
+        let fields = normalized.as_object_mut().unwrap();
+        fields.remove("sessionId");
+        fields.remove("cwd");
+        for item in fields
+            .get_mut("attachments")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+        {
+            item["path"] = "<local>".into();
+        }
+        let expected: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/user-prompt-submit.json")).unwrap();
+        assert_eq!(normalized, expected);
+        for item in input["attachments"].as_array().unwrap() {
+            let path = item["path"].as_str().unwrap().to_owned();
+            assert!(!std::path::Path::new(&path).exists());
+            assert!(!paths.contains(&path));
+            paths.push(path);
+        }
+        run_collecting_notifications(&session, "plain").await;
+        let plain = receipt();
+        assert_eq!(plain["input"]["prompt"], "plain");
+        assert!(plain["input"].get("attachments").is_none());
+    }
+}
+
 #[tokio::test]
 async fn allow_with_reason_displays_and_persists_across_resume_without_entering_model_context() {
     let dir = context_fixture::tempdir().unwrap();

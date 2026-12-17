@@ -101,7 +101,7 @@ use support::*;
 use tool_dispatch::*;
 #[cfg(any(test, feature = "testing"))]
 pub use turn::query;
-pub(crate) use turn::{query_isolated, query_with_inference};
+pub(crate) use turn::{query_isolated, query_submitted, query_with_inference};
 
 // ---------------------------------------------------------------------------
 // Tuning constants.

@@ -1,0 +1,8 @@
+{
+  "event": "UserPromptSubmit",
+  "prompt": "inspect",
+  "attachments": [
+    { "type": "image", "mimeType": "image/png", "path": "<local>" },
+    { "type": "document", "mimeType": "application/pdf", "path": "<local>" }
+  ]
+}

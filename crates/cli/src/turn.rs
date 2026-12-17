@@ -942,7 +942,7 @@ impl<'a> Turn<'a> {
                 },
                 _ => McpElicitationResponse::decline(),
             },
-            _ => McpElicitationResponse::decline(),
+            _ => McpElicitationResponse::unattended_decline(),
         };
         self.engine
             .ack::<SessionResolveMcpElicitation>(wire::SessionRequestResolutionParams {

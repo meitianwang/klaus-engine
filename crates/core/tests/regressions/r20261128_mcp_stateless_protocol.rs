@@ -628,7 +628,8 @@ async fn stateless_input_required_continuation_answers_roots_and_unknown_methods
                                 "elicitationId": "elic-99",
                                 "requests": [
                                     { "jsonrpc": "2.0", "id": "r-1", "method": "roots/list" },
-                                    { "jsonrpc": "2.0", "id": 2, "method": "sampling/createMessage", "params": {} }
+                                    { "jsonrpc": "2.0", "id": 2, "method": "sampling/createMessage", "params": {} },
+                                    { "jsonrpc": "2.0", "id": 3, "method": "elicitation/create", "params": { "message": "Confirm?", "requestedSchema": { "type":"object", "properties":{} } } }
                                 ]
                             }
                         }),
@@ -637,7 +638,8 @@ async fn stateless_input_required_continuation_answers_roots_and_unknown_methods
                     assert!(!req.headers.contains_key("mcp-name"));
                     assert_eq!(req.body["params"]["elicitationId"], json!("elic-99"));
                     let responses = req.body["params"]["responses"].as_array().unwrap();
-                    assert_eq!(responses.len(), 2);
+                    assert_eq!(responses.len(), 3);
+                    assert_eq!(responses[2]["result"], json!({"action":"decline"}));
                     assert_eq!(responses[0]["id"], json!("r-1"));
                     assert_eq!(
                         responses[0]["result"]["roots"][0]["uri"],
@@ -688,8 +690,13 @@ async fn stateless_input_required_continuation_answers_roots_and_unknown_methods
         )
         .await
         .expect("stateless continuation");
+    assert!(out.content[0]
+        .text
+        .as_ref()
+        .unwrap()
+        .contains("not user authorization"));
     assert_eq!(
-        out.content[0].text.as_ref().unwrap().try_to_utf8().unwrap(),
+        out.content[1].text.as_ref().unwrap().try_to_utf8().unwrap(),
         "workspace-inspected"
     );
     client.close().await.unwrap();
