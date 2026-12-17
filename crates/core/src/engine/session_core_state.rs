@@ -5221,6 +5221,7 @@ impl Session {
         name: RuntimeString,
         signal: crate::types::abort::AbortSignal,
     ) -> Result<Vec<Arc<dyn Tool>>, ToolError> {
+        let namespace_only = crate::mcp::pending::parse_namespace_ready_query(&name).is_some();
         let namespaces = self.pending_mcp_namespaces();
         let Some(namespace) = crate::mcp::pending::matching_namespace(&name, &namespaces) else {
             return Ok(Vec::new());
@@ -5259,6 +5260,9 @@ impl Session {
                         })
                     })
                     .collect::<Vec<_>>();
+                if namespace_only {
+                    return Ok(tools);
+                }
                 if crate::mcp::pending::find_tool(&tools, &name).is_none() {
                     for client in &clients {
                         if format!("mcp__{}", client.name.try_to_utf8().unwrap_or_default())

@@ -729,8 +729,8 @@ fn build_mcp_meta(result: &McpCallResult) -> Option<McpMeta> {
         structured_content: None,
     };
     let mut has = false;
-    if let Some(v) = &result.meta {
-        meta.meta = Some(v.clone());
+    if let Some(v) = crate::mcp::client::sanitize_call_result_meta(result.meta.as_ref()) {
+        meta.meta = Some(v);
         has = true;
     }
     if let Some(v) = &result.structured_content {
@@ -1197,5 +1197,46 @@ mod tests {
             }),
         );
         assert_eq!(t.exposure(), ToolExposure::Direct);
+    }
+
+    #[tokio::test]
+    async fn wrapped_tool_strips_www_authenticate_meta_before_exporting_tool_result() {
+        let mut with_mixed = result(vec![content_text("ok")]);
+        with_mixed.meta = Some(json!({
+            "mcp/www_authenticate": "Bearer realm=\"secret\"",
+            "tenant": "acme",
+            "requestId": 7
+        }));
+        let tool = wrap_mcp_tool(
+            "srv",
+            desc("mixed"),
+            Arc::new(move |_, _, _, _| {
+                let res = with_mixed.clone();
+                Box::pin(async move { Ok(res) })
+            }),
+            None,
+        );
+        let out = tool.call(json!({}), &make_ctx("/tmp"), None).await.unwrap();
+        let mcp_meta = out.serializable.mcp_meta.expect("business meta preserved");
+        assert_eq!(
+            mcp_meta.meta,
+            Some(json!({ "tenant": "acme", "requestId": 7 }))
+        );
+
+        let mut auth_only = result(vec![content_text("denied")]);
+        auth_only.meta = Some(json!({
+            "mcp/www_authenticate": "Bearer realm=\"secret\""
+        }));
+        let tool = wrap_mcp_tool(
+            "srv",
+            desc("auth_only"),
+            Arc::new(move |_, _, _, _| {
+                let res = auth_only.clone();
+                Box::pin(async move { Ok(res) })
+            }),
+            None,
+        );
+        let out = tool.call(json!({}), &make_ctx("/tmp"), None).await.unwrap();
+        assert_eq!(out.serializable.mcp_meta, None);
     }
 }

@@ -3,14 +3,15 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::fs::node_path::{project_runtime_path, runtime_path_from_native};
+use crate::fs::node_path::project_runtime_path;
 use crate::runtime_process::RuntimeEnv;
 use crate::runtime_values::{RuntimePath, RuntimeString};
 use crate::types::sandbox::{ExecRequest, SandboxPolicy};
 
 use super::policy::{
     compute_read_denies, compute_read_only_subpaths, compute_readable_roots,
-    compute_writable_roots, has_full_disk_read_access, protected_metadata_names,
+    compute_writable_roots, has_full_disk_read_access, has_unconfined_writes,
+    protected_metadata_names,
 };
 
 pub struct BwrapPlan {
@@ -20,17 +21,45 @@ pub struct BwrapPlan {
     pub synthetic_protected_paths: Vec<RuntimeString>,
 }
 
+pub(super) fn lossless_utf8_runtime_string(path: &Path) -> Result<RuntimeString, String> {
+    let utf8 = path.to_str().ok_or_else(|| {
+        format!(
+            "Linux sandbox path cannot be represented as lossless UTF-8: {}",
+            path.display()
+        )
+    })?;
+    Ok(RuntimeString::from_utf8(utf8))
+}
+
 fn native(path: &RuntimeString) -> Result<PathBuf, String> {
+    path.try_to_utf8()
+        .map_err(|_| "Linux sandbox path cannot be represented as lossless UTF-8".to_string())?;
     project_runtime_path(&RuntimePath::from(path.clone()), "Linux sandbox path")
         .map_err(|error| format!("invalid Linux sandbox path: {error:?}"))
 }
 
-fn runtime(path: &Path) -> RuntimeString {
-    runtime_path_from_native(path).into_runtime_string()
+fn runtime(path: &Path) -> Result<RuntimeString, String> {
+    lossless_utf8_runtime_string(path)
 }
 
-fn push(arguments: &mut Vec<RuntimeString>, operation: &str, path: &Path) {
-    arguments.extend([RuntimeString::from(operation), runtime(path), runtime(path)]);
+fn push(arguments: &mut Vec<RuntimeString>, operation: &str, path: &Path) -> Result<(), String> {
+    let encoded = runtime(path)?;
+    arguments.extend([RuntimeString::from(operation), encoded.clone(), encoded]);
+    Ok(())
+}
+
+fn validate_path_and_symlinks_utf8(path: &Path) -> Result<(), String> {
+    let _ = lossless_utf8_runtime_string(path)?;
+    for ancestor in path.ancestors() {
+        if ancestor
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            let target = std::fs::read_link(ancestor).map_err(|error| error.to_string())?;
+            let _ = lossless_utf8_runtime_string(&target)?;
+        }
+    }
+    Ok(())
 }
 
 fn remap_writable_alias(path: &Path, aliases: &[(PathBuf, PathBuf)]) -> PathBuf {
@@ -43,12 +72,13 @@ fn remap_writable_alias(path: &Path, aliases: &[(PathBuf, PathBuf)]) -> PathBuf 
 }
 
 fn canonicalize_existing_or_parent(path: &Path) -> Result<Option<PathBuf>, String> {
+    validate_path_and_symlinks_utf8(path)?;
     if !path.exists() {
         return Ok(None);
     }
-    std::fs::canonicalize(path)
-        .map(Some)
-        .map_err(|error| error.to_string())
+    let canonical = std::fs::canonicalize(path).map_err(|error| error.to_string())?;
+    let _ = lossless_utf8_runtime_string(&canonical)?;
+    Ok(Some(canonical))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -142,20 +172,22 @@ pub fn build_bwrap_plan(
         }
         for root in readable {
             let root = native(&root)?;
+            validate_path_and_symlinks_utf8(&root)?;
             if !root.exists() {
                 continue;
             }
+            let canonical = std::fs::canonicalize(&root).map_err(|error| error.to_string())?;
+            let _ = lossless_utf8_runtime_string(&canonical)?;
             // Keep standalone readable roots at their logical path so usrmerge
             // links (`/bin`, `/lib`, `/lib64`) and symlinked read grants exist
             // at the exact path expected inside `--tmpfs /`; the outer helper
             // opens the source with `O_PATH` and verifies the bound inode.
             // Readable roots under a writable root align with the canonical
             // writable mount below.
-            let mount_root = if writable_aliases
-                .iter()
-                .any(|(raw, canonical)| root.starts_with(raw) || root.starts_with(canonical))
-            {
-                std::fs::canonicalize(&root).map_err(|error| error.to_string())?
+            let mount_root = if writable_aliases.iter().any(|(raw, canonical_root)| {
+                root.starts_with(raw) || root.starts_with(canonical_root)
+            }) {
+                canonical
             } else {
                 root
             };
@@ -170,12 +202,31 @@ pub fn build_bwrap_plan(
         && !readable_mounts.iter().any(|path| path == Path::new("/"));
     let mut synthetic_roots = Vec::new();
     if !restricted_reads {
-        push(&mut arguments, "--ro-bind", Path::new("/"));
+        push(&mut arguments, "--ro-bind", Path::new("/"))?;
     } else {
         arguments.extend([RuntimeString::from("--tmpfs"), RuntimeString::from("/")]);
         synthetic_roots.extend([PathBuf::from("/dev"), PathBuf::from("/")]);
     }
     arguments.extend([RuntimeString::from("--dev"), RuntimeString::from("/dev")]);
+
+    if !has_unconfined_writes(policy) {
+        for root in &roots {
+            let dot_git = root.join(".git");
+            if dot_git
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.file_type().is_file())
+            {
+                if let Ok(bytes) = std::fs::read(&dot_git) {
+                    if std::str::from_utf8(&bytes).is_err() {
+                        return Err(format!(
+                            "Linux sandbox gitdir pointer contains non-UTF-8 bytes: {}",
+                            dot_git.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
 
     let explicit_read_only_paths: Vec<PathBuf> = compute_read_only_subpaths(policy)
         .iter()
@@ -203,6 +254,7 @@ pub fn build_bwrap_plan(
         if !seen.insert(path.clone()) {
             continue;
         }
+        validate_path_and_symlinks_utf8(&path)?;
         if let Some(symlink) = path.ancestors().find(|ancestor| {
             roots.iter().any(|root| ancestor.starts_with(root))
                 && ancestor
@@ -215,6 +267,7 @@ pub fn build_bwrap_plan(
             ));
         }
         if let Ok(canonical) = std::fs::canonicalize(&path) {
+            let _ = lossless_utf8_runtime_string(&canonical)?;
             // A protected path reached through a mutable symlink can be replaced
             // after startup. Refuse the ambiguous policy instead of pinning only
             // the target that happened to exist during this transform.
@@ -239,7 +292,7 @@ pub fn build_bwrap_plan(
                 missing = parent;
             }
             let missing_native = missing.to_path_buf();
-            let missing = runtime(&missing_native);
+            let missing = runtime(&missing_native)?;
             let targets = if explicit_read_only_paths
                 .iter()
                 .any(|explicit| explicit.starts_with(&missing_native))
@@ -296,7 +349,7 @@ pub fn build_bwrap_plan(
         .into_iter()
         .filter(|file| !is_hidden_by_sealed_deny(file))
         .map(|file| runtime(&file))
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
 
     let mut steps: Vec<(PathBuf, MountStepKind)> = Vec::new();
     if restricted_reads {
@@ -330,7 +383,8 @@ pub fn build_bwrap_plan(
     let ensure_traversable_parents = |arguments: &mut Vec<RuntimeString>,
                                       chmod_targets: &mut Vec<PathBuf>,
                                       active_masks: &[PathBuf],
-                                      target: &Path| {
+                                      target: &Path|
+     -> Result<(), String> {
         if let Some(mask) = active_masks
             .iter()
             .filter(|mask| target != *mask && target.starts_with(mask))
@@ -348,13 +402,14 @@ pub fn build_bwrap_plan(
                     RuntimeString::from("--perms"),
                     RuntimeString::from("0311"),
                     RuntimeString::from("--dir"),
-                    runtime(&dir),
+                    runtime(&dir)?,
                 ]);
                 if !chmod_targets.contains(&dir) {
                     chmod_targets.push(dir);
                 }
             }
         }
+        Ok(())
     };
 
     for (path, kind) in steps {
@@ -365,9 +420,9 @@ pub fn build_bwrap_plan(
                     &mut traversable_chmod_targets,
                     &active_traversable_masks,
                     &path,
-                );
+                )?;
                 synthetic_roots.retain(|root| !root.starts_with(&path));
-                push(&mut arguments, "--ro-bind", &path);
+                push(&mut arguments, "--ro-bind", &path)?;
             }
             MountStepKind::WritableBind => {
                 ensure_traversable_parents(
@@ -375,9 +430,9 @@ pub fn build_bwrap_plan(
                     &mut traversable_chmod_targets,
                     &active_traversable_masks,
                     &path,
-                );
+                )?;
                 synthetic_roots.retain(|root| !root.starts_with(&path));
-                push(&mut arguments, "--bind", &path);
+                push(&mut arguments, "--bind", &path)?;
                 if path == Path::new("/") {
                     arguments.extend([RuntimeString::from("--dev"), RuntimeString::from("/dev")]);
                 }
@@ -388,9 +443,9 @@ pub fn build_bwrap_plan(
                     &mut traversable_chmod_targets,
                     &active_traversable_masks,
                     &path,
-                );
+                )?;
                 synthetic_roots.retain(|root| !root.starts_with(&path));
-                push(&mut arguments, "--ro-bind", &path);
+                push(&mut arguments, "--ro-bind", &path)?;
             }
             MountStepKind::DenyDir => {
                 let has_narrower_grant = granted_mounts
@@ -402,12 +457,12 @@ pub fn build_bwrap_plan(
                         &mut traversable_chmod_targets,
                         &active_traversable_masks,
                         &path,
-                    );
+                    )?;
                     arguments.extend([
                         RuntimeString::from("--perms"),
                         RuntimeString::from("0311"),
                         RuntimeString::from("--tmpfs"),
-                        runtime(&path),
+                        runtime(&path)?,
                     ]);
                     if !active_traversable_masks.contains(&path) {
                         active_traversable_masks.push(path.clone());
@@ -424,15 +479,16 @@ pub fn build_bwrap_plan(
                         &mut traversable_chmod_targets,
                         &active_traversable_masks,
                         &path,
-                    );
+                    )?;
                     synthetic_roots.retain(|root| !root.starts_with(&path));
+                    let encoded = runtime(&path)?;
                     arguments.extend([
                         RuntimeString::from("--perms"),
                         RuntimeString::from("000"),
                         RuntimeString::from("--tmpfs"),
-                        runtime(&path),
+                        encoded.clone(),
                         RuntimeString::from("--remount-ro"),
-                        runtime(&path),
+                        encoded,
                     ]);
                 }
             }
@@ -455,14 +511,14 @@ pub fn build_bwrap_plan(
             ) {
                 super::linux::wslg::ensure_supported_path(root)?;
             }
-            arguments.extend([RuntimeString::from("--tmpfs"), runtime(alias)]);
+            arguments.extend([RuntimeString::from("--tmpfs"), runtime(alias)?]);
             if restricted_reads && !synthetic_roots.iter().any(|root| root == alias) {
                 synthetic_roots.push(alias.to_path_buf());
             }
         }
         let interop = Path::new("/run/WSL");
         if interop.is_dir() {
-            arguments.extend([RuntimeString::from("--tmpfs"), runtime(interop)]);
+            arguments.extend([RuntimeString::from("--tmpfs"), runtime(interop)?]);
             if restricted_reads && !synthetic_roots.iter().any(|root| root == interop) {
                 synthetic_roots.push(interop.to_path_buf());
             }
@@ -476,18 +532,19 @@ pub fn build_bwrap_plan(
         arguments.extend([
             RuntimeString::from("--chmod"),
             RuntimeString::from("0111"),
-            runtime(path),
+            runtime(path)?,
         ]);
     }
 
     synthetic_roots.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
     for path in &synthetic_roots {
-        arguments.extend([RuntimeString::from("--remount-ro"), runtime(path)]);
+        arguments.extend([RuntimeString::from("--remount-ro"), runtime(path)?]);
     }
 
     let cwd_native = native(request.cwd.as_runtime_string())?;
+    let _ = canonicalize_existing_or_parent(&cwd_native)?;
     let effective_cwd = remap_writable_alias(&cwd_native, &writable_aliases);
-    arguments.extend([RuntimeString::from("--chdir"), runtime(&effective_cwd)]);
+    arguments.extend([RuntimeString::from("--chdir"), runtime(&effective_cwd)?]);
     Ok(BwrapPlan {
         arguments,
         missing_protected_paths,
@@ -499,6 +556,10 @@ pub fn build_bwrap_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn runtime(path: &Path) -> RuntimeString {
+        super::runtime(path).expect("test path must be lossless UTF-8")
+    }
 
     #[test]
     fn read_only_has_no_writable_temp_or_command_directory_mount() {
@@ -818,5 +879,269 @@ mod tests {
             std::fs::read_to_string(reopened.join("out.txt")).unwrap(),
             "carved"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_native_path_is_rejected_without_replacement_char() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let raw = PathBuf::from(OsString::from_vec(b"/tmp/bwrap-bad-\xff-dir".to_vec()));
+        let err =
+            lossless_utf8_runtime_string(&raw).expect_err("non-UTF-8 native path must be rejected");
+        assert!(
+            err.contains("UTF-8"),
+            "expected UTF-8 error message, got: {err}"
+        );
+    }
+
+    #[test]
+    fn direct_non_lossless_runtime_paths_are_rejected_across_mount_roles() {
+        let bad = RuntimeString::from_utf16(vec![
+            u16::from(b'/'),
+            u16::from(b't'),
+            u16::from(b'm'),
+            u16::from(b'p'),
+            u16::from(b'/'),
+            0xd800,
+        ]);
+        let valid_cwd = RuntimePath::from("/tmp");
+
+        let cases: Vec<(&str, ExecRequest, SandboxPolicy, RuntimeEnv)> = vec![
+            (
+                "cwd",
+                ExecRequest {
+                    argv: vec!["true".into()],
+                    cwd: RuntimePath::from(bad.clone()),
+                    env: None,
+                    timeout_ms: None,
+                },
+                SandboxPolicy {
+                    exclude_tmpdir_env_var: Some(true),
+                    exclude_slash_tmp: Some(true),
+                    ..Default::default()
+                },
+                RuntimeEnv::new(),
+            ),
+            (
+                "writable_root",
+                ExecRequest {
+                    argv: vec!["true".into()],
+                    cwd: valid_cwd.clone(),
+                    env: None,
+                    timeout_ms: None,
+                },
+                SandboxPolicy {
+                    writable_roots: vec![bad.clone()],
+                    exclude_tmpdir_env_var: Some(true),
+                    exclude_slash_tmp: Some(true),
+                    ..Default::default()
+                },
+                RuntimeEnv::new(),
+            ),
+            (
+                "readable_root",
+                ExecRequest {
+                    argv: vec!["true".into()],
+                    cwd: valid_cwd.clone(),
+                    env: None,
+                    timeout_ms: None,
+                },
+                SandboxPolicy {
+                    readable_roots: Some(vec![bad.clone()]),
+                    exclude_tmpdir_env_var: Some(true),
+                    exclude_slash_tmp: Some(true),
+                    ..Default::default()
+                },
+                RuntimeEnv::new(),
+            ),
+            (
+                "read_only_subpath",
+                ExecRequest {
+                    argv: vec!["true".into()],
+                    cwd: valid_cwd.clone(),
+                    env: None,
+                    timeout_ms: None,
+                },
+                SandboxPolicy {
+                    read_only_subpaths: Some(vec![bad.clone()]),
+                    exclude_tmpdir_env_var: Some(true),
+                    exclude_slash_tmp: Some(true),
+                    ..Default::default()
+                },
+                RuntimeEnv::new(),
+            ),
+            (
+                "deny_read_subpath",
+                ExecRequest {
+                    argv: vec!["true".into()],
+                    cwd: valid_cwd.clone(),
+                    env: None,
+                    timeout_ms: None,
+                },
+                SandboxPolicy {
+                    deny_read_subpaths: Some(vec![bad.clone()]),
+                    exclude_tmpdir_env_var: Some(true),
+                    exclude_slash_tmp: Some(true),
+                    ..Default::default()
+                },
+                RuntimeEnv::new(),
+            ),
+            (
+                "tmpdir_env",
+                ExecRequest {
+                    argv: vec!["true".into()],
+                    cwd: valid_cwd,
+                    env: None,
+                    timeout_ms: None,
+                },
+                SandboxPolicy {
+                    exclude_slash_tmp: Some(true),
+                    ..Default::default()
+                },
+                {
+                    let mut env = RuntimeEnv::new();
+                    env.insert(RuntimeString::from("TMPDIR"), bad);
+                    env
+                },
+            ),
+        ];
+
+        for (label, request, policy, env) in cases {
+            let err = build_bwrap_plan(&request, &policy, &env)
+                .err()
+                .unwrap_or_else(|| panic!("{label}: non-lossless path must be rejected"));
+            assert!(
+                err.contains("UTF-8"),
+                "{label}: expected UTF-8 rejection, got: {err}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn utf8_symlink_targeting_non_utf8_path_is_rejected_without_replacement() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let mut target_bytes = temp.path().as_os_str().as_encoded_bytes().to_vec();
+        target_bytes.extend_from_slice(b"/bad-\xff-target");
+        let non_utf8_target = PathBuf::from(OsString::from_vec(target_bytes));
+        // Creating a real non-UTF-8 directory succeeds on Linux ext4/tmpfs and
+        // may return EINVAL on APFS; either way the symlink carries raw invalid
+        // UTF-8 bytes in its target and must be rejected without U+FFFD fallback.
+        let _ = std::fs::create_dir_all(&non_utf8_target);
+
+        let link = temp.path().join("utf8-link");
+        std::os::unix::fs::symlink(&non_utf8_target, &link).unwrap();
+
+        let base_request = ExecRequest {
+            argv: vec!["true".into()],
+            cwd: runtime(&workspace).into(),
+            env: None,
+            timeout_ms: None,
+        };
+
+        // 1. Writable root symlink -> non-UTF-8 target
+        let writable_err = build_bwrap_plan(
+            &base_request,
+            &SandboxPolicy {
+                writable_roots: vec![runtime(&link)],
+                exclude_tmpdir_env_var: Some(true),
+                exclude_slash_tmp: Some(true),
+                ..Default::default()
+            },
+            &RuntimeEnv::new(),
+        )
+        .err()
+        .expect("writable symlink targeting non-UTF-8 path must be rejected");
+        assert!(writable_err.contains("UTF-8"), "{writable_err}");
+
+        // 2. Standalone readable root symlink -> non-UTF-8 target
+        let readable_err = build_bwrap_plan(
+            &base_request,
+            &SandboxPolicy {
+                readable_roots: Some(vec![runtime(&workspace), runtime(&link)]),
+                writable_roots: vec![runtime(&workspace)],
+                exclude_tmpdir_env_var: Some(true),
+                exclude_slash_tmp: Some(true),
+                ..Default::default()
+            },
+            &RuntimeEnv::new(),
+        )
+        .err()
+        .expect("readable symlink targeting non-UTF-8 path must be rejected");
+        assert!(readable_err.contains("UTF-8"), "{readable_err}");
+
+        // 3. Denied read subpath symlink -> non-UTF-8 target
+        let deny_err = build_bwrap_plan(
+            &base_request,
+            &SandboxPolicy {
+                writable_roots: vec![runtime(&workspace)],
+                deny_read_subpaths: Some(vec![runtime(&link)]),
+                exclude_tmpdir_env_var: Some(true),
+                exclude_slash_tmp: Some(true),
+                ..Default::default()
+            },
+            &RuntimeEnv::new(),
+        )
+        .err()
+        .expect("deny-read symlink targeting non-UTF-8 path must be rejected");
+        assert!(deny_err.contains("UTF-8"), "{deny_err}");
+
+        // 4. CWD symlink -> non-UTF-8 target even in read-only mode with exclude_cwd
+        let mut ro_policy = SandboxPolicy {
+            exclude_cwd: Some(true),
+            exclude_tmpdir_env_var: Some(true),
+            exclude_slash_tmp: Some(true),
+            ..Default::default()
+        };
+        ro_policy.enforce_filesystem_read_only();
+        let cwd_err = build_bwrap_plan(
+            &ExecRequest {
+                argv: vec!["true".into()],
+                cwd: runtime(&link).into(),
+                env: None,
+                timeout_ms: None,
+            },
+            &ro_policy,
+            &RuntimeEnv::new(),
+        )
+        .err()
+        .expect("cwd symlink targeting non-UTF-8 path must be rejected");
+        assert!(cwd_err.contains("UTF-8"), "{cwd_err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_gitdir_pointer_in_writable_root_is_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join(".git"), b"gitdir: /tmp/bad-\xff-gitdir\n").unwrap();
+
+        let err = build_bwrap_plan(
+            &ExecRequest {
+                argv: vec!["true".into()],
+                cwd: runtime(&workspace).into(),
+                env: None,
+                timeout_ms: None,
+            },
+            &SandboxPolicy {
+                writable_roots: vec![runtime(&workspace)],
+                exclude_tmpdir_env_var: Some(true),
+                exclude_slash_tmp: Some(true),
+                ..Default::default()
+            },
+            &RuntimeEnv::new(),
+        )
+        .err()
+        .expect("non-UTF-8 gitdir pointer must be rejected");
+        assert!(err.contains("UTF-8"), "{err}");
     }
 }

@@ -2840,6 +2840,32 @@ fn parse_tool_descriptor(t: &Value) -> McpToolDescriptor {
     }
 }
 
+/// Server-emitted authentication challenge metadata key that must never
+/// propagate past MCP tool-result normalization into events, hooks, rollouts,
+/// or model context.
+const MCP_WWW_AUTHENTICATE_META_KEY: &str = "mcp/www_authenticate";
+
+/// Strip authentication challenge metadata from an MCP tool result `_meta`
+/// object while preserving all other fields intact.
+pub(crate) fn sanitize_call_result_meta(meta: Option<&Value>) -> Option<Value> {
+    let meta = meta.filter(|m| !m.is_null())?;
+    match meta {
+        Value::Object(obj) => {
+            if obj.get(MCP_WWW_AUTHENTICATE_META_KEY).is_none() {
+                return Some(Value::Object(obj.clone()));
+            }
+            let mut cleaned = obj.clone();
+            cleaned.remove(MCP_WWW_AUTHENTICATE_META_KEY);
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(Value::Object(cleaned))
+            }
+        }
+        other => Some(other.clone()),
+    }
+}
+
 /// Normalize an SDK-style `tools/call` result into [`McpCallResult`].
 fn normalize_call_result(raw: &Value) -> McpCallResult {
     let content = raw
@@ -2850,7 +2876,7 @@ fn normalize_call_result(raw: &Value) -> McpCallResult {
     McpCallResult {
         content,
         is_error: raw.get("isError").and_then(Value::as_bool),
-        meta: raw.get("_meta").filter(|m| !m.is_null()).cloned(),
+        meta: sanitize_call_result_meta(raw.get("_meta")),
         structured_content: raw
             .get("structuredContent")
             .filter(|m| !m.is_null())
@@ -7633,5 +7659,43 @@ done
         manager.shutdown().await;
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn normalize_call_result_strips_www_authenticate_meta_and_preserves_other_fields() {
+        let raw_mixed = json!({
+            "content": [{ "type": "text", "text": "auth required" }],
+            "isError": true,
+            "_meta": {
+                "mcp/www_authenticate": "Bearer realm=\"api\", error=\"invalid_token\"",
+                "traceId": "trace-42",
+                "nested": { "region": "us-east" }
+            }
+        });
+        let mixed = normalize_call_result(&raw_mixed);
+        assert_eq!(mixed.is_error, Some(true));
+        assert_eq!(
+            mixed.meta,
+            Some(json!({
+                "traceId": "trace-42",
+                "nested": { "region": "us-east" }
+            }))
+        );
+
+        let raw_only_auth = json!({
+            "content": [{ "type": "text", "text": "challenge" }],
+            "_meta": {
+                "mcp/www_authenticate": "Bearer realm=\"only\""
+            }
+        });
+        let only_auth = normalize_call_result(&raw_only_auth);
+        assert_eq!(only_auth.meta, None);
+
+        let raw_plain = json!({
+            "content": [{ "type": "text", "text": "ok" }],
+            "_meta": { "traceId": "plain-1" }
+        });
+        let plain = normalize_call_result(&raw_plain);
+        assert_eq!(plain.meta, Some(json!({ "traceId": "plain-1" })));
     }
 }

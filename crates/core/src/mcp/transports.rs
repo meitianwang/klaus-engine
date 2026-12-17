@@ -54,6 +54,166 @@ const MCP_TRANSPORT_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_
 /// Time queued stderr lines get to arrive after the reader is stopped, even
 /// when a spawned descendant still holds the pipe open.
 const MCP_STDERR_DRAIN_GRACE_PERIOD: std::time::Duration = std::time::Duration::from_millis(250);
+/// Upper bound on a single newline-delimited JSON-RPC frame read from an MCP
+/// server's stdout. Generous enough for large tool responses (e.g. encoded
+/// attachments) while protecting against unbounded memory growth.
+pub(crate) const MCP_STDIO_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// Upper bound on bytes drained past `MCP_STDIO_MAX_FRAME_BYTES` while seeking
+/// the next newline on stdout before closing a runaway stream.
+const MCP_STDIO_MAX_DISCARD_BYTES: usize = 256 * 1024 * 1024;
+/// Upper bound on a single diagnostic line buffered from an MCP server's stderr.
+pub(crate) const MCP_STDIO_MAX_STDERR_LINE_BYTES: usize = 64 * 1024;
+/// Capacity threshold above which a reusable line buffer releases excess memory.
+const MCP_STDIO_BUFFER_SHRINK_THRESHOLD: usize = 64 * 1024;
+
+#[derive(Debug, PartialEq, Eq)]
+enum BoundedLineOutcome {
+    Line(Vec<u8>),
+    Oversized { prefix: Vec<u8>, total_bytes: usize },
+    OversizedDrainLimitExceeded { total_bytes: usize },
+    Eof,
+}
+
+/// Cancel-safe bounded newline-delimited reader state.
+///
+/// Keeping all accumulator and discard state on the struct ensures dropping
+/// `next_line` inside `tokio::select!` never loses buffered bytes or corrupts
+/// frame boundaries.
+struct BoundedLineState {
+    buf: Vec<u8>,
+    max_bytes: usize,
+    max_discard_bytes: Option<usize>,
+    retain_prefix: bool,
+    discarding: bool,
+    total_bytes: usize,
+    discarded_bytes: usize,
+}
+
+impl BoundedLineState {
+    fn new(max_bytes: usize, max_discard_bytes: Option<usize>, retain_prefix: bool) -> Self {
+        Self {
+            buf: Vec::new(),
+            max_bytes,
+            max_discard_bytes,
+            retain_prefix,
+            discarding: false,
+            total_bytes: 0,
+            discarded_bytes: 0,
+        }
+    }
+
+    fn reset_line(&mut self) {
+        if self.buf.capacity() > MCP_STDIO_BUFFER_SHRINK_THRESHOLD {
+            self.buf = Vec::new();
+        } else {
+            self.buf.clear();
+        }
+        self.discarding = false;
+        self.total_bytes = 0;
+        self.discarded_bytes = 0;
+    }
+
+    async fn next_line<R: tokio::io::AsyncBufRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> std::io::Result<BoundedLineOutcome> {
+        loop {
+            let available = reader.fill_buf().await?;
+            if available.is_empty() {
+                if self.discarding {
+                    let prefix = std::mem::take(&mut self.buf);
+                    let total_bytes = self.total_bytes;
+                    self.reset_line();
+                    return Ok(BoundedLineOutcome::Oversized {
+                        prefix,
+                        total_bytes,
+                    });
+                }
+                if self.buf.is_empty() {
+                    return Ok(BoundedLineOutcome::Eof);
+                }
+                let line = std::mem::take(&mut self.buf);
+                self.reset_line();
+                return Ok(BoundedLineOutcome::Line(line));
+            }
+
+            let newline_pos = available.iter().position(|&b| b == b'\n');
+            let (chunk, found_newline, consume_len) = match newline_pos {
+                Some(pos) => (&available[..pos], true, pos + 1),
+                None => (available, false, available.len()),
+            };
+
+            if self.discarding {
+                self.total_bytes = self.total_bytes.saturating_add(chunk.len());
+                self.discarded_bytes = self.discarded_bytes.saturating_add(chunk.len());
+                reader.consume(consume_len);
+                if found_newline {
+                    let prefix = std::mem::take(&mut self.buf);
+                    let total_bytes = self.total_bytes;
+                    self.reset_line();
+                    return Ok(BoundedLineOutcome::Oversized {
+                        prefix,
+                        total_bytes,
+                    });
+                }
+                if self
+                    .max_discard_bytes
+                    .is_some_and(|cap| self.discarded_bytes > cap)
+                {
+                    let total_bytes = self.total_bytes;
+                    self.reset_line();
+                    return Ok(BoundedLineOutcome::OversizedDrainLimitExceeded { total_bytes });
+                }
+                continue;
+            }
+
+            let new_total = self.total_bytes.saturating_add(chunk.len());
+            if new_total > self.max_bytes {
+                if self.retain_prefix {
+                    let remaining_keep = self.max_bytes.saturating_sub(self.buf.len());
+                    let keep_len = remaining_keep.min(chunk.len());
+                    self.buf.extend_from_slice(&chunk[..keep_len]);
+                } else if self.buf.capacity() > MCP_STDIO_BUFFER_SHRINK_THRESHOLD {
+                    self.buf = Vec::new();
+                } else {
+                    self.buf.clear();
+                }
+                self.total_bytes = new_total;
+                self.discarded_bytes = self.total_bytes.saturating_sub(self.max_bytes);
+                reader.consume(consume_len);
+
+                if found_newline {
+                    let prefix = std::mem::take(&mut self.buf);
+                    let total_bytes = self.total_bytes;
+                    self.reset_line();
+                    return Ok(BoundedLineOutcome::Oversized {
+                        prefix,
+                        total_bytes,
+                    });
+                }
+                self.discarding = true;
+                if self
+                    .max_discard_bytes
+                    .is_some_and(|cap| self.discarded_bytes > cap)
+                {
+                    let total_bytes = self.total_bytes;
+                    self.reset_line();
+                    return Ok(BoundedLineOutcome::OversizedDrainLimitExceeded { total_bytes });
+                }
+                continue;
+            }
+
+            self.buf.extend_from_slice(chunk);
+            self.total_bytes = new_total;
+            reader.consume(consume_len);
+            if found_newline {
+                let line = std::mem::take(&mut self.buf);
+                self.reset_line();
+                return Ok(BoundedLineOutcome::Line(line));
+            }
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -833,6 +993,9 @@ pub struct StdioTransport {
     close_gate: AsyncMutex<Option<McpResult<()>>>,
     pub(super) readers: tokio_util::task::TaskTracker,
     reader_stop: tokio_util::sync::CancellationToken,
+    max_stdout_frame_bytes: usize,
+    max_stdout_discard_bytes: usize,
+    max_stderr_line_bytes: usize,
 }
 
 impl StdioTransport {
@@ -858,7 +1021,23 @@ impl StdioTransport {
             close_gate: AsyncMutex::new(None),
             readers: tokio_util::task::TaskTracker::new(),
             reader_stop: tokio_util::sync::CancellationToken::new(),
+            max_stdout_frame_bytes: MCP_STDIO_MAX_FRAME_BYTES,
+            max_stdout_discard_bytes: MCP_STDIO_MAX_DISCARD_BYTES,
+            max_stderr_line_bytes: MCP_STDIO_MAX_STDERR_LINE_BYTES,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_frame_limits(
+        mut self,
+        max_stdout_frame_bytes: usize,
+        max_stdout_discard_bytes: usize,
+        max_stderr_line_bytes: usize,
+    ) -> Self {
+        self.max_stdout_frame_bytes = max_stdout_frame_bytes;
+        self.max_stdout_discard_bytes = max_stdout_discard_bytes;
+        self.max_stderr_line_bytes = max_stderr_line_bytes;
+        self
     }
 }
 
@@ -885,15 +1064,17 @@ impl Transport for StdioTransport {
             .take_stdout()
             .ok_or_else(|| McpError::new("child stdout unavailable"))?;
         // Drain stderr so a chatty child never blocks on a full pipe, keeping
-        // the lines as diagnostics. A stopped reader drains briefly and exits
-        // even when a spawned descendant still holds the pipe open.
+        // the lines as bounded diagnostics. A stopped reader drains briefly and
+        // exits even when a spawned descendant still holds the pipe open.
         if let Some(stderr) = child.take_stderr() {
             let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(());
             *self.stderr_stop.lock().unwrap() = Some(stop_tx);
             let program_name = self.command.clone();
             let reader_stop = self.reader_stop.clone();
+            let max_stderr_line_bytes = self.max_stderr_line_bytes;
             self.readers.spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
+                let mut reader = BufReader::new(stderr);
+                let mut state = BoundedLineState::new(max_stderr_line_bytes, None, true);
                 let drain_deadline = tokio::time::sleep(MCP_STDERR_DRAIN_GRACE_PERIOD);
                 tokio::pin!(drain_deadline);
                 let mut draining = false;
@@ -908,11 +1089,21 @@ impl Transport for StdioTransport {
                                 .as_mut()
                                 .reset(tokio::time::Instant::now() + MCP_STDERR_DRAIN_GRACE_PERIOD);
                         }
-                        line = lines.next_line() => match line {
-                            Ok(Some(line)) => {
+                        outcome = state.next_line(&mut reader) => match outcome {
+                            Ok(BoundedLineOutcome::Line(raw)) => {
+                                let trimmed = raw.strip_suffix(b"\r").unwrap_or(&raw);
+                                let line = String::from_utf8_lossy(trimmed);
                                 tracing::info!("MCP server stderr ({program_name}): {line}");
                             }
-                            Ok(None) => break,
+                            Ok(BoundedLineOutcome::Oversized { prefix, total_bytes }) => {
+                                let trimmed = prefix.strip_suffix(b"\r").unwrap_or(&prefix);
+                                let line = String::from_utf8_lossy(trimmed);
+                                tracing::info!(
+                                    "MCP server stderr ({program_name}): {line}... [truncated: {total_bytes} bytes exceeded {max_stderr_line_bytes}-byte limit]"
+                                );
+                            }
+                            Ok(BoundedLineOutcome::OversizedDrainLimitExceeded { .. }) => break,
+                            Ok(BoundedLineOutcome::Eof) => break,
                             Err(error) => {
                                 tracing::warn!(
                                     "failed to read MCP server stderr ({program_name}): {error}"
@@ -931,20 +1122,25 @@ impl Transport for StdioTransport {
         *self.child.lock().await = Some(child);
 
         let reader_stop = self.reader_stop.clone();
+        let max_stdout_frame_bytes = self.max_stdout_frame_bytes;
+        let max_stdout_discard_bytes = self.max_stdout_discard_bytes;
         self.readers.spawn(async move {
             let mut reader = BufReader::new(stdout);
-            let mut line = Vec::new();
+            let mut state = BoundedLineState::new(
+                max_stdout_frame_bytes,
+                Some(max_stdout_discard_bytes),
+                false,
+            );
             loop {
-                line.clear();
-                let read = tokio::select! {
+                let outcome = tokio::select! {
                     biased;
                     _ = reader_stop.cancelled() => break,
-                    read = reader.read_until(b'\n', &mut line) => read,
+                    outcome = state.next_line(&mut reader) => outcome,
                 };
-                match read {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        let line = NodeBufferUtf8::decode(&line);
+                match outcome {
+                    Ok(BoundedLineOutcome::Eof) => break,
+                    Ok(BoundedLineOutcome::Line(raw)) => {
+                        let line = NodeBufferUtf8::decode(&raw);
                         if trim_ecmascript(&line).is_empty() {
                             continue;
                         }
@@ -960,6 +1156,17 @@ impl Transport for StdioTransport {
                                 ))));
                             }
                         }
+                    }
+                    Ok(BoundedLineOutcome::Oversized { total_bytes, .. }) => {
+                        let _ = sink.send(TransportEvent::Error(McpError::new(format!(
+                            "MCP stdio frame exceeded maximum size ({max_stdout_frame_bytes} bytes, received {total_bytes} bytes); frame discarded"
+                        ))));
+                    }
+                    Ok(BoundedLineOutcome::OversizedDrainLimitExceeded { total_bytes }) => {
+                        let _ = sink.send(TransportEvent::Error(McpError::new(format!(
+                            "MCP stdio frame exceeded maximum size ({max_stdout_frame_bytes} bytes) and discard limit ({max_stdout_discard_bytes} bytes, received {total_bytes} bytes); closing stream"
+                        ))));
+                        break;
                     }
                     Err(e) => {
                         let _ = sink.send(TransportEvent::Error(McpError::new(format!(
@@ -2000,5 +2207,229 @@ mod tests {
         let (tx2, _r2) = mpsc::unbounded_channel();
         a.start(tx1).await.unwrap();
         assert!(a.start(tx2).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn bounded_line_reader_drains_oversized_line_and_recovers_next_frame() {
+        let exact = "a".repeat(32);
+        let oversized = "SECRET_TOKEN_".to_string() + &"x".repeat(200);
+        let next = r#"{"jsonrpc":"2.0","id":2,"result":{"ok":true}}"#;
+        let stream = format!("{exact}\n{oversized}\n{next}\n");
+        let mut reader = BufReader::with_capacity(7, std::io::Cursor::new(stream.into_bytes()));
+        let mut state = BoundedLineState::new(64, Some(1024), false);
+
+        assert_eq!(
+            state.next_line(&mut reader).await.unwrap(),
+            BoundedLineOutcome::Line(exact.into_bytes())
+        );
+        assert_eq!(
+            state.next_line(&mut reader).await.unwrap(),
+            BoundedLineOutcome::Oversized {
+                prefix: Vec::new(),
+                total_bytes: oversized.len(),
+            }
+        );
+        assert_eq!(
+            state.next_line(&mut reader).await.unwrap(),
+            BoundedLineOutcome::Line(next.as_bytes().to_vec())
+        );
+        assert_eq!(
+            state.next_line(&mut reader).await.unwrap(),
+            BoundedLineOutcome::Eof
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_line_reader_truncates_stderr_prefix_and_drains_large_line() {
+        let oversized_len = 2 * 1024 * 1024;
+        let mut stream = Vec::with_capacity(oversized_len + 32);
+        stream.extend_from_slice(b"stderr-head-");
+        stream.resize(oversized_len, b'z');
+        stream.push(b'\n');
+        stream.extend_from_slice(b"after-oversized\n");
+
+        let mut reader = BufReader::with_capacity(4096, std::io::Cursor::new(stream));
+        let mut state = BoundedLineState::new(128, None, true);
+
+        match state.next_line(&mut reader).await.unwrap() {
+            BoundedLineOutcome::Oversized {
+                prefix,
+                total_bytes,
+            } => {
+                assert_eq!(prefix.len(), 128);
+                assert!(prefix.starts_with(b"stderr-head-"));
+                assert_eq!(total_bytes, oversized_len);
+            }
+            other => panic!("expected oversized stderr line, got {other:?}"),
+        }
+        assert_eq!(
+            state.next_line(&mut reader).await.unwrap(),
+            BoundedLineOutcome::Line(b"after-oversized".to_vec())
+        );
+        assert_eq!(
+            state.next_line(&mut reader).await.unwrap(),
+            BoundedLineOutcome::Eof
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_transport_drops_oversized_stdout_frame_without_leaking_payload_and_keeps_connection_alive(
+    ) {
+        let script = r#"
+            pad=$(printf '%0300d' 0)
+            printf '{"jsonrpc":"2.0","id":1,"result":{"secret":"Bearer super-secret-auth-token-999","pad":"%s"}}\n' "$pad"
+            printf '{"jsonrpc":"2.0","id":2,"result":{"ok":true}}\n'
+        "#;
+        let transport = StdioTransport::new(
+            crate::runtime_process::test_runtime_process_context(),
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), script.to_string()],
+            None,
+        )
+        .with_frame_limits(256, 4096, 128);
+        let (sink, mut events) = mpsc::unbounded_channel();
+        transport.start(sink).await.expect("start stdio transport");
+
+        let first = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("oversized error deadline")
+            .expect("oversized error event");
+        match first {
+            TransportEvent::Error(err) => {
+                let msg = err.message.try_to_utf8().unwrap();
+                assert!(
+                    msg.contains("exceeded maximum size"),
+                    "unexpected msg: {msg}"
+                );
+                assert!(
+                    !msg.contains("super-secret-auth-token-999") && !msg.contains("Bearer"),
+                    "oversized frame error must not echo payload: {msg}"
+                );
+            }
+            other => panic!("expected TransportEvent::Error for oversized frame, got {other:?}"),
+        }
+
+        let second = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("follow-up response deadline")
+            .expect("follow-up response event");
+        match second {
+            TransportEvent::Message(msg) => {
+                assert_eq!(
+                    msg,
+                    json!({ "jsonrpc": "2.0", "id": 2, "result": { "ok": true } })
+                );
+            }
+            other => panic!("expected follow-up valid JSON-RPC frame, got {other:?}"),
+        }
+        transport.close().await.expect("close stdio transport");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_transport_accepts_large_valid_response_under_default_limit() {
+        let payload_len = 2 * 1024 * 1024;
+        let script = format!(
+            "printf '{{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{{\"blob\":\"'; dd if=/dev/zero bs=1024 count={} 2>/dev/null | tr '\\0' 'a'; printf '\"}}}}\\n'",
+            payload_len / 1024
+        );
+        let transport = StdioTransport::new(
+            crate::runtime_process::test_runtime_process_context(),
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), script],
+            None,
+        );
+        let (sink, mut events) = mpsc::unbounded_channel();
+        transport.start(sink).await.expect("start stdio transport");
+
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("large frame deadline")
+            .expect("large frame event");
+        match event {
+            TransportEvent::Message(msg) => {
+                assert_eq!(msg["id"], json!(9));
+                let blob = msg["result"]["blob"].as_str().unwrap();
+                assert_eq!(blob.len_utf16(), payload_len);
+            }
+            other => panic!("expected large valid frame to succeed, got {other:?}"),
+        }
+        transport.close().await.expect("close stdio transport");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_transport_closes_stream_when_oversized_frame_exceeds_discard_limit() {
+        let script = "printf 'SECRET_UNTERMINATED_'; dd if=/dev/zero bs=512 count=4 2>/dev/null | tr '\\0' 'x'";
+        let transport = StdioTransport::new(
+            crate::runtime_process::test_runtime_process_context(),
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), script.to_string()],
+            None,
+        )
+        .with_frame_limits(64, 256, 64);
+        let (sink, mut events) = mpsc::unbounded_channel();
+        transport.start(sink).await.expect("start stdio transport");
+
+        let first = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("discard-limit error deadline")
+            .expect("discard-limit error event");
+        match first {
+            TransportEvent::Error(err) => {
+                let msg = err.message.try_to_utf8().unwrap();
+                assert!(msg.contains("discard limit"), "unexpected msg: {msg}");
+                assert!(
+                    !msg.contains("SECRET_UNTERMINATED_"),
+                    "error must not echo payload: {msg}"
+                );
+            }
+            other => panic!("expected discard-limit TransportEvent::Error, got {other:?}"),
+        }
+
+        let second = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .expect("stream close deadline")
+            .expect("stream close event");
+        assert!(
+            matches!(second, TransportEvent::Close),
+            "expected TransportEvent::Close after discard limit, got {second:?}"
+        );
+        transport.close().await.expect("close stdio transport");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_transport_handles_oversized_stderr_line_without_blocking_stdout() {
+        let script = r#"
+            dd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\0' 'e' >&2
+            printf '\nshort-stderr\n' >&2
+            printf '{"jsonrpc":"2.0","id":15,"result":{"status":"alive"}}\n'
+        "#;
+        let transport = StdioTransport::new(
+            crate::runtime_process::test_runtime_process_context(),
+            "/bin/sh".to_string(),
+            vec!["-c".to_string(), script.to_string()],
+            None,
+        )
+        .with_frame_limits(4096, 8192, 64);
+        let (sink, mut events) = mpsc::unbounded_channel();
+        transport.start(sink).await.expect("start stdio transport");
+
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("stdout response after oversized stderr deadline")
+            .expect("stdout response event");
+        match event {
+            TransportEvent::Message(msg) => {
+                assert_eq!(
+                    msg,
+                    json!({ "jsonrpc": "2.0", "id": 15, "result": { "status": "alive" } })
+                );
+            }
+            other => panic!("expected stdout response after oversized stderr, got {other:?}"),
+        }
+        transport.close().await.expect("close stdio transport");
     }
 }

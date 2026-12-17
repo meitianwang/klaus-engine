@@ -31,6 +31,22 @@ fn normalized_segments(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// Format a namespace-readiness lookup token for `await_tool` when waiting for
+/// a pending namespace's tools to arrive without naming one specific tool.
+pub fn namespace_ready_query(namespace: &RuntimeString) -> RuntimeString {
+    namespace.concat(&RuntimeString::from("__"))
+}
+
+/// Extract the declared namespace name if `query` is a namespace-readiness token.
+pub fn parse_namespace_ready_query(query: &RuntimeString) -> Option<RuntimeString> {
+    let utf8 = query.try_to_utf8().ok()?;
+    let namespace = utf8.strip_suffix("__")?;
+    if namespace.is_empty() {
+        return None;
+    }
+    Some(RuntimeString::from(namespace))
+}
+
 /// Match complete namespace segments, choosing the longest declared prefix.
 /// A similar name in another server is never a fallback routing destination.
 pub fn matching_namespace<'a>(
@@ -216,5 +232,42 @@ mod tests {
                 .name(),
             "mcp__foo_bar__read"
         );
+    }
+
+    #[test]
+    fn namespace_ready_query_matches_its_own_namespace_only() {
+        let namespaces = vec![
+            PendingMcpNamespace {
+                name: "mcp__docs".into(),
+                pending: true,
+                failure: None,
+            },
+            PendingMcpNamespace {
+                name: "mcp__docs__archive".into(),
+                pending: true,
+                failure: None,
+            },
+        ];
+        let docs_token = namespace_ready_query(&"mcp__docs".into());
+        assert_eq!(
+            parse_namespace_ready_query(&docs_token),
+            Some("mcp__docs".into())
+        );
+        assert_eq!(
+            matching_namespace(&docs_token, &namespaces).unwrap().name,
+            "mcp__docs"
+        );
+        let archive_token = namespace_ready_query(&"mcp__docs__archive".into());
+        assert_eq!(
+            parse_namespace_ready_query(&archive_token),
+            Some("mcp__docs__archive".into())
+        );
+        assert_eq!(
+            matching_namespace(&archive_token, &namespaces)
+                .unwrap()
+                .name,
+            "mcp__docs__archive"
+        );
+        assert_eq!(parse_namespace_ready_query(&"mcp__docs__read".into()), None);
     }
 }

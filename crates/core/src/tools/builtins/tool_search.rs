@@ -7,8 +7,10 @@
 //! initial prompt small.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::stream::{FuturesUnordered, StreamExt};
 use serde_json::json;
 
 use crate::runtime_values::{
@@ -32,6 +34,10 @@ const QUERY_MAX_BYTES: usize = 16_384;
 const QUERY_MAX_WORDS: usize = 32;
 /// Ceiling on names in one `select:` list.
 const SELECT_MAX_NAMES: usize = 64;
+/// Bounded wait budget for pending MCP servers during a natural-language
+/// keyword search, so slow-starting servers can contribute tools without
+/// blocking routine searches indefinitely.
+const DEFAULT_PENDING_KEYWORD_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Total serialized-definition budget for one search result. Keyword hits
 /// shrink by whole items (lowest relevance first) to fit; an exact refetch
 /// that cannot fit returns an explicit error instead of a truncated schema.
@@ -90,6 +96,7 @@ fn build_input_schema(default_max_results: usize) -> JsonSchema {
 pub struct ToolSearchTool {
     input_schema: JsonSchema,
     max_results: usize,
+    pending_wait_timeout: Duration,
 }
 
 impl ToolSearchTool {
@@ -97,6 +104,16 @@ impl ToolSearchTool {
         ToolSearchTool {
             input_schema: build_input_schema(max_results),
             max_results,
+            pending_wait_timeout: DEFAULT_PENDING_KEYWORD_WAIT_TIMEOUT,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_pending_wait_timeout(max_results: usize, pending_wait_timeout: Duration) -> Self {
+        ToolSearchTool {
+            input_schema: build_input_schema(max_results),
+            max_results,
+            pending_wait_timeout,
         }
     }
 }
@@ -1188,6 +1205,46 @@ pub(crate) fn project_search_result_text(output: &Json) -> Option<RuntimeString>
     Some(text)
 }
 
+async fn await_pending_namespaces_bounded(
+    wait: &crate::types::tool::AwaitToolFn,
+    pending_namespaces: &[RuntimeString],
+    timeout: Duration,
+    signal: &crate::types::abort::AbortSignal,
+) -> Result<(), ToolError> {
+    if signal.is_cancelled() {
+        return Err(ToolError::new("Tool search cancelled"));
+    }
+    let mut pending_waits: FuturesUnordered<_> = pending_namespaces
+        .iter()
+        .map(|namespace| {
+            let query = crate::mcp::pending::namespace_ready_query(namespace);
+            wait(query)
+        })
+        .collect();
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    while !pending_waits.is_empty() {
+        tokio::select! {
+            biased;
+            _ = signal.cancelled() => {
+                return Err(ToolError::new("Tool search cancelled"));
+            }
+            _ = &mut deadline => {
+                break;
+            }
+            outcome = pending_waits.next() => {
+                match outcome {
+                    // A slow or failed MCP server degrades gracefully so
+                    // keyword search still returns already-available tools.
+                    Some(Ok(_)) | Some(Err(_)) => {}
+                    None => break,
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl Tool for ToolSearchTool {
     fn static_name(&self) -> &str {
@@ -1245,12 +1302,32 @@ impl Tool for ToolSearchTool {
         if let (Some(wait), Some(query)) =
             (&ctx.await_tool, input.get("query").and_then(Json::as_str))
         {
-            let names = parse_select_query(query).unwrap_or_else(|| vec![query.clone()]);
-            for name in names {
-                if ctx.pending_namespaces.as_ref().is_some_and(|list| {
-                    crate::mcp::pending::matching_namespace(&name, &list()).is_some()
-                }) {
-                    let _ = wait(name).await?;
+            if let Some(names) = parse_select_query(query) {
+                for name in names {
+                    if ctx.pending_namespaces.as_ref().is_some_and(|list| {
+                        crate::mcp::pending::matching_namespace(&name, &list()).is_some()
+                    }) {
+                        let _ = wait(name).await?;
+                    }
+                }
+            } else if ctx.pending_namespaces.as_ref().is_some_and(|list| {
+                crate::mcp::pending::matching_namespace(query, &list()).is_some()
+            }) {
+                let _ = wait(query.clone()).await?;
+            } else if let Some(list) = &ctx.pending_namespaces {
+                let pending: Vec<RuntimeString> = list()
+                    .into_iter()
+                    .filter(|entry| entry.pending && entry.failure.is_none())
+                    .map(|entry| entry.name)
+                    .collect();
+                if !pending.is_empty() {
+                    await_pending_namespaces_bounded(
+                        wait,
+                        &pending,
+                        self.pending_wait_timeout,
+                        &ctx.signal,
+                    )
+                    .await?;
                 }
             }
         }
@@ -3716,5 +3793,236 @@ mod tests {
             bridged.serializable.extra_user_blocks,
             Some(vec![attachment_expected])
         );
+    }
+
+    #[tokio::test]
+    async fn keyword_search_briefly_waits_for_pending_mcp_and_matches_newly_registered_tool() {
+        let catalog = Arc::new(std::sync::Mutex::new(vec![entry(
+            "local_notes",
+            "Read and edit local markdown notes",
+            ToolExposure::Deferred,
+        )]));
+        let surfaced = Arc::new(std::sync::Mutex::new(Vec::<RuntimeString>::new()));
+        let awaited_queries = Arc::new(std::sync::Mutex::new(Vec::<RuntimeString>::new()));
+
+        let mut ctx = mk_ctx();
+        let catalog_read = Arc::clone(&catalog);
+        ctx.tool_catalog = Some(Box::new(move || catalog_read.lock().unwrap().clone()));
+        let surfaced_write = Arc::clone(&surfaced);
+        ctx.surface_tools = Some(Box::new(move |names| {
+            let surfaced_write = Arc::clone(&surfaced_write);
+            Box::pin(async move {
+                surfaced_write.lock().unwrap().extend(names);
+                Ok(())
+            })
+        }));
+        ctx.pending_namespaces = Some(Box::new(|| {
+            vec![crate::mcp::pending::PendingMcpNamespace {
+                name: rs("mcp__calendar"),
+                pending: true,
+                failure: None,
+            }]
+        }));
+        let catalog_write = Arc::clone(&catalog);
+        let awaited_write = Arc::clone(&awaited_queries);
+        ctx.await_tool = Some(Arc::new(move |query| {
+            let catalog_write = Arc::clone(&catalog_write);
+            let awaited_write = Arc::clone(&awaited_write);
+            Box::pin(async move {
+                awaited_write.lock().unwrap().push(query);
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                catalog_write.lock().unwrap().push(entry(
+                    "mcp__calendar__create_event",
+                    "Schedule a calendar meeting and invite attendees",
+                    ToolExposure::Deferred,
+                ));
+                Ok(Vec::new())
+            })
+        }));
+
+        let tool: Arc<dyn Tool> = Arc::new(ToolSearchTool::with_pending_wait_timeout(
+            5,
+            Duration::from_secs(2),
+        ));
+        let res = call_search(&tool, &ctx, rjson!({ "query": "calendar meeting" })).await;
+        assert_eq!(
+            *awaited_queries.lock().unwrap(),
+            vec![rs("mcp__calendar__")]
+        );
+        assert!(
+            res.serializable.output["matched"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|value| value == &rjson!("mcp__calendar__create_event")),
+            "expected newly registered MCP tool in search results: {:?}",
+            res.serializable.output
+        );
+        assert!(surfaced
+            .lock()
+            .unwrap()
+            .contains(&rs("mcp__calendar__create_event")));
+    }
+
+    #[tokio::test]
+    async fn keyword_search_times_out_slow_pending_mcp_and_returns_available_results() {
+        let catalog = Arc::new(std::sync::Mutex::new(vec![entry(
+            "local_calendar_helper",
+            "Format calendar dates locally",
+            ToolExposure::Deferred,
+        )]));
+        let mut ctx = mk_ctx();
+        let catalog_read = Arc::clone(&catalog);
+        ctx.tool_catalog = Some(Box::new(move || catalog_read.lock().unwrap().clone()));
+        ctx.surface_tools = Some(Box::new(|_| Box::pin(async { Ok(()) })));
+        ctx.pending_namespaces = Some(Box::new(|| {
+            vec![
+                crate::mcp::pending::PendingMcpNamespace {
+                    name: rs("mcp__fast_cal"),
+                    pending: true,
+                    failure: None,
+                },
+                crate::mcp::pending::PendingMcpNamespace {
+                    name: rs("mcp__hung_cal"),
+                    pending: true,
+                    failure: None,
+                },
+            ]
+        }));
+        let catalog_write = Arc::clone(&catalog);
+        ctx.await_tool = Some(Arc::new(move |query| {
+            let catalog_write = Arc::clone(&catalog_write);
+            Box::pin(async move {
+                if query == rs("mcp__fast_cal__") {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    catalog_write.lock().unwrap().push(entry(
+                        "mcp__fast_cal__list_events",
+                        "List calendar events from fast server",
+                        ToolExposure::Deferred,
+                    ));
+                } else {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+                Ok(Vec::new())
+            })
+        }));
+
+        let tool: Arc<dyn Tool> = Arc::new(ToolSearchTool::with_pending_wait_timeout(
+            5,
+            Duration::from_millis(100),
+        ));
+        let started = tokio::time::Instant::now();
+        let res = call_search(&tool, &ctx, rjson!({ "query": "calendar" })).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "bounded wait hung past short timeout: {:?}",
+            started.elapsed()
+        );
+        let matched = res.serializable.output["matched"].as_array().unwrap();
+        assert!(
+            matched
+                .iter()
+                .any(|value| value == &rjson!("local_calendar_helper")),
+            "existing tool must still be returned: {matched:?}"
+        );
+        assert!(
+            matched
+                .iter()
+                .any(|value| value == &rjson!("mcp__fast_cal__list_events")),
+            "settled sibling MCP tool must be returned after timeout: {matched:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn keyword_search_pending_mcp_wait_aborts_immediately_on_cancel() {
+        let mut ctx = mk_ctx();
+        let signal = ctx.signal.clone();
+        ctx.tool_catalog = Some(Box::new(Vec::new));
+        ctx.surface_tools = Some(Box::new(|_| Box::pin(async { Ok(()) })));
+        ctx.pending_namespaces = Some(Box::new(|| {
+            vec![crate::mcp::pending::PendingMcpNamespace {
+                name: rs("mcp__slow"),
+                pending: true,
+                failure: None,
+            }]
+        }));
+        ctx.await_tool = Some(Arc::new(|_| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok(Vec::new())
+            })
+        }));
+
+        let cancel_handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            signal.cancel();
+        });
+
+        let tool: Arc<dyn Tool> = Arc::new(ToolSearchTool::with_pending_wait_timeout(
+            5,
+            Duration::from_secs(5),
+        ));
+        let started = tokio::time::Instant::now();
+        let err = tool
+            .call(rjson!({ "query": "slow capability" }), &ctx, None)
+            .await
+            .err()
+            .expect("cancelled keyword search must abort wait");
+        cancel_handle.await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "cancel signal did not interrupt wait promptly: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            err.message.try_to_utf8().unwrap().contains("cancelled"),
+            "unexpected cancel error: {:?}",
+            err.message
+        );
+    }
+
+    #[tokio::test]
+    async fn keyword_search_skips_wait_when_only_failed_mcp_or_builtin_select() {
+        let wait_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut ctx = mk_ctx();
+        ctx.tool_catalog = Some(Box::new(|| {
+            vec![entry(
+                "local_tool",
+                "Local utility tool",
+                ToolExposure::Deferred,
+            )]
+        }));
+        ctx.surface_tools = Some(Box::new(|_| Box::pin(async { Ok(()) })));
+        ctx.pending_namespaces = Some(Box::new(|| {
+            vec![crate::mcp::pending::PendingMcpNamespace {
+                name: rs("mcp__broken"),
+                pending: false,
+                failure: Some(rs("connection refused")),
+            }]
+        }));
+        let wait_counter = Arc::clone(&wait_calls);
+        ctx.await_tool = Some(Arc::new(move |_| {
+            wait_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(Vec::new()) })
+        }));
+
+        let tool: Arc<dyn Tool> = Arc::new(ToolSearchTool::with_pending_wait_timeout(
+            5,
+            Duration::from_secs(2),
+        ));
+        let _ = call_search(&tool, &ctx, rjson!({ "query": "utility" })).await;
+        assert_eq!(wait_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Even with a pending MCP namespace, explicit select of a builtin tool
+        // must not incur the natural-language pending wait.
+        ctx.pending_namespaces = Some(Box::new(|| {
+            vec![crate::mcp::pending::PendingMcpNamespace {
+                name: rs("mcp__slow"),
+                pending: true,
+                failure: None,
+            }]
+        }));
+        let _ = call_search(&tool, &ctx, rjson!({ "query": "select:local_tool" })).await;
+        assert_eq!(wait_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }

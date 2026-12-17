@@ -23,6 +23,18 @@ fn helper_executable() -> Result<std::path::PathBuf, String> {
     }
 }
 
+fn resolve_helper_runtime_path(
+    path: &std::path::Path,
+) -> Result<crate::runtime_values::RuntimePath, String> {
+    super::bubblewrap::lossless_utf8_runtime_string(path)
+        .map(crate::runtime_values::RuntimePath::from)
+}
+
+fn helper_executable_runtime_path() -> Result<crate::runtime_values::RuntimePath, String> {
+    let path = helper_executable()?;
+    resolve_helper_runtime_path(&path)
+}
+
 #[derive(Debug, Default)]
 pub struct LinuxSandbox {
     use_legacy_landlock: bool,
@@ -50,7 +62,7 @@ impl SandboxBackend for LinuxSandbox {
         cfg!(all(
             target_os = "linux",
             any(target_arch = "x86_64", target_arch = "aarch64")
-        )) && helper_executable().is_ok()
+        )) && helper_executable_runtime_path().is_ok()
     }
 
     fn transform(&self, request: &ExecRequest, policy: &SandboxPolicy) -> SpawnSpec {
@@ -58,8 +70,7 @@ impl SandboxBackend for LinuxSandbox {
         let empty = Default::default();
         let environment =
             super::process::scrub_env(&environment, request.env.as_ref().unwrap_or(&empty));
-        let executable = helper_executable()
-            .map(|path| crate::fs::node_path::runtime_path_from_native(&path))
+        let executable = helper_executable_runtime_path()
             .unwrap_or_else(|error| panic!("resolve sandbox executable: {error}"));
         if self.use_legacy_landlock {
             return SpawnSpec {
@@ -71,7 +82,7 @@ impl SandboxBackend for LinuxSandbox {
         }
         let plan = super::bubblewrap::build_bwrap_plan(request, policy, &environment);
         let mut arguments = vec![RuntimeString::from(BWRAP)];
-        match plan {
+        let spawn_cwd = match plan {
             Ok(plan) => {
                 for path in plan.missing_protected_paths {
                     arguments.extend([RuntimeString::from("--protect-missing"), path]);
@@ -105,15 +116,21 @@ impl SandboxBackend for LinuxSandbox {
                 }
                 arguments.push(RuntimeString::from("--"));
                 arguments.extend(request.argv.iter().cloned());
+                request.cwd.clone()
             }
             Err(error) => {
                 arguments.extend([RuntimeString::from("--fail"), RuntimeString::from(error)]);
+                if request.cwd.as_runtime_string().try_to_utf8().is_ok() {
+                    request.cwd.clone()
+                } else {
+                    crate::runtime_values::RuntimePath::from("/")
+                }
             }
-        }
+        };
         SpawnSpec {
             file: executable.into_runtime_string(),
             args: arguments,
-            cwd: request.cwd.clone(),
+            cwd: spawn_cwd,
             env: environment,
         }
     }
@@ -215,5 +232,26 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "--full-filesystem-write"));
         assert!(!args.iter().any(|arg| arg == BWRAP));
         assert_eq!(&args[args.len() - 3..], request.argv.as_slice());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_runtime_path_rejects_non_utf8_bytes() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        use std::path::PathBuf;
+
+        let bad = PathBuf::from(OsString::from_vec(
+            b"/opt/klaus-\xff/klaus-sandbox-linux".to_vec(),
+        ));
+        let err =
+            resolve_helper_runtime_path(&bad).expect_err("non-UTF-8 helper path must be rejected");
+        assert!(err.contains("UTF-8"), "{err}");
+
+        let ok = PathBuf::from("/opt/klaus/klaus-sandbox-linux");
+        assert_eq!(
+            resolve_helper_runtime_path(&ok).unwrap(),
+            crate::runtime_values::RuntimePath::from("/opt/klaus/klaus-sandbox-linux")
+        );
     }
 }
