@@ -4394,34 +4394,40 @@ impl Session {
 /// Exclusive, cancellable admission for host-triggered history replacement.
 pub(crate) struct ManualCompactionLease<'a> {
     session: &'a Session,
-    generation: u64,
+    pub(crate) generation: u64,
     pub(crate) signal: CancellationToken,
     _maintenance: super::MaintenanceAdmissionGuard,
 }
 
 impl<'a> ManualCompactionLease<'a> {
     pub(crate) fn acquire(session: &'a Session) -> Result<Self, String> {
+        Self::acquire_for(session, "compact")
+    }
+
+    pub(crate) fn acquire_for(session: &'a Session, operation: &str) -> Result<Self, String> {
         let maintenance = session
             .maintenance_admission
             .begin()
-            .ok_or_else(|| "cannot compact a closing session".to_owned())?;
+            .ok_or_else(|| format!("cannot {operation} a closing session"))?;
         session.cancel_cache_keepalive();
         let mut stack = session.turn.active_stack.lock_recover();
         if session.lifecycle.is_disposed() {
-            return Err("cannot compact a disposed session".to_owned());
+            return Err(format!("cannot {operation} a disposed session"));
         }
         if !stack.is_empty() {
             return Err(if stack.iter().any(|turn| turn.exclusive) {
-                "cannot compact while another operation is in progress"
+                format!("cannot {operation} while another operation is in progress")
             } else {
-                "cannot compact while a turn is in progress"
-            }
-            .to_owned());
+                format!("cannot {operation} while a turn is in progress")
+            });
         }
-        let generation = session
-            .turn
-            .reserve_generation()
-            .ok_or_else(|| "compaction admission counter is exhausted".to_owned())?;
+        let generation = session.turn.reserve_generation().ok_or_else(|| {
+            if operation == "compact" {
+                "compaction admission counter is exhausted".to_owned()
+            } else {
+                "turn admission counter is exhausted".to_owned()
+            }
+        })?;
         let signal = CancellationToken::new();
         stack.push(ActiveTurnState {
             exclusive: true,

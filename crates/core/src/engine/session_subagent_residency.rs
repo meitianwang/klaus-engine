@@ -91,6 +91,7 @@ impl Session {
         let (response, accepted) = tokio::sync::oneshot::channel();
         let runtime = self.ordinary_runtime();
         let admission = Arc::new(OrdinaryCreationAdmission {
+            owners: Default::default(),
             response: Mutex::new(Some(response)),
             slot: Mutex::new(Some(slot)),
             committed: AtomicBool::new(false),
@@ -103,9 +104,14 @@ impl Session {
             observable: opts.memory_dir.is_none(),
             cleanup_token: Mutex::new(Some(runtime.pending_cleanup.token())),
         });
-        runtime.state.lock_recover().workers.insert(
+        let mut state = runtime.state.lock_recover();
+        if state.removed(spawn_turn_id.as_ref(), parent_agent_id.as_ref()) {
+            return Err("The spawning turn was rewound.".into());
+        }
+        state.workers.insert(
             id.clone(),
             OrdinaryWorker {
+                owners: admission.owners.clone(),
                 orchestration_guard: None,
                 committed: false,
                 loaded: Some(Arc::new(tokio::sync::RwLock::new(()))),
@@ -590,6 +596,9 @@ impl Session {
                 .workers
                 .get_mut(id)
                 .ok_or_else(|| RuntimeString::from("Missing pending sub-agent."))?;
+            if worker.abort.is_cancelled() {
+                return Err("Sub-agent creation was cancelled.".into());
+            }
             worker.committed = true;
             let name = worker
                 .snapshot

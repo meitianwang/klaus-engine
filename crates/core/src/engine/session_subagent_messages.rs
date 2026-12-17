@@ -174,6 +174,8 @@ struct OrdinaryBindings {
 }
 
 struct OrdinaryWorker {
+    owners: tokio_util::task::TaskTracker,
+
     orchestration_guard:
         Option<Arc<crate::tools::builtins::orchestrate::OrchestratedExecutionGuard>>,
     committed: bool,
@@ -283,12 +285,21 @@ async fn settle_cancellation_receipts(
 
 #[derive(Default)]
 struct OrdinaryState {
+    removed_turns: HashSet<RuntimeString>,
+    removed_agents: HashSet<String>,
     workers: HashMap<String, OrdinaryWorker>,
     // Bindings are never removed or reassigned: an old name cannot silently address a new worker.
     names: HashMap<RuntimeString, HashSet<String>>,
     next_message: u64,
     processing_message: u64,
     cancellation_epoch: u64,
+}
+
+impl OrdinaryState {
+    fn removed(&self, turn: Option<&RuntimeString>, parent: Option<&String>) -> bool {
+        turn.is_some_and(|id| self.removed_turns.contains(id))
+            || parent.is_some_and(|id| self.removed_agents.contains(id))
+    }
 }
 
 #[derive(Default)]
@@ -310,6 +321,8 @@ pub(crate) struct OrdinarySubagentRuntime {
 
 /// Creation is accepted only after the child's durable initial input is ready.
 pub(crate) struct OrdinaryCreationAdmission {
+    owners: tokio_util::task::TaskTracker,
+
     response: Mutex<Option<tokio::sync::oneshot::Sender<Result<(), RuntimeString>>>>,
     slot: Mutex<Option<ResidencySlot>>,
     committed: AtomicBool,
@@ -419,6 +432,7 @@ impl Drop for PendingCreation {
 }
 
 pub(crate) struct CreationOwner {
+    _owner: tokio_util::task::task_tracker::TaskTrackerToken,
     session: Arc<Session>,
     id: String,
     admission: Arc<OrdinaryCreationAdmission>,
@@ -731,6 +745,7 @@ impl Session {
     ) -> CreationOwner {
         admission.owner_started.store(true, Ordering::Release);
         CreationOwner {
+            _owner: admission.owners.token(),
             session: self.clone(),
             id: id.to_owned(),
             admission: admission.clone(),
@@ -1067,6 +1082,9 @@ impl Session {
                 Ok(id) => id,
                 Err(error) => return Some(Err(error)),
             };
+            if state.removed_agents.contains(&id) {
+                return Some(Err("This agent belongs to a rewound turn.".into()));
+            }
             if accepted_cancellation_epoch != state.cancellation_epoch {
                 return Some(Err(
                     "A newer user cancellation superseded this recovery request.".into(),
@@ -1418,6 +1436,138 @@ impl Session {
         let runtime = admission.ordinary.clone();
         let state = runtime.state.lock_recover();
         resolve_target_for_caller(&state, target, caller)
+    }
+
+    /// Fence new deliveries and children under the same lock as worker admission.
+    /// The owner spans the final notice and shell teardown, beyond the idle flag.
+    pub(crate) async fn drain_rewound_subagents(
+        &self,
+        turns: &HashSet<RuntimeString>,
+    ) -> Result<(), RuntimeString> {
+        if turns.is_empty() {
+            return Ok(());
+        }
+        let runtime = self.ordinary_runtime();
+        let targets = {
+            let mut state = runtime.state.lock_recover();
+            state.removed_turns.extend(turns.iter().cloned());
+            let mut ids = HashSet::new();
+            loop {
+                let before = ids.len();
+                for (id, worker) in &state.workers {
+                    let bindings = &worker.bindings;
+                    if bindings
+                        .spawn_turn_id
+                        .as_ref()
+                        .is_some_and(|turn| turns.contains(turn))
+                        || bindings
+                            .parent_agent_id
+                            .as_ref()
+                            .is_some_and(|parent| ids.contains(parent))
+                    {
+                        ids.insert(id.clone());
+                    }
+                }
+                if before == ids.len() {
+                    break;
+                }
+            }
+            state.removed_agents.extend(ids.iter().cloned());
+            ids.into_iter()
+                .map(|id| {
+                    let worker = &state.workers[&id];
+                    if !worker.committed {
+                        worker.abort.cancel();
+                    }
+                    (
+                        id,
+                        worker.owners.clone(),
+                        worker.committed && worker.running,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        for (id, _, running) in &targets {
+            if *running
+                && self.stop_ordinary_subagent(&id.as_str().into(), true) != Some(true)
+                && runtime
+                    .state
+                    .lock_recover()
+                    .workers
+                    .get(id)
+                    .is_some_and(|w| w.running)
+            {
+                return Err("Failed to stop a background agent during rewind.".into());
+            }
+        }
+        let mut agents = HashSet::new();
+        for (id, owners, _) in targets {
+            owners.close();
+            owners.wait().await;
+            if runtime
+                .state
+                .lock_recover()
+                .workers
+                .get(&id)
+                .is_some_and(|w| w.running)
+            {
+                return Err("Background agent still running during rewind.".into());
+            }
+            let agent = RuntimeString::from(id.as_str());
+            self.background_processes
+                .stop_owner_and_wait(&agent)
+                .await?;
+            self.await_cancel_durability(Some(&id)).await?;
+            if let Some(error) = self.retained_subagent_persistence_error(&id) {
+                return Err(error);
+            }
+            agents.insert(agent);
+        }
+        let notices = self
+            .turn_index
+            .lock_recover()
+            .agent_notifications
+            .iter()
+            .filter(|receipt| {
+                receipt.source == "background-task"
+                    && receipt
+                        .turn_id
+                        .as_ref()
+                        .is_some_and(|turn| turns.contains(turn))
+            })
+            .map(|receipt| receipt.notification_id.clone())
+            .collect::<HashSet<_>>();
+        let queue = self.conversation.queue();
+        let stale = queue
+            .admitted_snapshot()
+            .into_iter()
+            .filter(|item| {
+                if item.agent_id.as_ref().is_some_and(|id| agents.contains(id)) {
+                    return true;
+                }
+                if item.mode == "task-notification" {
+                    return item.uuid.as_ref().is_some_and(|id| notices.contains(id));
+                }
+                if item.mode != MESSAGE_MODE {
+                    return false;
+                }
+                let origin = item
+                    .origin
+                    .as_ref()
+                    .and_then(|value| crate::runtime_values::runtime_json::parse(value).ok());
+                origin
+                    .as_ref()
+                    .and_then(|value| value.get("sender"))
+                    .and_then(RuntimeJson::as_str)
+                    .is_some_and(|id| agents.contains(id))
+            })
+            .collect::<Vec<_>>();
+        if !stale.is_empty() {
+            queue
+                .remove_with_state_durable(&stale, QueueTerminalState::Interrupted)
+                .await?;
+        }
+        Ok(())
     }
 
     pub(crate) fn stop_ordinary_subagent(&self, id: &RuntimeString, user: bool) -> Option<bool> {
@@ -1947,6 +2097,7 @@ impl Session {
             state.workers.insert(
                 id.clone(),
                 OrdinaryWorker {
+                    owners: Default::default(),
                     orchestration_guard: None,
                     committed: true,
                     loaded: None,
@@ -2683,6 +2834,7 @@ impl Session {
         drop(foreground);
         let (response, accepted) = tokio::sync::oneshot::channel();
         let creation = Arc::new(OrdinaryCreationAdmission {
+            owners: Default::default(),
             response: Mutex::new(Some(response)),
             slot: Mutex::new(slot),
             committed: AtomicBool::new(false),
@@ -2703,9 +2855,16 @@ impl Session {
         };
         {
             let mut state = runtime.state.lock_recover();
+            if state.removed(
+                bindings.spawn_turn_id.as_ref(),
+                bindings.parent_agent_id.as_ref(),
+            ) {
+                return Err("The spawning turn was rewound.".into());
+            }
             state.workers.insert(
                 id.clone(),
                 OrdinaryWorker {
+                    owners: creation.owners.clone(),
                     orchestration_guard: None,
                     committed: false,
                     loaded: Some(Arc::new(tokio::sync::RwLock::new(()))),
@@ -2805,8 +2964,11 @@ impl Session {
         if admission.closing || self.lifecycle.is_disposed() {
             return Err("The parent session is shutting down.".into());
         }
-        {
+        let owner = {
             let state = admission.ordinary.state.lock_recover();
+            if state.removed_agents.contains(id) {
+                return Err("This agent belongs to a rewound turn.".into());
+            }
             let worker = state
                 .workers
                 .get(id)
@@ -2823,10 +2985,12 @@ impl Session {
                     &worker.bindings,
                 );
             }
-        }
+            worker.owners.token()
+        };
         let this = self.clone();
         let id = id.to_owned();
         admission.handles.push(tokio::spawn(async move {
+            let _owner = owner;
             this.run_ordinary_subagent(id, None, 0).await;
         }));
         Ok(())

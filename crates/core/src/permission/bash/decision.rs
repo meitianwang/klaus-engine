@@ -456,6 +456,36 @@ mod tests {
     }
 
     #[test]
+    fn indirect_prefix_grants_do_not_skip_normal_review() {
+        let command = "xargs touch";
+        assert_eq!(
+            evaluate_bash_command(command, &sets(&["touch"], &[], &[]), &opts()),
+            BashDecision::Ask {
+                from_rule: false,
+                dangerous_removal: false
+            }
+        );
+        assert!(matches!(
+            evaluate_bash_command(command, &sets(&["xargs"], &["touch"], &[]), &opts()),
+            BashDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            evaluate_bash_command(command, &sets(&["xargs"], &[], &["touch"]), &opts()),
+            BashDecision::Ask {
+                from_rule: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            evaluate_bash_command("xargs rm -rf /", &sets(&["xargs"], &[], &[]), &opts()),
+            BashDecision::Ask {
+                dangerous_removal: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn dangerous_removal_ask_even_with_allow_rule() {
         let d = evaluate_bash_command("rm -rf /", &sets(&["rm"], &[], &[]), &opts());
         assert_eq!(

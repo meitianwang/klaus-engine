@@ -119,7 +119,7 @@ use crate::engine::deps::{production_deps, Compactor, EngineDeps, EngineDepsOver
 use crate::engine::message_queue::{
     MessageQueue, QueuePersistenceState, QUEUE_STATE_ROLLOUT_EVENT,
 };
-use crate::engine::resume_repair::filter_unresolved_tool_uses;
+use crate::engine::resume_repair::recover_tool_history;
 use crate::engine::session::{
     resolve_config_layers, LiveForkSnapshot, RolloutSink, Session, SessionInit, SessionInitError,
     SessionPluginUpdate, SwarmIdentity, SwarmInit, SystemPromptProvider, TurnIndex,
@@ -4081,7 +4081,7 @@ impl Agent {
         } else {
             sopts.cwd.clone().unwrap_or(meta_cwd)
         });
-        let mut initial_history = filter_unresolved_tool_uses(&messages);
+        let mut initial_history = recover_tool_history(messages);
         if let Some(notice) = code_mode_recovery_notice(&raw_items) {
             initial_history.push(notice);
         }
@@ -11590,8 +11590,12 @@ mod tests {
             .unwrap();
 
         let history = session.history();
-        assert_eq!(history.len(), 1);
+        assert_eq!(history.len(), 3);
         assert!(matches!(history[0], Message::User(_)));
+        assert!(matches!(history[1], Message::Assistant(_)));
+        assert!(
+            matches!(&history[2], Message::ToolResult(result) if result.tool_use_id == "tu-orphan" && matches!(&result.content[0], crate::schemas::content::OutputBlock::Text(text) if text.text.contains("Execution is unknown")))
+        );
 
         session.dispose().await;
         std::fs::remove_dir_all(&dir).ok();

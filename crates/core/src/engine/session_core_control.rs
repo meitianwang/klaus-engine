@@ -205,33 +205,21 @@ impl Session {
         if num_turns < 1 {
             return Err("rollback requires an integer numTurns >= 1".to_string());
         }
-        {
-            let turns = self.turn.active_stack.lock_recover();
-            if !turns.is_empty() || self.turn.is_active() {
-                return Err("cannot rollback while a turn is in progress".to_string());
-            }
-        }
-        let context_update = self.turn.context_window_update_gate.lock().await;
-        let rollout = self.persistence.rollout();
-        let prepared = match rollout {
-            Some(rollout) => Some(
-                rollout
-                    .prepare_batch(4)
-                    .await
-                    .map_err(|error| format!("cannot admit rollback persistence: {error}"))?,
-            ),
-            None => None,
-        };
-        let (outcome, records) = {
-            let turns = self.turn.active_stack.lock_recover();
-            if !turns.is_empty() || self.turn.is_active() {
-                return Err("cannot rollback while a turn is in progress".to_string());
-            }
-            let generation = self
-                .turn
-                .reserve_generation()
-                .ok_or_else(|| "turn admission counter is exhausted".to_string())?;
-            let mut hist = self.conversation.history.lock_recover();
+        // Reserve exclusive history ownership across the asynchronous drain. Never
+        // hold a rollout slot or history mutex while a child flushes its last writes.
+        let lease = super::ManualCompactionLease::acquire_for(self, "rollback")?;
+        let generation = lease.generation;
+        let (
+            original_ids,
+            before_turns,
+            effective_num_turns,
+            remaining_turns,
+            prefix_len,
+            new_visible,
+            first_removed,
+            removed_turns,
+        ) = {
+            let hist = self.conversation.history.lock_recover();
             let prefix_len = if self.conversation.hidden_message_ids.is_empty() {
                 0
             } else {
@@ -284,7 +272,50 @@ impl Session {
                 &new_visible,
                 &index.message_turn,
             );
-            drop(index);
+            (
+                hist.iter()
+                    .map(super::message_uuid)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                before_turns,
+                effective_num_turns,
+                remaining_turns,
+                prefix_len,
+                new_visible,
+                first_removed,
+                removed_turns,
+            )
+        };
+        tokio::select! {
+            biased;
+            _ = lease.signal.cancelled() => return Err("Rollback interrupted".to_owned()),
+            result = tokio::time::timeout(std::time::Duration::from_secs(30), self.drain_rewound_subagents(&removed_turns)) => {
+                result.map_err(|_| "Cannot rewind: background agents did not stop before the deadline".to_owned())?
+                    .map_err(|error| runtime_error_message_to_public_host(&error))?;
+            }
+        }
+        let context_update = self.turn.context_window_update_gate.lock().await;
+        let rollout = self.persistence.rollout();
+        let prepared = match rollout {
+            Some(rollout) => Some(
+                rollout
+                    .prepare_batch(4)
+                    .await
+                    .map_err(|error| format!("cannot admit rollback persistence: {error}"))?,
+            ),
+            None => None,
+        };
+        let (outcome, records) = {
+            let turns = self.turn.active_stack.lock_recover();
+            if lease.signal.is_cancelled() || self.lifecycle.is_disposed() {
+                return Err("Rollback interrupted".to_owned());
+            }
+            let mut hist = self.conversation.history.lock_recover();
+            if !hist.iter().map(super::message_uuid).eq(original_ids.iter()) {
+                return Err("Cannot rewind: conversation changed during cancellation".to_owned());
+            }
+            let new_len = prefix_len + new_visible.len();
+            let removed = &hist[new_len..];
             if let Some(boundary) = first_removed {
                 let removed_names = removed_turns
                     .iter()

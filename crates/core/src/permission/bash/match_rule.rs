@@ -299,7 +299,6 @@ pub fn match_bash_rule<'a>(
     rule_class: RuleClass,
 ) -> Option<&'a BashRuleEntry> {
     let strip_all_env = rule_class == RuleClass::DenyAsk;
-    let compound_guard = rule_class == RuleClass::Allow;
     let candidates = build_candidates(subcommand, strip_all_env);
     for rule in rules {
         let content = match &rule.content {
@@ -308,7 +307,7 @@ pub fn match_bash_rule<'a>(
         };
         let parsed = parse_bash_rule_content(content);
         for cand in &candidates {
-            if match_one(&parsed, cand, compound_guard) {
+            if match_one(&parsed, cand, rule_class) {
                 return Some(rule);
             }
         }
@@ -347,7 +346,8 @@ fn build_candidates(sub: &str, strip_all_env: bool) -> Vec<String> {
     candidates
 }
 
-fn match_one(rule: &ParsedBashRule, candidate: &str, compound_guard: bool) -> bool {
+fn match_one(rule: &ParsedBashRule, candidate: &str, class: RuleClass) -> bool {
+    let compound_guard = class == RuleClass::Allow;
     match rule {
         ParsedBashRule::Prefix(prefix) => {
             if compound_guard && split_bash_command(candidate).len() > 1 {
@@ -358,6 +358,10 @@ fn match_one(rule: &ParsedBashRule, candidate: &str, compound_guard: bool) -> bo
             }
             if candidate.starts_with(&format!("{prefix} ")) {
                 return true;
+            }
+            // Indirect invocations inherit restrictions, never a direct grant.
+            if class == RuleClass::Allow {
+                return false;
             }
             let xargs = format!("xargs {prefix}");
             candidate == xargs || candidate.starts_with(&format!("{xargs} "))
@@ -479,6 +483,19 @@ mod tests {
 
     #[test]
     fn xargs_variant() {
+        for prefix in ["printf", "printf:*"] {
+            let rules = [rule(Some(prefix))];
+            assert!(match_bash_rule("printf text", &rules, RuleClass::Allow).is_some());
+            assert!(match_bash_rule("xargs printf", &rules, RuleClass::Allow).is_none());
+            assert!(match_bash_rule("time xargs printf text", &rules, RuleClass::Allow).is_none());
+            assert!(match_bash_rule("xargs printf text", &rules, RuleClass::DenyAsk).is_some());
+        }
+        assert!(match_bash_rule(
+            "xargs printf text",
+            &[rule(Some("xargs printf"))],
+            RuleClass::Allow
+        )
+        .is_some());
         assert!(
             match_bash_rule("xargs rm file", &[rule(Some("rm"))], RuleClass::DenyAsk).is_some()
         );

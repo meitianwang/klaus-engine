@@ -1153,6 +1153,44 @@ impl BackgroundCommandRegistry {
         self.close_admission_and_terminate_all_with_os_fallback();
     }
 
+    /// Wait for process exit and final persistence, including removed command rows.
+    pub(crate) async fn stop_owner_and_wait(
+        &self,
+        owner: &RuntimeString,
+    ) -> Result<(), RuntimeString> {
+        let monitors = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tasks
+            .clone();
+        for monitor in monitors {
+            let Some(shared) = monitor.shared.upgrade() else {
+                continue;
+            };
+            if shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .owner_agent_id
+                .as_ref()
+                != Some(owner)
+            {
+                continue;
+            }
+            request_stop(&shared, Signal::Term, &self.now);
+            let mut receipt = monitor.completion.clone();
+            let result = receipt
+                .wait_for(Option::is_some)
+                .await
+                .map_err(|_| {
+                    RuntimeString::from("Background process monitor ended without a receipt.")
+                })?
+                .clone();
+            result.expect("observed terminal process receipt")?;
+        }
+        Ok(())
+    }
+
     pub fn kill_by_owner(&self, owner_agent_id: &RuntimeString) -> usize {
         if owner_agent_id.is_empty() {
             return 0;

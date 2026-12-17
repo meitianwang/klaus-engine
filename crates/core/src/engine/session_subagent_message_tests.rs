@@ -135,6 +135,175 @@ async fn spawn_worker(session: &Arc<Session>, mut options: SpawnSubAgentOptions)
     .agent_id
 }
 
+async fn run_parent_turn(session: &Arc<Session>, turn: &str) {
+    let outcome = session
+        .run(
+            Input::Text(turn.into()),
+            TurnOptions {
+                turn_id: Some(turn.into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(outcome.stop_reason, TerminalReason::Completed);
+}
+
+async fn worker_for_turn(session: &Arc<Session>, turn: &str) -> RuntimeString {
+    session.make_spawn_background_agent(
+        0,
+        Some(turn.into()),
+        session.permission_context(),
+        Arc::new(Vec::new),
+        false,
+        None,
+        None,
+    )(SpawnSubAgentOptions {
+        prompt: "work".into(),
+        fork_context: Some(ForkContext::None),
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+    .agent_id
+}
+
+#[tokio::test]
+async fn rollback_waits_for_terminal_handoff_and_preserves_earlier_workers() {
+    let gate = gate();
+    let (session, _) = fixture(
+        vec![
+            text_turn("first"),
+            gate_turn(),
+            text_turn("second"),
+            text_turn("late"),
+        ],
+        vec![gate.clone()],
+    );
+    run_parent_turn(&session, "first").await;
+    let earlier = worker_for_turn(&session, "first").await;
+    entered(&gate).await;
+    run_parent_turn(&session, "second").await;
+    let paused = Arc::new(Semaphore::new(0));
+    let release = Arc::new(Semaphore::new(0));
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    session.gate_ordinary_handoff(paused.clone(), release.clone(), tx);
+    let removed = worker_for_turn(&session, "second").await;
+    paused.acquire().await.unwrap().forget();
+    let mut rollback = Box::pin(session.rollback(1));
+    assert!(futures::poll!(&mut rollback).is_pending());
+    assert!(session.rollback(1).await.is_err());
+    assert!(session
+        .send_subagent_message(message(&removed, "late input", true))
+        .await
+        .unwrap()
+        .is_err());
+    release.add_permits(1);
+    assert_eq!(rollback.await.unwrap().remaining_turns, 1);
+    assert!(!rx.await.unwrap());
+    assert_eq!(
+        session
+            .background_task_registry()
+            .get(&earlier)
+            .unwrap()
+            .status,
+        BackgroundTaskStatus::Running
+    );
+    assert_eq!(
+        session
+            .background_task_registry()
+            .get(&removed)
+            .unwrap()
+            .status,
+        BackgroundTaskStatus::Interrupted
+    );
+    assert!(session.conversation.queue().snapshot().is_empty());
+    session.shutdown_and_wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn rollback_fails_closed_on_agent_persistence_error() {
+    let gate = gate();
+    let (session, _) = fixture(vec![text_turn("reply"), gate_turn()], vec![gate.clone()]);
+    run_parent_turn(&session, "gone").await;
+    let id = worker_for_turn(&session, "gone").await;
+    entered(&gate).await;
+    let before = session.history_snapshot();
+    session.note_subagent_persistence_error(
+        &id.try_to_utf8().unwrap(),
+        "test persistence failure".into(),
+    );
+    assert!(session
+        .rollback(1)
+        .await
+        .unwrap_err()
+        .contains("test persistence failure"));
+    assert_eq!(before, session.history_snapshot());
+    session.dispose().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rollback_drains_real_writer_before_checkpoint_restore() {
+    use crate::checkpoint::checkpoint_service::{CheckpointService, CheckpointServiceOptions};
+    let gate = gate();
+    let mut config = default_config();
+    config.checkpointing = true;
+    config.fork = false;
+    let session = mk_session_with_deps(
+        unique_subagent_test_deps(mk_deps(vec![text_turn("reply"), gate_turn()])),
+        config,
+        vec![gate.clone()],
+    );
+    let dir = temp_store_dir();
+    let project = dir.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let file = project.join("data");
+    std::fs::write(&file, "original").unwrap();
+    *session.persistence.checkpoint_svc.lock().unwrap() = Some(Arc::new(CheckpointService::new(
+        session.process_context.clone(),
+        CheckpointServiceOptions {
+            project_root: runtime_path_from_host_path(&project),
+            base_dir: Some(runtime_path_from_host_path(&dir.join("shadow"))),
+        },
+    )));
+    let hash = session.snapshot(None).await.unwrap();
+    run_parent_turn(&session, "edit").await;
+    let id = worker_for_turn(&session, "edit").await;
+    entered(&gate).await;
+    std::fs::write(&file, "changed").unwrap();
+    assert!(!session
+        .checkpoint_changed_files(&hash)
+        .await
+        .unwrap()
+        .is_empty());
+    session.restore_checkpoint(&hash).await.unwrap();
+    assert_eq!(
+        session.background_task_registry().get(&id).unwrap().status,
+        BackgroundTaskStatus::Running
+    );
+    let mut opts = session_background_options("trap 'printf stopped > data; exit 0' TERM; printf ready > data; while :; do sleep 0.02; done");
+    opts.cwd = runtime_path_from_host_path(&project);
+    opts.owner_agent_id = Some(id);
+    session
+        .background_processes
+        .start(session.process_context.clone(), opts)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        while std::fs::read_to_string(&file).unwrap() != "ready" {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    session.rollback(1).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "stopped");
+    session.restore_checkpoint(&hash).await.unwrap();
+    session.shutdown_and_wait().await.unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 async fn completed_parent(session: &Arc<Session>, prompt: &str) -> RuntimeString {
     let run = session.make_spawn_sub_agent_with_capture(
         0,
