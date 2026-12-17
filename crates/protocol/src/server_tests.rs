@@ -6748,6 +6748,143 @@ async fn previews_the_file_rewind_without_touching_the_tree() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rewind_after_mid_turn_steer_and_empty_continuation_preserves_prior_turn_files() {
+    let dir = unique_temp_dir("rewind-steer-boundary");
+    let agent = make_agent(
+        dir.to_str().unwrap(),
+        vec![
+            // Turn 1: writes turn1.txt and finishes.
+            tool_use_turn(
+                "w1",
+                "write",
+                json!({ "path": "turn1.txt", "content": "keep me" }),
+            ),
+            text_turn("turn 1 done"),
+            // Turn 2: writes turn2.txt (triggers mid-turn steer), then writes turn2_steer.txt.
+            tool_use_turn(
+                "w2",
+                "write",
+                json!({ "path": "turn2.txt", "content": "drop me" }),
+            ),
+            tool_use_turn(
+                "w2s",
+                "write",
+                json!({ "path": "turn2_steer.txt", "content": "drop steer too" }),
+            ),
+            text_turn("turn 2 done"),
+            // Empty continuation turn: must NOT push a new pre-turn checkpoint.
+            text_turn("continuation done"),
+        ],
+        Some(json!({ "checkpointing": true })),
+    );
+    let ((sr, sw), (cr, cw)) = duplex_pair();
+    let (server, done) = start_server(
+        make_create_session(agent, Some(ExternalPermissionMode::BypassPermissions)),
+        sr,
+        sw,
+    );
+    let client = ProtocolClient::new(ProtocolClientOptions {
+        input: cr,
+        output: cw,
+    });
+
+    let (preview, rewound) = timeout(CROSS_TASK_LIVENESS_TIMEOUT, async {
+        let mut events = client.events();
+        client.run(Input::Text("turn 1".into()), None).await;
+
+        let mut completed_turns = 0usize;
+        let mut steered = false;
+        let mut preview = None;
+        let mut rewound = None;
+        while let Some(evt) = events.next().await {
+            if !steered && completed_turns == 1 {
+                if let Some(EngineEvent::ItemStarted {
+                    item: klaus_agent_core::types::events::ThreadItem::ToolCall { tool_name, .. },
+                    ..
+                }) = &evt.event
+                {
+                    if tool_name == "write" {
+                        steered = true;
+                        client
+                            .steer(
+                                Input::Text("mid-turn steer".into()),
+                                Some(crate::types::SteerPriority::Now),
+                            )
+                            .await;
+                    }
+                }
+            }
+            if let Some(p) = &evt.rewind_preview {
+                preview = Some(p.clone());
+                client.rewind(1, Some(RewindScope::Both)).await;
+                continue;
+            }
+            if let Some(r) = &evt.rewound {
+                rewound = Some(r.clone());
+                break;
+            }
+            if is_completed(&evt) {
+                completed_turns += 1;
+                match completed_turns {
+                    1 => {
+                        client.run(Input::Text("turn 2".into()), None).await;
+                    }
+                    2 => {
+                        client.run(Input::Parts(Vec::new()), None).await;
+                    }
+                    3 => {
+                        client.rewind_preview(1).await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (preview, rewound)
+    })
+    .await
+    .expect("timed out");
+
+    server.stop();
+    done.await.ok();
+
+    let p = preview.expect("a rewind preview");
+    assert!(p.can_rewind, "preview should be rewindable: {p:?}");
+    assert_eq!(p.dropped_turns, 1);
+    assert!(
+        p.files.contains(&RuntimeString::from("turn2.txt")),
+        "preview must include turn2.txt: {:?}",
+        p.files
+    );
+    assert!(
+        p.files.contains(&RuntimeString::from("turn2_steer.txt")),
+        "preview must include turn2_steer.txt: {:?}",
+        p.files
+    );
+    assert!(
+        !p.files.contains(&RuntimeString::from("turn1.txt")),
+        "preview must never include earlier kept turn1.txt: {:?}",
+        p.files
+    );
+
+    let r = rewound.expect("a rewound outcome");
+    assert_eq!(r.scope, RewindScope::Both);
+    assert_eq!(r.dropped_turns, 1);
+    assert_eq!(r.remaining_turns, 1);
+    assert!(r.files_restored);
+    assert_eq!(r.error, None);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("turn1.txt"))
+            .ok()
+            .as_deref(),
+        Some("keep me"),
+        "turn 1's file edits must remain intact after rewinding turn 2"
+    );
+    assert!(std::fs::read_to_string(dir.join("turn2.txt")).is_err());
+    assert!(std::fs::read_to_string(dir.join("turn2_steer.txt")).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn serializes_overlapping_run_ops() {
     let agent = make_agent(".", vec![text_turn("A"), text_turn("B")], None);
     let ((sr, sw), (cr, cw)) = duplex_pair();

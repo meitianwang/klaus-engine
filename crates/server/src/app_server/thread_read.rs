@@ -811,11 +811,31 @@ pub(super) fn project_with_tail_cache(
                 let matched_origin = external_origin
                     .take()
                     .filter(|origin| is(field(origin, "messageId"), &id));
-                let is_user = matches!(
+                let is_user_candidate = matches!(
                     message,
                     klaus_agent_core::schemas::message::Message::User(user)
-                        if user.is_meta != Some(true)
+                        if klaus_agent_core::store::history_rewind::is_real_user_turn_candidate(
+                            user, None,
+                        )
                 );
+                let turn_already_has_output = turns.last().is_some_and(|turn| {
+                    turn.context_owned
+                        && turn.entries.iter().any(|entry| {
+                            matches!(
+                                entry,
+                                TurnEntry::DiskMessage {
+                                    message: klaus_agent_core::schemas::message::Message::Assistant(
+                                        _
+                                    )
+                                        | klaus_agent_core::schemas::message::Message::ToolResult(
+                                            _
+                                        ),
+                                    ..
+                                }
+                            )
+                        })
+                });
+                let is_user = is_user_candidate && !turn_already_has_output;
                 if is_user
                     && turns
                         .last()
@@ -829,6 +849,31 @@ pub(super) fn project_with_tail_cache(
                 let turn = turns.last_mut().unwrap();
                 if !turn.context_owned && matched_origin.is_some() {
                     turn.status = Some("imported".into());
+                }
+                if let klaus_agent_core::schemas::message::Message::System(system) = message {
+                    if let Some((target_uuid, true, kind)) =
+                        klaus_agent_core::store::history_rewind::parse_user_display_presentation(
+                            system,
+                        )
+                    {
+                        if kind == Some(
+                            klaus_agent_core::store::history_rewind::InputPresentationKind::Steer,
+                        ) {
+                            let only_user_was_steered = turn.entries.iter().all(|entry| {
+                                !matches!(
+                                    entry,
+                                    TurnEntry::DiskMessage {
+                                        message: klaus_agent_core::schemas::message::Message::User(u),
+                                        ..
+                                    } if u.uuid != target_uuid
+                                        && klaus_agent_core::store::history_rewind::is_real_user_turn_candidate(u, None)
+                                )
+                            });
+                            if only_user_was_steered {
+                                turn.has_user = false;
+                            }
+                        }
+                    }
                 }
                 turn.has_user |= is_user;
                 seen.insert(id);

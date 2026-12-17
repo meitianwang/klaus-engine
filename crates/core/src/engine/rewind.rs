@@ -15,9 +15,11 @@ use crate::runtime_values::{
     RuntimeEncoder, RuntimeJson, RuntimeObjectEncoder, RuntimeString,
 };
 use crate::schemas::message::Message;
-use crate::store::history_rewind::count_user_turns;
+pub use crate::store::history_rewind::CheckpointEntry;
+use crate::store::history_rewind::{count_user_turns_with_turns, user_turn_boundaries_with_turns};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 fn decode_provider_unit_enum<T: Copy>(
@@ -65,17 +67,38 @@ pub struct RollbackResult {
 /// - `record_checkpoint` is a no-op when checkpointing is off.
 #[async_trait]
 pub trait RewindSession: Send + Sync {
-    /// The live conversation history (used to count user turns).
+    /// The live conversation history (used to locate real user turns).
     fn history(&self) -> Vec<Message>;
+    /// Optional `message_uuid -> turn_id` mapping from the session's turn index.
+    /// Defaults to empty for lightweight test doubles without turn tracking.
+    fn message_turns(&self) -> BTreeMap<RuntimeString, RuntimeString> {
+        BTreeMap::new()
+    }
     /// The resume-reconstructed per-user-turn checkpoint ledger (one entry per
     /// prior turn that recorded one).
     fn resumed_checkpoints(&self) -> Vec<Option<String>>;
+    /// Structured resume-reconstructed checkpoints carrying optional `turn_id`
+    /// anchors. Defaults to wrapping [`Self::resumed_checkpoints`] as unanchored.
+    fn resumed_checkpoint_entries(&self) -> Vec<CheckpointEntry> {
+        self.resumed_checkpoints()
+            .into_iter()
+            .map(|hash| CheckpointEntry {
+                turn_id: None,
+                hash,
+            })
+            .collect()
+    }
     /// Snapshot the working tree, returning the restore hash (or `None` when
     /// checkpointing is off / git is unavailable).
     async fn snapshot(&self, label: &str) -> Result<Option<String>, BoxError>;
     /// Persist a per-turn checkpoint ledger entry (`None` when the snapshot could
     /// not be taken).
     async fn record_checkpoint(&self, hash: Option<String>);
+    /// Persist a per-turn checkpoint anchored to `turn_id` when known.
+    async fn record_checkpoint_for(&self, turn_id: Option<String>, hash: Option<String>) {
+        let _ = turn_id;
+        self.record_checkpoint(hash).await;
+    }
     /// Roll the conversation back by `num_turns` user turns.
     async fn rollback(&self, num_turns: f64) -> Result<RollbackResult, BoxError>;
     /// Restore the working tree to a prior snapshot.
@@ -210,47 +233,209 @@ impl RuntimeDecode for RewindPreview {
 /// rewind, over a shared [`RewindSession`] handle.
 pub struct RewindController {
     session: Arc<dyn RewindSession>,
-    /// Working-tree checkpoint per user turn (one entry per turn; `None` when checkpointing is off).
-    snapshots: Vec<Option<String>>,
+    /// Turn-anchored working-tree checkpoints (`turn_id -> Option<hash>`).
+    /// An anchored entry is bound exclusively to its `turn_id` and is never
+    /// applied to a different turn.
+    anchored_snapshots: HashMap<String, Option<String>>,
+    /// Unanchored positional ledger for legacy rollouts or test doubles without
+    /// turn identifiers, aligned strictly to unanchored real user turns.
+    unanchored_snapshots: Vec<Option<String>>,
+    /// Monotonic counter for human-readable snapshot labels ("turn 1", ...).
+    next_label_turn: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedRewindTarget {
+    total_turns: usize,
+    dropped_turns: usize,
+    restore_hash: Option<String>,
+    dropped_turn_ids: Vec<String>,
+    dropped_unanchored: usize,
 }
 
 impl std::fmt::Debug for RewindController {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RewindController")
-            .field("snapshots", &self.snapshots)
+            .field("anchored_snapshots", &self.anchored_snapshots)
+            .field("unanchored_snapshots", &self.unanchored_snapshots)
             .finish_non_exhaustive()
     }
 }
 
 impl RewindController {
     pub fn new(session: Arc<dyn RewindSession>) -> Self {
-        // Resume parity: seed from the ledger reconstructed from the rollout, so file rewind can
-        // target turns from before a restart — not just seed nulls. Reconcile to the FULL user-turn
-        // count `rollback` operates on: persisted checkpoints cover the most recent turns (older /
-        // pre-feature turns recorded none), so pad the front with nulls, keeping index i aligned with
-        // user turn i. Defensive: if there are somehow more checkpoints than turns, keep the last N.
-        let persisted = session.resumed_checkpoints();
-        let turns = count_user_turns(&session.history());
-        let pad = turns.saturating_sub(persisted.len());
-        let mut snapshots: Vec<Option<String>> = Vec::new();
-        for _ in 0..pad {
-            snapshots.push(None);
+        let history = session.history();
+        let message_turns = session.message_turns();
+        let boundaries = user_turn_boundaries_with_turns(&history, &message_turns);
+        let persisted = session.resumed_checkpoint_entries();
+
+        let mut anchored_snapshots: HashMap<String, Option<String>> = HashMap::new();
+        let mut legacy_unanchored: Vec<Option<String>> = Vec::new();
+        for entry in persisted {
+            if let Some(turn_id) = entry.turn_id.filter(|id| !id.is_empty()) {
+                anchored_snapshots.insert(turn_id, entry.hash);
+            } else {
+                legacy_unanchored.push(entry.hash);
+            }
         }
-        let start = persisted.len().saturating_sub(turns);
-        snapshots.extend_from_slice(&persisted[start..]);
-        RewindController { session, snapshots }
+
+        // Reconcile unanchored legacy checkpoints only against real user turns:
+        // - when no anchored entries exist at all, align legacy checkpoints to
+        //   all real user turns from the newest turn back (padding older turns
+        //   with `None`, keeping the newest N if more persisted than turns);
+        // - when anchored entries DO exist, align remaining unanchored entries
+        //   only to turns that have no `turn_id`, never stealing a slot owned
+        //   by an anchored turn.
+        let unanchored_slots = if anchored_snapshots.is_empty() {
+            boundaries.len()
+        } else {
+            boundaries
+                .iter()
+                .filter(|boundary| boundary.turn_id.is_none())
+                .count()
+        };
+        let pad = unanchored_slots.saturating_sub(legacy_unanchored.len());
+        let mut unanchored_snapshots: Vec<Option<String>> = Vec::with_capacity(unanchored_slots);
+        unanchored_snapshots.resize(pad, None);
+        let start = legacy_unanchored.len().saturating_sub(unanchored_slots);
+        unanchored_snapshots.extend_from_slice(&legacy_unanchored[start..]);
+
+        let next_label_turn = boundaries
+            .len()
+            .max(anchored_snapshots.len() + unanchored_snapshots.len());
+        RewindController {
+            session,
+            anchored_snapshots,
+            unanchored_snapshots,
+            next_label_turn,
+        }
     }
 
-    /// Capture the pre-turn working-tree checkpoint. Call BEFORE each turn runs, so a later rewind
-    /// can restore files to the state entering the turn it rewinds to. `snapshot()` returns `None`
-    /// when checkpointing is off / git is unavailable; an `Err` is also treated as "no checkpoint".
+    /// Capture the pre-turn working-tree checkpoint without an explicit turn id
+    /// (compatibility entry point for callers/tests without pre-allocated ids).
     pub async fn before_turn(&mut self) {
-        let label = format!("turn {}", self.snapshots.len() + 1);
+        self.before_turn_for(None).await;
+    }
+
+    /// Capture the pre-turn working-tree checkpoint anchored to `turn_id`.
+    /// Call ONLY before a turn that starts a real user turn so mid-turn steers,
+    /// question answers, additional context, and empty continuations never push
+    /// extra checkpoints.
+    pub async fn before_turn_for(&mut self, turn_id: Option<String>) {
+        let turn_id = turn_id.filter(|id| !id.is_empty());
+        self.next_label_turn += 1;
+        let label = format!("turn {}", self.next_label_turn);
         let snap = self.session.snapshot(&label).await.unwrap_or(None);
-        // Persist this ledger entry so a later resume can restore files to this turn (no-op when
-        // checkpointing is off — the ledger only exists then).
-        self.session.record_checkpoint(snap.clone()).await;
-        self.snapshots.push(snap);
+        // Persist this ledger entry so a later resume can restore files to this turn
+        // (no-op when checkpointing is off).
+        self.session
+            .record_checkpoint_for(turn_id.clone(), snap.clone())
+            .await;
+        match turn_id {
+            Some(tid) => {
+                self.anchored_snapshots.insert(tid, snap);
+            }
+            None => {
+                self.unanchored_snapshots.push(snap);
+            }
+        }
+    }
+
+    /// Resolve the target turn boundary and its exact restore hash. Both
+    /// [`Self::preview`] and [`Self::rewind`] call this single resolver so
+    /// previewed files, dropped-turn counts, and restored snapshots always match.
+    fn resolve_target(&self, n: usize) -> ResolvedRewindTarget {
+        let history = self.session.history();
+        let message_turns = self.session.message_turns();
+        let boundaries = user_turn_boundaries_with_turns(&history, &message_turns);
+
+        let all_unanchored_mode = self.anchored_snapshots.is_empty()
+            && boundaries.iter().all(|boundary| boundary.turn_id.is_none());
+        if all_unanchored_mode {
+            // Legacy / test-double path without turn ids: use the unanchored
+            // ledger length (which stays aligned with real turns and reflects
+            // prior conversation-only rollbacks even on immutable test doubles).
+            let total = self.unanchored_snapshots.len();
+            let target = total.saturating_sub(n);
+            let dropped = total.saturating_sub(target);
+            let restore_hash = self.unanchored_snapshots.get(target).cloned().flatten();
+            return ResolvedRewindTarget {
+                total_turns: total,
+                dropped_turns: dropped,
+                restore_hash,
+                dropped_turn_ids: Vec::new(),
+                dropped_unanchored: dropped,
+            };
+        }
+
+        let total = boundaries.len();
+        if total == 0 {
+            return ResolvedRewindTarget {
+                total_turns: 0,
+                dropped_turns: 0,
+                restore_hash: None,
+                dropped_turn_ids: Vec::new(),
+                dropped_unanchored: 0,
+            };
+        }
+
+        let target_idx = total.saturating_sub(n);
+        let dropped = total.saturating_sub(target_idx);
+        let target_boundary = &boundaries[target_idx];
+
+        let restore_hash = if let Some(tid) = target_boundary
+            .turn_id
+            .as_ref()
+            .and_then(|id| id.try_to_utf8().ok())
+            .filter(|id| !id.is_empty())
+        {
+            if let Some(entry) = self.anchored_snapshots.get(&tid) {
+                entry.clone()
+            } else if self.anchored_snapshots.is_empty() && self.unanchored_snapshots.len() == total
+            {
+                // Purely legacy unanchored checkpoints resumed onto a session
+                // whose turns do carry `turn_id`s: match by real-turn index.
+                self.unanchored_snapshots.get(target_idx).cloned().flatten()
+            } else {
+                // Never steal another turn's checkpoint when `tid` has none.
+                None
+            }
+        } else {
+            let unanchored_pos = boundaries[..target_idx]
+                .iter()
+                .filter(|b| b.turn_id.is_none())
+                .count();
+            self.unanchored_snapshots
+                .get(unanchored_pos)
+                .cloned()
+                .flatten()
+        };
+
+        let mut dropped_turn_ids: Vec<String> = Vec::new();
+        let mut dropped_unanchored = 0usize;
+        for boundary in &boundaries[target_idx..] {
+            if let Some(tid) = boundary
+                .turn_id
+                .as_ref()
+                .and_then(|id| id.try_to_utf8().ok())
+                .filter(|id| !id.is_empty())
+            {
+                dropped_turn_ids.push(tid);
+                if self.anchored_snapshots.is_empty() {
+                    dropped_unanchored += 1;
+                }
+            } else {
+                dropped_unanchored += 1;
+            }
+        }
+
+        ResolvedRewindTarget {
+            total_turns: total,
+            dropped_turns: dropped,
+            restore_hash,
+            dropped_turn_ids,
+            dropped_unanchored,
+        }
     }
 
     /// What a `rewind(num_turns, ..)` would do to the working tree, changing nothing.
@@ -267,14 +452,12 @@ impl RewindController {
                 error: Some(RuntimeString::from("numTurns must be an integer >= 1")),
             };
         }
-        let total = self.snapshots.len();
-        let target = (total as f64 - num_turns).max(0.0) as usize;
-        let dropped_turns = total.saturating_sub(target);
-        let Some(hash) = self.snapshots.get(target).cloned().flatten() else {
+        let resolved = self.resolve_target(num_turns as usize);
+        let Some(hash) = resolved.restore_hash else {
             return RewindPreview {
                 can_rewind: false,
                 files: Vec::new(),
-                dropped_turns,
+                dropped_turns: resolved.dropped_turns,
                 error: Some(RuntimeString::from(
                     "no file checkpoint to restore (checkpointing off or no prior snapshot)",
                 )),
@@ -284,43 +467,43 @@ impl RewindController {
             Ok(files) => RewindPreview {
                 can_rewind: true,
                 files: files.into_iter().map(RuntimeString::from).collect(),
-                dropped_turns,
+                dropped_turns: resolved.dropped_turns,
                 error: None,
             },
             Err(err) => RewindPreview {
                 can_rewind: false,
                 files: Vec::new(),
-                dropped_turns,
+                dropped_turns: resolved.dropped_turns,
                 error: Some(RuntimeString::from(err.to_string())),
             },
         }
     }
 
-    /// Rewind by `num_turns` user turns. Conversation is rolled back first (sync, guarded); files are
-    /// restored to the checkpoint captured entering the target turn (async, may fail) — and for
-    /// `Both`, the DESTRUCTIVE file restore is skipped if the conversation rollback failed, so the
-    /// working tree is never reverted without the matching conversation rewind.
+    /// Rewind by `num_turns` real user turns. Conversation is rolled back first (sync, guarded);
+    /// files are restored to the checkpoint captured entering the target turn (async, may fail) —
+    /// and for `Both`, the DESTRUCTIVE file restore is skipped if the conversation rollback failed,
+    /// so the working tree is never reverted without the matching conversation rewind.
     ///
     /// MUST be called only when no turn is in flight (the caller serializes this against turns); the
     /// session's own turn-active guard is a backstop on the conversation half.
     pub async fn rewind(&mut self, num_turns: f64, scope: RewindScope) -> RewindOutcome {
         if !num_turns.is_finite() || num_turns.fract() != 0.0 || num_turns < 1.0 {
+            let history = self.session.history();
+            let message_turns = self.session.message_turns();
             return RewindOutcome {
                 scope,
                 dropped_turns: 0,
-                remaining_turns: count_user_turns(&self.session.history()),
+                remaining_turns: count_user_turns_with_turns(&history, &message_turns),
                 files_restored: false,
                 error: Some(RuntimeString::from("numTurns must be an integer >= 1")),
             };
         }
 
-        let total = self.snapshots.len();
-        let target = (total as f64 - num_turns).max(0.0) as usize;
-        // Read the restore target BEFORE truncating the ledger (a conversation rollback drops it).
-        let restore_hash = self.snapshots.get(target).cloned().flatten();
+        // Read the restore target BEFORE pruning the ledger (a conversation rollback drops it).
+        let resolved = self.resolve_target(num_turns as usize);
 
         let mut dropped_turns: usize = 0;
-        let mut remaining_turns: usize = total;
+        let mut remaining_turns: usize = resolved.total_turns;
         let mut files_restored = false;
         let mut error: Option<RuntimeString> = None;
 
@@ -329,7 +512,15 @@ impl RewindController {
                 Ok(r) => {
                     dropped_turns = r.dropped_turns;
                     remaining_turns = r.remaining_turns;
-                    self.snapshots.truncate(target); // align the ledger to the kept turns
+                    for tid in &resolved.dropped_turn_ids {
+                        self.anchored_snapshots.remove(tid);
+                    }
+                    let kept_unanchored = self
+                        .unanchored_snapshots
+                        .len()
+                        .saturating_sub(resolved.dropped_unanchored);
+                    self.unanchored_snapshots.truncate(kept_unanchored);
+                    self.next_label_turn = r.remaining_turns;
                 }
                 Err(err) => {
                     error = Some(RuntimeString::from(err.to_string()));
@@ -337,7 +528,7 @@ impl RewindController {
             }
         }
         if scope == RewindScope::Files || (scope == RewindScope::Both && error.is_none()) {
-            match restore_hash {
+            match resolved.restore_hash {
                 Some(hash) => match self.session.restore_checkpoint(&hash).await {
                     Ok(()) => files_restored = true,
                     Err(err) => {
@@ -352,7 +543,7 @@ impl RewindController {
                 None => {
                     error = error.or_else(|| {
                         Some(RuntimeString::from(
-                            "no file checkpoint to restore (checkpointing off or no prior snapshot)"
+                            "no file checkpoint to restore (checkpointing off or no prior snapshot)",
                         ))
                     });
                 }
@@ -805,5 +996,181 @@ mod tests {
         let out2 = ctrl.rewind(1.0, RewindScope::Files).await;
         assert!(out2.files_restored);
         assert_eq!(*fake.restore_calls.lock().unwrap(), vec!["c1".to_string()]);
+    }
+
+    struct AnchoredFakeSession {
+        history: Mutex<Vec<Message>>,
+        turns: Mutex<BTreeMap<RuntimeString, RuntimeString>>,
+        resumed_entries: Vec<CheckpointEntry>,
+        changed_by_hash: HashMap<String, Vec<String>>,
+        restore_calls: Mutex<Vec<String>>,
+        recorded_for: Mutex<Vec<(Option<String>, Option<String>)>>,
+    }
+
+    #[async_trait]
+    impl RewindSession for AnchoredFakeSession {
+        fn history(&self) -> Vec<Message> {
+            self.history.lock().unwrap().clone()
+        }
+        fn message_turns(&self) -> BTreeMap<RuntimeString, RuntimeString> {
+            self.turns.lock().unwrap().clone()
+        }
+        fn resumed_checkpoints(&self) -> Vec<Option<String>> {
+            self.resumed_entries
+                .iter()
+                .map(|e| e.hash.clone())
+                .collect()
+        }
+        fn resumed_checkpoint_entries(&self) -> Vec<CheckpointEntry> {
+            self.resumed_entries.clone()
+        }
+        async fn snapshot(&self, label: &str) -> Result<Option<String>, BoxError> {
+            Ok(Some(format!("snap:{label}")))
+        }
+        async fn record_checkpoint(&self, hash: Option<String>) {
+            self.recorded_for.lock().unwrap().push((None, hash));
+        }
+        async fn record_checkpoint_for(&self, turn_id: Option<String>, hash: Option<String>) {
+            self.recorded_for.lock().unwrap().push((turn_id, hash));
+        }
+        async fn rollback(&self, num_turns: f64) -> Result<RollbackResult, BoxError> {
+            let mut hist = self.history.lock().unwrap();
+            let turns = self.turns.lock().unwrap();
+            let before = count_user_turns_with_turns(&hist, &*turns);
+            let next = crate::store::history_rewind::drop_last_n_user_turns_with_turns(
+                &hist, num_turns, &*turns,
+            );
+            let remaining = count_user_turns_with_turns(&next, &*turns);
+            *hist = next;
+            Ok(RollbackResult {
+                dropped_turns: before.saturating_sub(remaining),
+                remaining_turns: remaining,
+                messages: hist.len(),
+            })
+        }
+        async fn restore_checkpoint(&self, hash: &str) -> Result<(), BoxError> {
+            self.restore_calls.lock().unwrap().push(hash.to_string());
+            Ok(())
+        }
+        async fn checkpoint_changed_files(&self, hash: &str) -> Result<Vec<String>, BoxError> {
+            Ok(self.changed_by_hash.get(hash).cloned().unwrap_or_default())
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_anchored_rewind_with_steers_and_question_answers_never_overshoots_prior_turn() {
+        use crate::engine::questions::QuestionAnswer;
+        use crate::store::history_rewind::LEGACY_STEER_HISTORY_MARKER;
+
+        let text_block = |text: &str| {
+            ContentBlock::Text(TextBlock {
+                text: text.into(),
+                citations: None,
+                harness_envelope: None,
+                message_id: None,
+                phase: None,
+            })
+        };
+        let qa = Message::User(UserMessage {
+            uuid: "qa2".into(),
+            content: vec![text_block("selected yes")],
+            is_meta: None,
+            question_answer: Some(Box::new(QuestionAnswer {
+                request_id: "r1".into(),
+                turn_id: "t2".into(),
+                tool_call_id: "tc1".into(),
+                client_response_id: "resp1".into(),
+                questions: Vec::new(),
+                answers: crate::runtime_values::RuntimeMap::new(),
+            })),
+        });
+        let steer1 = Message::User(UserMessage {
+            uuid: "s2a".into(),
+            content: vec![
+                text_block(LEGACY_STEER_HISTORY_MARKER),
+                text_block("steer 1"),
+            ],
+            is_meta: None,
+            question_answer: None,
+        });
+        let steer2 = user_turn("s2b");
+
+        let session = Arc::new(AnchoredFakeSession {
+            history: Mutex::new(vec![user_turn("u1"), user_turn("u2"), qa, steer1, steer2]),
+            turns: Mutex::new(BTreeMap::from([
+                (RuntimeString::from("u1"), RuntimeString::from("t1")),
+                (RuntimeString::from("u2"), RuntimeString::from("t2")),
+                (RuntimeString::from("qa2"), RuntimeString::from("t2")),
+                (RuntimeString::from("s2a"), RuntimeString::from("t2")),
+                (RuntimeString::from("s2b"), RuntimeString::from("t2")),
+            ])),
+            resumed_entries: vec![
+                CheckpointEntry {
+                    turn_id: Some("t1".to_string()),
+                    hash: Some("cp-t1".to_string()),
+                },
+                CheckpointEntry {
+                    turn_id: Some("t2".to_string()),
+                    hash: Some("cp-t2".to_string()),
+                },
+            ],
+            changed_by_hash: HashMap::from([
+                (
+                    "cp-t1".to_string(),
+                    vec!["turn1.rs".to_string(), "turn2.rs".to_string()],
+                ),
+                ("cp-t2".to_string(), vec!["turn2.rs".to_string()]),
+            ]),
+            restore_calls: Mutex::new(Vec::new()),
+            recorded_for: Mutex::new(Vec::new()),
+        });
+
+        let mut ctrl = RewindController::new(session.clone());
+        let preview = ctrl.preview(1.0).await;
+        assert!(preview.can_rewind);
+        assert_eq!(preview.dropped_turns, 1);
+        assert_eq!(preview.files, vec![RuntimeString::from("turn2.rs")]);
+
+        let out = ctrl.rewind(1.0, RewindScope::Both).await;
+        assert_eq!(out.dropped_turns, 1);
+        assert_eq!(out.remaining_turns, 1);
+        assert!(out.files_restored);
+        assert_eq!(out.error, None);
+        assert_eq!(
+            *session.restore_calls.lock().unwrap(),
+            vec!["cp-t2".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_anchor_for_target_turn_refuses_instead_of_stealing_earlier_turn_checkpoint() {
+        let session = Arc::new(AnchoredFakeSession {
+            history: Mutex::new(vec![user_turn("u1"), user_turn("u2")]),
+            turns: Mutex::new(BTreeMap::from([
+                (RuntimeString::from("u1"), RuntimeString::from("t1")),
+                (RuntimeString::from("u2"), RuntimeString::from("t2")),
+            ])),
+            resumed_entries: vec![CheckpointEntry {
+                turn_id: Some("t1".to_string()),
+                hash: Some("cp-t1".to_string()),
+            }],
+            changed_by_hash: HashMap::from([("cp-t1".to_string(), vec!["turn1.rs".to_string()])]),
+            restore_calls: Mutex::new(Vec::new()),
+            recorded_for: Mutex::new(Vec::new()),
+        });
+
+        let mut ctrl = RewindController::new(session.clone());
+        let preview = ctrl.preview(1.0).await;
+        assert!(!preview.can_rewind);
+        assert_eq!(preview.dropped_turns, 1);
+        assert!(preview.files.is_empty());
+
+        let out = ctrl.rewind(1.0, RewindScope::Files).await;
+        assert!(!out.files_restored);
+        assert!(out.error.is_some());
+        assert!(
+            session.restore_calls.lock().unwrap().is_empty(),
+            "must never restore an earlier kept turn's checkpoint"
+        );
     }
 }

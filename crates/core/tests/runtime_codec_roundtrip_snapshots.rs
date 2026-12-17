@@ -397,9 +397,13 @@ fn task_profile_contract_roundtrip_snapshots() {
 
 #[test]
 fn checkpoint_item_roundtrip_snapshots() {
-    let missing_snapshot = CheckpointItem { hash: None };
+    let missing_snapshot = CheckpointItem {
+        hash: None,
+        turn_id: None,
+    };
     let present = CheckpointItem {
         hash: Some(RuntimeString::from("0123abcd")),
+        turn_id: None,
     };
     insta::assert_snapshot!(
         "checkpoint_item_encoded",

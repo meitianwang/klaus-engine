@@ -3646,6 +3646,7 @@ impl LiveRollout for JsonlLiveRollout {
     async fn append_checkpoint(&self, record: CheckpointRecord) {
         self.enqueue(RolloutItem::Checkpoint(CheckpointItem {
             hash: record.hash.map(RuntimeString::from),
+            turn_id: record.turn_id.map(RuntimeString::from),
         }))
         .await;
     }

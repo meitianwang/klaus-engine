@@ -68,6 +68,11 @@ pub fn prepare_immediate_test_rollout_batch(
                                     hash.try_to_utf8()
                                         .expect("fixture checkpoint hash is scalar")
                                 }),
+                                turn_id: record.turn_id.map(|turn_id| {
+                                    turn_id
+                                        .try_to_utf8()
+                                        .expect("fixture checkpoint turn_id is scalar")
+                                }),
                             })
                             .await;
                     }

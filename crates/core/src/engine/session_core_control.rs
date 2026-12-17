@@ -112,8 +112,6 @@ use crate::schemas::background_process::{
 use crate::schemas::message::AssistantMessage;
 use crate::schemas::message::Message;
 use crate::schemas::message::UserMessage;
-use crate::store::history_rewind::count_user_turns;
-use crate::store::history_rewind::drop_last_n_user_turns;
 use crate::store::session_store::CheckpointRecord;
 use crate::store::session_store::CompactionRecord;
 use crate::sync_ext::{MutexExt, RwLockExt};
@@ -245,17 +243,32 @@ impl Session {
                     })
                     .map_or(0, |index| index + 1)
             };
-            let before_turns = count_user_turns(&hist[prefix_len..]);
+            let index = self.turn_index.lock_recover();
+            let before_turns = crate::store::history_rewind::count_user_turns_with_turns(
+                &hist[prefix_len..],
+                &index.message_turn,
+            );
             let effective_num_turns = (num_turns as usize).min(before_turns) as u32;
-            let new_visible =
-                drop_last_n_user_turns(&hist[prefix_len..], effective_num_turns as f64);
+            let new_visible = crate::store::history_rewind::drop_last_n_user_turns_with_turns(
+                &hist[prefix_len..],
+                effective_num_turns as f64,
+                &index.message_turn,
+            );
             let new_len = prefix_len + new_visible.len();
             let removed = &hist[new_len..];
-            let first_removed = removed.iter().find_map(|message| match message {
-                Message::User(user) if user.is_meta != Some(true) => Some(user.uuid.clone()),
-                _ => None,
+            let first_removed = crate::store::history_rewind::user_turn_boundaries_with_turns(
+                removed,
+                &index.message_turn,
+            )
+            .into_iter()
+            .next()
+            .map(|boundary| boundary.user_uuid)
+            .or_else(|| {
+                removed.iter().find_map(|message| match message {
+                    Message::User(user) if user.is_meta != Some(true) => Some(user.uuid.clone()),
+                    _ => None,
+                })
             });
-            let index = self.turn_index.lock_recover();
             let removed_turns = removed
                 .iter()
                 .filter_map(|message| match message {
@@ -267,6 +280,10 @@ impl Session {
                 .filter_map(|id| index.message_turn.get(id))
                 .cloned()
                 .collect::<std::collections::HashSet<_>>();
+            let remaining_turns = crate::store::history_rewind::count_user_turns_with_turns(
+                &new_visible,
+                &index.message_turn,
+            );
             drop(index);
             if let Some(boundary) = first_removed {
                 let removed_names = removed_turns
@@ -291,7 +308,6 @@ impl Session {
             *hist = next_hist;
             self.turn.last_completed_wire_request.lock_recover().take();
             self.update_prediction_source_checkpoint(generation, None);
-            let remaining_turns = count_user_turns(&hist[prefix_len..]);
             let messages = hist.len().saturating_sub(prefix_len);
             drop(hist);
             let bundle = self.inference.read().unwrap().clone();
@@ -900,19 +916,37 @@ impl Session {
             .flatten()
     }
 
+    /// Mint a fresh turn identifier using the session's configured UUID source
+    /// so pre-turn checkpointing and the turn's rollout/history boundary share
+    /// one exact `turn_id`.
+    pub fn next_turn_id(&self) -> RuntimeString {
+        RuntimeString::from((self.deps.uuid)())
+    }
+
     /// Persist a per-turn checkpoint (rewind file-ledger). No-op when off.
     pub async fn record_checkpoint(&self, hash: Option<String>) {
+        self.record_checkpoint_for(None, hash).await;
+    }
+
+    /// Persist a per-turn checkpoint anchored to `turn_id`. No-op when off.
+    pub async fn record_checkpoint_for(&self, turn_id: Option<String>, hash: Option<String>) {
         if !self.config.checkpointing {
             return;
         }
         if let Some(r) = self.persistence.rollout() {
-            r.append_checkpoint(CheckpointRecord { hash }).await;
+            r.append_checkpoint(CheckpointRecord { hash, turn_id })
+                .await;
         }
     }
 
     /// The resume-reconstructed rewind checkpoint ledger.
     pub fn resumed_checkpoints(&self) -> &[Option<String>] {
         self.conversation.resumed_checkpoints()
+    }
+
+    /// The resume-reconstructed turn-anchored rewind checkpoint ledger.
+    pub fn resumed_checkpoint_entries(&self) -> &[crate::store::history_rewind::CheckpointEntry] {
+        self.conversation.resumed_checkpoint_entries()
     }
 
     /// Restore the working tree to a prior snapshot (DESTRUCTIVE). Throws when off.

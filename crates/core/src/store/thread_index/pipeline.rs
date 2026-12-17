@@ -25,6 +25,14 @@ pub(super) struct Step {
     /// still advances the checkpoint so one unprojectable record cannot wedge
     /// the whole history behind it.
     pub skip_item: bool,
+    /// Whether this message is a real user-turn boundary candidate (excludes
+    /// meta rows, question answers, additional-context-only rows, and legacy
+    /// steered rows).
+    pub boundary_candidate: bool,
+    /// When a `user_display` system record carries explicit versioned
+    /// `inputPresentation`, `(message_uuid, is_steer)` lets the index clear a
+    /// provisionally marked boundary on a steered row.
+    pub steer_attribution: Option<(String, bool)>,
     /// SHA-256 of this record's raw rollout line bytes (the complete durable
     /// line, before any display projection). History content is append-only and
     /// lines are newline-delimited, so the raw bytes identify the stored item
@@ -160,6 +168,8 @@ fn prepare(
         summary: None,
         control: None,
         skip_item: false,
+        boundary_candidate: false,
+        steer_attribution: None,
         source_digest: None,
     };
     let Some(header) = step.header.as_ref() else {
@@ -213,6 +223,11 @@ fn prepare(
             .is_some()
     {
         step.payload = Some(if len > MAX_ITEMS_PAGE_BYTES {
+            step.boundary_candidate = header.message.as_ref().is_some_and(|message| {
+                message.kind.as_deref() == Some("user")
+                    && message.is_meta != Some(true)
+                    && message.question_answer.is_none()
+            });
             field(source, offset, len, &["message"], cancelled)?
         } else {
             match load::record_raw(source, offset, len) {
@@ -242,6 +257,31 @@ fn prepare(
                         step.skip_item = true;
                         return Ok(step);
                     };
+                    match message {
+                        crate::schemas::message::Message::User(user) => {
+                            step.boundary_candidate =
+                                crate::store::history_rewind::is_real_user_turn_candidate(
+                                    user, None,
+                                );
+                        }
+                        crate::schemas::message::Message::System(system) => {
+                            if let Some((uuid, true, kind)) =
+                                crate::store::history_rewind::parse_user_display_presentation(
+                                    system,
+                                )
+                            {
+                                if let Ok(uuid_utf8) = uuid.try_to_utf8() {
+                                    step.steer_attribution = Some((
+                                        uuid_utf8,
+                                        kind == Some(
+                                            crate::store::history_rewind::InputPresentationKind::Steer,
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                     let json = runtime_codec::encode_value(message).map_err(io::Error::other)?;
                     temp_bytes(
                         runtime_json::stringify(&json)
@@ -251,6 +291,11 @@ fn prepare(
                     )?
                 }
                 Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
+                    step.boundary_candidate = header.message.as_ref().is_some_and(|message| {
+                        message.kind.as_deref() == Some("user")
+                            && message.is_meta != Some(true)
+                            && message.question_answer.is_none()
+                    });
                     field(source, offset, len, &["message"], cancelled)?
                 }
                 Err(error) => return Err(error),

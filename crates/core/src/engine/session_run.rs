@@ -562,6 +562,7 @@ impl Session {
                 };
                 return Turn {
                     events: Box::pin(events),
+                    rewind_turn_id: None,
                 };
             }
         };
@@ -662,10 +663,34 @@ impl Session {
                 .is_some_and(|goal| goal.has_descendant_work())
     }
 
+    fn pending_resume_starts_real_user_turn(pending_resume: Option<&PendingResumeBatch>) -> bool {
+        pending_resume.is_some_and(|batch| {
+            batch.items.iter().any(|item| {
+                item.is_meta != Some(true)
+                    && item.mode != "task-notification"
+                    && item.mode != "subagent-message"
+                    && match &item.value {
+                        QueuedValue::Text(_) => true,
+                        QueuedValue::Blocks(blocks) => {
+                            !blocks.is_empty()
+                                && !blocks.iter().all(|block| {
+                                    matches!(
+                                        block,
+                                        ContentBlock::Text(text)
+                                            if text.harness_envelope
+                                                == Some(crate::schemas::content::HarnessEnvelope::SystemReminder)
+                                    )
+                                })
+                        }
+                    }
+            })
+        })
+    }
+
     fn run_goal_coordinated(
         self: &Arc<Self>,
         validated: ValidatedInput,
-        opts: TurnOptions,
+        mut opts: TurnOptions,
         pending_resume: Option<PendingResumeBatch>,
         expected_goal: Option<RuntimeString>,
     ) -> Turn {
@@ -677,6 +702,21 @@ impl Session {
         }
         let Some(goal) = self.goal_runtime() else {
             return self.run_one_turn_streamed_validated(validated, opts, pending_resume, None);
+        };
+        let rewind_turn_id = if expected_goal.is_none()
+            && !opts.meta_input
+            && (crate::store::history_rewind::input_starts_real_user_turn(&validated.input, false)
+                || Self::pending_resume_starts_real_user_turn(pending_resume.as_ref()))
+        {
+            let tid = opts
+                .turn_id
+                .clone()
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| RuntimeString::from((self.deps.uuid)()));
+            opts.turn_id = Some(tid.clone());
+            Some(tid)
+        } else {
+            None
         };
         let this = self.clone();
         let events = stream! {
@@ -719,6 +759,7 @@ impl Session {
         };
         Turn {
             events: Box::pin(events),
+            rewind_turn_id,
         }
     }
 
@@ -835,11 +876,20 @@ impl Session {
             }),
             last_wire_request: is_main_role.then(|| last_wire_request.clone()),
         };
-        // The turn identity is minted up front so every turn-scoped artifact this
-        // run produces (the rollout turn_context boundary, the query params the
-        // provider loop sees, and the closing turn lifecycle record) shares ONE
-        // id. The renderer groups history messages by it.
-        let turn_id = RuntimeString::from((this.deps.uuid)());
+        // The turn identity is minted up front (or reuses the pre-allocated id
+        // from TurnOptions so pre-turn checkpoints anchor to the exact same id)
+        // so every turn-scoped artifact this run produces (the rollout
+        // turn_context boundary, the query params the provider loop sees, and
+        // the closing turn lifecycle record) shares ONE id.
+        let turn_id = opts
+            .turn_id
+            .clone()
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| RuntimeString::from((this.deps.uuid)()));
+        let starts_real_user_turn = !opts.meta_input
+            && (crate::store::history_rewind::input_starts_real_user_turn(&validated.input, false)
+                || Self::pending_resume_starts_real_user_turn(pending_resume.as_ref()));
+        let rewind_turn_id = starts_real_user_turn.then(|| turn_id.clone());
         // Open this turn's volume measurement: from here, each file's added/removed
         // is measured against what the turn FIRST finds there, so editing one file
         // repeatedly does not charge the same lines twice and the previous turn's
@@ -2896,6 +2946,7 @@ impl Session {
                 ),
                 lease: Some(turn_lease),
             }),
+            rewind_turn_id,
         }
     }
 
@@ -2919,17 +2970,32 @@ impl Session {
         };
         Turn {
             events: Box::pin(events),
+            rewind_turn_id: None,
         }
     }
 
     fn defer_model_update_turn(
         self: &Arc<Self>,
         input: Input,
-        opts: TurnOptions,
+        mut opts: TurnOptions,
         pending_resume: Option<PendingResumeBatch>,
     ) -> Turn {
         let session = self.clone();
         let signal = opts.signal.clone().unwrap_or_default();
+        let rewind_turn_id = if !opts.meta_input
+            && (crate::store::history_rewind::input_starts_real_user_turn(&input, false)
+                || Self::pending_resume_starts_real_user_turn(pending_resume.as_ref()))
+        {
+            let tid = opts
+                .turn_id
+                .clone()
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| RuntimeString::from((self.deps.uuid)()));
+            opts.turn_id = Some(tid.clone());
+            Some(tid)
+        } else {
+            None
+        };
         Turn {
             events: Box::pin(stream! {
                 let capture = match session.capture_inference_for(&signal, opts.model.as_ref()).await {
@@ -2952,6 +3018,7 @@ impl Session {
                 let mut events = session.run_streamed_validated_with_pending(validated, opts, pending_resume).events;
                 while let Some(event) = events.next().await { yield event; }
             }),
+            rewind_turn_id,
         }
     }
 
@@ -2979,6 +3046,7 @@ impl Session {
         };
         Turn {
             events: Box::pin(events),
+            rewind_turn_id: None,
         }
     }
 

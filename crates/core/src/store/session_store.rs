@@ -46,11 +46,12 @@ pub struct RollbackRecord {
 }
 
 /// A per-turn working-tree checkpoint to append (the rewind file-ledger, one
-/// per turn). `hash` is `None` when the turn's snapshot couldn't be taken,
-/// preserving turn alignment.
+/// per real user turn). `hash` is `None` when the turn's snapshot couldn't be
+/// taken, and `turn_id` anchors the snapshot to the turn it precedes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckpointRecord {
     pub hash: Option<String>,
+    pub turn_id: Option<String>,
 }
 
 /// Capacity acquired before a caller changes state protected by synchronous

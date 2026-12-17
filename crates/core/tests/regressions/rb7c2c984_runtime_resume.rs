@@ -125,6 +125,7 @@ async fn runtime_window_preserves_typed_answers_full_index_billing_and_original_
     ));
     items.push(RolloutItem::Checkpoint(CheckpointItem {
         hash: Some("old-tree-hash".into()),
+        turn_id: None,
     }));
     let value = ReviewParentHistory::default()
         .checkpoint()

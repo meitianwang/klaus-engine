@@ -162,6 +162,7 @@ pub(crate) fn continuation_turn_options(previous: &TurnOptions) -> TurnOptions {
         selected_capability_roots: previous.selected_capability_roots.clone(),
         display_metadata: None,
         meta_input: true,
+        turn_id: None,
         goal_pending_input: previous.goal_pending_input.clone(),
         on_provider_request_admitted: previous.on_provider_request_admitted.clone(),
     }

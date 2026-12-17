@@ -1,11 +1,14 @@
 //! Rollout projection: rebuild the model-visible history (and the rewind
 //! checkpoint ledger) from a rollout's raw item stream.
 
+use crate::engine::session::message_uuid;
 use crate::runtime_values::RuntimeString;
 use crate::schemas::message::{CompactBoundaryMessage, Message};
 use crate::schemas::rollout::{CompactedItem, RolloutItem};
-use crate::store::history_rewind::drop_last_n_user_turns;
-use std::collections::HashSet;
+use crate::store::history_rewind::{
+    drop_last_n_user_turns_with_turns, user_turn_boundaries_with_turns, CheckpointEntry,
+};
+use std::collections::{HashMap, HashSet};
 
 /// Reconstruct the model-visible message list from a rollout's items, applying
 /// compaction records along the way.
@@ -48,19 +51,33 @@ pub(crate) fn project_for_prompt_with_initial_history(
     items: &[RolloutItem],
     mut history: Vec<Message>,
 ) -> Vec<Message> {
+    let mut current_turn_id: Option<RuntimeString> = None;
+    let mut message_turns: HashMap<RuntimeString, RuntimeString> = HashMap::new();
     for item in items {
         match item {
-            RolloutItem::Message { message } => history.push(message.clone()),
+            RolloutItem::TurnContext { ctx } => {
+                current_turn_id = ctx.turn_id.clone().filter(|id| !id.is_empty());
+            }
+            RolloutItem::Message { message } => {
+                if let Some(turn_id) = &current_turn_id {
+                    message_turns.insert(message_uuid(message).clone(), turn_id.clone());
+                }
+                history.push(message.clone());
+            }
             RolloutItem::Compacted(compacted) => {
+                current_turn_id = None;
                 history = apply_compaction(history, compacted);
             }
             RolloutItem::Rollback(rollback) => {
-                // Conversation rewind: drop the last N user turns from the running
+                // Conversation rewind: drop the last N real user turns from the running
                 // projection (ThreadRolledBack forward replay).
-                history = drop_last_n_user_turns(&history, f64::from(rollback.num_turns));
+                history = drop_last_n_user_turns_with_turns(
+                    &history,
+                    f64::from(rollback.num_turns),
+                    &message_turns,
+                );
             }
             RolloutItem::SessionMeta { .. }
-            | RolloutItem::TurnContext { .. }
             | RolloutItem::Event(_)
             | RolloutItem::Checkpoint(_)
             | RolloutItem::UsageLedger(_)
@@ -68,7 +85,7 @@ pub(crate) fn project_for_prompt_with_initial_history(
             | RolloutItem::BackgroundProcessLifecycle(_) => {
                 // Metadata / trace records are not part of the model-visible projection.
                 // (`checkpoint` is the rewind file-ledger; reconstruct it with
-                // `project_checkpoints`.)
+                // `project_checkpoint_entries` / `project_checkpoints`.)
             }
         }
     }
@@ -79,31 +96,213 @@ pub(crate) fn project_for_prompt_with_initial_history(
     )
 }
 
-/// Reconstruct the per-user-turn working-tree checkpoint ledger from a rollout — the resume-side
-/// replay of the rewind controller's in-memory ledger. It mirrors the live ledger operations
-/// EXACTLY: each `checkpoint` item pushes its hash (one per turn), and each `rollback` truncates the
-/// last N entries in lockstep with the N user turns it drops. Compaction does not touch it (the live
-/// ledger doesn't either). So a resumed session's file rewind targets the same checkpoints the live
-/// session would have — instead of losing them and seeding nulls.
-pub fn project_checkpoints(items: &[RolloutItem]) -> Vec<Option<String>> {
-    let mut ledger: Vec<Option<String>> = Vec::new();
+/// Reconstruct the turn-anchored working-tree checkpoint ledger from a rollout.
+///
+/// New rollouts write `turnId` directly on each `checkpoint` record. Historical
+/// rollouts without `turnId` are reconciled on read:
+/// - a legacy `checkpoint` immediately preceding a `turn_context` (the normal
+///   pre-turn capture order) binds to that turn's `turn_id`;
+/// - a legacy `checkpoint` immediately following a fresh `turn_context` before
+///   any assistant/tool output of that turn (the pending-resume order) binds to
+///   that turn's `turn_id`;
+/// - `rollback` records drop checkpoints belonging to the exact dropped real
+///   user turns, keeping mid-turn steers, question answers, additional context,
+///   and continuation turns from shifting snapshot alignment onto earlier kept
+///   turns.
+pub fn project_checkpoint_entries(items: &[RolloutItem]) -> Vec<CheckpointEntry> {
+    let mut entries: Vec<CheckpointEntry> = Vec::new();
+    let mut pending_unanchored_idx: Option<usize> = None;
+    let mut current_turn_id: Option<String> = None;
+    let mut current_turn_has_checkpoint = false;
+    let mut current_turn_has_output = false;
+    let mut saw_any_message_or_context = false;
+    let mut history: Vec<Message> = Vec::new();
+    let mut message_turns: HashMap<RuntimeString, RuntimeString> = HashMap::new();
+    let mut observed_turn_ids: HashSet<String> = HashSet::new();
+    let mut real_turn_ids: HashSet<String> = HashSet::new();
+
     for item in items {
         match item {
-            RolloutItem::Checkpoint(checkpoint) => ledger.push(
-                checkpoint
+            RolloutItem::Checkpoint(checkpoint) => {
+                let hash = checkpoint
                     .hash
                     .as_ref()
-                    .and_then(|hash| hash.try_to_utf8().ok()),
-            ),
+                    .and_then(|hash| hash.try_to_utf8().ok());
+                let explicit_turn_id = checkpoint
+                    .turn_id
+                    .as_ref()
+                    .and_then(|id| id.try_to_utf8().ok())
+                    .filter(|id| !id.is_empty());
+                if let Some(turn_id) = explicit_turn_id {
+                    pending_unanchored_idx = None;
+                    if current_turn_id.as_deref() == Some(turn_id.as_str()) {
+                        current_turn_has_checkpoint = true;
+                    }
+                    entries.push(CheckpointEntry {
+                        turn_id: Some(turn_id),
+                        hash,
+                    });
+                } else if let Some(turn_id) = current_turn_id
+                    .as_ref()
+                    .filter(|_| !current_turn_has_checkpoint && !current_turn_has_output)
+                {
+                    // Legacy pending-resume order: `TurnContext` preceded `Checkpoint`
+                    // before any model output for the same turn.
+                    pending_unanchored_idx = None;
+                    current_turn_has_checkpoint = true;
+                    entries.push(CheckpointEntry {
+                        turn_id: Some(turn_id.clone()),
+                        hash,
+                    });
+                } else {
+                    entries.push(CheckpointEntry {
+                        turn_id: None,
+                        hash,
+                    });
+                    pending_unanchored_idx = Some(entries.len() - 1);
+                }
+            }
+            RolloutItem::TurnContext { ctx } => {
+                saw_any_message_or_context = true;
+                let turn_id = ctx
+                    .turn_id
+                    .as_ref()
+                    .and_then(|id| id.try_to_utf8().ok())
+                    .filter(|id| !id.is_empty());
+                current_turn_id = turn_id.clone();
+                current_turn_has_checkpoint = false;
+                current_turn_has_output = false;
+                if let Some(turn_id) = turn_id {
+                    observed_turn_ids.insert(turn_id.clone());
+                    if let Some(idx) = pending_unanchored_idx.take() {
+                        entries[idx].turn_id = Some(turn_id);
+                        current_turn_has_checkpoint = true;
+                    } else if entries
+                        .iter()
+                        .any(|entry| entry.turn_id.as_deref() == Some(turn_id.as_str()))
+                    {
+                        current_turn_has_checkpoint = true;
+                    }
+                } else {
+                    pending_unanchored_idx = None;
+                }
+            }
+            RolloutItem::Message { message } => {
+                saw_any_message_or_context = true;
+                pending_unanchored_idx = None;
+                if matches!(message, Message::Assistant(_) | Message::ToolResult(_)) {
+                    current_turn_has_output = true;
+                }
+                if let Some(turn_id) = &current_turn_id {
+                    message_turns.insert(
+                        message_uuid(message).clone(),
+                        RuntimeString::from(turn_id.as_str()),
+                    );
+                }
+                history.push(message.clone());
+            }
+            RolloutItem::Compacted(compacted) => {
+                saw_any_message_or_context = true;
+                for boundary in user_turn_boundaries_with_turns(&history, &message_turns) {
+                    if let Some(tid) = boundary
+                        .turn_id
+                        .and_then(|id| id.try_to_utf8().ok())
+                        .filter(|id| !id.is_empty())
+                    {
+                        real_turn_ids.insert(tid);
+                    }
+                }
+                pending_unanchored_idx = None;
+                current_turn_id = None;
+                current_turn_has_checkpoint = false;
+                current_turn_has_output = false;
+                history = apply_compaction(history, compacted);
+            }
             RolloutItem::Rollback(rollback) => {
-                // Never a negative length: an over-large rollback clamps to empty.
-                let kept = ledger.len().saturating_sub(rollback.num_turns as usize);
-                ledger.truncate(kept);
+                pending_unanchored_idx = None;
+                let n = rollback.num_turns as usize;
+                if !saw_any_message_or_context {
+                    // Pure checkpoint-only stream (unit fixtures without messages).
+                    let kept = entries.len().saturating_sub(n);
+                    entries.truncate(kept);
+                } else {
+                    let boundaries = user_turn_boundaries_with_turns(&history, &message_turns);
+                    let drop_count = n.min(boundaries.len());
+                    if drop_count > 0 {
+                        let cut_boundary_idx = boundaries.len() - drop_count;
+                        let mut dropped_turn_ids: HashSet<String> = HashSet::new();
+                        let mut dropped_unanchored = 0usize;
+                        for boundary in &boundaries[cut_boundary_idx..] {
+                            if let Some(tid) = boundary
+                                .turn_id
+                                .as_ref()
+                                .and_then(|id| id.try_to_utf8().ok())
+                                .filter(|id| !id.is_empty())
+                            {
+                                dropped_turn_ids.insert(tid);
+                            } else {
+                                dropped_unanchored += 1;
+                            }
+                        }
+                        history.truncate(boundaries[cut_boundary_idx].message_index);
+                        if !dropped_turn_ids.is_empty() {
+                            entries.retain(|entry| {
+                                entry
+                                    .turn_id
+                                    .as_deref()
+                                    .is_none_or(|tid| !dropped_turn_ids.contains(tid))
+                            });
+                        }
+                        while dropped_unanchored > 0 {
+                            if let Some(pos) =
+                                entries.iter().rposition(|entry| entry.turn_id.is_none())
+                            {
+                                entries.remove(pos);
+                                dropped_unanchored -= 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    } else if boundaries.is_empty()
+                        && entries.iter().all(|entry| entry.turn_id.is_none())
+                    {
+                        let kept = entries.len().saturating_sub(n);
+                        entries.truncate(kept);
+                    }
+                    current_turn_id = None;
+                    current_turn_has_checkpoint = false;
+                    current_turn_has_output = false;
+                }
             }
             _ => {}
         }
     }
-    ledger
+    if saw_any_message_or_context && !observed_turn_ids.is_empty() {
+        for boundary in user_turn_boundaries_with_turns(&history, &message_turns) {
+            if let Some(tid) = boundary
+                .turn_id
+                .and_then(|id| id.try_to_utf8().ok())
+                .filter(|id| !id.is_empty())
+            {
+                real_turn_ids.insert(tid);
+            }
+        }
+        entries.retain(|entry| {
+            entry
+                .turn_id
+                .as_deref()
+                .is_none_or(|tid| !observed_turn_ids.contains(tid) || real_turn_ids.contains(tid))
+        });
+    }
+    entries
+}
+
+/// Reconstruct the per-user-turn working-tree checkpoint hashes from a rollout.
+pub fn project_checkpoints(items: &[RolloutItem]) -> Vec<Option<String>> {
+    project_checkpoint_entries(items)
+        .into_iter()
+        .map(|entry| entry.hash)
+        .collect()
 }
 
 /// Rebuild the per-message tool-result budget replacement records from a
@@ -249,6 +448,7 @@ mod tests {
     fn cp(hash: Option<&str>) -> RolloutItem {
         RolloutItem::Checkpoint(CheckpointItem {
             hash: hash.map(RuntimeString::from),
+            turn_id: None,
         })
     }
 
@@ -448,6 +648,148 @@ mod tests {
         assert_eq!(
             uuids(&project_for_prompt(&items)),
             vec![RuntimeString::from("u1"), RuntimeString::from("a1")]
+        );
+    }
+
+    #[test]
+    fn checkpoint_entries_anchor_by_turn_id_and_self_heal_legacy_rollouts() {
+        use crate::engine::questions::QuestionAnswer;
+        use crate::schemas::content::{ContentBlock, TextBlock};
+        use crate::schemas::message::UserMessage;
+        use crate::schemas::rollout::{CheckpointItem, TurnContextSnapshot};
+        use crate::store::history_rewind::LEGACY_STEER_HISTORY_MARKER;
+        use crate::types::permission::ExternalPermissionMode;
+
+        let text_block = |text: &str| {
+            ContentBlock::Text(TextBlock {
+                text: text.into(),
+                citations: None,
+                harness_envelope: None,
+                message_id: None,
+                phase: None,
+            })
+        };
+        let turn_ctx = |id: &str| RolloutItem::TurnContext {
+            ctx: TurnContextSnapshot {
+                cwd: "/tmp".into(),
+                model: "m".into(),
+                permission_mode: ExternalPermissionMode::Default,
+                turn_id: Some(id.into()),
+                started_at_ms: None,
+                approval_policy: None,
+                sandbox_mode: None,
+                approvals_reviewer: None,
+                network_allowed: None,
+                writable_roots: None,
+            },
+        };
+        let cp = |turn_id: Option<&str>, hash: &str| {
+            RolloutItem::Checkpoint(CheckpointItem {
+                hash: Some(hash.into()),
+                turn_id: turn_id.map(RuntimeString::from),
+            })
+        };
+        let steer = |id: &str| {
+            item(Message::User(UserMessage {
+                uuid: id.into(),
+                content: vec![
+                    text_block(LEGACY_STEER_HISTORY_MARKER),
+                    text_block("steer body"),
+                ],
+                is_meta: None,
+                question_answer: None,
+            }))
+        };
+        let qa = |id: &str| {
+            item(Message::User(UserMessage {
+                uuid: id.into(),
+                content: vec![text_block("answer")],
+                is_meta: None,
+                question_answer: Some(Box::new(QuestionAnswer {
+                    request_id: "r1".into(),
+                    turn_id: "t2".into(),
+                    tool_call_id: "tc1".into(),
+                    client_response_id: "resp1".into(),
+                    questions: Vec::new(),
+                    answers: crate::runtime_values::RuntimeMap::new(),
+                })),
+            }))
+        };
+
+        // Legacy rollout without turnId on CheckpointItem: turn 1 and turn 2 each
+        // have a pre-turn checkpoint, turn 2 also has mid-turn question_answer
+        // and steer, and a rollback(1) drops turn 2 completely while keeping turn 1.
+        let legacy_items = vec![
+            cp(None, "c1"),
+            turn_ctx("t1"),
+            item(user("u1")),
+            item(asst("a1")),
+            cp(None, "c2"),
+            turn_ctx("t2"),
+            item(user("u2")),
+            item(asst("a2a")),
+            qa("qa2"),
+            steer("s2"),
+            item(asst("a2b")),
+        ];
+        let healed = project_checkpoint_entries(&legacy_items);
+        assert_eq!(
+            healed,
+            vec![
+                CheckpointEntry {
+                    turn_id: Some("t1".to_string()),
+                    hash: Some("c1".to_string()),
+                },
+                CheckpointEntry {
+                    turn_id: Some("t2".to_string()),
+                    hash: Some("c2".to_string()),
+                },
+            ]
+        );
+
+        let mut with_rollback = legacy_items;
+        with_rollback.push(rb(1));
+        assert_eq!(
+            uuids(&project_for_prompt(&with_rollback)),
+            vec![RuntimeString::from("u1"), RuntimeString::from("a1")]
+        );
+        assert_eq!(
+            project_checkpoint_entries(&with_rollback),
+            vec![CheckpointEntry {
+                turn_id: Some("t1".to_string()),
+                hash: Some("c1".to_string()),
+            }]
+        );
+
+        // Modern rollout with explicit turnId and a continuation turn (no real user
+        // turn) that erroneously had a legacy checkpoint does not steal turn 1's slot.
+        let modern_items = vec![
+            cp(Some("t1"), "h1"),
+            turn_ctx("t1"),
+            item(user("u1")),
+            item(asst("a1")),
+            cp(None, "orphan-cont"),
+            turn_ctx("t-cont"),
+            item(asst("a-cont")),
+            cp(Some("t2"), "h2"),
+            turn_ctx("t2"),
+            item(user("u2")),
+            item(asst("a2")),
+        ];
+        let entries = project_checkpoint_entries(&modern_items);
+        assert!(entries.contains(&CheckpointEntry {
+            turn_id: Some("t1".to_string()),
+            hash: Some("h1".to_string()),
+        }));
+        assert!(entries.contains(&CheckpointEntry {
+            turn_id: Some("t2".to_string()),
+            hash: Some("h2".to_string()),
+        }));
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.turn_id.as_deref() == Some("t-cont")),
+            "continuation turn without a real user opener must not own an anchored checkpoint"
         );
     }
 }

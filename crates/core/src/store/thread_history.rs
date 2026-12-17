@@ -758,31 +758,16 @@ pub fn project_thread_history(items: Vec<RolloutItem>) -> ThreadHistory {
     let visible_items = &items[visible_start..];
     let goal_completions = crate::goal::retained_context::completions_from_rollout(visible_items);
     let mut retained = Vec::new();
-    let mut boundaries: Vec<usize> = Vec::new();
-    let mut pending_context = None;
+    let mut tracker = super::history_rewind::RolloutTurnBoundaryTracker::new();
     for item in items.into_iter().skip(visible_start) {
-        match &item {
-            RolloutItem::Rollback(rollback) => {
-                let count = (rollback.num_turns as usize).min(boundaries.len());
-                if count > 0 {
-                    let keep = boundaries.len() - count;
-                    retained.truncate(boundaries[keep]);
-                    boundaries.truncate(keep);
-                    pending_context = None;
-                }
+        if matches!(item, RolloutItem::Rollback(_)) {
+            if let Some(cut) = tracker.observe(&item, retained.len()) {
+                retained.truncate(cut);
             }
-            RolloutItem::TurnContext { .. } => {
-                pending_context = Some(retained.len());
-                retained.push(item);
-            }
-            RolloutItem::Message {
-                message: Message::User(user),
-            } if user.is_meta != Some(true) => {
-                boundaries.push(pending_context.take().unwrap_or(retained.len()));
-                retained.push(item);
-            }
-            _ => retained.push(item),
+            continue;
         }
+        tracker.observe(&item, retained.len());
+        retained.push(item);
     }
 
     let mut turn_index = super::jsonl_store::rollout_metadata(&retained).2;

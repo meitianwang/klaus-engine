@@ -92,7 +92,6 @@ use crate::schemas::config::ResolvedConfig;
 use crate::schemas::content::ContentBlock;
 use crate::schemas::message::Message;
 use crate::schemas::rollout::{RolloutItem, SessionMeta, SessionRole, UsageLedgerItem};
-use crate::store::projection::project_checkpoints;
 use crate::store::session_store::SessionStore;
 #[cfg(test)]
 use crate::store::session_store::{ResumeResult, ResumedLiveRollout};
@@ -283,8 +282,10 @@ pub struct StartSessionOptions {
     /// Thread id this session is forked from. `fork_session` sets this and
     /// `open_session` persists it in the new rollout header.
     pub forked_from_id: Option<RuntimeString>,
-    /// Resume-reconstructed rewind checkpoint ledger.
+    /// Resume-reconstructed rewind checkpoint ledger (hashes only; legacy callers).
     pub initial_checkpoints: Option<Vec<Option<String>>>,
+    /// Resume-reconstructed turn-anchored rewind checkpoint ledger.
+    pub initial_checkpoint_entries: Option<Vec<crate::store::history_rewind::CheckpointEntry>>,
     pub rollout: Option<RolloutSink>,
     /// Persistence backend (set automatically by `open_session`/`resume_session`).
     pub store: Option<Arc<dyn SessionStore>>,
@@ -390,35 +391,20 @@ pub(crate) fn fold_retained_rollout_items<'a>(
         0
     };
     let mut retained: Vec<(usize, &'a RolloutItem)> = Vec::new();
-    let mut boundaries: Vec<usize> = Vec::new();
-    let mut pending_context = None;
+    let mut tracker = crate::store::history_rewind::RolloutTurnBoundaryTracker::new();
     for (raw_index, item) in items.iter().enumerate() {
         if raw_index < protected_prefix {
             retained.push((raw_index, item));
             continue;
         }
-        match item {
-            RolloutItem::Rollback(rollback) => {
-                let count = (rollback.num_turns as usize).min(boundaries.len());
-                if count > 0 {
-                    let keep = boundaries.len() - count;
-                    retained.truncate(boundaries[keep]);
-                    boundaries.truncate(keep);
-                    pending_context = None;
-                }
+        if matches!(item, RolloutItem::Rollback(_)) {
+            if let Some(cut) = tracker.observe(item, retained.len()) {
+                retained.truncate(cut);
             }
-            RolloutItem::TurnContext { .. } => {
-                pending_context = Some(retained.len());
-                retained.push((raw_index, item));
-            }
-            RolloutItem::Message {
-                message: Message::User(user),
-            } if user.is_meta != Some(true) => {
-                boundaries.push(pending_context.take().unwrap_or(retained.len()));
-                retained.push((raw_index, item));
-            }
-            _ => retained.push((raw_index, item)),
+            continue;
         }
+        tracker.observe(item, retained.len());
+        retained.push((raw_index, item));
     }
     retained
 }
@@ -3276,6 +3262,7 @@ impl Agent {
                 parent_thread_id: sopts.parent_thread_id,
                 forked_from_id: sopts.forked_from_id,
                 initial_checkpoints: sopts.initial_checkpoints,
+                initial_checkpoint_entries: sopts.initial_checkpoint_entries,
                 system_prompt_provider,
                 base_instructions: sopts.base_instructions,
                 developer_instructions: sopts.developer_instructions,
@@ -4046,12 +4033,28 @@ impl Agent {
             .initial_agent_memory_snapshot_decisions
             .clone()
             .unwrap_or_else(|| agent_memory_snapshot_decisions_from_rollout(&raw_items));
-        // Reconstruct the rewind checkpoint ledger so a resumed session can restore
-        // files to a historical turn. Empty when the session never checkpointed.
-        let initial_checkpoints = sopts
-            .initial_checkpoints
-            .clone()
-            .unwrap_or_else(|| project_checkpoints(&raw_items));
+        // Reconstruct the turn-anchored rewind checkpoint ledger so a resumed
+        // session restores files to the exact real turn boundary.
+        let initial_checkpoint_entries =
+            sopts.initial_checkpoint_entries.clone().unwrap_or_else(|| {
+                if let Some(legacy) = &sopts.initial_checkpoints {
+                    legacy
+                        .iter()
+                        .map(|hash| crate::store::history_rewind::CheckpointEntry {
+                            turn_id: None,
+                            hash: hash.clone(),
+                        })
+                        .collect()
+                } else {
+                    crate::store::projection::project_checkpoint_entries(&raw_items)
+                }
+            });
+        let initial_checkpoints = sopts.initial_checkpoints.clone().unwrap_or_else(|| {
+            initial_checkpoint_entries
+                .iter()
+                .map(|entry| entry.hash.clone())
+                .collect()
+        });
 
         if sopts.restored_policy.is_none() {
             let is_side_task = meta.role == Some(SessionRole::SideTask);
@@ -4095,6 +4098,7 @@ impl Agent {
             Some(crate::store::projection::project_tool_result_budget_records(&raw_items));
         sopts.forked_from_id = meta.forked_from_id.clone();
         sopts.initial_checkpoints = Some(initial_checkpoints);
+        sopts.initial_checkpoint_entries = Some(initial_checkpoint_entries);
         sopts.rollout = Some(rollout);
         sopts.store = Some(store);
         sopts.current_worktree = current_worktree;

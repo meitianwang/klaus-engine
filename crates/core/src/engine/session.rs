@@ -855,6 +855,7 @@ pub(crate) struct SessionConversationState {
     goal_completions: Mutex<Vec<crate::goal::retained_context::GoalCompletion>>,
     hidden_message_ids: HashSet<RuntimeString>,
     resumed_checkpoints: Vec<Option<String>>,
+    resumed_checkpoint_entries: Vec<crate::store::history_rewind::CheckpointEntry>,
     queue: Arc<MessageQueue>,
 }
 

@@ -108,6 +108,14 @@ pub struct ValidatedInput {
     pub(crate) provider_revision: super::InputModelRevision,
 }
 
+impl ValidatedInput {
+    /// Whether running this validated input starts a new real user turn that
+    /// should own a pre-turn working-tree checkpoint.
+    pub fn starts_real_user_turn(&self, meta_input: bool) -> bool {
+        crate::store::history_rewind::input_starts_real_user_turn(&self.input, meta_input)
+    }
+}
+
 pub(crate) const MAX_DIRECT_PDF_INPUT_BYTES: usize = crate::fs::pdf::PDF_TARGET_RAW_SIZE as usize;
 pub(crate) const MAX_DIRECT_PDF_DOCUMENTS: usize = 32;
 pub(crate) const MAX_ENCODED_PDF_INPUT_BYTES: usize =
@@ -148,6 +156,9 @@ pub struct TurnOptions {
     /// user typed. Engine-initiated turns (a goal continuation) set this: the
     /// text is an instruction the engine wrote to itself.
     pub meta_input: bool,
+    /// Optional pre-allocated turn identifier so host-side pre-turn checkpointing
+    /// and the turn's rollout/history boundary share one exact `turn_id`.
+    pub turn_id: Option<RuntimeString>,
     /// Internal admission owner: queued foreground work outranks automatic goals.
     pub goal_pending_input: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Internal receipt invoked only after the provider factory accepts this request.
@@ -157,6 +168,18 @@ pub struct TurnOptions {
 /// A live turn: an async stream of engine events.
 pub struct Turn {
     pub events: EngineEventStream,
+    /// Turn identifier when this turn starts a real user-turn boundary and
+    /// therefore owns a pre-turn working-tree checkpoint.
+    pub(crate) rewind_turn_id: Option<RuntimeString>,
+}
+
+impl Turn {
+    /// Turn identifier for pre-turn working-tree checkpoint anchoring when this
+    /// turn starts a real user turn (`None` for continuations, meta turns, or
+    /// rejected turns).
+    pub fn rewind_turn_id(&self) -> Option<&RuntimeString> {
+        self.rewind_turn_id.as_ref()
+    }
 }
 
 /// The aggregated outcome of a fully-consumed turn.
@@ -322,6 +345,7 @@ pub struct SessionInit {
     /// Thread id this session was forked from, persisted in the session header.
     pub forked_from_id: Option<RuntimeString>,
     pub initial_checkpoints: Option<Vec<Option<String>>>,
+    pub initial_checkpoint_entries: Option<Vec<crate::store::history_rewind::CheckpointEntry>>,
     pub system_prompt_provider: Option<SystemPromptProvider>,
     pub base_instructions: Option<RuntimeString>,
     pub developer_instructions: Option<RuntimeString>,

@@ -201,6 +201,9 @@ pub struct CheckpointItem {
     /// snapshot could not be taken. The field is REQUIRED on the wire (nullable,
     /// not optional): a record missing it entirely does not parse.
     pub hash: Option<RuntimeString>,
+    /// Turn identifier this pre-turn snapshot anchors to. Optional on the wire
+    /// so historical rollouts without turn anchors decode and reconcile cleanly.
+    pub turn_id: Option<RuntimeString>,
 }
 
 /// Immutable billing record for one completed provider request. The USD amount
@@ -527,12 +530,16 @@ impl CheckpointItem {
     fn encode_fields(&self) -> Result<RuntimeObject, RuntimeCodecError> {
         let mut object = RuntimeObjectEncoder::new();
         object.field("hash", &self.hash)?;
+        if let Some(turn_id) = &self.turn_id {
+            object.field("turnId", turn_id)?;
+        }
         Ok(object.finish())
     }
 
     fn decode_fields(object: &mut RuntimeObjectDecoder<'_>) -> Result<Self, RuntimeCodecError> {
         Ok(Self {
             hash: object.required("hash", &[])?,
+            turn_id: object.optional("turnId", &[])?,
         })
     }
 }
@@ -765,7 +772,10 @@ mod tests {
     #[test]
     fn checkpoint_wire_shape_hash_is_required_but_nullable() {
         // A null hash serializes as an explicit `null` (the field is never omitted).
-        let c = RolloutItem::Checkpoint(CheckpointItem { hash: None });
+        let c = RolloutItem::Checkpoint(CheckpointItem {
+            hash: None,
+            turn_id: None,
+        });
         assert_eq!(
             runtime_codec::encode_value(&c).unwrap(),
             parse(r#"{"kind":"checkpoint","hash":null}"#)
@@ -777,8 +787,24 @@ mod tests {
         assert_eq!(
             with_hash,
             RolloutItem::Checkpoint(CheckpointItem {
-                hash: Some("abc".into())
+                hash: Some("abc".into()),
+                turn_id: None,
             })
+        );
+        let anchored = RolloutItem::Checkpoint(CheckpointItem {
+            hash: Some("abc".into()),
+            turn_id: Some("turn-1".into()),
+        });
+        assert_eq!(
+            runtime_codec::encode_value(&anchored).unwrap(),
+            parse(r#"{"kind":"checkpoint","hash":"abc","turnId":"turn-1"}"#)
+        );
+        assert_eq!(
+            runtime_codec::decode_value::<RolloutItem>(&parse(
+                r#"{"kind":"checkpoint","hash":"abc","turnId":"turn-1"}"#,
+            ))
+            .unwrap(),
+            anchored
         );
         // Missing the field entirely does not parse (nullable ≠ optional).
         let error = runtime_codec::decode_value::<RolloutItem>(&parse(r#"{"kind":"checkpoint"}"#))

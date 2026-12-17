@@ -272,6 +272,12 @@ impl SessionConversationState {
     pub(crate) fn resumed_checkpoints(&self) -> &[Option<String>] {
         &self.resumed_checkpoints
     }
+    /// The resumed turn-anchored checkpoint entries carried over from rollout.
+    pub(crate) fn resumed_checkpoint_entries(
+        &self,
+    ) -> &[crate::store::history_rewind::CheckpointEntry] {
+        &self.resumed_checkpoint_entries
+    }
 }
 
 impl SessionLifecycleState {
@@ -1665,6 +1671,17 @@ impl Session {
                     .unwrap_or_default()
                     .into_iter()
                     .collect(),
+                resumed_checkpoint_entries: init.initial_checkpoint_entries.unwrap_or_else(|| {
+                    init.initial_checkpoints
+                        .clone()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|hash| crate::store::history_rewind::CheckpointEntry {
+                            turn_id: None,
+                            hash,
+                        })
+                        .collect()
+                }),
                 resumed_checkpoints: init.initial_checkpoints.unwrap_or_default(),
                 queue: mq,
             },

@@ -402,6 +402,7 @@ async fn build_trace(dir: &Path) -> Result<RuntimeJson, Box<dyn std::error::Erro
         .await;
     live.append_checkpoint(CheckpointRecord {
         hash: Some("h1".into()),
+        turn_id: None,
     })
     .await;
     live.append_turn_context(ctx(
@@ -416,6 +417,7 @@ async fn build_trace(dir: &Path) -> Result<RuntimeJson, Box<dyn std::error::Erro
         .await;
     live.append_checkpoint(CheckpointRecord {
         hash: Some("h2".into()),
+        turn_id: None,
     })
     .await;
     live.append_compaction(CompactionRecord {
@@ -431,6 +433,7 @@ async fn build_trace(dir: &Path) -> Result<RuntimeJson, Box<dyn std::error::Erro
         .await;
     live.append_checkpoint(CheckpointRecord {
         hash: Some("h3".into()),
+        turn_id: None,
     })
     .await;
     live.append_rollback(RollbackRecord { num_turns: 1 }).await;
@@ -459,7 +462,10 @@ async fn build_trace(dir: &Path) -> Result<RuntimeJson, Box<dyn std::error::Erro
         .append_message(assistant_text("a4", "model-c", "four done"))
         .await;
     reopened
-        .append_checkpoint(CheckpointRecord { hash: None })
+        .append_checkpoint(CheckpointRecord {
+            hash: None,
+            turn_id: None,
+        })
         .await;
     reopened.shutdown().await?;
 

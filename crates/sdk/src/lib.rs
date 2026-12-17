@@ -1107,18 +1107,29 @@ impl Thread {
 
     /// Run one turn and resolve with its final result (text, items, usage, stop reason).
     pub async fn run(&self, input: Input, opts: TurnOptions) -> TurnResult {
-        let turn_opts = self.with_append(opts);
+        let mut turn_opts = self.with_append(opts);
         let (prior, release) = self.reserve();
         let _release = ChainRelease(Some(release));
         prior.await;
-        self.rewinder.lock().await.before_turn().await;
+        if klaus_agent_core::store::history_rewind::input_starts_real_user_turn(
+            &input,
+            turn_opts.meta_input,
+        ) {
+            let turn_id = self.session.next_turn_id();
+            turn_opts.turn_id = Some(turn_id.clone());
+            self.rewinder
+                .lock()
+                .await
+                .before_turn_for(turn_id.try_to_utf8().ok())
+                .await;
+        }
         self.session.run(input, turn_opts).await
     }
 
     /// Run one turn and stream engine events as they happen. Drain the stream
     /// before the next turn.
     pub fn run_streamed(&self, input: Input, opts: TurnOptions) -> EventStream {
-        let turn_opts = self.with_append(opts);
+        let mut turn_opts = self.with_append(opts);
         // Reserve the chain slot SYNCHRONOUSLY (so a concurrent call waits), and
         // release it only once this stream is fully consumed.
         let (prior, release) = self.reserve();
@@ -1127,7 +1138,18 @@ impl Thread {
         Box::pin(stream! {
             let _release = ChainRelease(Some(release));
             prior.await;
-            rewinder.lock().await.before_turn().await;
+            if klaus_agent_core::store::history_rewind::input_starts_real_user_turn(
+                &input,
+                turn_opts.meta_input,
+            ) {
+                let turn_id = session.next_turn_id();
+                turn_opts.turn_id = Some(turn_id.clone());
+                rewinder
+                    .lock()
+                    .await
+                    .before_turn_for(turn_id.try_to_utf8().ok())
+                    .await;
+            }
             let turn: Turn = session.run_streamed(input, turn_opts);
             let mut events = turn.events;
             while let Some(ev) = events.next().await {
@@ -1527,14 +1549,27 @@ impl RewindSession for SessionRewindAdapter {
     fn history(&self) -> Vec<Message> {
         self.0.history()
     }
+    fn message_turns(&self) -> std::collections::BTreeMap<RuntimeString, RuntimeString> {
+        self.0
+            .turn_index_snapshot()
+            .message_turn
+            .into_iter()
+            .collect()
+    }
     fn resumed_checkpoints(&self) -> Vec<Option<String>> {
         self.0.resumed_checkpoints().to_vec()
+    }
+    fn resumed_checkpoint_entries(&self) -> Vec<klaus_agent_core::engine::rewind::CheckpointEntry> {
+        self.0.resumed_checkpoint_entries().to_vec()
     }
     async fn snapshot(&self, label: &str) -> Result<Option<String>, BoxError> {
         Ok(self.0.snapshot(Some(label.to_string())).await)
     }
     async fn record_checkpoint(&self, hash: Option<String>) {
         self.0.record_checkpoint(hash).await;
+    }
+    async fn record_checkpoint_for(&self, turn_id: Option<String>, hash: Option<String>) {
+        self.0.record_checkpoint_for(turn_id, hash).await;
     }
     async fn rollback(&self, num_turns: f64) -> Result<RollbackResult, BoxError> {
         self.0
@@ -3170,6 +3205,38 @@ mod tests {
 
         assert!(streamed.contains("reply 1"));
         assert_history_user_texts(&thread.history(), &["first", "second"]);
+
+        let out = thread.rewind(1.0, Some(RewindScope::Conversation)).await;
+        assert_eq!(out.scope, RewindScope::Conversation);
+        assert_eq!(out.dropped_turns, 1);
+        assert_eq!(out.remaining_turns, 1);
+        assert_history_user_texts(&thread.history(), &["first"]);
+        thread.dispose().await;
+    }
+
+    #[tokio::test]
+    async fn rewind_after_meta_and_empty_continuation_turns_stays_anchored_to_real_turns() {
+        let engine = new_engine(bypass(scripted(4)));
+        let thread = engine.start_thread().await.unwrap();
+
+        thread
+            .run(Input::Text("first".into()), TurnOptions::default())
+            .await;
+        thread
+            .run(Input::Text("second".into()), TurnOptions::default())
+            .await;
+        thread
+            .run(
+                Input::Text("internal meta follow-up".into()),
+                TurnOptions {
+                    meta_input: true,
+                    ..TurnOptions::default()
+                },
+            )
+            .await;
+        thread
+            .run(Input::Parts(Vec::new()), TurnOptions::default())
+            .await;
 
         let out = thread.rewind(1.0, Some(RewindScope::Conversation)).await;
         assert_eq!(out.scope, RewindScope::Conversation);

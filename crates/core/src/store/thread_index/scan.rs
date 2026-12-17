@@ -33,6 +33,7 @@ pub(super) struct Message {
     pub kind: Option<String>,
     pub subtype: Option<String>,
     pub is_meta: Option<bool>,
+    pub question_answer: Option<serde::de::IgnoredAny>,
     pub tool_use_id: Option<String>,
 }
 #[derive(Default, Deserialize)]

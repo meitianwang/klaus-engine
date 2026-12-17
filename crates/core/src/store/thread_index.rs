@@ -1391,13 +1391,39 @@ impl TurnIndexDb {
                     message.and_then(|message| message.uuid.clone())
                 };
                 let boundary = if header.kind == "message"
-                    && message.is_some_and(|message| {
-                        message.kind.as_deref() == Some("user") && message.is_meta != Some(true)
-                    }) {
-                    Some(pending.take().unwrap_or(offset as i64))
+                    && !step.skip_item
+                    && step.boundary_candidate
+                {
+                    let same_turn_already_closed = if let Some(ctx_turn) = active_context.as_deref()
+                    {
+                        self.conn
+                            .query_row(
+                                "SELECT 1 FROM page_records_v2 WHERE thread=?1 AND retained=1 AND turn=?2 AND (boundary IS NOT NULL OR message_type IN ('assistant','tool_result')) LIMIT 1",
+                                params![thread, ctx_turn],
+                                |_| Ok(true),
+                            )
+                            .optional()
+                            .map_err(sql_error)?
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    if same_turn_already_closed {
+                        None
+                    } else {
+                        Some(pending.take().unwrap_or(offset as i64))
+                    }
                 } else {
                     None
                 };
+                if let Some((target_uuid, true)) = step.steer_attribution.as_ref() {
+                    self.conn
+                        .execute(
+                            "UPDATE page_records_v2 SET boundary=NULL WHERE thread=?1 AND message_id=?2 AND retained=1",
+                            params![thread, target_uuid],
+                        )
+                        .map_err(sql_error)?;
+                }
                 let tool = message
                     .and_then(|message| message.tool_use_id.clone())
                     .or_else(|| {

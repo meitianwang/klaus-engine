@@ -10846,10 +10846,21 @@ impl ServerInner {
         };
         let mut planning_provider_started = false;
         // Capture the pre-turn working-tree checkpoint only after input
-        // validation. A rejected document must not create rewind state.
-        if input.is_some() {
-            if let Some(binding) = self.rewind_ctl.lock().await.as_mut() {
-                binding.controller.before_turn().await;
+        // validation and ONLY when this run actually starts a real user turn
+        // (empty continuations, meta turns, additional-context-only inputs, and
+        // automatic goal turns do not start a real user turn).
+        if !goal_idle {
+            if let Some(validated) = &input {
+                if validated.starts_real_user_turn(turn_options.meta_input) {
+                    let turn_id = session.next_turn_id();
+                    turn_options.turn_id = Some(turn_id.clone());
+                    if let Some(binding) = self.rewind_ctl.lock().await.as_mut() {
+                        binding
+                            .controller
+                            .before_turn_for(turn_id.try_to_utf8().ok())
+                            .await;
+                    }
+                }
             }
         }
 
@@ -10904,8 +10915,13 @@ impl ServerInner {
                         }
                     }
                     *self.last_completed_submission.lock().unwrap() = None;
-                    if let Some(binding) = self.rewind_ctl.lock().await.as_mut() {
-                        binding.controller.before_turn().await;
+                    if let Some(rewind_turn_id) = turn.rewind_turn_id() {
+                        if let Some(binding) = self.rewind_ctl.lock().await.as_mut() {
+                            binding
+                                .controller
+                                .before_turn_for(rewind_turn_id.try_to_utf8().ok())
+                                .await;
+                        }
                     }
                     self.write_pending_resume(&submission_id, true, None).await;
                     turn
@@ -12121,14 +12137,27 @@ impl RewindSession for SessionRewindAdapter {
     fn history(&self) -> Vec<Message> {
         self.0.history()
     }
+    fn message_turns(&self) -> std::collections::BTreeMap<RuntimeString, RuntimeString> {
+        self.0
+            .turn_index_snapshot()
+            .message_turn
+            .into_iter()
+            .collect()
+    }
     fn resumed_checkpoints(&self) -> Vec<Option<String>> {
         self.0.resumed_checkpoints().to_vec()
+    }
+    fn resumed_checkpoint_entries(&self) -> Vec<klaus_agent_core::engine::rewind::CheckpointEntry> {
+        self.0.resumed_checkpoint_entries().to_vec()
     }
     async fn snapshot(&self, label: &str) -> Result<Option<String>, BoxError> {
         Ok(self.0.snapshot(Some(label.to_string())).await)
     }
     async fn record_checkpoint(&self, hash: Option<String>) {
         self.0.record_checkpoint(hash).await;
+    }
+    async fn record_checkpoint_for(&self, turn_id: Option<String>, hash: Option<String>) {
+        self.0.record_checkpoint_for(turn_id, hash).await;
     }
     async fn rollback(&self, num_turns: f64) -> Result<RollbackResult, BoxError> {
         match self.0.rollback(num_turns as u32).await {
