@@ -32,7 +32,9 @@ use super::ToolCallResult;
 use super::ToolLifecycleRecordParts;
 use super::MAX_TOOL_OVER_LIMIT_RETRIES;
 use super::MAX_TRUNCATION_CONTINUATIONS;
-use crate::engine::loop_detection::LoopDetector;
+use crate::engine::loop_detection::{
+    LoopDetector, ThinkingLoopDetection, ThinkingLoopDetector, THINKING_LOOP_ERROR_CODE,
+};
 use crate::observability::provider_timing::{RequestTiming, StreamStep};
 use crate::provider::behavior::ProviderBehaviorProfile;
 use crate::provider::observability as provider_observability;
@@ -71,6 +73,30 @@ use tokio::task::JoinHandle;
 /// Eager inventories (which render deferred tools directly) never flag, and
 /// without a visible search entry there is no load path to point the refusal
 /// at, so the call keeps the historical lenient execution.
+fn thinking_loop_outcome(detection: &ThinkingLoopDetection, assistant_uuid: &str) -> Outcome {
+    Outcome::Error {
+        error: ProviderError {
+            kind: ProviderErrorKind::Unknown,
+            message: concat_runtime_strings(&[
+                "Halted: the model entered a repetitive thinking loop before producing any visible output or tool calls ("
+                    .into(),
+                detection.format_detail(),
+                ").".into(),
+            ]),
+            status: None,
+            code: Some(THINKING_LOOP_ERROR_CODE.into()),
+            error_type: None,
+            media_origins: None,
+            media_repair_complete: false,
+            credential_recovery: None,
+            retry_after_ms: None,
+            request_id: None,
+        },
+        emitted_text: false,
+        partial_uuid: assistant_uuid.into(),
+    }
+}
+
 fn mark_not_loaded(
     call: &mut ResolvedToolCall,
     tool: Option<&Arc<dyn crate::types::tool::Tool>>,
@@ -550,6 +576,11 @@ async fn stream_and_dispatch_inner(
     let mut assembly: Vec<Assembly> = Vec::new();
     let mut reasoning_count = 0usize;
     let mut active_reasoning: Option<usize> = None;
+    let mut has_non_thinking_output = false;
+    let mut thinking_loop_detector = shared
+        .config()
+        .loop_detection
+        .then(ThinkingLoopDetector::new);
     let mut usage: Option<Usage> = None;
     let mut stop_reason = ModelStopReason::EndTurn;
     let mut saw_message_stop = false;
@@ -943,11 +974,29 @@ async fn stream_and_dispatch_inner(
                     phase: message.phase.clone(),
                     text: text.clone(),
                 });
+                if !trim_ecmascript_whitespace(&text).is_empty() {
+                    has_non_thinking_output = true;
+                    thinking_loop_detector = None;
+                }
                 if let Some(ld) = loop_detector.as_deref_mut() {
                     ld.add_text(&text);
                 }
             }
             ModelStreamEvent::ThinkingDelta { text } => {
+                if !has_non_thinking_output {
+                    if let Some(detection) = thinking_loop_detector
+                        .as_mut()
+                        .and_then(|detector| detector.push(&text))
+                        .cloned()
+                    {
+                        attempt.cancel();
+                        timing.finish("thinking_loop");
+                        if let Some(receipt) = &mut usage_receipt {
+                            receipt.settle();
+                        }
+                        return thinking_loop_outcome(&detection, assistant_uuid);
+                    }
+                }
                 let index = *active_reasoning.get_or_insert_with(|| {
                     let index = assembly.len();
                     assembly.push(Assembly::Thinking {
@@ -1008,6 +1057,20 @@ async fn stream_and_dispatch_inner(
                     *saved_signature = signature.filter(|s| !s.is_empty());
                     *saved_encrypted = encrypted_content.filter(|s| !s.is_empty());
                 } else {
+                    if !has_non_thinking_output && !text.is_empty() {
+                        if let Some(detection) = thinking_loop_detector
+                            .as_mut()
+                            .and_then(|detector| detector.push(&text))
+                            .cloned()
+                        {
+                            attempt.cancel();
+                            timing.finish("thinking_loop");
+                            if let Some(receipt) = &mut usage_receipt {
+                                receipt.settle();
+                            }
+                            return thinking_loop_outcome(&detection, assistant_uuid);
+                        }
+                    }
                     assembly.push(Assembly::Thinking {
                         text: text.as_utf16().to_vec(),
                         message_id: format!("{assistant_uuid}-reasoning-{reasoning_count}").into(),
@@ -1044,6 +1107,8 @@ async fn stream_and_dispatch_inner(
                         truncated_tool_calls: Vec::new(),
                     };
                 }
+                has_non_thinking_output = true;
+                thinking_loop_detector = None;
                 // First start wins for a call id. Provider adapters may replay a
                 // start event; replacing the partial and appending another assembly
                 // entry would dispatch the same resolved call twice.
@@ -1081,6 +1146,8 @@ async fn stream_and_dispatch_inner(
                         truncated_tool_calls: Vec::new(),
                     };
                 }
+                has_non_thinking_output = true;
+                thinking_loop_detector = None;
                 assembly.push(Assembly::Search {
                     id,
                     query,
@@ -1090,6 +1157,8 @@ async fn stream_and_dispatch_inner(
                 });
             }
             ModelStreamEvent::WebSearchResult { id, results, error } => {
+                has_non_thinking_output = true;
+                thinking_loop_detector = None;
                 let idx = assembly
                     .iter()
                     .position(|a| matches!(a, Assembly::Search { id: sid, .. } if *sid == id));
@@ -1136,6 +1205,8 @@ async fn stream_and_dispatch_inner(
                 }
             }
             ModelStreamEvent::Citation { citation } => {
+                has_non_thinking_output = true;
+                thinking_loop_detector = None;
                 let mut attached = false;
                 for a in assembly.iter_mut().rev() {
                     if let Assembly::Text { citations, .. } = a {

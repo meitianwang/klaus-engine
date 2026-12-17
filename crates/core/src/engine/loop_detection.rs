@@ -1,4 +1,6 @@
-//! Streamed-text repetition detector with markdown / code-block carve-outs.
+//! Streamed-text repetition detector with markdown / code-block carve-outs,
+//! plus a per-stream tail-window guard for short-period repetition during pure
+//! reasoning before any visible output or tool calls arrive.
 //!
 //! Run-scoped: observe tool boundaries and feed text deltas. The first detection is a
 //! "strike 1" the caller recovers from via [`LoopDetector::clear_detection`]
@@ -21,6 +23,141 @@ pub struct LoopCheck {
 const CONTENT_LOOP_THRESHOLD: usize = 10;
 const CONTENT_CHUNK_SIZE: usize = 50;
 const MAX_HISTORY_LENGTH: usize = 5000;
+
+/// Sliding tail window (in UTF-16 code units) inspected for degenerate
+/// short-period repetition while a stream has produced only reasoning.
+pub(crate) const THINKING_TAIL_WINDOW: usize = 512;
+/// Minimum consecutive repeated suffix span (in UTF-16 code units) required
+/// before halting an empty reasoning stream.
+pub(crate) const THINKING_LOOP_MIN_MATCH_LEN: usize = 192;
+/// Minimum consecutive copies of the repeating unit required.
+pub(crate) const THINKING_LOOP_MIN_REPEATS: usize = 8;
+/// Maximum period length (in UTF-16 code units) inspected at the tail.
+pub(crate) const THINKING_LOOP_MAX_PERIOD: usize = 48;
+/// Stable error code attached to streams halted by the thinking-loop guard so
+/// retry policies treat this termination as strictly non-retryable.
+pub(crate) const THINKING_LOOP_ERROR_CODE: &str = "thinking_repetition_loop";
+
+/// Diagnostic details captured when a pure-thinking stream enters a
+/// short-period repetition loop before any visible text or tool calls arrive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThinkingLoopDetection {
+    /// Repeating unit length in UTF-16 code units (`1..=THINKING_LOOP_MAX_PERIOD`).
+    pub period: usize,
+    /// Consecutive trailing occurrences of the unit (`>= THINKING_LOOP_MIN_REPEATS`).
+    pub repeats: usize,
+    /// Total trailing span covered by the loop (`period * repeats >= THINKING_LOOP_MIN_MATCH_LEN`).
+    pub matched_units: usize,
+    /// The repeating unit captured from the tail window.
+    pub sample: RuntimeString,
+}
+
+impl ThinkingLoopDetection {
+    /// Format a single-line human-readable excerpt for the loop-halt error.
+    pub fn format_detail(&self) -> RuntimeString {
+        let collapsed: Vec<u16> = self
+            .sample
+            .as_utf16()
+            .iter()
+            .map(|&unit| {
+                if unit == u16::from(b'\r') || unit == u16::from(b'\n') {
+                    u16::from(b' ')
+                } else {
+                    unit
+                }
+            })
+            .collect();
+        let trimmed = trim_ecmascript(&RuntimeString::from_utf16(collapsed));
+        if trimmed.is_empty() {
+            RuntimeString::from("repeating whitespace in thinking")
+        } else {
+            RuntimeString::from("repeating thinking: \"")
+                .concat(&trimmed)
+                .concat(&RuntimeString::from("…\""))
+        }
+    }
+}
+
+/// Per-stream tail-window detector for short-period repetition while the model
+/// has not yet emitted any visible text or tool calls.
+#[derive(Debug, Default, Clone)]
+pub struct ThinkingLoopDetector {
+    tail: Vec<u16>,
+    triggered: Option<ThinkingLoopDetection>,
+}
+
+impl ThinkingLoopDetector {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Append one reasoning delta to the bounded tail window and inspect for a
+    /// short-period repetition loop.
+    pub fn push(&mut self, delta: &RuntimeString) -> Option<&ThinkingLoopDetection> {
+        if self.triggered.is_some() {
+            return self.triggered.as_ref();
+        }
+        let units = delta.as_utf16();
+        if units.is_empty() {
+            return None;
+        }
+        if units.len() >= THINKING_TAIL_WINDOW {
+            self.tail.clear();
+            self.tail
+                .extend_from_slice(&units[units.len() - THINKING_TAIL_WINDOW..]);
+        } else {
+            self.tail.extend_from_slice(units);
+            if self.tail.len() > THINKING_TAIL_WINDOW {
+                let drop = self.tail.len() - THINKING_TAIL_WINDOW;
+                self.tail.drain(..drop);
+            }
+        }
+        if let Some(found) = detect_thinking_repetition(&self.tail) {
+            self.triggered = Some(found);
+            return self.triggered.as_ref();
+        }
+        None
+    }
+
+    /// Return the latched detection verdict, if any.
+    #[cfg(test)]
+    pub fn result(&self) -> Option<&ThinkingLoopDetection> {
+        self.triggered.as_ref()
+    }
+}
+
+/// Inspect the trailing window for `>= THINKING_LOOP_MIN_REPEATS` consecutive
+/// copies of any period in `1..=THINKING_LOOP_MAX_PERIOD` covering at least
+/// `THINKING_LOOP_MIN_MATCH_LEN` code units.
+pub(crate) fn detect_thinking_repetition(tail: &[u16]) -> Option<ThinkingLoopDetection> {
+    if tail.len() < THINKING_LOOP_MIN_MATCH_LEN {
+        return None;
+    }
+    let window = if tail.len() > THINKING_TAIL_WINDOW {
+        &tail[tail.len() - THINKING_TAIL_WINDOW..]
+    } else {
+        tail
+    };
+    let max_period = THINKING_LOOP_MAX_PERIOD.min(window.len() / THINKING_LOOP_MIN_REPEATS);
+    for period in 1..=max_period {
+        let unit = &window[window.len() - period..];
+        let mut repeats = 1usize;
+        let mut end = window.len() - period;
+        while end >= period && &window[end - period..end] == unit {
+            repeats += 1;
+            end -= period;
+        }
+        if repeats >= THINKING_LOOP_MIN_REPEATS && repeats * period >= THINKING_LOOP_MIN_MATCH_LEN {
+            return Some(ThinkingLoopDetection {
+                period,
+                repeats,
+                matched_units: repeats * period,
+                sample: RuntimeString::from_utf16(unit.to_vec()),
+            });
+        }
+    }
+    None
+}
 
 fn sha256_runtime(s: &RuntimeString) -> String {
     let mut h = Sha256::new();
@@ -480,5 +617,152 @@ mod tests {
         detector.reset();
         assert_eq!(detector.result().count, 0);
         assert_eq!(add_text(&mut detector, &"loopy ".repeat(30)).count, 1);
+    }
+
+    fn push_thinking(
+        detector: &mut ThinkingLoopDetector,
+        text: &str,
+    ) -> Option<ThinkingLoopDetection> {
+        detector.push(&RuntimeString::from(text)).cloned()
+    }
+
+    #[test]
+    fn thinking_loop_single_char_threshold_boundary() {
+        let mut below = ThinkingLoopDetector::new();
+        assert!(push_thinking(&mut below, &".".repeat(THINKING_LOOP_MIN_MATCH_LEN - 1)).is_none());
+
+        let mut exact = ThinkingLoopDetector::new();
+        let hit = push_thinking(&mut exact, &".".repeat(THINKING_LOOP_MIN_MATCH_LEN))
+            .expect("exact 192-unit single-char repetition must trigger");
+        assert_eq!(hit.period, 1);
+        assert_eq!(hit.repeats, THINKING_LOOP_MIN_MATCH_LEN);
+        assert_eq!(hit.matched_units, THINKING_LOOP_MIN_MATCH_LEN);
+    }
+
+    #[test]
+    fn thinking_loop_phrase_min_match_len_and_min_repeats_boundaries() {
+        // Period 24: 7 repeats = 168 units (< 192 and < 8 repeats) -> no trigger.
+        // 8 repeats = 192 units (exact boundary for both repeats and span) -> trigger.
+        let phrase_24 = "Check the next branch.. ";
+        assert_eq!(phrase_24.len(), 24);
+        let mut detector = ThinkingLoopDetector::new();
+        assert!(push_thinking(&mut detector, &phrase_24.repeat(7)).is_none());
+        let hit = push_thinking(&mut detector, phrase_24)
+            .expect("8th consecutive copy of 24-unit phrase must trigger");
+        assert_eq!(hit.period, 24);
+        assert_eq!(hit.repeats, 8);
+        assert_eq!(hit.matched_units, 192);
+
+        // Period 20: 9 repeats = 180 units (< 192 even though repeats >= 8) -> no trigger.
+        // 10 repeats = 200 units (>= 192 and >= 8) -> trigger.
+        let phrase_20 = "Wait, let me check. ";
+        assert_eq!(phrase_20.len(), 20);
+        let mut short_detector = ThinkingLoopDetector::new();
+        assert!(push_thinking(&mut short_detector, &phrase_20.repeat(9)).is_none());
+        let short_hit = push_thinking(&mut short_detector, phrase_20)
+            .expect("10th copy crosses 192-unit span threshold");
+        assert_eq!(short_hit.period, 20);
+        assert_eq!(short_hit.repeats, 10);
+        assert_eq!(short_hit.matched_units, 200);
+    }
+
+    #[test]
+    fn thinking_loop_max_period_boundary() {
+        // Exact max period (48): 7 copies = 336 (< 8 repeats) does not trigger;
+        // 8 copies = 384 (<= 512 tail window) triggers.
+        let phrase_48 = "Inspecting module state and verifying edge case ";
+        assert_eq!(phrase_48.len(), THINKING_LOOP_MAX_PERIOD);
+        let mut at_max = ThinkingLoopDetector::new();
+        assert!(push_thinking(&mut at_max, &phrase_48.repeat(7)).is_none());
+        let hit =
+            push_thinking(&mut at_max, phrase_48).expect("8 copies at max period 48 must trigger");
+        assert_eq!(hit.period, THINKING_LOOP_MAX_PERIOD);
+        assert_eq!(hit.repeats, THINKING_LOOP_MIN_REPEATS);
+        assert_eq!(hit.matched_units, 384);
+
+        // Exceeds max period (49) with no smaller period: must not trigger.
+        let phrase_49 = "Inspecting module state and verifying edge case! ";
+        assert_eq!(phrase_49.len(), THINKING_LOOP_MAX_PERIOD + 1);
+        let mut over_max = ThinkingLoopDetector::new();
+        assert!(push_thinking(&mut over_max, &phrase_49.repeat(12)).is_none());
+    }
+
+    #[test]
+    fn thinking_loop_does_not_false_trigger_on_long_varied_or_low_frequency_reasoning() {
+        let mut varied = ThinkingLoopDetector::new();
+        for step in 0..160 {
+            let chunk = format!(
+                "Step {step:03}: compare candidate branch {step} against constraint {}, then refine plan.\n",
+                step * 7 + 3
+            );
+            assert!(
+                push_thinking(&mut varied, &chunk).is_none(),
+                "varied long reasoning must never trigger at step {step}"
+            );
+        }
+
+        // Low-frequency repetition (7 copies of a 30-char phrase = 210 units, < 8 copies).
+        let phrase_30 = "Rechecking the invariant now. ";
+        assert_eq!(phrase_30.len(), 30);
+        let mut low_freq = ThinkingLoopDetector::new();
+        assert!(push_thinking(&mut low_freq, &phrase_30.repeat(7)).is_none());
+
+        // Non-consecutive repetition broken up by varied reasoning must not trigger.
+        let mut interleaved = ThinkingLoopDetector::new();
+        for round in 0..15 {
+            assert!(push_thinking(&mut interleaved, &phrase_30.repeat(3)).is_none());
+            assert!(push_thinking(
+                &mut interleaved,
+                &format!("New observation {round}: narrowing down root cause.\n")
+            )
+            .is_none());
+        }
+    }
+
+    #[test]
+    fn thinking_loop_triggers_after_long_normal_prefix_across_unaligned_chunks() {
+        let mut detector = ThinkingLoopDetector::new();
+        for step in 0..60 {
+            let prefix = format!("Analyzing path {step:02} with distinct details and checks. ");
+            assert!(push_thinking(&mut detector, &prefix).is_none());
+        }
+        // Now stream a 16-char chant in unaligned 7-char chunks.
+        let chant = "Wait a second.. ".repeat(14); // 224 chars
+        let mut triggered = None;
+        for chunk in chant.as_bytes().chunks(7) {
+            if let Some(hit) = push_thinking(&mut detector, std::str::from_utf8(chunk).unwrap()) {
+                triggered = Some(hit);
+                break;
+            }
+        }
+        let hit = triggered.expect("sliding tail window must catch chant after long normal prefix");
+        assert_eq!(hit.period, 16);
+        assert!(hit.repeats >= 12);
+        assert!(hit.matched_units >= THINKING_LOOP_MIN_MATCH_LEN);
+        assert!(detector.result().is_some());
+    }
+
+    #[test]
+    fn thinking_loop_handles_cjk_and_whitespace_chants() {
+        // 6-char CJK phrase: 31 copies = 186 units (< 192) no trigger; 32 copies = 192 triggers.
+        let cjk = "继续核对细节";
+        assert_eq!(cjk.encode_utf16().count(), 6);
+        let mut cjk_detector = ThinkingLoopDetector::new();
+        assert!(push_thinking(&mut cjk_detector, &cjk.repeat(31)).is_none());
+        let hit = push_thinking(&mut cjk_detector, cjk).expect("32nd CJK copy reaches 192 units");
+        assert_eq!(hit.period, 6);
+        assert_eq!(hit.repeats, 32);
+        assert_eq!(
+            hit.format_detail(),
+            RuntimeString::from("repeating thinking: \"继续核对细节…\"")
+        );
+
+        let mut ws_detector = ThinkingLoopDetector::new();
+        let ws_hit = push_thinking(&mut ws_detector, &"\n".repeat(THINKING_LOOP_MIN_MATCH_LEN))
+            .expect("192 newlines in pure thinking must trigger");
+        assert_eq!(
+            ws_hit.format_detail(),
+            RuntimeString::from("repeating whitespace in thinking")
+        );
     }
 }

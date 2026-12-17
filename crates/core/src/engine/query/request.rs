@@ -40,7 +40,17 @@ use crate::types::tool::ToolExposure;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
+pub(super) fn is_thinking_loop_error(error: &ProviderError) -> bool {
+    error
+        .code
+        .as_ref()
+        .is_some_and(|code| code == crate::engine::loop_detection::THINKING_LOOP_ERROR_CODE)
+}
+
 pub(super) fn is_retryable(error: &ProviderError) -> bool {
+    if is_thinking_loop_error(error) {
+        return false;
+    }
     matches!(
         error.kind,
         ProviderErrorKind::RateLimit

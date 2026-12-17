@@ -4359,6 +4359,300 @@ async fn repeated_tool_calls_persist_every_result_and_complete() {
     }
 }
 
+#[test]
+fn thinking_loop_error_is_strictly_non_retryable_across_provider_error_kinds() {
+    for kind in [
+        ProviderErrorKind::Unknown,
+        ProviderErrorKind::Network,
+        ProviderErrorKind::Timeout,
+        ProviderErrorKind::Overloaded,
+        ProviderErrorKind::RateLimit,
+    ] {
+        let error = ProviderError {
+            kind,
+            message: "thinking loop".into(),
+            status: None,
+            code: Some(crate::engine::loop_detection::THINKING_LOOP_ERROR_CODE.into()),
+            error_type: None,
+            media_origins: None,
+            media_repair_complete: false,
+            credential_recovery: None,
+            retry_after_ms: None,
+            request_id: None,
+        };
+        assert!(super::request::is_thinking_loop_error(&error));
+        assert!(
+            !super::request::is_retryable(&error),
+            "thinking-loop abort must never be retryable even with kind {kind:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn thinking_stream_short_period_repetition_aborts_empty_stream_without_retry() {
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let polled_chunks = Arc::new(AtomicUsize::new(0));
+    let captured_signal: Arc<Mutex<Option<AbortSignal>>> = Arc::new(Mutex::new(None));
+
+    let deps = deps_with(Box::new({
+        let call_count = Arc::clone(&call_count);
+        let polled_chunks = Arc::clone(&polled_chunks);
+        let captured_signal = Arc::clone(&captured_signal);
+        move |_req: ModelRequest, signal: AbortSignal| -> ModelStream {
+            call_count.fetch_add(1, Ordering::SeqCst);
+            *captured_signal.lock().unwrap() = Some(signal);
+            let polled = Arc::clone(&polled_chunks);
+            let mut items = Vec::with_capacity(202);
+            items.push(ev::message_start(None));
+            for _ in 0..200 {
+                items.push(ev::thinking("Wait, let me check. "));
+            }
+            items.push(ev::stop(Some(ModelStopReason::MaxTokens), None));
+            Box::pin(futures::stream::iter(items).inspect(move |event| {
+                if matches!(event, ModelStreamEvent::ThinkingDelta { .. }) {
+                    polled.fetch_add(1, Ordering::SeqCst);
+                }
+            }))
+        }
+    }));
+
+    let mut params = mk_params(vec![user_msg("solve carefully")], Vec::new());
+    params.config.loop_detection = true;
+    params.config.max_retries = 3;
+    params.config.fallback_models = vec!["backup-model".into()];
+
+    let events = query(params, deps).collect::<Vec<_>>().await;
+
+    assert_eq!(
+        call_count.load(Ordering::SeqCst),
+        1,
+        "thinking-loop termination must not trigger stream retry, fallback, or empty-content retry"
+    );
+    assert!(
+        captured_signal
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(AbortSignal::is_cancelled),
+        "provider attempt signal must be cancelled immediately when thinking loop trips"
+    );
+    let polled = polled_chunks.load(Ordering::SeqCst);
+    assert!(
+        polled <= 12,
+        "stream must cut off as soon as the threshold is crossed, polled {polled} of 200 chunks"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            EngineEvent::ProviderDecision {
+                event: crate::provider::observability::ProviderDecisionEvent {
+                    kind: crate::provider::observability::ProviderDecisionEventKind::RetryScheduled
+                        | crate::provider::observability::ProviderDecisionEventKind::ModelFallback,
+                    ..
+                },
+                ..
+            }
+        )),
+        "no retry or model fallback may be scheduled after a thinking-loop abort"
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        EngineEvent::TurnFailed { error, .. }
+            if error.code == EngineErrorCode::LoopDetected
+                && error.message.contains("repetitive thinking loop")
+    )));
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        EngineEvent::TurnCompleted {
+            stop_reason: TerminalReason::Completed,
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
+async fn thinking_stream_whitespace_only_text_delta_does_not_bypass_empty_stream_guard() {
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let deps = deps_with(Box::new({
+        let call_count = Arc::clone(&call_count);
+        move |_req: ModelRequest, _signal: AbortSignal| -> ModelStream {
+            call_count.fetch_add(1, Ordering::SeqCst);
+            let mut items = vec![ev::message_start(None), ev::text("   \n  ")];
+            for _ in 0..20 {
+                items.push(ev::thinking("Check the next branch.. "));
+            }
+            items.push(ev::stop(Some(ModelStopReason::EndTurn), None));
+            Box::pin(futures::stream::iter(items))
+        }
+    }));
+
+    let mut params = mk_params(vec![user_msg("solve")], Vec::new());
+    params.config.loop_detection = true;
+    params.config.max_retries = 2;
+
+    let events = query(params, deps).collect::<Vec<_>>().await;
+
+    assert_eq!(call_count.load(Ordering::SeqCst), 1);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        EngineEvent::TurnFailed { error, .. } if error.code == EngineErrorCode::LoopDetected
+    )));
+}
+
+#[tokio::test]
+async fn thinking_stream_normal_long_and_low_frequency_reasoning_complete_normally() {
+    // 1) Long varied reasoning followed by visible answer completes without false positive.
+    let mut long_varied = vec![ev::message_start(None)];
+    for step in 0..80 {
+        long_varied.push(ev::thinking(&format!(
+            "Step {step:02}: evaluating candidate hypothesis {step} with distinct evidence {}. ",
+            step * 13 + 1
+        )));
+    }
+    long_varied.push(ev::text("Final answer after thorough reasoning."));
+    long_varied.push(ev::stop(Some(ModelStopReason::EndTurn), None));
+
+    let mut params = mk_params(vec![user_msg("analyze deeply")], Vec::new());
+    params.config.loop_detection = true;
+    let events = query(params, deps_with(scripted_call_model(vec![long_varied])))
+        .collect::<Vec<_>>()
+        .await;
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, EngineEvent::TurnFailed { .. })));
+    assert!(matches!(
+        events.last(),
+        Some(EngineEvent::TurnCompleted {
+            stop_reason: TerminalReason::Completed,
+            ..
+        })
+    ));
+
+    // 2) Low-frequency repetition just below the 8x24=192 threshold completes normally.
+    let mut below_threshold = vec![ev::message_start(None)];
+    for _ in 0..7 {
+        below_threshold.push(ev::thinking("Check the next branch.. "));
+    }
+    below_threshold.push(ev::text("Checked all branches."));
+    below_threshold.push(ev::stop(Some(ModelStopReason::EndTurn), None));
+
+    let mut params = mk_params(vec![user_msg("check branches")], Vec::new());
+    params.config.loop_detection = true;
+    let events = query(
+        params,
+        deps_with(scripted_call_model(vec![below_threshold])),
+    )
+    .collect::<Vec<_>>()
+    .await;
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, EngineEvent::TurnFailed { .. })));
+    assert!(matches!(
+        events.last(),
+        Some(EngineEvent::TurnCompleted {
+            stop_reason: TerminalReason::Completed,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn thinking_repetition_after_visible_text_or_tool_call_does_not_abort_as_empty_stream() {
+    // Once visible text has streamed, the empty-stream thinking guard disarms.
+    let mut after_text = vec![ev::message_start(None), ev::text("Visible answer first.")];
+    for _ in 0..12 {
+        after_text.push(ev::thinking("Check the next branch.. "));
+    }
+    after_text.push(ev::stop(Some(ModelStopReason::EndTurn), None));
+
+    let mut params = mk_params(vec![user_msg("answer first")], Vec::new());
+    params.config.loop_detection = true;
+    let events = query(params, deps_with(scripted_call_model(vec![after_text])))
+        .collect::<Vec<_>>()
+        .await;
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        EngineEvent::TurnFailed { error, .. } if error.code == EngineErrorCode::LoopDetected
+    )));
+    assert!(matches!(
+        events.last(),
+        Some(EngineEvent::TurnCompleted {
+            stop_reason: TerminalReason::Completed,
+            ..
+        })
+    ));
+
+    // Once a tool call has started, the empty-stream thinking guard disarms too.
+    let mut after_tool = vec![ev::message_start(None)];
+    after_tool.extend(exact_tool_use_events(
+        "call-1",
+        "echo_tool",
+        &runtime_json!({}),
+    ));
+    for _ in 0..12 {
+        after_tool.push(ev::thinking("Check the next branch.. "));
+    }
+    after_tool.push(ev::stop(Some(ModelStopReason::ToolUse), None));
+    let follow_up = vec![
+        ev::message_start(None),
+        ev::text("Tool finished cleanly."),
+        ev::stop(Some(ModelStopReason::EndTurn), None),
+    ];
+
+    let mut params = mk_params(vec![user_msg("call tool")], Vec::new());
+    params.config.loop_detection = true;
+    let events = query(
+        params,
+        deps_with(scripted_call_model(vec![after_tool, follow_up])),
+    )
+    .collect::<Vec<_>>()
+    .await;
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        EngineEvent::TurnFailed { error, .. } if error.code == EngineErrorCode::LoopDetected
+    )));
+    assert!(matches!(
+        events.last(),
+        Some(EngineEvent::TurnCompleted {
+            stop_reason: TerminalReason::Completed,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn thinking_block_without_deltas_aborts_empty_stream_without_retry() {
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let deps = deps_with(Box::new({
+        let call_count = Arc::clone(&call_count);
+        move |_req: ModelRequest, _signal: AbortSignal| -> ModelStream {
+            call_count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(futures::stream::iter(vec![
+                ev::message_start(None),
+                ModelStreamEvent::ThinkingBlock {
+                    text: "Check the next branch.. ".repeat(8).into(),
+                    signature: None,
+                    encrypted_content: None,
+                    is_summary: false,
+                },
+                ev::stop(Some(ModelStopReason::EndTurn), None),
+            ]))
+        }
+    }));
+
+    let mut params = mk_params(vec![user_msg("solve")], Vec::new());
+    params.config.loop_detection = true;
+    params.config.max_retries = 2;
+
+    let events = query(params, deps).collect::<Vec<_>>().await;
+
+    assert_eq!(call_count.load(Ordering::SeqCst), 1);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        EngineEvent::TurnFailed { error, .. } if error.code == EngineErrorCode::LoopDetected
+    )));
+}
+
 #[derive(Clone)]
 struct ResolvedIdentityCase {
     name: &'static str,

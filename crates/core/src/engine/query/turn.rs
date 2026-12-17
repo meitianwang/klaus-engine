@@ -26,6 +26,7 @@ use super::compaction::reinject_query_retained_fragments;
 use super::concat_runtime_strings;
 use super::count_mcp_tools;
 use super::is_retryable;
+use super::is_thinking_loop_error;
 use super::is_valid_runtime_json;
 use super::join_runtime_strings;
 use super::last_user_text;
@@ -1499,6 +1500,21 @@ async fn run_turn(
                             stop_reason: TerminalReason::Aborted,
                         });
                     }
+                    return;
+                }
+                if is_thinking_loop_error(&e) {
+                    record_provider_failure(&shared, &e, failure_recovery);
+                    shared.q.push(EngineEvent::TurnFailed {
+                        inference: None,
+                        error: EngineError {
+                            code: EngineErrorCode::LoopDetected,
+                            message: e.message,
+                            cause: None,
+                            request_id: e.request_id,
+                            provider_kind: None,
+                            retry_after_ms: None,
+                        },
+                    });
                     return;
                 }
                 if is_reactive_rejection(&e) || cold_switch_rate_limit_recovery {
@@ -3397,6 +3413,19 @@ async fn run_turn_stream_with_retry(
             partial_uuid,
         } = &out
         {
+            if is_thinking_loop_error(error) {
+                shared.q.push(EngineEvent::ProviderDecision {
+                    inference: None,
+                    event: provider_observability::request_failed(
+                        &metadata,
+                        current_attempt,
+                        error,
+                    ),
+                });
+                failure_recovery = "thinking-loop-not-retryable";
+                outcome = out;
+                break;
+            }
             if !hint_fallback_used && !private_review && !prediction_query && !signal.is_cancelled()
             {
                 if let Some(next) =
