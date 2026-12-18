@@ -1743,7 +1743,9 @@ impl RuntimeProcessContext {
         targets: Vec<PathBuf>,
         single_thread: bool,
     ) -> Result<SpawnedRuntimeProcess, RuntimeSpawnError> {
-        let mut process_args = Vec::new();
+        // Internal callers parse rg's output. Personal flags must not hide
+        // matches or decorate paths, including on the single-threaded retry.
+        let mut process_args = vec![ProcessAtom::Runtime("--no-config".into())];
         if single_thread {
             process_args.push(ProcessAtom::Runtime(RuntimeString::from_utf8("-j")));
             process_args.push(ProcessAtom::Runtime(RuntimeString::from_utf8("1")));

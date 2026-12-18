@@ -24,8 +24,8 @@ pub(crate) fn is_one_shot_builtin_role(identity: Option<&RuntimeString>) -> bool
     identity.is_some_and(|identity| identity == "klaus:builtin:plan:1")
 }
 
-/// Tools a read-only role (Explore / Plan) may NOT use: the file-mutating tools,
-/// and the sub-agent spawner. The shell stays available,
+/// Local operations denied to Explore and Plan, alongside the SSH mutations
+/// added by `read_only_deny`. The shell stays available,
 /// since searching a repo (ripgrep / find) needs it; the prompt forbids using it
 /// to mutate.
 const READ_ONLY_DENY: [&str; 5] = ["write", "edit", "multi_edit", "apply_patch", "task"];
@@ -34,6 +34,7 @@ const READ_ONLY_DENY: [&str; 5] = ["write", "edit", "multi_edit", "apply_patch",
 fn read_only_deny() -> Vec<RuntimeString> {
     READ_ONLY_DENY
         .iter()
+        .chain(crate::types::tool::REMOTE_MUTATIONS.iter())
         .map(|s| RuntimeString::from(*s))
         .collect()
 }
@@ -230,6 +231,8 @@ mod tests {
                 "multi_edit".into(),
                 "apply_patch".into(),
                 "task".into(),
+                "remote_write".into(),
+                "remote_exec".into(),
             ])
         );
     }

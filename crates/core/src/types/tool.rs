@@ -49,6 +49,9 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// An engine event stream (an async stream of `EngineEvent`).
 pub type EngineEventStream = Pin<Box<dyn Stream<Item = EngineEvent> + Send>>;
 
+/// Local filesystem isolation cannot constrain operations on an SSH host.
+pub(crate) const REMOTE_MUTATIONS: [&str; 2] = ["remote_write", "remote_exec"];
+
 /// How prominently a tool is offered to the model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

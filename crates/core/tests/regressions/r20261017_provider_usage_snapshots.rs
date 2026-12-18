@@ -17,6 +17,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
+#[path = "r20261218_initial_tool_input.rs"]
+mod r20261218_initial_tool_input;
+
 #[derive(Clone, Copy, Debug)]
 enum Protocol {
     Anthropic,

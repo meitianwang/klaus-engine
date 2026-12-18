@@ -623,5 +623,8 @@ async fn progressing_automatic_work_survives_twenty_four_separate_idle_admission
 #[path = "r20261017_permission_preparation_window.rs"]
 mod permission_preparation_window;
 
+#[path = "r20261218_remote_read_only.rs"]
+mod r20261218_remote_read_only;
+
 #[path = "r20261017_child_capability_capture.rs"]
 mod child_capability_capture;

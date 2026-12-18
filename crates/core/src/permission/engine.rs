@@ -387,6 +387,20 @@ impl StaticPermissionEngine {
         };
         let read_only = tool.is_read_only(input);
         let tool_name = tool.name();
+        // A remote command cannot be forced through the local read-only sandbox.
+        // Check before explicit grants, even for a stale or fabricated tool call.
+        if ctx.planning_read_only
+            && crate::types::tool::REMOTE_MUTATIONS
+                .iter()
+                .any(|name| tool_name == *name)
+        {
+            return PermissionDecision::Deny {
+                message: "Plan mode cannot write files or run commands on a remote host.".into(),
+                reason: PermissionReason::Mode {
+                    mode: PermissionMode::Plan,
+                },
+            };
+        }
         let scope = match self.task_scope(&ctx.cwd) {
             Ok(scope) => scope,
             Err(message) => {

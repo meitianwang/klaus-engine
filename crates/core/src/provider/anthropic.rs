@@ -3602,6 +3602,9 @@ struct BlockInfo {
     data: Option<RuntimeString>,
     /// Accumulated input JSON for a server-search block (the `{query}`).
     json: Option<RuntimeString>,
+    /// Some gateways send complete arguments at block start. Hold them until
+    /// stop so a streamed representation can supersede them without duplication.
+    initial_input: Option<RuntimeString>,
 }
 
 /// Extract the server's applied context-edit report from a stream event, when
@@ -3814,6 +3817,10 @@ fn handle_event(
                 cbt if cbt == "tool_use" => {
                     let id = str_field("id");
                     let name = str_field("name");
+                    let initial_input = cb
+                        .and_then(|block| block.get("input"))
+                        .filter(|value| value.as_object().is_some_and(|obj| !obj.is_empty()))
+                        .map(runtime_json::stringify);
                     // The structured-output tool is internal — capture its input
                     // but do not surface a tool call to the engine.
                     if structured && name == STRUCTURED_OUTPUT_TOOL {
@@ -3822,6 +3829,7 @@ fn handle_event(
                             BlockInfo {
                                 kind: BlockKind::StructuredTool,
                                 id: Some(id),
+                                initial_input,
                                 ..Default::default()
                             },
                         );
@@ -3832,6 +3840,7 @@ fn handle_event(
                         BlockInfo {
                             kind: BlockKind::ToolUse,
                             id: Some(id.clone()),
+                            initial_input,
                             ..Default::default()
                         },
                     );
@@ -3968,17 +3977,23 @@ fn handle_event(
                 }
                 dt if dt == "input_json_delta" => {
                     let pj = str_field("partial_json");
-                    match blocks.get_mut(&index) {
-                        Some(info) if matches!(info.kind, BlockKind::StructuredTool) => {
+                    let Some(info) = blocks.get_mut(&index) else {
+                        return HandledEvent::default();
+                    };
+                    if !pj.is_empty() {
+                        info.initial_input = None;
+                    }
+                    match info.kind {
+                        BlockKind::StructuredTool => {
                             *structured_json = structured_json.concat(&pj);
                             HandledEvent::default()
                         }
-                        Some(info) if matches!(info.kind, BlockKind::ServerSearch) => {
+                        BlockKind::ServerSearch => {
                             let current = info.json.get_or_insert_with(RuntimeString::default);
                             *current = current.concat(&pj);
                             HandledEvent::default()
                         }
-                        Some(info) if info.id.is_some() => HandledEvent {
+                        BlockKind::ToolUse => HandledEvent {
                             events: vec![ModelStreamEvent::ToolUseInputDelta {
                                 id: info.id.clone().unwrap(),
                                 partial_json: pj,
@@ -3993,14 +4008,27 @@ fn handle_event(
         }
         ty if ty == "content_block_stop" => {
             let index = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-            match blocks.get(&index) {
+            match blocks.get_mut(&index) {
                 Some(info) if matches!(info.kind, BlockKind::ToolUse) && info.id.is_some() => {
+                    let id = info.id.clone().unwrap();
+                    let mut events = Vec::new();
+                    if let Some(partial_json) = info.initial_input.take() {
+                        events.push(ModelStreamEvent::ToolUseInputDelta {
+                            id: id.clone(),
+                            partial_json,
+                        });
+                    }
+                    events.push(ModelStreamEvent::ToolUseStop { id });
                     HandledEvent {
-                        events: vec![ModelStreamEvent::ToolUseStop {
-                            id: info.id.clone().unwrap(),
-                        }],
+                        events,
                         ..Default::default()
                     }
+                }
+                Some(info) if matches!(info.kind, BlockKind::StructuredTool) => {
+                    if let Some(input) = info.initial_input.take() {
+                        *structured_json = structured_json.concat(&input);
+                    }
+                    HandledEvent::default()
                 }
                 Some(info) if matches!(info.kind, BlockKind::Thinking) => {
                     let text = info.thinking_text.clone().unwrap_or_default();
@@ -9567,6 +9595,24 @@ mod tests {
                 error: Some("max_uses_exceeded".into()),
             }]
         );
+    }
+
+    #[test]
+    fn structured_tool_captures_complete_initial_input_without_a_delta() {
+        let mut blocks = HashMap::new();
+        let mut structured = RuntimeString::default();
+        let mut summary = ThinkingSummaryState::new(false);
+        for event in [
+            exact_json!({
+                "type":"content_block_start", "index":0,
+                "content_block":{"type":"tool_use","id":"tu","name":"emit_result","input":{"a":1}}
+            }),
+            exact_json!({"type":"content_block_stop","index":0}),
+        ] {
+            let result = handle_event(&event, &mut blocks, true, &mut structured, &mut summary);
+            assert!(result.events.is_empty());
+        }
+        assert_eq!(structured, r#"{"a":1}"#);
     }
 
     #[test]

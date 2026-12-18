@@ -2854,7 +2854,9 @@ mod tests {
         crate::fs::ripgrep::reset_ripgrep_command_for_test();
 
         let captured = std::fs::read_to_string(&capture).unwrap();
-        let argv = captured.lines().collect::<Vec<_>>();
+        let mut args = captured.lines();
+        assert_eq!(args.next(), Some("--no-config"));
+        let argv = args.collect::<Vec<_>>();
         assert_eq!(argv[16], "\u{fffd}", "pattern was not Node UTF-8 encoded");
         assert_eq!(argv[18], "\u{fffd}", "type was not Node UTF-8 encoded");
         assert_eq!(argv[20], "*\u{fffd}*", "glob was not Node UTF-8 encoded");

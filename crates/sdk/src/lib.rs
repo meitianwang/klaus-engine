@@ -3247,6 +3247,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn thread_search_ignores_personal_ripgrep_config() {
+        use klaus_agent_core::runtime_process::{
+            remove_process_environment_var, set_process_environment_var,
+        };
+        let dir = unique_temp_dir("search-config");
+        let engine = new_engine(AgentEngineOptions {
+            provider: Some(provider()),
+            store: Some(StoreOption::Dir(scalar_test_path(
+                &dir,
+                "thread search store",
+            ))),
+            agent_options: Some(scripted(1)),
+            ..AgentEngineOptions::new(super::test_process_context())
+        });
+        let thread = engine.start_thread().await.unwrap();
+        let id = thread.id().clone();
+        thread
+            .run(
+                Input::Text("find this thread".into()),
+                TurnOptions::default(),
+            )
+            .await;
+        thread.dispose().await;
+        let config = dir.join("rg.conf");
+        std::fs::write(&config, "--max-filesize=1\n--color=always\n").unwrap();
+        let key = "RIPGREP_CONFIG_PATH";
+        let previous = std::env::var_os(key);
+        set_process_environment_var(key, config);
+        let page = engine
+            .search_threads(SessionSearchOptions {
+                query: "find this thread".into(),
+                ..Default::default()
+            })
+            .await;
+        match previous {
+            Some(value) => set_process_environment_var(key, value),
+            None => remove_process_environment_var(key),
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        let items = page.unwrap().items;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].thread.id, id);
+    }
+
+    #[tokio::test]
     async fn persists_a_thread_and_resumes_it_by_id() {
         let dir = unique_temp_dir("resume");
         let engine = new_engine(AgentEngineOptions {

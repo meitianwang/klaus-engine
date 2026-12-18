@@ -542,6 +542,9 @@ pub fn retain_for_mode_with_prefix_policy(
         }
         Some("update_plan") => root && (keep_root_schema || mode == CollaborationMode::Default),
         Some("enter_plan_mode" | "create_plan" | "suggest_execution_mode") => false,
+        Some(name) if crate::types::tool::REMOTE_MUTATIONS.contains(&name) => {
+            keep_root_schema || mode != CollaborationMode::Plan
+        }
         Some(
             "write" | "edit" | "multi_edit" | "notebook_edit" | "EnterWorktree" | "ExitWorktree",
         ) => keep_root_schema || mode != CollaborationMode::Plan,
