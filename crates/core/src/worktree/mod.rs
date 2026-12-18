@@ -1,6 +1,8 @@
 //! Git worktree lifecycle (slug validation, create-or-resume, change
 //! counting, removal, canonical-root resolution).
 
+mod mounts;
+
 #[allow(clippy::module_inception)]
 pub mod worktree;
 

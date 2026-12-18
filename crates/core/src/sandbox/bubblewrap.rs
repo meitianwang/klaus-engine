@@ -71,6 +71,27 @@ fn remap_writable_alias(path: &Path, aliases: &[(PathBuf, PathBuf)]) -> PathBuf 
         .unwrap_or_else(|| path.to_path_buf())
 }
 
+/// A readable bind exposes its source at a second pathname inside the namespace.
+/// Project each physical mask onto every such destination, including overlapping
+/// grants. Do this before ordering mounts or deciding which descendants are sealed.
+fn project_read_denies(denied: &mut Vec<PathBuf>, aliases: &[(PathBuf, PathBuf)]) {
+    for index in 0..denied.len() {
+        for (destination, source) in aliases {
+            let Ok(relative) = denied[index].strip_prefix(source) else {
+                continue;
+            };
+            let target = if relative.as_os_str().is_empty() {
+                destination.clone()
+            } else {
+                destination.join(relative)
+            };
+            if !denied.contains(&target) {
+                denied.push(target);
+            }
+        }
+    }
+}
+
 fn canonicalize_existing_or_parent(path: &Path) -> Result<Option<PathBuf>, String> {
     validate_path_and_symlinks_utf8(path)?;
     if !path.exists() {
@@ -152,6 +173,7 @@ pub fn build_bwrap_plan(
     roots.sort_by_key(|path| path.components().count());
 
     let mut readable_mounts = Vec::new();
+    let mut readable_aliases = Vec::new();
     if !has_full_disk_read_access(policy) {
         let mut readable = compute_readable_roots(policy);
         if policy.include_platform_defaults == Some(true) {
@@ -189,6 +211,9 @@ pub fn build_bwrap_plan(
             }) {
                 canonical
             } else {
+                if root != canonical {
+                    readable_aliases.push((root.clone(), canonical));
+                }
                 root
             };
             if !readable_mounts.contains(&mount_root) {
@@ -326,6 +351,16 @@ pub fn build_bwrap_plan(
         }
     }
 
+    if restricted_reads {
+        project_read_denies(&mut existing_denied_dirs, &readable_aliases);
+        project_read_denies(&mut raw_denied_files, &readable_aliases);
+        // An exact deny replaces the grant. Binding first would leave an FD
+        // verifier expecting the source inode at a deliberately masked path.
+        readable_mounts.retain(|mount| {
+            !existing_denied_dirs.contains(mount) && !raw_denied_files.contains(mount)
+        });
+    }
+
     let mut granted_mounts = roots.clone();
     if restricted_reads {
         for mount in &readable_mounts {
@@ -335,13 +370,14 @@ pub fn build_bwrap_plan(
         }
     }
 
+    let under_narrower_grant = |denied: &Path, target: &Path| {
+        granted_mounts
+            .iter()
+            .any(|grant| grant != denied && grant.starts_with(denied) && target.starts_with(grant))
+    };
     let is_hidden_by_sealed_deny = |target: &Path| -> bool {
         existing_denied_dirs.iter().any(|denied| {
-            target != denied
-                && target.starts_with(denied)
-                && !granted_mounts.iter().any(|grant| {
-                    grant != denied && grant.starts_with(denied) && target.starts_with(grant)
-                })
+            target != denied && target.starts_with(denied) && !under_narrower_grant(denied, target)
         })
     };
 
@@ -390,6 +426,14 @@ pub fn build_bwrap_plan(
             .filter(|mask| target != *mask && target.starts_with(mask))
             .max_by_key(|mask| mask.components().count())
         {
+            // Only directories on the synthetic mask need chmod. Once a child
+            // bind has reopened the path, its descendants belong to the source.
+            if target
+                .parent()
+                .is_some_and(|parent| under_narrower_grant(mask, parent))
+            {
+                return Ok(());
+            }
             let mut intermediates: Vec<PathBuf> = target
                 .ancestors()
                 .skip(1)
@@ -422,7 +466,17 @@ pub fn build_bwrap_plan(
                     &path,
                 )?;
                 synthetic_roots.retain(|root| !root.starts_with(&path));
-                push(&mut arguments, "--ro-bind", &path)?;
+                // Open the same physical source used to derive the masks, while
+                // preserving the logical destination required by the program.
+                let source = readable_aliases
+                    .iter()
+                    .find(|(destination, _)| *destination == path)
+                    .map_or(&path, |(_, source)| source);
+                arguments.extend([
+                    RuntimeString::from("--ro-bind"),
+                    runtime(source)?,
+                    runtime(&path)?,
+                ]);
             }
             MountStepKind::WritableBind => {
                 ensure_traversable_parents(

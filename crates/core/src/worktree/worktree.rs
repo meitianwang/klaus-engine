@@ -802,25 +802,43 @@ pub fn worktree_has_other_holders(path: &RuntimePath, holder: &str) -> bool {
         .is_some_and(|set| set.iter().any(|other| other != holder))
 }
 
-/// Remove a worktree and delete its branch (best-effort; ignores failures).
+/// Keep filesystem traversal off the async executor. Always check after waiting for Git or a holder.
+pub(crate) async fn checked_removal_path(path: &RuntimePath) -> Result<RuntimePath, String> {
+    const REFUSAL: &str = "Cannot safely remove the worktree. Check the path and manually unmount any volumes in or on it before retrying.";
+    let native = project_runtime_path(path, "worktree").map_err(|_| REFUSAL)?;
+    let root = tokio::task::spawn_blocking(move || super::mounts::checked_root(&native))
+        .await
+        .map_err(|_| REFUSAL)?
+        .map_err(|_| REFUSAL)?;
+    Ok(runtime_path_from_native(&root))
+}
+
+/// Delete the branch only after Git has successfully removed the checked tree.
 pub async fn remove_worktree(
     process: &RuntimeProcessContext,
     repo_root: &RuntimePath,
     worktree_path: &RuntimePath,
     worktree_branch: Option<&RuntimeString>,
-) {
-    let _ = run_git(
+) -> Result<(), String> {
+    let checked = checked_removal_path(worktree_path).await?;
+    if worktree_has_other_holders(worktree_path, "") || worktree_has_other_holders(&checked, "") {
+        return Err("another session is still working in it.".to_string());
+    }
+    let removed = run_git(
         process,
         &[
             "worktree".into(),
             "remove".into(),
             "--force".into(),
-            worktree_path.as_runtime_string().clone(),
+            checked.into_runtime_string(),
         ],
         repo_root,
         None,
     )
     .await;
+    if removed.is_none_or(|result| result.code != 0) {
+        return Err("Git could not remove the worktree. Its branch was retained.".to_string());
+    }
     if let Some(branch) = worktree_branch.filter(|branch| !branch.is_empty()) {
         let _ = run_git(
             process,
@@ -830,6 +848,7 @@ pub async fn remove_worktree(
         )
         .await;
     }
+    Ok(())
 }
 
 /// The notice injected into a worktree-isolated sub-agent so it understands its environment.
@@ -1343,7 +1362,9 @@ mod tests {
             .await
             .unwrap();
         assert!(host_path(&c.worktree_path).exists());
-        remove_worktree(&process, &root, &c.worktree_path, Some(&c.worktree_branch)).await;
+        remove_worktree(&process, &root, &c.worktree_path, Some(&c.worktree_branch))
+            .await
+            .unwrap();
         assert!(!host_path(&c.worktree_path).exists());
         assert_eq!(
             git_out(

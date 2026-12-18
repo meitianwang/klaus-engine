@@ -78,6 +78,7 @@ use crate::types::tool::WorktreeEnterResult;
 use crate::types::tool::WorktreeExitAction;
 use crate::types::tool::WorktreeExitResult;
 use crate::worktree::worktree::build_worktree_notice;
+use crate::worktree::worktree::checked_removal_path;
 use crate::worktree::worktree::count_worktree_changes_with_branch;
 use crate::worktree::worktree::find_canonical_git_root;
 use crate::worktree::worktree::get_or_create_worktree;
@@ -990,44 +991,48 @@ impl Session {
         self.workspace.set_original_cwd(original_cwd.clone());
 
         let mut action = action;
-        let mut removal_blocked = false;
-        if action == WorktreeExitAction::Remove
-            && wt.hook_based != Some(true)
-            && worktree_has_other_holders(&wt.worktree_path, "")
-        {
-            action = WorktreeExitAction::Keep;
-            removal_blocked = true;
-        }
-
+        let mut kept_reason = None;
         if action == WorktreeExitAction::Remove {
-            if wt.hook_based == Some(true) {
-                self.fire_worktree_remove_hook(&wt).await;
-            } else {
-                let root = find_canonical_git_root(&self.process_context, &original_cwd).await;
-                if let Some(root) = root {
-                    remove_worktree(
-                        &self.process_context,
-                        &root,
-                        &wt.worktree_path,
-                        wt.worktree_branch.as_ref(),
-                    )
-                    .await;
+            let result = if wt.hook_based == Some(true) {
+                match checked_removal_path(&wt.worktree_path).await {
+                    Ok(_) => {
+                        self.fire_worktree_remove_hook(&wt).await;
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
                 }
+            } else if worktree_has_other_holders(&wt.worktree_path, "") {
+                Err("another session is still working in it.".to_string())
+            } else if let Some(root) =
+                find_canonical_git_root(&self.process_context, &original_cwd).await
+            {
+                remove_worktree(
+                    &self.process_context,
+                    &root,
+                    &wt.worktree_path,
+                    wt.worktree_branch.as_ref(),
+                )
+                .await
+            } else {
+                Err("Cannot resolve the original repository.".to_string())
+            };
+            if let Err(reason) = result {
+                action = WorktreeExitAction::Keep;
+                kept_reason = Some(reason);
             }
         }
         self.persist_worktree_state().await;
-        let mut message = match action {
-            WorktreeExitAction::Remove => RuntimeString::from("Exited and removed worktree \"")
-                .concat(&wt.worktree_name)
-                .concat(&RuntimeString::from("\".")),
-            WorktreeExitAction::Keep if removal_blocked => {
-                RuntimeString::from("Exited worktree \"")
+        let mut message = match (action, kept_reason) {
+            (WorktreeExitAction::Remove, _) => {
+                RuntimeString::from("Exited and removed worktree \"")
                     .concat(&wt.worktree_name)
-                    .concat(&RuntimeString::from(
-                        "\". It was NOT removed: another session is still working in it.",
-                    ))
+                    .concat(&RuntimeString::from("\"."))
             }
-            WorktreeExitAction::Keep => RuntimeString::from("Exited worktree \"")
+            (WorktreeExitAction::Keep, Some(reason)) => RuntimeString::from("Exited worktree \"")
+                .concat(&wt.worktree_name)
+                .concat(&RuntimeString::from("\". It was NOT removed: "))
+                .concat(&RuntimeString::from(reason)),
+            (WorktreeExitAction::Keep, None) => RuntimeString::from("Exited worktree \"")
                 .concat(&wt.worktree_name)
                 .concat(&RuntimeString::from("\" (kept on disk).")),
         };
@@ -1169,7 +1174,11 @@ impl Session {
         .await;
         if let Some(c) = changes {
             if c.changed_files == 0 && c.commits == 0 {
-                remove_worktree(&self.process_context, root, path, Some(branch)).await;
+                if let Err(reason) =
+                    remove_worktree(&self.process_context, root, path, Some(branch)).await
+                {
+                    tracing::warn!(%reason, "Skipped agent worktree cleanup");
+                }
             }
         }
     }
