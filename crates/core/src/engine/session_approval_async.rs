@@ -904,6 +904,10 @@ fn classifier_error_is_terminal(error: &crate::types::errors::ProviderError) -> 
                 | "bio_policy"
                 | "bio_policy_violation"
                 | "misalignment_policy_violation"
+                | "content_policy_violation"
+                | "content_filter"
+                | "prohibited_content"
+                | "cursor_content_filter"
                 | "usage_not_included"
                 | "rate_limit"
         )

@@ -2067,11 +2067,16 @@ fn to_contents_with_profile(
             Message::Assistant(a) => {
                 let parts = blocks_to_parts(&a.content, tools, replay_signed_parts);
                 if has_visible_or_tool_part(&parts) {
-                    // Keep the synthetic continuation user turn between back-to-back
-                    // model turns produced across an empty-input continuation so later
-                    // tool-loop steps preserve the exact step-1 prefix and never merge
-                    // distinct signed thought blocks into a single model turn.
-                    if out.last().is_some_and(is_continuable_model_turn) {
+                    // Gemini and Cloud Code Assist reject any `functionCall` turn
+                    // that is not immediately preceded by a `user` or
+                    // `functionResponse` turn (`INVALID_ARGUMENT: Please ensure that
+                    // function call turn comes immediately after a user turn or after
+                    // a function response turn.`), including chunked compaction or
+                    // head-trimmed slices that begin mid-turn on `Message::Assistant`.
+                    // Anchor a leading model turn and keep the synthetic continuation
+                    // user turn between back-to-back model turns so step-1 prefixes
+                    // stay stable and distinct signed thought blocks never coalesce.
+                    if out.is_empty() || out.last().is_some_and(is_continuable_model_turn) {
                         out.push(continuation_reminder_content());
                     }
                     out.push(Content {

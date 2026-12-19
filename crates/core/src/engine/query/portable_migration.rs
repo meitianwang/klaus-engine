@@ -848,11 +848,19 @@ fn extract_tool_path(input: &crate::runtime_values::RuntimeJson) -> Option<Strin
     None
 }
 
+fn starts_turn_boundary(messages: &[Message]) -> bool {
+    messages
+        .iter()
+        .find(|message| !matches!(message, Message::System(_)))
+        .is_some_and(|message| matches!(message, Message::User(_) | Message::CompactBoundary(_)))
+}
+
 fn bisect_closed_messages(messages: &[Message]) -> Option<(Vec<Message>, Vec<Message>)> {
     if messages.len() < 2 {
         return None;
     }
-    let mut boundaries = Vec::new();
+    let mut turn_boundaries = Vec::new();
+    let mut tool_boundaries = Vec::new();
     let mut open = std::collections::HashSet::new();
     for (index, message) in messages.iter().enumerate() {
         match message {
@@ -870,11 +878,19 @@ fn bisect_closed_messages(messages: &[Message]) -> Option<(Vec<Message>, Vec<Mes
         }
         let cut = index + 1;
         if open.is_empty() && cut < messages.len() {
-            boundaries.push(cut);
+            if starts_turn_boundary(&messages[cut..]) {
+                turn_boundaries.push(cut);
+            }
+            tool_boundaries.push(cut);
         }
     }
     let mid = messages.len() / 2;
-    let split = boundaries
+    let candidates = if turn_boundaries.is_empty() {
+        tool_boundaries
+    } else {
+        turn_boundaries
+    };
+    let split = candidates
         .into_iter()
         .min_by_key(|candidate| candidate.abs_diff(mid))?;
     Some((messages[..split].to_vec(), messages[split..].to_vec()))
@@ -886,6 +902,7 @@ fn split_chunks(messages: &[Message], budget: u64) -> Result<Vec<Vec<Message>>, 
     while start < messages.len() {
         let mut tokens: u64 = 0;
         let mut end = start;
+        let mut turn_end = start;
         let mut safe_end = start;
         let mut open = std::collections::HashSet::new();
         while end < messages.len() {
@@ -910,9 +927,13 @@ fn split_chunks(messages: &[Message], budget: u64) -> Result<Vec<Vec<Message>>, 
             end += 1;
             if open.is_empty() {
                 safe_end = end;
+                if end == messages.len() || starts_turn_boundary(&messages[end..]) {
+                    turn_end = end;
+                }
             }
         }
-        if safe_end == start {
+        let chosen_end = if turn_end > start { turn_end } else { safe_end };
+        if chosen_end == start {
             // One exchange is larger than the summary budget. Truncate its text
             // and continue; refusing here aborts a model switch outright.
             let exchange_end = closed_exchange_end(messages, start);
@@ -922,8 +943,8 @@ fn split_chunks(messages: &[Message], budget: u64) -> Result<Vec<Vec<Message>>, 
             start = exchange_end;
             continue;
         }
-        chunks.push(messages[start..safe_end].to_vec());
-        start = safe_end;
+        chunks.push(messages[start..chosen_end].to_vec());
+        start = chosen_end;
     }
     Ok(chunks)
 }
@@ -932,6 +953,13 @@ fn closed_exchange_end(messages: &[Message], start: usize) -> usize {
     if start >= messages.len() {
         return start;
     }
+    let available_results: std::collections::HashSet<&RuntimeString> = messages[start + 1..]
+        .iter()
+        .filter_map(|message| match message {
+            Message::ToolResult(result) => Some(&result.tool_use_id),
+            _ => None,
+        })
+        .collect();
     let mut open = std::collections::HashSet::new();
     let mut end = start;
     while end < messages.len() {
@@ -939,7 +967,9 @@ fn closed_exchange_end(messages: &[Message], start: usize) -> usize {
             Message::Assistant(assistant) => {
                 for block in &assistant.content {
                     if let ContentBlock::ToolUse(call) = block {
-                        open.insert(call.id.clone());
+                        if available_results.contains(&call.id) {
+                            open.insert(call.id.clone());
+                        }
                     }
                 }
             }
@@ -949,7 +979,7 @@ fn closed_exchange_end(messages: &[Message], start: usize) -> usize {
             _ => {}
         }
         end += 1;
-        if open.is_empty() || end > start.saturating_add(8) {
+        if open.is_empty() {
             return end;
         }
     }

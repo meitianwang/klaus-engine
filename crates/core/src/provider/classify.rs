@@ -202,7 +202,7 @@ static REQUEST_ID_RE: LazyLock<Regex> =
 /// Bounded input-length refusals report the allowed range instead of naming
 /// the context window; other parameter ranges remain ordinary request errors.
 static PROMPT_TOO_LONG_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)prompt is too long|maximum context|context[ -](?:length|window|limit)|too many tokens|input length and `?max_tokens`? exceed context limit|\brange of input length should be\s*\[\s*1\s*,\s*[1-9][0-9]*\s*\]")
+    Regex::new(r"(?i)prompt is too long|maximum context|context[ -](?:length|window|limit)|too many tokens|input token count(?:\s*\(\d+\))?\s+exceeds the maximum number of tokens|input length and `?max_tokens`? exceed context limit|\brange of input length should be\s*\[\s*1\s*,\s*[1-9][0-9]*\s*\]")
         .unwrap()
 });
 
@@ -315,6 +315,10 @@ static NETWORK_RE: LazyLock<Regex> = LazyLock::new(|| {
     // close_notify / unexpected EOF, or an upstream SSE stream drop) must stay
     // retryable.
     Regex::new(r"(?i)network|fetch failed|\b(?:ECONNRESET|ECONNABORTED|ECONNREFUSED|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN)\b|socket hang up|error sending request|error decoding response body|connection reset|connection refused|connection aborted|connection closed|peer closed connection|closed connection|other side closed|close_notify|unexpected[- ]eof|unexpected end of file|early eof|broken pipe|connection timeout|connect timeout|dns|tls handshake|upstream (?:sse |event |http(?:/[12])? )?stream (?:failed|error|closed|interrupted|reset)|sse stream (?:failed|error|closed|interrupted|reset)").unwrap()
+});
+
+static POLICY_WITHHELD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)flagged for possible cybersecurity risk|flagged for potentially violating our usage policy|violating our usage policy|\b(?:cyber_policy|bio_policy(?:_violation)?|misalignment_policy_violation|content_policy_violation)\b").unwrap()
 });
 
 /// A rate-limit delay hint like "Please try again in 11.054s" / "try again in
@@ -443,6 +447,16 @@ fn specific_kind(signal: Option<&str>) -> Option<ProviderErrorKind> {
         Some("authentication_error") | Some("permission_error") | Some("invalid_api_key") => {
             Some(ProviderErrorKind::Auth)
         }
+        Some(
+            "cyber_policy"
+            | "bio_policy"
+            | "bio_policy_violation"
+            | "misalignment_policy_violation"
+            | "content_policy_violation"
+            | "content_filter"
+            | "prohibited_content"
+            | "cursor_content_filter",
+        ) => Some(ProviderErrorKind::Withheld),
         _ => None,
     }
 }
@@ -511,6 +525,9 @@ fn kind_from_message(message: &str) -> Option<ProviderErrorKind> {
     }
     if OVERLOADED_RE.is_match(message) {
         return Some(ProviderErrorKind::Overloaded);
+    }
+    if POLICY_WITHHELD_RE.is_match(message) {
+        return Some(ProviderErrorKind::Withheld);
     }
     if NETWORK_RE.is_match(message) {
         return Some(ProviderErrorKind::Network);
@@ -1260,5 +1277,34 @@ mod tests {
             ..raw()
         });
         assert_eq!(quota.kind, ProviderErrorKind::Quota);
+    }
+
+    #[test]
+    fn policy_and_safety_refusal_codes_and_prose_classify_as_withheld() {
+        for code in [
+            "cyber_policy",
+            "bio_policy",
+            "bio_policy_violation",
+            "misalignment_policy_violation",
+            "content_policy_violation",
+            "content_filter",
+            "prohibited_content",
+            "cursor_content_filter",
+        ] {
+            let e = classify_error(&RawProviderError {
+                code: Some(code.into()),
+                error_type: Some("invalid_request".into()),
+                message: "This content was flagged for possible cybersecurity risk.".into(),
+                ..raw()
+            });
+            assert_eq!(e.kind, ProviderErrorKind::Withheld, "{code}");
+        }
+
+        let prose_only = classify_error(&RawProviderError {
+            error_type: Some("invalid_request".into()),
+            message: "This content was flagged for possible cybersecurity risk. If this seems wrong, try rephrasing your request.".into(),
+            ..raw()
+        });
+        assert_eq!(prose_only.kind, ProviderErrorKind::Withheld);
     }
 }
