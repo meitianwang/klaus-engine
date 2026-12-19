@@ -231,6 +231,16 @@ impl TurnIndexDb {
             conn.execute_batch("PRAGMA user_version=8; COMMIT;")
                 .map_err(sql_error)?;
         }
+        if version < 9 {
+            // Pre-v9 control projections discarded turn directories. Expire
+            // only the derived checkpoints so each rollout rebuilds on demand.
+            conn.execute_batch(r#"BEGIN IMMEDIATE;
+                DELETE FROM history_projection_state WHERE thread IN (
+                    SELECT thread FROM history_control_projection
+                    WHERE instr(payload, '"contextTurnId":') > 0 AND instr(payload, '"turnCwds":') = 0
+                );
+                PRAGMA user_version=9; COMMIT;"#).map_err(sql_error)?;
+        }
         Ok(Self { conn, _lock: lock })
     }
 

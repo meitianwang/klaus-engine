@@ -5430,6 +5430,10 @@ impl ServerInner {
                         turn_goal_metadata: Some(merged.turn_goal_metadata.into_iter().collect()),
                         agent_notifications: Some(merged.agent_notifications),
                         history_turn_ids: Some(merged.message_turn.into_iter().collect()),
+                        turn_cwds: (!merged.turn_cwds.is_empty())
+                            .then(|| merged.turn_cwds.into_iter().collect()),
+                        assistant_cwds: (!merged.assistant_cwds.is_empty())
+                            .then(|| merged.assistant_cwds.into_iter().collect()),
                         turn_final_message_ids: Some(
                             merged.turn_final_message.into_iter().collect(),
                         ),
@@ -11029,6 +11033,17 @@ impl ServerInner {
                     );
                     let frame = ProtocolEvent {
                         submission_id: (submission_id.clone()).into(),
+                        assistant_cwd: match &event {
+                            EngineEvent::ItemStarted {
+                                item: ThreadItem::AgentMessage { .. },
+                                ..
+                            }
+                            | EngineEvent::ItemCompleted {
+                                item: ThreadItem::AgentMessage { .. },
+                                ..
+                            } => Some(session.cwd().into_runtime_string()),
+                            _ => None,
+                        },
                         goal_continuation: turn_goal_metadata
                             .as_ref()
                             .map(|metadata| metadata.goal_continuation),

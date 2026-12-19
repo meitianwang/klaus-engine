@@ -350,6 +350,7 @@ fn prepare(
                 "turn_lifecycle"
                     | "turn_goal_metadata"
                     | "goal_submission_bound"
+                    | "assistant_cwd"
                     | "agent_notification"
                     | "goal_completed"
                     | "file_change"

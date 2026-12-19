@@ -3132,9 +3132,29 @@ impl Session {
         let this = self.clone();
         Box::pin(stream! {
             let mut item_inference = std::collections::HashMap::new();
+            let mut recorded_sources = std::collections::HashSet::new();
             while let Some(mut ev) = events.next().await {
                 if let EngineEvent::ToolEvent { event: crate::types::events::ToolDomainEvent::PlanUpdated { progress }, .. } = &ev {
                     ev = EngineEvent::PlanUpdated { progress: progress.clone() };
+                }
+                // A worktree tool can move the execution directory within one turn.
+                // Record the first visible item before forwarding it, including
+                // providers that emit only a completed item.
+                if let EngineEvent::ItemStarted { item: ThreadItem::AgentMessage { id, .. }, .. }
+                    | EngineEvent::ItemCompleted { item: ThreadItem::AgentMessage { id, .. }, .. } = &ev
+                {
+                    if recorded_sources.insert(id.clone()) {
+                        let cwd = this.cwd_now().into_runtime_string();
+                        this.turn_index.lock_recover().assistant_cwds.insert(id.clone(), cwd.clone());
+                        if let Some(rollout) = this.persistence.rollout() {
+                            let mut payload = RuntimeObject::new();
+                            payload.insert("messageId", RuntimeJson::String(id.clone()));
+                            payload.insert("cwd", RuntimeJson::String(cwd));
+                            rollout.append_event("assistant_cwd".into(), Some(AppendEventOptions {
+                                turn_id: Some(turn_id.clone()), payload: Some(RuntimeJson::Object(payload)),
+                            })).await;
+                        }
+                    }
                 }
                 match &ev {
                     EngineEvent::ItemStarted { item: ThreadItem::AgentMessage { id, .. }, inference: Some(inference) }

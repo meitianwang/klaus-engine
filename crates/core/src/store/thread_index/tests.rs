@@ -57,6 +57,47 @@ fn message(id: &str, text: &str) -> String {
     json!({"kind":"message","message":{"type":"user","uuid":id,"content":[{"type":"text","text":text}]}}).to_string()
 }
 
+// Regression 20261218: the projected row lost its turn's source directory.
+#[test]
+fn assistant_citations_keep_their_turn_directory_across_reopen() {
+    let dir = TempDir::new();
+    let reply = |id: &str| {
+        json!({"kind":"message","message":{"type":"assistant","uuid":id,"model":"m","content":[{"type":"text","text":"[a](./a.rs:12:3)"}]}}).to_string()
+    };
+    let rows = [
+        context("one").replace("/tmp", "/work/a"),
+        reply("a"),
+        json!({"kind":"event","event":"assistant_cwd","turnId":"one","payload":{"messageId":"switched","cwd":"/work/inner"}}).to_string(),
+        reply("switched"),
+        context("two").replace("/tmp", "/work/b"),
+        reply("b"),
+    ];
+    let (path, len) = save(dir.path(), &rows);
+    let db_path = dir.path().join("index.sqlite3");
+    for _ in 0..2 {
+        let mut db = TurnIndexDb::open(db_path.to_str().unwrap()).unwrap();
+        let page = db
+            .window("t", &path, len, 1, None, 100, true, "full")
+            .unwrap();
+        let value = encoded(&page.history);
+        let messages = value.get("history").unwrap().as_array().unwrap();
+        assert_eq!(
+            value["turnCwds"]["one"],
+            crate::runtime_values::RuntimeJson::from("/work/a")
+        );
+        assert_eq!(
+            value["turnCwds"]["two"],
+            crate::runtime_values::RuntimeJson::from("/work/b")
+        );
+        assert_eq!(
+            value["assistantCwds"]["switched"],
+            crate::runtime_values::RuntimeJson::from("/work/inner")
+        );
+        assert!(messages.iter().all(|row| row.get("cwd").is_none()));
+        assert_eq!(messages.len(), 3);
+    }
+}
+
 #[test]
 fn indexed_projection_preserves_outputs_compactions_and_metadata() {
     let dir = TempDir::new();

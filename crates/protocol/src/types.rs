@@ -2085,6 +2085,8 @@ pub struct ProtocolEvent {
     pub initialized: Option<InitSessionResult>,
     /// A 1:1 projection of a core engine event (the main streamed output).
     pub event: Option<EngineEvent>,
+    /// Effective execution directory when an assistant message begins.
+    pub assistant_cwd: Option<RuntimeString>,
     /// Captured actual-turn provenance; present on turn.started envelopes.
     pub goal_continuation: Option<bool>,
     pub input_origin: Option<RuntimeString>,
@@ -2175,6 +2177,8 @@ pub struct ProtocolEvent {
     /// Reply to `get_history`: message uuid -> turn id, so the renderer can
     /// group messages into turns (the turn id matches `turn/started`).
     pub history_turn_ids: Option<BTreeMap<RuntimeString, RuntimeString>>,
+    pub turn_cwds: Option<BTreeMap<RuntimeString, RuntimeString>>,
+    pub assistant_cwds: Option<BTreeMap<RuntimeString, RuntimeString>>,
     /// Reply to `get_history`: turn id -> final assistant message uuid.
     pub turn_final_message_ids: Option<BTreeMap<RuntimeString, RuntimeString>>,
     /// Reply to `get_history`: turn id -> absolute start time in epoch millis.

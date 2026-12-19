@@ -307,6 +307,23 @@ async fn external_import_resumes_appends_a_real_turn_and_archives_unarchives_del
     )
     .await;
     assert!(shutdown.get("error").is_none(), "{shutdown}");
+    let saved = request(
+        &mut client,
+        70,
+        "engine/readThreadHistory",
+        json!({"threadId": THREAD, "limit": 10}),
+    )
+    .await;
+    let history = &saved["result"];
+    let reply = history["history"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["content"][0]["text"] == "Actual Klaus fixture continuation")
+        .unwrap();
+    let id = reply["uuid"].as_str().unwrap();
+    assert_eq!(history["assistantCwds"][id], json!(root.path()));
+    assert_eq!(history["assistantCwds"].as_object().unwrap().len(), 1);
     assert_eq!(
         import(&mut client, 8, params.clone()).await["result"]["alreadyImported"],
         true

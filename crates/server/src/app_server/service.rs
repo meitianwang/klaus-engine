@@ -11044,7 +11044,13 @@ async fn emit_exact_product_notifications(
                 let Some(item) = inner.get("item") else {
                     return false;
                 };
-                object.insert("item", item.clone());
+                let mut item = item.clone();
+                if let Some(cwd) = event.get("assistantCwd").filter(|cwd| cwd.is_string()) {
+                    if let Some(fields) = item.as_object_mut() {
+                        fields.insert("cwd", cwd.clone());
+                    }
+                }
+                object.insert("item", item);
             }
             if let Some(id) = core_turn_id {
                 object.insert("turnId", id.into());

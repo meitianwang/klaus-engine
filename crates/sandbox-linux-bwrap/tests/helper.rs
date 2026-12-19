@@ -207,3 +207,154 @@ fn published_helper_seals_synthetic_root_and_dev_while_keeping_approved_mounts_a
         );
     }
 }
+
+// Regression 20261218: per-command temporary directories split ownership,
+// and a replacement could be mistaken for the original placeholder.
+#[test]
+fn shared_placeholder_lifetime_and_replacement() {
+    use std::io::Write;
+    use std::process::Child;
+    let fixture = Fixture::new();
+    let path = fixture.0.join("protected");
+    let helper = env!("CARGO_BIN_EXE_klaus-sandbox-linux");
+    // Some Linux runners disable user namespaces. Check the launcher in
+    // isolation so an actual lease failure cannot be mistaken for this case.
+    let probe = Command::new(helper)
+        .args([
+            "--klaus-bubblewrap",
+            "--",
+            "--unshare-user",
+            "--unshare-pid",
+            "--ro-bind",
+            "/",
+            "/",
+            "--proc",
+            "/proc",
+            "--",
+            helper,
+            "--klaus-linux-sandbox",
+            "--network-restricted",
+            "--",
+            "/bin/true",
+        ])
+        .output()
+        .unwrap();
+    if !probe.status.success() {
+        let error = String::from_utf8_lossy(&probe.stderr);
+        assert!(
+            error.contains("namespace")
+                || error.contains("unshare")
+                || error.contains("Operation not permitted"),
+            "unexpected helper failure: {error}"
+        );
+        eprintln!("Namespace setup unavailable: {error}");
+        return;
+    }
+    eprintln!("Namespace probe passed, exercising live mounts");
+    let start = |name: &str| {
+        let tmp = fixture.0.join(name);
+        fs::create_dir(&tmp).unwrap();
+        let mut command = Command::new(helper);
+        command.env("TMPDIR", tmp).arg("--klaus-bubblewrap");
+        match name {
+            "bind" => (),
+            "deny" => {
+                command.arg("--deny-file").arg(&path);
+            }
+            _ => {
+                command.arg("--synthetic-file").arg(&path);
+            }
+        }
+        command
+            .args([
+                "--",
+                "--die-with-parent",
+                "--unshare-user",
+                "--unshare-pid",
+                "--ro-bind",
+                "/",
+                "/",
+                "--bind",
+            ])
+            .arg(&fixture.0)
+            .arg(&fixture.0);
+        if name == "bind" {
+            command.arg("--ro-bind").arg(&path).arg(&path);
+        }
+        let mut child = command
+            .args([
+                "--proc",
+                "/proc",
+                "--",
+                helper,
+                "--klaus-linux-sandbox",
+                "--network-restricted",
+                "--",
+                "/bin/sh",
+                "-c",
+                "test -e \"$1\" && printf y && read -r done",
+                "sh",
+            ])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = [0];
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_exact(&mut ready)
+            .expect("namespace workload must start");
+        assert_eq!(ready, [b'y']);
+        child
+    };
+    let finish = |mut child: Child| {
+        child.stdin.take().unwrap().write_all(b"done\n").unwrap();
+        assert!(child.wait().unwrap().success());
+    };
+    let first = start("a");
+    let second = start("b");
+    finish(first);
+    assert!(path.is_file());
+    finish(second);
+    assert!(!path.exists());
+    for name in ["bind", "deny"] {
+        let first = start(&format!("source-{name}"));
+        let other = start(name);
+        finish(first);
+        assert!(path.is_file());
+        finish(other);
+        assert!(!path.exists());
+    }
+    let first = start("reverse-first");
+    let second = start("reverse-second");
+    finish(second);
+    assert!(path.is_file());
+    finish(first);
+    assert!(!path.exists());
+    let mut crashed = start("crashed");
+    crashed.kill().unwrap();
+    crashed.wait().unwrap();
+    finish(start("recovery"));
+    assert!(!path.exists());
+    let changed = start("changed");
+    fs::write(&path, b"retained").unwrap();
+    finish(changed);
+    assert_eq!(fs::read(&path).unwrap(), b"retained");
+    fs::remove_file(&path).unwrap();
+    let child = start("replacement");
+    fs::remove_file(&path).unwrap();
+    File::create(&path).unwrap();
+    finish(child);
+    finish(start("existing"));
+    assert!(path.is_file());
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let child = start("dir");
+    fs::remove_dir(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    finish(child);
+    assert!(path.is_dir());
+}

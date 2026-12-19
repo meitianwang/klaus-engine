@@ -972,6 +972,10 @@ pub struct TurnIndex {
     /// turn id -> observed lifecycle status. Live inspection adds `running`
     /// from active leases; persisted entries are terminal statuses only.
     pub turn_status: HashMap<RuntimeString, RuntimeString>,
+    /// Directory recorded at admission, used only to locate historical citations.
+    pub turn_cwds: HashMap<RuntimeString, RuntimeString>,
+    /// Per-message sources take precedence over the turn's admission directory.
+    pub assistant_cwds: HashMap<RuntimeString, RuntimeString>,
     /// Turn start time in milliseconds from the engine clock. Kept separately
     /// from terminal status so a live renderer can calculate the exact duration.
     pub turn_started_at_ms: HashMap<RuntimeString, i64>,
@@ -1044,6 +1048,26 @@ impl crate::runtime_values::RuntimeEncode for TurnIndex {
                 .map(|(key, value)| (key.clone(), value))
                 .collect::<std::collections::BTreeMap<_, _>>(),
         )?;
+        if !self.assistant_cwds.is_empty() {
+            object.field(
+                "assistantCwds",
+                &self
+                    .assistant_cwds
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+            )?;
+        }
+        if !self.turn_cwds.is_empty() {
+            object.field(
+                "turnCwds",
+                &self
+                    .turn_cwds
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+            )?;
+        }
         object.field(
             "turnStartedAtMs",
             &self
@@ -1132,6 +1156,22 @@ impl crate::runtime_values::RuntimeDecode for TurnIndex {
                 turn_status: object
                     .defaulted::<std::collections::BTreeMap<RuntimeString, RuntimeString>>(
                         "turnStatuses",
+                        &[],
+                        Default::default,
+                    )?
+                    .into_iter()
+                    .collect(),
+                assistant_cwds: object
+                    .defaulted::<std::collections::BTreeMap<RuntimeString, RuntimeString>>(
+                        "assistantCwds",
+                        &[],
+                        Default::default,
+                    )?
+                    .into_iter()
+                    .collect(),
+                turn_cwds: object
+                    .defaulted::<std::collections::BTreeMap<RuntimeString, RuntimeString>>(
+                        "turnCwds",
                         &[],
                         Default::default,
                     )?
@@ -1599,6 +1639,8 @@ impl TurnIndex {
         self.message_turn.extend(live.message_turn);
         self.turn_final_message.extend(live.turn_final_message);
         self.turn_status.extend(live.turn_status);
+        self.turn_cwds.extend(live.turn_cwds);
+        self.assistant_cwds.extend(live.assistant_cwds);
         self.turn_started_at_ms.extend(live.turn_started_at_ms);
         self.turn_finished_at_ms.extend(live.turn_finished_at_ms);
         self.turn_duration_ms.extend(live.turn_duration_ms);

@@ -66,9 +66,9 @@ mod imp {
     use std::process::Command;
 
     pub(super) fn run_outer(arguments: &[OsString]) -> Result<(), String> {
-        use super::supervision::{BwrapArgs, ProtectedCreateTarget, SyntheticMountTarget};
+        use super::supervision::{BwrapArgs, MountLease, MountUse, ProtectedCreateTarget};
         let mut protected_create_targets = Vec::new();
-        let mut synthetic_mount_targets = Vec::new();
+        let mut mount_leases = Vec::new();
         let mut denied_files = Vec::new();
         let mut synthetic_files = Vec::new();
         let mut index = 0;
@@ -154,6 +154,14 @@ mod imp {
             if mounts[position] == "--bind" || mounts[position] == "--ro-bind" {
                 let source = mounts.get(position + 1).ok_or("bind source missing")?;
                 let destination = mounts.get(position + 2).ok_or("bind destination missing")?;
+                if mounts[position] == "--ro-bind" && source == destination {
+                    if let Some((lease, _)) =
+                        MountLease::acquire(std::path::Path::new(source), MountUse::ReadOnlyBind)
+                            .map_err(|e| e.to_string())?
+                    {
+                        mount_leases.push(lease);
+                    }
+                }
                 let file = OpenOptions::new()
                     .read(true)
                     .custom_flags(libc::O_PATH)
@@ -173,26 +181,27 @@ mod imp {
                 position += 1;
             }
         }
+        for target in &protected_create_targets {
+            let (lease, _) = MountLease::acquire(target.path(), MountUse::WatchMissing)
+                .map_err(|e| e.to_string())?
+                .expect("missing path lease");
+            mount_leases.push(lease);
+        }
         for path in synthetic_files {
-            if let Ok(metadata) = path.symlink_metadata() {
-                if metadata.is_dir() {
-                    synthetic_mount_targets.push(SyntheticMountTarget::existing_empty_directory(
-                        &path, &metadata,
-                    ));
-                    mounts.extend([
-                        OsString::from("--perms"),
-                        OsString::from("555"),
-                        OsString::from("--tmpfs"),
-                        path.clone().into_os_string(),
-                        OsString::from("--remount-ro"),
-                        path.into_os_string(),
-                    ]);
-                    continue;
-                }
-                synthetic_mount_targets
-                    .push(SyntheticMountTarget::existing_empty_file(&path, &metadata));
-            } else {
-                synthetic_mount_targets.push(SyntheticMountTarget::missing(&path));
+            let (lease, directory) = MountLease::acquire(&path, MountUse::Synthetic)
+                .map_err(|e| e.to_string())?
+                .expect("synthetic mount lease");
+            mount_leases.push(lease);
+            if directory {
+                mounts.extend([
+                    OsString::from("--perms"),
+                    OsString::from("555"),
+                    OsString::from("--tmpfs"),
+                    path.clone().into_os_string(),
+                    OsString::from("--remount-ro"),
+                    path.into_os_string(),
+                ]);
+                continue;
             }
             let file = File::open("/dev/null").map_err(|error| error.to_string())?;
             mounts.extend([
@@ -203,6 +212,11 @@ mod imp {
             preserved_files.push(file);
         }
         for path in denied_files {
+            if let Some((lease, _)) =
+                MountLease::acquire(&path, MountUse::ReadOnlyBind).map_err(|e| e.to_string())?
+            {
+                mount_leases.push(lease);
+            }
             let file = File::open("/dev/null").map_err(|error| error.to_string())?;
             mounts.extend([
                 OsString::from("--perms"),
@@ -259,9 +273,8 @@ mod imp {
             preserved_files.extend(controls);
         }
         target.splice(inner_separator..inner_separator, options);
-        if !protected_create_targets.is_empty() || !synthetic_mount_targets.is_empty() {
+        if !protected_create_targets.is_empty() || !mount_leases.is_empty() {
             let registry = super::supervision::synthetic_mount_registry_root();
-            std::fs::create_dir_all(&registry).map_err(|error| error.to_string())?;
             mounts.extend([
                 OsString::from("--ro-bind"),
                 registry.clone().into_os_string(),
@@ -276,7 +289,7 @@ mod imp {
         super::supervision::run_or_exec_bwrap(BwrapArgs {
             args,
             preserved_files,
-            synthetic_mount_targets,
+            mount_leases,
             protected_create_targets,
         });
     }

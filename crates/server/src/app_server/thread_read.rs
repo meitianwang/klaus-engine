@@ -918,7 +918,8 @@ pub(super) fn project_with_tail_cache(
                 let payload = event_item.payload.as_ref().unwrap_or(&NULL_JSON);
                 if matches!(
                     event.as_str(),
-                    klaus_agent_core::engine::approval_capture::APPROVAL_PARENT_HISTORY_EVENT
+                    "assistant_cwd"
+                        | klaus_agent_core::engine::approval_capture::APPROVAL_PARENT_HISTORY_EVENT
                         | klaus_agent_core::engine::approval_capture::APPROVAL_MESSAGE_ADMITTED_EVENT
                         | klaus_agent_core::engine::approval_capture::APPROVAL_MANUAL_ACTION_EVENT
                 ) {

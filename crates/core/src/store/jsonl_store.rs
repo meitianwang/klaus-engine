@@ -4031,6 +4031,11 @@ impl RolloutMetadataAccumulator {
                 *current_turn = ctx.turn_id.clone();
                 if let Some(turn_id) = &ctx.turn_id {
                     context_turns.insert(turn_id.clone());
+                    if !ctx.cwd.is_empty() {
+                        turn_index
+                            .turn_cwds
+                            .insert(turn_id.clone(), ctx.cwd.clone());
+                    }
                 }
                 if let (Some(turn_id), Some(started_at_ms)) = (&ctx.turn_id, ctx.started_at_ms) {
                     if started_at_ms > 0 {
@@ -4049,6 +4054,18 @@ impl RolloutMetadataAccumulator {
                 }
             }
             RolloutItem::Event(event) => {
+                if event.event == "assistant_cwd" && event.turn_id.is_some() {
+                    if let Some(payload) = event.payload.as_ref().and_then(RuntimeJson::as_object) {
+                        if let (Some(id), Some(cwd)) = (
+                            payload.get("messageId").and_then(RuntimeJson::as_str),
+                            payload.get("cwd").and_then(RuntimeJson::as_str),
+                        ) {
+                            if !id.is_empty() && !cwd.is_empty() {
+                                turn_index.assistant_cwds.insert(id.clone(), cwd.clone());
+                            }
+                        }
+                    }
+                }
                 if event.event == "agent_notification" {
                     if let Some(notification) = event.payload.as_ref().and_then(|payload| {
                         runtime_codec::decode_value::<
