@@ -1519,6 +1519,10 @@ struct ServerInner {
     /// FIFO, so a result at revision N cannot be followed by a previously
     /// published response that exposed revision >N.
     queue_publication_barrier: StdMutex<QueuePublicationBarrierState>,
+    #[cfg(test)]
+    queue_edit_pause: std::sync::OnceLock<Notify>,
+    #[cfg(test)]
+    queue_query_entered: std::sync::OnceLock<Arc<Notify>>,
     /// First transport failure observed while projecting the ordered
     /// unsolicited stream. It is folded into the final shutdown completion.
     output_write_error: StdMutex<Option<String>>,
@@ -2231,6 +2235,10 @@ impl ProtocolServer {
             session_publication_gate: Arc::new(AsyncMutex::new(())),
             queue_operation_gate: Arc::new(AsyncMutex::new(())),
             queue_publication_barrier: StdMutex::new(QueuePublicationBarrierState::default()),
+            #[cfg(test)]
+            queue_edit_pause: Default::default(),
+            #[cfg(test)]
+            queue_query_entered: Default::default(),
             output_write_error: StdMutex::new(None),
             unsolicited_finished: AtomicBool::new(false),
             unsolicited_finished_notify: Notify::new(),
@@ -7335,6 +7343,10 @@ impl ServerInner {
             Ok(session) => {
                 let _queue_operation = self.queue_operation_gate.lock().await;
                 let barrier = self.begin_queue_publication_barrier();
+                #[cfg(test)]
+                if let Some(entered) = self.queue_query_entered.get() {
+                    entered.notify_one();
+                }
                 // Even after a failed receipt, Hosts must be able to
                 // inspect the one explicit degraded snapshot. It keeps
                 // the last proven state and the first persistence error.
@@ -7387,6 +7399,10 @@ impl ServerInner {
                 let result = session
                     .edit_queued_message(mutation_id.into(), uuid.into(), expected_revision, edit)
                     .await;
+                #[cfg(test)]
+                if let Some(resume) = self.queue_edit_pause.get() {
+                    resume.notified().await;
+                }
                 self.enqueue_queue_mutation_result(&submission_id, result)
                     .await;
                 barrier.release();

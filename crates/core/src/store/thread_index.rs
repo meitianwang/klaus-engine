@@ -241,6 +241,20 @@ impl TurnIndexDb {
                 );
                 PRAGMA user_version=9; COMMIT;"#).map_err(sql_error)?;
         }
+        if version < 10 {
+            // Old large-row projections could treat an answer as a new turn.
+            // Rebuild only affected derived histories, on their next read.
+            conn.execute_batch("BEGIN IMMEDIATE").map_err(sql_error)?;
+            conn.execute(
+                "DELETE FROM history_projection_state WHERE thread IN (
+                SELECT thread FROM page_records_v2 WHERE message_type='user'
+                AND boundary IS NOT NULL AND len > ?1)",
+                params![MAX_ITEMS_PAGE_BYTES],
+            )
+            .map_err(sql_error)?;
+            conn.execute_batch("PRAGMA user_version=10; COMMIT;")
+                .map_err(sql_error)?;
+        }
         Ok(Self { conn, _lock: lock })
     }
 

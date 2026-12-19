@@ -3908,6 +3908,7 @@ impl Agent {
                     meta,
                     messages,
                     recovery_items: raw_items,
+                    checkpoint_entries,
                     last_turn_context,
                     persisted_user_uuids,
                     hidden_context_message_ids,
@@ -4046,7 +4047,7 @@ impl Agent {
                         })
                         .collect()
                 } else {
-                    crate::store::projection::project_checkpoint_entries(&raw_items)
+                    checkpoint_entries
                 }
             });
         let initial_checkpoints = sopts.initial_checkpoints.clone().unwrap_or_else(|| {

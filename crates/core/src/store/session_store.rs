@@ -201,6 +201,7 @@ pub struct RuntimeResumeResult {
     pub meta: SessionMeta,
     pub messages: Vec<Message>,
     pub recovery_items: Vec<RolloutItem>,
+    pub checkpoint_entries: Vec<crate::store::history_rewind::CheckpointEntry>,
     pub last_turn_context: Option<TurnContextSnapshot>,
     pub turn_index: crate::engine::session::TurnIndex,
     pub file_changes: crate::engine::session::SessionFileChanges,
@@ -223,6 +224,9 @@ impl From<ResumeResult> for RuntimeResumeResult {
         Self {
             meta: resume.meta,
             messages: resume.messages,
+            checkpoint_entries: crate::store::projection::project_checkpoint_entries(
+                &resume.raw_items,
+            ),
             recovery_items: resume.raw_items,
             last_turn_context: resume.last_turn_context,
             turn_index: resume.turn_index,

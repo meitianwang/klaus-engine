@@ -2305,6 +2305,7 @@ mod exact_tests {
         let registry = InteractiveCommandRegistry::new();
         let dir = tempfile::tempdir().unwrap();
         let cleaned_file = dir.path().join("interactive-cleaned");
+        let graceful_ready = dir.path().join("interactive-ready");
         let stubborn_pid_file = dir.path().join("interactive-stubborn.pid");
 
         let run = |command: String| {
@@ -2334,8 +2335,9 @@ mod exact_tests {
 
         let graceful = run(format!(
             "trap 'printf cleaned > \"{}\"; exit 0' TERM; \
-             printf ready-graceful; while :; do sleep 0.02; done",
-            cleaned_file.display()
+             printf ready-graceful > \"{}\"; while :; do sleep 0.02; done",
+            cleaned_file.display(),
+            graceful_ready.display()
         ))
         .await;
         assert!(graceful.session_id.is_some());
@@ -2349,7 +2351,10 @@ mod exact_tests {
         assert!(stubborn.session_id.is_some());
 
         let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !stubborn_pid_file.exists() {
+        // Redirection creates an empty file before printf writes the marker.
+        while !graceful_ready.exists()
+            || !std::fs::read_to_string(&stubborn_pid_file).is_ok_and(|s| s.ends_with('\n'))
+        {
             assert!(std::time::Instant::now() < ready_deadline);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -2357,7 +2362,7 @@ mod exact_tests {
         registry.dispose_all();
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !cleaned_file.exists() {
+        while !std::fs::read_to_string(&cleaned_file).is_ok_and(|value| value == "cleaned") {
             assert!(
                 std::time::Instant::now() < deadline,
                 "interactive session did not run its SIGTERM cleanup trap on dispose_all"

@@ -2300,10 +2300,12 @@ mod tests {
 
         let _g = env_guard().await;
         let dir = temp_dir();
+        // Exec keeps the pipes on the process that receives the timeout kill.
+        // A forked sleeper would retain stdout until its own natural exit.
         let script = dir.join("slow-partial-rg.sh");
         std::fs::write(
             &script,
-            "#!/bin/sh\nprintf 'first.rs\\nsecond.rs\\ntorn-line'\nsleep 10\n",
+            "#!/bin/sh\nprintf 'first.rs\\nsecond.rs\\ntorn-line'\n: > \"$0.ready\"\nexec sleep 30\n",
         )
         .unwrap();
         let mut perms = std::fs::metadata(&script).unwrap().permissions();
@@ -2320,14 +2322,30 @@ mod tests {
         let context = crate::runtime_process::test_runtime_process_context();
         let target = RuntimePath::from(dir.to_string_lossy().as_ref());
         let signal = AbortSignal::new();
-        let out = super::run_ripgrep_search(
-            &context,
-            &[r("--files")],
-            std::slice::from_ref(&target),
-            &signal,
-        )
-        .await
-        .expect("partial timeout should return Ok(RipgrepOutput)");
+        // Start the real one-second deadline only once the fixture wrote the
+        // complete lines and the torn suffix. Keep polling the actual search
+        // while time is paused so a slow process launch cannot win the race.
+        let ready = dir.join("slow-partial-rg.sh.ready");
+        let args = [r("--files")];
+        tokio::time::pause();
+        let search =
+            super::run_ripgrep_search(&context, &args, std::slice::from_ref(&target), &signal);
+        tokio::pin!(search);
+        let launch = std::time::Instant::now();
+        while !ready.exists() {
+            tokio::select! {
+                result = &mut search => panic!("search exited before output: {result:?}"),
+                () = tokio::task::yield_now() => {}
+            }
+            assert!(
+                launch.elapsed() < Duration::from_secs(15),
+                "fixture did not publish output"
+            );
+        }
+        tokio::time::resume();
+        let out = search
+            .await
+            .expect("partial timeout should return Ok(RipgrepOutput)");
 
         crate::runtime_process::remove_process_environment_var("KLAUS_GLOB_TIMEOUT_SECONDS");
         crate::runtime_process::remove_process_environment_var("KLAUS_RIPGREP_PATH");

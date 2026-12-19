@@ -26,10 +26,8 @@ use klaus_agent_core::schemas::content::{ContentBlock, OutputBlock};
 use klaus_agent_core::schemas::message::{CompactBoundaryMessage, Message, Usage};
 use klaus_agent_core::tools::builtins::read::create_read_tool;
 use klaus_agent_core::types::abort::AbortSignal;
-use klaus_agent_core::types::errors::{
-    EngineErrorCode, ProviderError, ProviderErrorKind, ToolError,
-};
-use klaus_agent_core::types::events::{EngineEvent, ThreadItem};
+use klaus_agent_core::types::errors::{ProviderError, ProviderErrorKind, ToolError};
+use klaus_agent_core::types::events::{CompactionMode, EngineEvent, ThreadItem};
 use klaus_agent_core::types::json::Json;
 use klaus_agent_core::types::provider::{
     ModelProvider, ModelRequest, ModelStopReason, ModelStream, ModelStreamEvent,
@@ -596,23 +594,33 @@ async fn catalog_refresh_keeps_old_read_and_next_normal_step_sees_new_limits_wit
         fixture.refresh().await;
         gate.release.notify_one();
         if matches!(reply, Reply::TooLarge) {
-            let events = tokio::time::timeout(WAIT, task).await.unwrap().unwrap();
-            assert!(
-                events.iter().any(|event| matches!(event,
-                    EngineEvent::TurnFailed { error, inference: Some(identity) }
-                        if error.code == EngineErrorCode::PromptTooLong
-                            && identity.revision == 0 && identity.model == MODEL
-                )),
-                "{events:?}"
-            );
-            assert!(
-                !events.iter().any(|event| matches!(
-                    event,
-                    EngineEvent::Compaction { .. } | EngineEvent::TurnCompleted { .. }
-                )),
-                "overflow must stop the captured turn before recovery: {events:?}"
-            );
-            assert_eq!(fixture.requests.lock().unwrap().len(), 1);
+            let events = fixture.finish(task).await;
+            let recoveries: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    EngineEvent::Compaction { mode, freed_tokens } => Some((mode, *freed_tokens)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(recoveries, [(&CompactionMode::Full, 1_000)]);
+            let starts: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    EngineEvent::StreamRequestStart {
+                        inference: Some(identity),
+                    } => Some(identity),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(starts.len(), 2, "{events:?}");
+            assert!(starts
+                .iter()
+                .all(|identity| identity.revision == 0 && identity.model == MODEL));
+            let captured = fixture.requests.lock().unwrap().clone();
+            assert_eq!(captured.len(), 2);
+            assert_eq!(captured[1].1.max_output_tokens, 4_096);
+            assert_eq!(captured[1].1.tools, captured[0].1.tools);
+            assert!(captured[1].1.messages.iter().any(|message| matches!(message, Message::CompactBoundary(boundary) if boundary.uuid == "catalog-summary")));
             fixture.finish(fixture.start()).await;
             assert!(fixture.observations.lock().unwrap().is_empty());
         } else {
@@ -624,7 +632,10 @@ async fn catalog_refresh_keeps_old_read_and_next_normal_step_sees_new_limits_wit
             );
         }
         let requests = fixture.requests.lock().unwrap().clone();
-        assert_eq!(requests.len(), if retry { 3 } else { 2 });
+        assert_eq!(
+            requests.len(),
+            if matches!(reply, Reply::Tool) { 2 } else { 3 }
+        );
         let first = &requests[0].1;
         assert_eq!(first.max_output_tokens, 4_096);
         assert!(!first.tools.is_empty());

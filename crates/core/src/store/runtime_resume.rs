@@ -114,6 +114,7 @@ enum SkimmedMessageKind {
 
 #[derive(Debug)]
 struct Row {
+    boundary: BoundaryHint,
     offset: u64,
     len: u64,
     kind: String,
@@ -195,7 +196,14 @@ fn expect(reader: &mut impl BufRead, expected: u8) -> io::Result<()> {
     reader.consume(1);
     Ok(())
 }
-fn string(reader: &mut impl BufRead, mut out: Option<&mut Vec<u8>>) -> io::Result<()> {
+fn string(reader: &mut impl BufRead, out: Option<&mut Vec<u8>>) -> io::Result<()> {
+    scan_string(reader, out, usize::MAX)
+}
+fn scan_string(
+    reader: &mut impl BufRead,
+    mut out: Option<&mut Vec<u8>>,
+    limit: usize,
+) -> io::Result<()> {
     expect(reader, b'"')?;
     if let Some(out) = &mut out {
         out.push(b'"');
@@ -209,8 +217,13 @@ fn string(reader: &mut impl BufRead, mut out: Option<&mut Vec<u8>>) -> io::Resul
             .iter()
             .position(|b| matches!(*b, b'"' | b'\\' | b'\n' | b'\r'));
         let len = at.map_or(bytes.len(), |at| at + 1);
-        if let Some(out) = &mut out {
-            out.extend_from_slice(&bytes[..len]);
+        if let Some(buffer) = &mut out {
+            if len > limit.saturating_sub(buffer.len()) {
+                buffer.clear();
+                out = None;
+            } else {
+                buffer.extend_from_slice(&bytes[..len]);
+            }
         }
         let last = bytes[len - 1];
         reader.consume(len);
@@ -298,8 +311,75 @@ fn runtime_string_literal(reader: &mut impl BufRead) -> io::Result<RuntimeString
         .and_then(|parsed| parsed.as_string().cloned())
         .ok_or_else(invalid)
 }
+// Match only the bounded first-block marker. Long prompt text and media
+// payloads must not be allocated while recovering a file checkpoint.
+fn is_legacy_marker(reader: &mut impl BufRead) -> io::Result<bool> {
+    use crate::store::history_rewind::LEGACY_STEER_HISTORY_MARKER;
+    let mut raw = Vec::new();
+    let limit = 2 + 6 * LEGACY_STEER_HISTORY_MARKER.len();
+    scan_string(reader, Some(&mut raw), limit)?;
+    Ok(serde_json::from_slice::<String>(&raw).is_ok_and(|s| s == LEGACY_STEER_HISTORY_MARKER))
+}
+
+#[derive(Debug, Default)]
+struct BoundaryHint {
+    meta: bool,
+    reminders_only: bool,
+    legacy_steer: bool,
+    user_display: bool,
+}
+
+impl BoundaryHint {
+    fn content(&mut self, reader: &mut impl BufRead) -> io::Result<()> {
+        expect(reader, b'[')?;
+        let mut count = 0;
+        let mut reminders = 0;
+        let mut leading_marker = false;
+        while peek(reader)? != b']' {
+            if count > 0 {
+                expect(reader, b',')?;
+            }
+            expect(reader, b'{')?;
+            let mut text = false;
+            let mut reminder = false;
+            while peek(reader)? != b'}' {
+                let mut key = Vec::new();
+                string(reader, Some(&mut key))?;
+                let key: String = serde_json::from_slice(&key).map_err(|_| invalid())?;
+                expect(reader, b':')?;
+                match key.as_str() {
+                    "type" => text = runtime_string_literal(reader)? == "text",
+                    "harnessEnvelope" if peek(reader)? == b'"' => {
+                        reminder = runtime_string_literal(reader)? == "system-reminder"
+                    }
+                    "text" if count == 0 && peek(reader)? == b'"' => {
+                        leading_marker = is_legacy_marker(reader)?
+                    }
+                    _ => skip(reader, 0)?,
+                }
+                if peek(reader)? != b'}' {
+                    expect(reader, b',')?;
+                }
+            }
+            reader.consume(1);
+            if count == 0 {
+                leading_marker &= text;
+            }
+            count += 1;
+            if text && reminder {
+                reminders += 1;
+            }
+        }
+        reader.consume(1);
+        self.reminders_only = count > 0 && reminders == count;
+        self.legacy_steer = count > 1 && leading_marker;
+        Ok(())
+    }
+}
+
 fn message_meta(
     reader: &mut impl BufRead,
+    mut boundary: Option<&mut BoundaryHint>,
 ) -> io::Result<(Option<RuntimeString>, Option<SkimmedMessageKind>, bool)> {
     if peek(reader)? != b'{' {
         skip(reader, 0)?;
@@ -332,6 +412,26 @@ fn message_meta(
                 "compact_boundary" => SkimmedMessageKind::CompactBoundary,
                 _ => SkimmedMessageKind::Other,
             });
+        } else if let Some(hint) = boundary
+            .as_deref_mut()
+            .filter(|_| matches!(key.as_str(), "isMeta" | "subtype" | "content"))
+        {
+            match key.as_str() {
+                "isMeta" => {
+                    hint.meta = peek(reader)? == b't';
+                    skip(reader, 0)?;
+                }
+                "subtype" if peek(reader)? == b'"' => {
+                    hint.user_display = runtime_string_literal(reader)? == "user_display"
+                }
+                "content"
+                    if matches!(msg_kind, None | Some(SkimmedMessageKind::User))
+                        && peek(reader)? == b'[' =>
+                {
+                    hint.content(reader)?
+                }
+                _ => skip(reader, 0)?,
+            }
         } else if key == "questionAnswer" {
             if peek(reader)? != b'n' {
                 has_question_answer = true;
@@ -382,7 +482,7 @@ fn payload_is_cancelled(reader: &mut impl BufRead) -> io::Result<bool> {
         }
     }
 }
-fn header(reader: &mut impl BufRead) -> io::Result<Header> {
+fn header(reader: &mut impl BufRead, boundary: &mut BoundaryHint) -> io::Result<Header> {
     expect(reader, b'{')?;
     let mut kind = String::new();
     let mut event = None;
@@ -424,7 +524,7 @@ fn header(reader: &mut impl BufRead) -> io::Result<Header> {
                 skip(reader, 0)?;
             }
         } else if key == "message" {
-            let (parsed_id, parsed_kind, parsed_qa) = message_meta(reader)?;
+            let (parsed_id, parsed_kind, parsed_qa) = message_meta(reader, Some(boundary))?;
             uuid = parsed_id;
             msg_kind = parsed_kind;
             has_question_answer = parsed_qa;
@@ -476,7 +576,8 @@ fn rows(source: &File, cancelled: &AtomicBool) -> io::Result<Vec<Row>> {
             available: 0,
             len: 0,
         };
-        let header = header(&mut line);
+        let mut boundary = BoundaryHint::default();
+        let header = header(&mut line, &mut boundary);
         // Fully drain even corrupt rows, checking cancellation per buffer.
         io::copy(&mut line, &mut io::sink())?;
         let Header {
@@ -501,6 +602,7 @@ fn rows(source: &File, cancelled: &AtomicBool) -> io::Result<Vec<Row>> {
         // Unknown routing must reach the original tolerant decoder. A valid
         // complex row must never disappear solely because the skimmer refused it.
         rows.push(Row {
+            boundary,
             offset,
             len: line.len,
             kind,
@@ -659,7 +761,7 @@ fn skim_obsolete_compacted(
                         reader.consume(1);
                     } else {
                         loop {
-                            let (msg_id, msg_kind, has_qa) = message_meta(&mut reader)?;
+                            let (msg_id, msg_kind, has_qa) = message_meta(&mut reader, None)?;
                             if has_qa {
                                 // Fall back to full decode so questionAnswer messages are retained.
                                 return Ok(None);
@@ -753,6 +855,111 @@ fn skim_obsolete_compacted(
     }
 }
 
+/// A sparse resume can discard the opening user and the first output before
+/// the review watermark. Replay just their boundary evidence separately so it
+/// cannot enter the prompt, approval history, or billing stream. Rollbacks
+/// already use full replay. Each compaction seals all preceding real turns.
+#[derive(Default)]
+struct CheckpointPrefix {
+    records: Vec<RolloutItem>,
+    suffix: usize,
+}
+
+impl CheckpointPrefix {
+    fn seal(&mut self) {
+        self.records.push(RolloutItem::Compacted(
+            crate::schemas::rollout::CompactedItem {
+                summary: "".into(),
+                replaced_range: (0, 0),
+                replacement_history: Some(Vec::new()),
+                source_message_ids: None,
+                approval_parent_history: None,
+            },
+        ));
+    }
+
+    fn observe(&mut self, item: &RolloutItem) {
+        match item {
+            RolloutItem::Checkpoint(_) | RolloutItem::TurnContext { .. } => {
+                self.records.push(item.clone())
+            }
+            RolloutItem::Compacted(_) => self.seal(),
+            RolloutItem::Message { message } => {
+                use crate::schemas::message::SystemSubtype;
+                use crate::store::history_rewind::{
+                    has_legacy_steer_marker, is_additional_context_only_user_message,
+                };
+                let id = crate::engine::session::message_uuid(message);
+                match message {
+                    Message::User(user) => self.user(
+                        id,
+                        user.is_meta == Some(true)
+                            || user.question_answer.is_some()
+                            || is_additional_context_only_user_message(user),
+                        has_legacy_steer_marker(user),
+                    ),
+                    Message::Assistant(_) | Message::ToolResult(_) => self.output(id),
+                    Message::System(system) if system.subtype == SystemSubtype::UserDisplay => {
+                        self.records.push(item.clone())
+                    }
+                    _ => self.separator(id),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Keep only the identity and shape consumed by history_rewind. Never
+    // hydrate a discarded attachment just to distinguish a steer from a turn.
+    fn user(&mut self, id: &RuntimeString, excluded: bool, legacy_steer: bool) {
+        use crate::schemas::content::{ContentBlock, TextBlock};
+        use crate::store::history_rewind::LEGACY_STEER_HISTORY_MARKER;
+        let mut content = Vec::new();
+        if legacy_steer {
+            for text in [LEGACY_STEER_HISTORY_MARKER, ""] {
+                content.push(ContentBlock::Text(TextBlock {
+                    text: text.into(),
+                    citations: None,
+                    harness_envelope: None,
+                    message_id: None,
+                    phase: None,
+                }));
+            }
+        }
+        self.records.push(RolloutItem::Message {
+            message: Message::User(crate::schemas::message::UserMessage {
+                uuid: id.clone(),
+                content,
+                is_meta: Some(excluded),
+                question_answer: None,
+            }),
+        });
+    }
+
+    // Any intervening message disqualifies a legacy pre-context association.
+    fn separator(&mut self, id: &RuntimeString) {
+        use crate::schemas::message::{SystemMessage, SystemSubtype};
+        self.records.push(RolloutItem::Message {
+            message: Message::System(SystemMessage {
+                uuid: id.clone(),
+                text: "".into(),
+                subtype: SystemSubtype::Info,
+            }),
+        });
+    }
+
+    fn output(&mut self, id: &RuntimeString) {
+        self.records.push(RolloutItem::Message {
+            message: Message::Assistant(crate::schemas::message::AssistantMessage {
+                uuid: id.clone(),
+                content: Vec::new(),
+                model: "".into(),
+                usage: None,
+            }),
+        });
+    }
+}
+
 /// Reconstruct all lifetime state while decoding at most one obsolete snapshot:
 /// the newest authoritative review checkpoint. Rollbacks retain complete real
 /// model input so review boundary resolution never receives a sparse prefix.
@@ -822,6 +1029,8 @@ pub(crate) fn load(
     };
     let model_start = model_start.unwrap_or(0);
     let mut state = RolloutMetadataAccumulator::default();
+    let mut prefix = CheckpointPrefix::default();
+    let collect_prefix = evidence_start > 0 && rows.iter().any(|row| row.kind == "checkpoint");
     let mut recovery_items = Vec::new();
     let mut model_items = Vec::new();
     let mut users = HashSet::new();
@@ -832,6 +1041,9 @@ pub(crate) fn load(
     let mut pre_window_repl_used = false;
     for (index, row) in rows.iter().enumerate() {
         check(cancelled)?;
+        if index == evidence_start {
+            prefix.suffix = recovery_items.len();
+        }
         if row.event.as_deref() == Some("approval_parent_history") && Some(index) != approval_start
         {
             continue;
@@ -853,6 +1065,22 @@ pub(crate) fn load(
                     ) || (msg_kind == SkimmedMessageKind::User
                         && !row.has_question_answer);
                     if skippable {
+                        if collect_prefix {
+                            match msg_kind {
+                                SkimmedMessageKind::ToolResult => prefix.output(id),
+                                SkimmedMessageKind::User => prefix.user(
+                                    id,
+                                    row.boundary.meta || row.boundary.reminders_only,
+                                    row.boundary.legacy_steer,
+                                ),
+                                SkimmedMessageKind::System if row.boundary.user_display => {
+                                    if let Some(item) = read_row(&mut source, row, cancelled)? {
+                                        prefix.observe(&item);
+                                    }
+                                }
+                                _ => prefix.separator(id),
+                            }
+                        }
                         state.push_message_id(id);
                         if msg_kind == SkimmedMessageKind::User {
                             users.insert(id.clone());
@@ -867,6 +1095,9 @@ pub(crate) fn load(
             } else if row.kind == "compacted"
                 && skim_obsolete_compacted(&mut source, row, cancelled, &mut question_slots)?
             {
+                if collect_prefix {
+                    prefix.seal();
+                }
                 continue;
             }
         }
@@ -883,6 +1114,9 @@ pub(crate) fn load(
                     && meta.role != Some(crate::schemas::rollout::SessionRole::SideTask);
                 billing_meta_seen = true;
             }
+        }
+        if collect_prefix && index < evidence_start {
+            prefix.observe(&item);
         }
         state.push(&item);
         collect_history_metadata(&item, &mut billable, &mut users, &mut usage);
@@ -975,7 +1209,14 @@ pub(crate) fn load(
         || crate::tools::builtins::repl::rollout_used_repl(&recovery_items, is_side_task)
         || crate::tools::builtins::repl::messages_used_repl(&messages);
     check(cancelled)?;
+    let checkpoint_entries = crate::store::projection::replay_checkpoint_entries(
+        prefix
+            .records
+            .iter()
+            .chain(&recovery_items[prefix.suffix..]),
+    );
     Ok(RuntimeResumeResult {
+        checkpoint_entries,
         meta,
         messages,
         recovery_items,

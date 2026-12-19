@@ -110,6 +110,12 @@ pub(crate) fn project_for_prompt_with_initial_history(
 ///   and continuation turns from shifting snapshot alignment onto earlier kept
 ///   turns.
 pub fn project_checkpoint_entries(items: &[RolloutItem]) -> Vec<CheckpointEntry> {
+    replay_checkpoint_entries(items)
+}
+
+pub(super) fn replay_checkpoint_entries<'a>(
+    items: impl IntoIterator<Item = &'a RolloutItem>,
+) -> Vec<CheckpointEntry> {
     let mut entries: Vec<CheckpointEntry> = Vec::new();
     let mut pending_unanchored_idx: Option<usize> = None;
     let mut current_turn_id: Option<String> = None;

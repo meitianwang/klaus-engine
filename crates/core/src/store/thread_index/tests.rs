@@ -3,6 +3,22 @@ use super::*;
 use serde_json::{json, Value};
 use std::io::Write;
 
+#[test]
+fn header_distinguishes_legacy_users_from_answers_without_copying_the_payload() {
+    for (field, present) in [
+        ("", false),
+        (r#","questionAnswer":null"#, false),
+        (r#","questionAnswer":{"answers":{"a":[1,2]}}"#, true),
+    ] {
+        let line =
+            format!(r#"{{"kind":"message","message":{{"type":"user"{field},"uuid":"after"}}}}"#);
+        let header = scan::header(&mut line.as_bytes()).unwrap().unwrap();
+        let message = header.message.unwrap();
+        assert_eq!(message.uuid.as_deref(), Some("after"));
+        assert_eq!(message.question_answer.is_some(), present);
+    }
+}
+
 struct TempDir(std::path::PathBuf);
 impl TempDir {
     fn new() -> Self {

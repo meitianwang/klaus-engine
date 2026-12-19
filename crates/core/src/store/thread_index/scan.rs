@@ -257,14 +257,20 @@ fn object(reader: &mut impl BufRead, scope: &str, out: &mut Vec<u8>) -> io::Resu
             ),
             _ => false,
         };
-        if nested || keep {
+        let answer = scope == "message" && name == "questionAnswer";
+        if nested || keep || answer {
             if !first {
                 out.push(b',');
             }
             first = false;
             out.extend_from_slice(&key);
             out.push(b':');
-            if nested && peek(reader)? == b'{' {
+            if answer {
+                // Only presence matters for oversized-message turn boundaries.
+                let present = peek(reader)? != b'n';
+                skip(reader, 0)?;
+                out.extend_from_slice(if present { b"true" } else { b"null" });
+            } else if nested && peek(reader)? == b'{' {
                 object(reader, &name, out)?;
             } else if peek(reader)? == b'"' {
                 string(reader, Some(out))?;

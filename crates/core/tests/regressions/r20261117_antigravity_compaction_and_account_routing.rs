@@ -520,7 +520,7 @@ fn antigravity_sessions_cap_compaction_at_256k_run_four_streams_concurrently_and
     let mut facade = AppServerFacade::start(&binary, root.path(), &upstream.endpoint);
 
     // 1. Catalog capability projection caps 1M context window auto-compaction at 256,000 tokens.
-    let models_reply = facade.call("antigravity/models", json!({"warm": false}));
+    let models_reply = facade.call("antigravity/models", json!({"read": "cached"}));
     let carbon_row = models_reply["result"]["models"]
         .as_array()
         .expect("models array")

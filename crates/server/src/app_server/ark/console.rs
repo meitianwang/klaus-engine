@@ -87,12 +87,19 @@ fn accept_loop(listener: TcpListener, pending: PendingLogin) {
     while Instant::now() < deadline {
         match listener.accept() {
             Ok((mut stream, _peer)) => {
-                stream
-                    .set_read_timeout(Some(CONNECTION_READ_TIMEOUT))
-                    .unwrap_or_default();
+                // Accepted sockets can inherit nonblocking mode on Unix. A
+                // browser may connect before it sends the callback headers.
+                if stream.set_nonblocking(false).is_err() {
+                    continue;
+                }
+                let read_deadline = Instant::now() + CONNECTION_READ_TIMEOUT;
                 let mut raw = Vec::new();
                 let mut chunk = [0u8; 4096];
                 loop {
+                    let remaining = read_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() || stream.set_read_timeout(Some(remaining)).is_err() {
+                        break;
+                    }
                     match stream.read(&mut chunk) {
                         Ok(0) => break,
                         Ok(read) => {
@@ -401,11 +408,23 @@ mod tests {
             .1;
         let redirect = reqwest::Url::parse(&redirect).unwrap();
         let port = redirect.port().unwrap();
-        for (path, expected) in [
-            ("/oauth/callback", "400 Bad Request"),
-            ("/callback", "404 Not Found"),
+        for (path, expected, preconnect) in [
+            ("/oauth/callback", "400 Bad Request", false),
+            ("/callback", "404 Not Found", false),
+            ("/oauth/callback", "400 Bad Request", true),
         ] {
             let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            if preconnect {
+                // The listener must not answer before the browser sends a request.
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(250)))
+                    .unwrap();
+                let error = stream.peek(&mut [0]).unwrap_err();
+                assert!(matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ));
+            }
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();

@@ -12976,6 +12976,16 @@
         "flatten": false
       },
       {
+        "rustName": "question_answer",
+        "rustType": "Option < serde :: de :: IgnoredAny >",
+        "wireSerialize": "questionAnswer",
+        "wireDeserialize": "questionAnswer",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
         "rustName": "tool_use_id",
         "rustType": "Option < String >",
         "wireSerialize": "toolUseId",

@@ -887,6 +887,7 @@ fn duplex_pair() -> (
 
 #[derive(Debug, Default)]
 struct QueueFlushGate {
+    next_flush_waits_for_query: Mutex<Option<Arc<Notify>>>,
     armed: AtomicBool,
     fail_armed: AtomicBool,
     blocked: AtomicBool,
@@ -1230,6 +1231,10 @@ impl LiveRollout for GatedQueueLiveRollout {
             return Err(io::Error::other("forced queue checkpoint flush failure"));
         }
         if is_queue_flush {
+            let wait = self.gate.next_flush_waits_for_query.lock().unwrap().take();
+            if let Some(entered) = wait {
+                entered.notified().await;
+            }
             self.gate.block_if_armed().await;
         }
         let result = self.inner.flush().await;
@@ -7192,6 +7197,15 @@ async fn queue_mutations_are_ordered_cas_idempotent_and_reconnect_queryable() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn queue_mutation_result_precedes_buffered_revisions_and_concurrent_snapshot_query() {
+    check_queue_publication_order(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queue_query_result_precedes_revision_buffered_during_query() {
+    check_queue_publication_order(false).await;
+}
+
+async fn check_queue_publication_order(buffer_during_edit: bool) {
     use klaus_agent_core::engine::message_queue::{QueueEdit, QueueMutationStatus, QueuedValue};
 
     #[derive(Debug)]
@@ -7293,6 +7307,14 @@ async fn queue_mutation_result_precedes_buffered_revisions_and_concurrent_snapsh
             }
             let wire_marker = wire_bytes.lock().unwrap().len();
 
+            // A revision is buffered by the operation active at publication,
+            // not necessarily the one active when the change was requested.
+            if buffer_during_edit {
+                server.inner.queue_edit_pause.set(Notify::new()).unwrap();
+            } else {
+                let entered = Arc::new(Notify::new());
+                server.inner.queue_query_entered.set(entered).unwrap();
+            }
             gate.arm_next_queue_flush();
             let edit_client = client.clone();
             let mut edit_task = tokio::spawn(async move {
@@ -7309,7 +7331,9 @@ async fn queue_mutation_result_precedes_buffered_revisions_and_concurrent_snapsh
                     .await
             });
             gate.wait_until_blocked().await;
-
+            // Startup may persist additional queue state. Arm relative to the
+            // blocked edit, never by counting flushes since session creation.
+            *gate.next_flush_waits_for_query.lock().unwrap() = server.inner.queue_query_entered.get().cloned();
             session
                 .enqueue(Input::Text("higher revision".into()), EnqueueOptions::default())
                 .expect("concurrent core enqueue");
@@ -7334,13 +7358,34 @@ async fn queue_mutation_result_precedes_buffered_revisions_and_concurrent_snapsh
                 !snapshot_task.is_finished(),
                 "the concurrent snapshot query must remain behind the mutation publication epoch"
             );
-            assert_eq!(
-                wire_bytes.lock().unwrap().len(),
-                wire_marker,
-                "no queue frame may escape while the mutation durability receipt is blocked"
-            );
+            {
+                let bytes = wire_bytes.lock().unwrap();
+                // The independent task watcher can publish its empty initial
+                // snapshot here. Verify every byte belongs to that single frame.
+                let interim = &bytes[wire_marker..];
+                if !interim.is_empty() {
+                    let frame = std::str::from_utf8(interim).unwrap();
+                    let event: ProtocolEvent = runtime_codec::decode_text(&RuntimeString::from_utf8(frame)).unwrap();
+                    assert!(event.submission_id.is_empty() && event.queue_mutation.is_none() && event.queue_snapshot.is_none(),
+                        "a queue frame escaped before durability: {frame}");
+                    let change = event.task_list_change.expect("only the initial task snapshot can cross this barrier");
+                    assert_eq!(change.revision, 0);
+                    assert!(change.tasks.is_empty());
+                }
+            }
 
             gate.release();
+            if let Some(resume) = server.inner.queue_edit_pause.get() {
+                // Wait for the real subscriber callback, not just the disk flush.
+                loop {
+                    let buffered = server.inner.queue_publication_barrier.lock().unwrap()
+                        .buffered.iter().any(|write| matches!(write,
+                            UnsolicitedWrite::Event(event) if event.queue_snapshot.as_ref().is_some_and(|s| s.revision == 3)));
+                    if buffered { break; }
+                    tokio::task::yield_now().await;
+                }
+                resume.notify_one();
+            }
             let edited = (&mut edit_task)
                 .await
                 .expect("edit task join")
@@ -7414,10 +7459,14 @@ async fn queue_mutation_result_precedes_buffered_revisions_and_concurrent_snapsh
                 .iter()
                 .position(|observation| matches!(observation, QueueWireObservation::Snapshot { revision: 3, unsolicited: false }))
                 .expect("correlated revision-3 snapshot query result");
-            assert!(
-                event_two < event_three && event_three < query_three,
-                "wire FIFO must be result N, event N, event N+1, then query N+1: {observations:?}"
-            );
+            assert_eq!(observations.len(), 4, "{observations:?}");
+            if buffer_during_edit {
+                assert!(event_two < event_three && event_three < query_three,
+                    "wire FIFO must be result N, event N, event N+1, then query N+1: {observations:?}");
+            } else {
+                assert!(event_two < query_three && query_three < event_three,
+                    "query heads its own buffered publications: {observations:?}");
+            }
 
             let visible_revisions = observations
                 .iter()

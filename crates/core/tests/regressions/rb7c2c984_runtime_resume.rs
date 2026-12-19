@@ -154,6 +154,10 @@ async fn runtime_window_preserves_typed_answers_full_index_billing_and_original_
         .resume_runtime_for_write("runtime-resume")
         .await
         .unwrap();
+    assert_eq!(
+        runtime.resume.checkpoint_entries,
+        klaus_agent_core::store::projection::project_checkpoint_entries(&full.raw_items)
+    );
     assert_eq!(runtime.resume.messages, full.messages);
     assert!(runtime.resume.messages.contains(&answer));
     assert_eq!(runtime.resume.turn_index, full.turn_index);
@@ -172,7 +176,12 @@ async fn runtime_window_preserves_typed_answers_full_index_billing_and_original_
         Some(&vec![RuntimeString::from("cancelled-tool")])
     );
     assert_eq!(
-        klaus_agent_core::store::projection::project_checkpoints(&runtime.resume.recovery_items),
+        runtime
+            .resume
+            .checkpoint_entries
+            .iter()
+            .map(|entry| entry.hash.clone())
+            .collect::<Vec<_>>(),
         vec![Some("old-tree-hash".to_string())]
     );
 
@@ -265,11 +274,150 @@ async fn rollback_and_legacy_source_aware_replacement_match_complete_replay() {
             .resume_runtime_for_write("runtime-resume")
             .await
             .unwrap();
+        assert_eq!(
+            runtime.resume.checkpoint_entries,
+            klaus_agent_core::store::projection::project_checkpoint_entries(&full.raw_items)
+        );
         assert_eq!(runtime.resume.messages, full.messages);
         assert_eq!(runtime.resume.turn_index, full.turn_index);
         assert!(runtime.resume.recovery_items.iter().any(|item| matches!(item, RolloutItem::Message { message: Message::User(user) } if user.uuid == "old-user")));
         runtime.rollout.shutdown().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn public_resume_restores_exact_files_across_compacted_turns() {
+    use super::r7c876d49_spec_restores_latest_permission_policy::{
+        agent_options, process_supervisor,
+    };
+    use klaus_agent_core::runtime_process::{
+        remove_process_environment_var, set_process_environment_var,
+    };
+    struct RestoreHome(Option<std::ffi::OsString>);
+    impl Drop for RestoreHome {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(old) => set_process_environment_var("KLAUS_CONFIG_DIR", old),
+                None => remove_process_environment_var("KLAUS_CONFIG_DIR"),
+            }
+        }
+    }
+    let dir = super::context_fixture::tempdir().unwrap();
+    let _home = RestoreHome(std::env::var_os("KLAUS_CONFIG_DIR"));
+    set_process_environment_var("KLAUS_CONFIG_DIR", dir.path().as_os_str());
+    let cwd = dir.path().join("project");
+    std::fs::create_dir(&cwd).unwrap();
+    let file = cwd.join("report.txt");
+    let agent = Agent::new(agent_options(
+        RuntimeProcessContext::initialize(process_supervisor()).unwrap(),
+    ));
+    let options = || StartSessionOptions {
+        cwd: Some(cwd.to_string_lossy().into_owned().into()),
+        user_config_dir: Some(dir.path().to_string_lossy().into_owned().into()),
+        config: Some(serde_json::json!({"checkpointing":true})),
+        system_prompt_provider: Some(Arc::new(|| Box::pin(async { Vec::new() }))),
+        ..Default::default()
+    };
+    let sessions = dir.path().join("sessions");
+    let initial = agent
+        .resume_session(fixture(&sessions, &[]), "runtime-resume", options())
+        .await
+        .unwrap();
+    std::fs::write(&file, "first").unwrap();
+    let first = initial.snapshot(None).await.expect("first snapshot");
+    std::fs::write(&file, "second").unwrap();
+    let second = initial.snapshot(None).await.expect("second snapshot");
+    initial.shutdown_and_wait().await.unwrap();
+    std::fs::write(&file, "latest").unwrap();
+    let turn = |id: &str| {
+        let RolloutItem::TurnContext { mut ctx } = context() else {
+            unreachable!()
+        };
+        ctx.turn_id = Some(id.into());
+        RolloutItem::TurnContext { ctx }
+    };
+    let message = |id, answer| RolloutItem::Message {
+        message: user(id, answer),
+    };
+    let snapshot = |hash: &str, id: Option<&str>| {
+        RolloutItem::Checkpoint(CheckpointItem {
+            hash: Some(hash.into()),
+            turn_id: id.map(Into::into),
+        })
+    };
+    let mut items = vec![
+        snapshot(&first, None),
+        context(),
+        message("opening", false),
+        message("answer", true),
+    ];
+    for _ in 0..128 {
+        items.push(event(
+            "approval_parent_history",
+            None,
+            r#"{"obsolete":true}"#,
+        ));
+    }
+    items.extend([
+        turn("answer-only"),
+        snapshot("invalid-answer", Some("answer-only")),
+        message("another-answer", true),
+        turn("legacy-steer"),
+        snapshot("invalid-marker", Some("legacy-steer")),
+        parse_rollout_line(r#"{"kind":"message","message":{"type":"user","uuid":"legacy","content":[{"type":"text","text":"<!-- klaus-steered-message -->"},{"type":"text","text":"later"}]}}"#).unwrap(),
+        turn("display-steer"),
+        snapshot("invalid-display", Some("display-steer")),
+        message("displayed", false),
+        parse_rollout_line(r#"{"kind":"message","message":{"type":"system","uuid":"ui","subtype":"user_display","text":"{\"messageUuid\":\"displayed\",\"localRender\":{\"inputPresentation\":{\"version\":1,\"kind\":\"steer\"}}}"}}"#).unwrap(),
+        turn("non-openers"),
+        snapshot("invalid-context", Some("non-openers")),
+        parse_rollout_line(r#"{"kind":"message","message":{"type":"user","uuid":"reminder","content":[{"type":"text","text":"context","harnessEnvelope":"system-reminder"}]}}"#).unwrap(),
+        parse_rollout_line(r#"{"kind":"message","message":{"type":"user","uuid":"meta","content":[],"isMeta":true}}"#).unwrap(),
+        RolloutItem::Message { message: Message::Assistant(AssistantMessage {
+            uuid: "output".into(), model: "fixture".into(), usage: None, content: Vec::new(),
+        }) },
+        message("after-output", false),
+        turn("new-turn"),
+        snapshot(&second, Some("new-turn")),
+        message("new-user", false),
+        checkpoint(
+            vec![user("opening", false), user("new-user", false)],
+            None,
+            true,
+        ),
+    ]);
+    let store = fixture(&sessions, &items);
+    let full = store.resume("runtime-resume").await.unwrap();
+    let expected = klaus_agent_core::store::projection::project_checkpoint_entries(&full.raw_items);
+    assert_eq!(expected.len(), 2);
+    let reopened = agent
+        .resume_session(store, "runtime-resume", options())
+        .await
+        .unwrap();
+    assert_eq!(reopened.resumed_checkpoint_entries(), expected);
+    for (index, id, content) in [(1, "new-turn", "second"), (0, "old-turn", "first")] {
+        let entry = &reopened.resumed_checkpoint_entries()[index];
+        assert_eq!(entry.turn_id.as_deref(), Some(id));
+        reopened
+            .restore_checkpoint(entry.hash.as_deref().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
+    }
+    reopened.shutdown_and_wait().await.unwrap();
+
+    items.extend([
+        turn("undone"),
+        snapshot("removed", Some("undone")),
+        message("rolled-back-input", false),
+        RolloutItem::Rollback(RollbackItem { num_turns: 1 }),
+    ]);
+    let rolled = agent
+        .resume_session(fixture(&sessions, &items), "runtime-resume", options())
+        .await
+        .unwrap();
+    assert_eq!(rolled.resumed_checkpoint_entries(), expected);
+    rolled.shutdown_and_wait().await.unwrap();
 }
 
 #[tokio::test]
