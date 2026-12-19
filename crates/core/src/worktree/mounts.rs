@@ -143,3 +143,45 @@ fn worktree_mountinfo_matches_exact_and_nested_bind_targets() {
         assert!(check_mountinfo(root, bad).is_err());
     }
 }
+
+#[cfg(all(test, windows))]
+#[test]
+fn checked_root_rejects_root_and_nested_ntfs_junctions() {
+    let temp = tempfile::tempdir().unwrap();
+    let canonical = temp.path().canonicalize().unwrap();
+    let canonical_str = canonical.to_str().unwrap();
+    let base = PathBuf::from(canonical_str.strip_prefix(r"\\?\").unwrap_or(canonical_str));
+    let tree = base.join("tree");
+    let external = base.join("external");
+    fs::create_dir_all(tree.join("sub")).unwrap();
+    fs::create_dir_all(&external).unwrap();
+    fs::write(external.join("marker.txt"), "safe").unwrap();
+
+    assert_eq!(checked_root(&tree).unwrap(), tree);
+
+    let mklink = |target: &Path, link: &Path| {
+        let out = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+
+    let alias = base.join("alias");
+    mklink(&tree, &alias);
+    assert!(checked_root(&alias).is_err());
+    assert!(checked_root(Path::new(&format!(r"{}\", alias.display()))).is_err());
+
+    let nested = tree.join("sub").join("mounted");
+    mklink(&external, &nested);
+    assert!(checked_root(&tree).is_err());
+
+    fs::remove_dir(&nested).unwrap();
+    assert_eq!(checked_root(&tree).unwrap(), tree);
+    assert_eq!(
+        fs::read_to_string(external.join("marker.txt")).unwrap(),
+        "safe"
+    );
+}
