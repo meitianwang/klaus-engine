@@ -124,7 +124,6 @@ use crate::types::errors::InputValidationErrorCode;
 use crate::types::errors::ProviderError;
 use crate::types::errors::ProviderErrorKind;
 use crate::types::errors::TerminalReason;
-use crate::types::errors::ToolError;
 use crate::types::events::CompactionMode;
 use crate::types::events::EngineEvent;
 use crate::types::events::NotificationLevel;
@@ -422,19 +421,11 @@ fn query_internal(
                 persistence_run,
             ));
             let mut failure = None;
-            if let Err(payload) = run.catch_unwind().await {
-                // Only genuinely unexpected panics reach this boundary. Expected
-                // fatal tool/validation/permission failures travel as typed values
-                // through `Outcome::Fatal` and therefore never invoke the panic hook.
-                let message: RuntimeString = if let Some(te) = payload.downcast_ref::<ToolError>() {
-                    te.message.clone()
-                } else if let Some(s) = payload.downcast_ref::<String>() {
-                    s.clone().into()
-                } else if let Some(s) = payload.downcast_ref::<&str>() {
-                    (*s).into()
-                } else {
-                    "internal error".into()
-                };
+            if run.catch_unwind().await.is_err() {
+                // The panic hook records the source location on stderr. Keep the
+                // payload out of transcripts and worker reports. Expected tool
+                // failures travel separately as typed outcomes.
+                let message: RuntimeString = "An internal error interrupted this turn.".into();
                 failure = Some(crate::types::errors::ToolError::fatal(message.clone()));
                 q_run.push(EngineEvent::TurnFailed {
                     inference: None,
@@ -4797,21 +4788,24 @@ async fn run_turn_tool_results(
                 // reason), queued `task-notification` items also become separate
                 // meta user messages AFTER the wake notice so chronological order holds.
                 let promote_task_notifications = !post_result_user_messages.is_empty();
+                // Compaction drains the queue without a tool call. Preserve queue
+                // order and metadata as standalone messages at that boundary.
+                let last_result = final_results.last_mut();
                 let (user_steers, inline_steers): (
                     Vec<Arc<QueuedMessage>>,
                     Vec<Arc<QueuedMessage>>,
                 ) = drained.into_iter().partition(|cmd| {
-                    cmd.delivery == Some(SteerDelivery::User)
+                    last_result.is_none()
+                        || cmd.delivery == Some(SteerDelivery::User)
                         || !cmd.triggers_turn()
                         || (promote_task_notifications && cmd.mode == "task-notification")
                 });
-                if !inline_steers.is_empty() {
-                    let li = final_results.len() - 1;
+                if let Some(result) = last_result {
                     for cmd in &inline_steers {
                         let parts = queued_value_to_tool_result_parts(&cmd.value);
-                        final_results[li].content.extend(parts.output_blocks);
+                        result.content.extend(parts.output_blocks);
                         if !parts.extra_user_blocks.is_empty() {
-                            final_results[li]
+                            result
                                 .extra_user_blocks
                                 .get_or_insert_with(Vec::new)
                                 .extend(parts.extra_user_blocks);
