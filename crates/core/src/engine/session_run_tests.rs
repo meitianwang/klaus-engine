@@ -9053,6 +9053,35 @@ async fn slash_command_preserves_exact_arguments_and_unknown_non_scalar_name_as_
 }
 
 #[tokio::test]
+async fn report_only_turn_excludes_tools_without_changing_the_next_turn() {
+    let requests = Arc::new(Mutex::new(Vec::<ModelRequest>::new()));
+    let session = mk_session_with_deps(
+        recording_deps(
+            requests.clone(),
+            vec![text_turn("summary"), text_turn("ok")],
+        ),
+        default_config(),
+        vec![create_write_tool()],
+    );
+    session
+        .run(
+            Input::Text("summarize".into()),
+            TurnOptions {
+                display_metadata: Some(exact_json!({"reportOnly": true})),
+                ..TurnOptions::default()
+            },
+        )
+        .await;
+    session
+        .run(Input::Text("next".into()), TurnOptions::default())
+        .await;
+    let requests = requests.lock().unwrap();
+    assert!(requests[0].tools.is_empty());
+    assert!(requests[0].web_search.is_none());
+    assert!(!requests[1].tools.is_empty());
+}
+
+#[tokio::test]
 async fn host_display_metadata_stays_separate_from_model_text_and_in_history() {
     let requests: Arc<Mutex<Vec<ModelRequest>>> = Arc::new(Mutex::new(Vec::new()));
     let mut config = default_config();

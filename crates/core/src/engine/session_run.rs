@@ -1250,7 +1250,15 @@ impl Session {
             definition.retain_tools(&mut available_tools);
         }
         this.prepare_subagent_tool_inventory(&mut available_tools, &initial_bundle.config);
-        let tools_enabled = initial_bundle.provider.capabilities(&turn_model).tools;
+        // A host-authored report is a text-only turn. This marker can only
+        // narrow access. Enforce it again at dispatch, including late tools.
+        let report_only = opts
+            .display_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("reportOnly"))
+            .and_then(RuntimeJson::as_bool)
+            == Some(true);
+        let tools_enabled = !report_only && initial_bundle.provider.capabilities(&turn_model).tools;
         let tool_search_allowed = this
             .root_agent_definition
             .as_ref()
@@ -1302,7 +1310,9 @@ impl Session {
         let active_subagents_exposed = Arc::new(std::sync::atomic::AtomicBool::new(
             tools.iter().any(|tool| tool.name() == "task"),
         ));
-        let refresh_tools_async: Option<crate::engine::query::AsyncRefreshTools> = {
+        let refresh_tools_async: Option<crate::engine::query::AsyncRefreshTools> = if report_only {
+            None
+        } else {
             let this = this.clone();
             let slot = inference_slot.clone();
             let initial = initial_bundle.clone();
@@ -2127,7 +2137,14 @@ impl Session {
             tool_specs: to_tool_specs(&tools),
             refresh_tools: None,
             refresh_tools_async,
-            agent_tool_policy: this.root_agent_definition.clone(),
+            agent_tool_policy: if report_only {
+                Some(crate::engine::agent_definitions::AgentDefinition {
+                    tools: Some(Vec::new()),
+                    ..Default::default()
+                })
+            } else {
+                this.root_agent_definition.clone()
+            },
             system_prompt: SystemPromptResolvable::Fn(system_prompt),
             config: initial_bundle.config_for_model(&turn_model),
             max_turns: this
@@ -2468,7 +2485,7 @@ impl Session {
                     .mcp_elicitation_router
                     .enable_form_input_for_turn(question_generation);
             }
-            if initial_bundle.provider.capabilities(&turn_model).tools && !plugin_mcp_clients.is_empty() {
+            if tools_enabled && !plugin_mcp_clients.is_empty() {
                 let reconcile_main_role =
                     this2.meta.role.is_none() || this2.meta.role == Some(SessionRole::Main);
                 let reconcile_preserve_prefix =
