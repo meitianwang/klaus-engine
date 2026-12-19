@@ -20,13 +20,13 @@ use crate::fs::node_path::{
 };
 use crate::fs::path_safety::{assert_writable, writes_are_unconfined, PathContext};
 use crate::fs::text_file::{
-    read_text_file, read_text_file_from_file, write_text_file, write_text_file_to_file,
-    Encoding as FileEncoding, LineEndings,
+    matches_text_snapshot, read_text_file, read_text_file_from_file, write_text_file_to_file,
+    write_verified_text, Encoding as FileEncoding, LineEndings,
 };
 use crate::runtime_values::{RuntimeJson, RuntimeObject, RuntimePath, RuntimeString};
 use crate::schemas::content::HarnessEnvelope;
 use crate::tools::build_tool::{text_result, text_result_with_envelope};
-use crate::tools::freshness::check_read_before_write;
+use crate::tools::freshness::check_write_snapshot;
 use crate::types::errors::ToolError;
 use crate::types::events::{FileChange, FileChangeKind, ToolDomainEvent};
 use crate::types::file_state::{Encoding as StateEncoding, RecordOptions};
@@ -116,7 +116,7 @@ pub fn create_write_tool() -> Arc<dyn Tool> {
 fn to_file_enc(e: StateEncoding) -> FileEncoding {
     match e {
         StateEncoding::Utf8 => FileEncoding::Utf8,
-        StateEncoding::Utf16Le => FileEncoding::Utf16Le,
+        StateEncoding::Utf16Le | StateEncoding::Utf16LeWithTrailingByte(_) => FileEncoding::Utf16Le,
     }
 }
 
@@ -457,20 +457,12 @@ impl Tool for WriteTool {
         } else {
             st.as_ref().map(|m| m.is_file()).unwrap_or(false)
         };
-        // Read-before-write + stale-write guard. Only for an EXISTING file —
-        // creating a new file needs no prior read. Write blocks on mtime alone (no
-        // content fallback), so an unread or externally-modified file is refused
-        // until re-read.
-        //
-        // An append is exempt: it was just read from disk above, and its
-        // `continuation_context` check is a CONTENT comparison against that read
-        // — strictly stronger than the mtime-only guard, and the reason a drifted
-        // file is refused here rather than there.
+        // Check admission before starting an editor mutation. The final handle
+        // check uses the admitted read baseline or the validated append snapshot.
+        let previous = ctx.file_state.get(&abs);
         if existed && !append {
             if let Some(st) = st.as_ref() {
-                if let Some(blocked) =
-                    check_read_before_write(&abs, mtime_ms(st), ctx.file_state.as_ref(), None)
-                {
+                if let Some(blocked) = check_write_snapshot(previous.as_ref(), mtime_ms(st), None) {
                     return Ok(text_result(
                         write_output(&abs, 0, "modify"),
                         RuntimeString::from(blocked),
@@ -491,7 +483,6 @@ impl Tool for WriteTool {
         // The same entry carries the content this write replaces, which is what
         // the change event's line counts are measured against. It has to be read
         // BEFORE the record below overwrites it with the new content.
-        let previous = ctx.file_state.get(&abs);
         let enc = match append_existing.as_ref().map(|(_, encoding)| encoding) {
             Some(FileEncoding::Utf16Le) => StateEncoding::Utf16Le,
             Some(FileEncoding::Utf8) => StateEncoding::Utf8,
@@ -499,6 +490,10 @@ impl Tool for WriteTool {
                 .as_ref()
                 .and_then(|e| e.encoding)
                 .unwrap_or(StateEncoding::Utf8),
+        };
+        let (enc, trailing_byte) = match enc {
+            StateEncoding::Utf16LeWithTrailingByte(byte) => (StateEncoding::Utf16Le, Some(byte)),
+            other => (other, None),
         };
         let parent = dirname_runtime(&abs);
         let os_parent = project_runtime_path(&parent, "path")
@@ -539,10 +534,39 @@ impl Tool for WriteTool {
         // model's content is authoritative). Record the CANONICAL written form
         // (BOM-inclusive for utf16le) so the baseline equals what a re-read
         // decodes.
+        let expected = append_existing
+            .as_ref()
+            .map(|(text, _)| text)
+            .or_else(|| previous.as_ref().and_then(|state| state.content.as_ref()));
+        if existed && expected.is_none() || append && !existed {
+            return Ok(text_result(
+                write_output(&abs, 0, "modify"),
+                crate::tools::freshness::STALE_MESSAGE,
+                true,
+            ));
+        }
         let (written, st_after) = match pinned_file.take() {
             Some(file) => {
                 let owned_content = content.clone();
                 let encoding = to_file_enc(enc);
+                let file = if let Some(baseline) = expected.filter(|_| existed).cloned() {
+                    let (file, unchanged) = file
+                        .run_blocking(move |handle| {
+                            matches_text_snapshot(handle, &baseline, encoding, trailing_byte)
+                        })
+                        .await
+                        .map_err(|error| ToolError::new(error.to_string()))?;
+                    if !unchanged {
+                        return Ok(text_result(
+                            write_output(&abs, 0, "modify"),
+                            crate::tools::freshness::STALE_MESSAGE,
+                            true,
+                        ));
+                    }
+                    file
+                } else {
+                    file
+                };
                 let (file, written) = file
                     .replace_blocking(move |handle| {
                         write_text_file_to_file(handle, &owned_content, encoding, LineEndings::Lf)
@@ -563,18 +587,24 @@ impl Tool for WriteTool {
                 (written, metadata)
             }
             None => {
-                let written = write_text_file(
+                let Some(result) = write_verified_text(
                     &effective_os_abs,
+                    expected.filter(|_| existed),
+                    trailing_byte,
                     &content,
                     to_file_enc(enc),
                     LineEndings::Lf,
                 )
                 .await
-                .map_err(|e| ToolError::new(e.to_string()))?;
-                let metadata = tokio::fs::metadata(&effective_os_abs)
-                    .await
-                    .map_err(|e| ToolError::new(e.to_string()))?;
-                (written, metadata)
+                .map_err(|e| ToolError::new(e.to_string()))?
+                else {
+                    return Ok(text_result(
+                        write_output(&abs, 0, "modify"),
+                        crate::tools::freshness::STALE_MESSAGE,
+                        true,
+                    ));
+                };
+                result
             }
         };
         ctx.file_state.record(
@@ -1198,6 +1228,112 @@ mod tests {
             "a\nb\n"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn overwrite_requires_visible_unchanged_content_even_with_preserved_mtime() {
+        let dir = temp_dir();
+        let cwd = dir.to_string_lossy().into_owned();
+        let ctx = make_ctx(
+            &cwd,
+            Arc::new(RecordingState::default()),
+            Arc::default(),
+            None,
+        );
+        let path = dir.join("existing.txt");
+        let read = crate::tools::builtins::read::create_read_tool();
+        let write = create_write_tool();
+        let replacement = json!({"path":"existing.txt", "content":"new"});
+        let original = "abc ".repeat(3500);
+        std::fs::write(&path, &original).unwrap();
+        let result = read
+            .call(json!({"path":"existing.txt"}), &ctx, None)
+            .await
+            .unwrap();
+        assert!(text_of(&result).contains("Content truncated"));
+        assert_eq!(
+            write
+                .call(replacement.clone(), &ctx, None)
+                .await
+                .unwrap()
+                .serializable
+                .is_error,
+            Some(true)
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        read.call(
+            json!({"path":"existing.txt", "allow_large":true}),
+            &ctx,
+            None,
+        )
+        .await
+        .unwrap();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        let saved = "xyz ".repeat(3500);
+        std::fs::write(&path, &saved).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let stale = write.call(replacement.clone(), &ctx, None).await.unwrap();
+        assert_eq!(text_of(&stale), crate::tools::freshness::STALE_MESSAGE);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        read.call(
+            json!({"path":"existing.txt", "allow_large":true}),
+            &ctx,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            write
+                .call(replacement, &ctx, None)
+                .await
+                .unwrap()
+                .serializable
+                .is_error,
+            Some(false)
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn repair_requires_the_original_incomplete_utf16_unit() {
+        let dir = temp_dir();
+        let ctx = make_ctx(
+            &dir.to_string_lossy(),
+            Arc::new(RecordingState::default()),
+            Arc::default(),
+            None,
+        );
+        let path = dir.join("repair.txt");
+        std::fs::write(&path, [0xff, 0xfe, b'a', 0, 1]).unwrap();
+        let modified = path.metadata().unwrap().modified().unwrap();
+        crate::tools::builtins::read::create_read_tool()
+            .call(json!({"path":"repair.txt"}), &ctx, None)
+            .await
+            .unwrap();
+        let changed = [0xff, 0xfe, b'a', 0, 2];
+        std::fs::write(&path, changed).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let result = create_write_tool()
+            .call(
+                json!({"path":"repair.txt", "content":"repaired"}),
+                &ctx,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(text_of(&result), crate::tools::freshness::STALE_MESSAGE);
+        assert_eq!(std::fs::read(&path).unwrap(), changed);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

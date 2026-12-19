@@ -1461,6 +1461,18 @@ pub trait OAuthClientProvider: Send + Sync {
         info: OAuthClientInformationFull,
     ) -> Result<(), AuthError>;
     async fn tokens(&self) -> Result<Option<OAuthTokens>, AuthError>;
+    /// The full flow already performs a refresh exchange itself.
+    async fn tokens_for_authorization(&self) -> Result<Option<OAuthTokens>, AuthError> {
+        self.tokens().await
+    }
+    /// Force refresh only when the rejected token still owns the stored grant.
+    /// Providers without an atomic refresh use the full authorization flow.
+    async fn refresh_rejected(
+        &self,
+        _rejected: &RuntimeString,
+    ) -> Result<Option<OAuthTokens>, AuthError> {
+        Ok(None)
+    }
     async fn save_tokens(&self, tokens: OAuthTokens) -> Result<(), AuthError>;
     async fn redirect_to_authorization(&self, url: Url) -> Result<(), AuthError>;
     async fn save_code_verifier(&self, code_verifier: String) -> Result<(), AuthError>;
@@ -1705,7 +1717,7 @@ async fn auth_internal(
         return Ok(AuthResult::Authorized);
     }
 
-    let tokens = provider.tokens().await?;
+    let tokens = provider.tokens_for_authorization().await?;
     if let Some(t) = &tokens {
         if let Some(rt) = &t.refresh_token {
             match refresh_authorization(
@@ -1724,12 +1736,7 @@ async fn auth_internal(
                     provider.save_tokens(new_tokens).await?;
                     return Ok(AuthResult::Authorized);
                 }
-                Err(e) => match &e {
-                    // ServerError (or a non-OAuth error) — log-and-continue.
-                    AuthError::OAuth(o) if o.code == OAuthErrorCode::ServerError => {}
-                    AuthError::OAuth(_) => return Err(e),
-                    _ => {}
-                },
+                Err(e) => return Err(e),
             }
         }
     }

@@ -16,7 +16,8 @@ use crate::mcp::needs_auth_cache::default_needs_auth_cache;
 use crate::mcp::oauth::{
     base64url, random_bytes, refresh_authorization, select_resource_url, AuthError,
     InvalidateScope, McpFetch, OAuthClientInformationFull, OAuthClientMetadata,
-    OAuthClientProvider, OAuthDiscoveryState, OAuthTokens, RefreshAuthorizationOptions,
+    OAuthClientProvider, OAuthDiscoveryState, OAuthErrorCode, OAuthTokens,
+    RefreshAuthorizationOptions,
 };
 use crate::mcp::types::McpServerConfig;
 use crate::runtime_values::runtime_codec::{RuntimeEnumVariant, RuntimeExternalVariant};
@@ -362,6 +363,7 @@ pub struct McpOAuthProvider {
     opts: McpOAuthProviderOptions,
     lock_dir: String,
     state: Mutex<Option<String>>,
+    refresh_failure: Mutex<Option<std::time::Instant>>,
     code_verifier: Mutex<Option<String>>,
 }
 
@@ -375,6 +377,7 @@ impl McpOAuthProvider {
             opts,
             lock_dir,
             state: Mutex::new(None),
+            refresh_failure: Mutex::new(None),
             code_verifier: Mutex::new(None),
         }
     }
@@ -402,81 +405,114 @@ impl McpOAuthProvider {
             .await
     }
 
-    /// Refresh under a cross-process lockfile, re-reading first so a peer's
-    /// refresh wins. On any failure keep the stale token so the request still
-    /// goes out; a resulting 401 drives the full re-auth.
-    async fn refresh_locked(&self, bundle: StoredTokenBundle) -> OAuthTokens {
-        let disc = self.discovery_state().await.ok().flatten();
-        let client = self.client_information().await.ok().flatten();
-        let (disc, client) = match (disc, client) {
-            (Some(d), Some(c)) if d.authorization_server_url.is_some() => (d, c),
-            _ => return bundle.tokens,
-        };
+    /// Re-read after taking the process-shared lock. A 401 only invalidates the
+    /// bearer used for that request, never a newer grant saved by another client.
+    async fn refresh_locked(
+        &self,
+        rejected: Option<&RuntimeString>,
+    ) -> Result<Option<OAuthTokens>, AuthError> {
         let lock_target = format!(
             "{}/mcp-refresh-{}",
             self.lock_dir,
             sanitize_path_component(&self.opts.server_key)
         );
-        // Ensure the lock's parent dir exists first; a creation failure falls
-        // through to the stale-token path.
-        let _ = tokio::fs::create_dir_all(&self.lock_dir).await;
-
-        let result: std::io::Result<OAuthTokens> = with_lock(
+        tokio::fs::create_dir_all(&self.lock_dir)
+            .await
+            .map_err(|e| AuthError::Message(e.to_string()))?;
+        with_lock(
             &lock_target,
-            || async {
-                let current = self
-                    .load_bundle()
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| bundle.clone());
-                // A peer refreshed while we waited for the lock.
-                if current.expires_at - now_ms() > refresh_leeway_ms(&current.tokens) {
-                    return Ok(current.tokens);
-                }
-                let refresh_token = match current.tokens.refresh_token.clone() {
-                    Some(rt) => rt,
-                    None => return Ok(current.tokens),
-                };
-                let resource = select_resource_url(
-                    &self.opts.server_url,
-                    self,
-                    disc.resource_metadata.as_ref(),
-                )
-                .await
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-                let authorization_server_url =
-                    runtime_oauth_authorization_server_url_to_refresh_host(
-                        disc.authorization_server_url.as_ref().unwrap(),
-                    )
-                    .map_err(|e| std::io::Error::other(e.to_string()))?;
-                let refreshed = refresh_authorization(
-                    &authorization_server_url,
-                    RefreshAuthorizationOptions {
-                        metadata: disc.authorization_server_metadata.clone(),
-                        client_information: Some(client.clone()),
-                        refresh_token,
-                        resource,
-                        fetch: self.opts.fetch.clone(),
-                    },
-                )
-                .await
-                .map_err(|e| std::io::Error::other(e.to_string()))?;
-                self.save_tokens(refreshed.clone())
-                    .await
-                    .map_err(|e| std::io::Error::other(e.to_string()))?;
-                Ok(refreshed)
-            },
+            || async { Ok(self.refresh_current(rejected).await) },
             LockOptions {
                 retries: Some(5),
                 ..Default::default()
             },
         )
-        .await;
+        .await
+        .map_err(|e| AuthError::Message(e.to_string()))?
+    }
 
-        match result {
-            Ok(t) => t,
-            Err(_) => bundle.tokens,
+    async fn refresh_current(
+        &self,
+        rejected: Option<&RuntimeString>,
+    ) -> Result<Option<OAuthTokens>, AuthError> {
+        let Some(current) = self.load_bundle().await? else {
+            return Ok(None);
+        };
+        if rejected != Some(&current.tokens.access_token)
+            && current.expires_at - now_ms() > refresh_leeway_ms(&current.tokens)
+        {
+            return Ok(Some(current.tokens));
+        }
+        if self
+            .refresh_failure
+            .lock()
+            .unwrap()
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(1))
+        {
+            if rejected.is_none() && current.expires_at > now_ms() {
+                return Ok(Some(current.tokens));
+            }
+            return Err(AuthError::Message(
+                "OAuth refresh temporarily unavailable".into(),
+            ));
+        }
+        let Some(refresh_token) = current.tokens.refresh_token.clone() else {
+            return Ok(None);
+        };
+        let still_usable = rejected.is_none() && current.expires_at > now_ms();
+        let (Some(discovery), Some(client)) = (
+            self.discovery_state().await?,
+            self.client_information().await?,
+        ) else {
+            return Ok(still_usable.then_some(current.tokens));
+        };
+        let Some(server) = discovery.authorization_server_url.as_ref() else {
+            return Ok(still_usable.then_some(current.tokens));
+        };
+        let resource = select_resource_url(
+            &self.opts.server_url,
+            self,
+            discovery.resource_metadata.as_ref(),
+        )
+        .await?;
+        let refreshed = refresh_authorization(
+            &runtime_oauth_authorization_server_url_to_refresh_host(server)?,
+            RefreshAuthorizationOptions {
+                metadata: discovery.authorization_server_metadata,
+                client_information: Some(client),
+                refresh_token,
+                resource,
+                fetch: self.opts.fetch.clone(),
+            },
+        )
+        .await;
+        match refreshed {
+            Ok(tokens) => {
+                self.save_tokens(tokens.clone()).await?;
+                Ok(Some(tokens))
+            }
+            Err(AuthError::OAuth(error)) if error.code == OAuthErrorCode::InvalidGrant => {
+                self.invalidate_credentials(InvalidateScope::Tokens).await?;
+                Ok(None)
+            }
+            Err(error) => {
+                let temporary = match &error {
+                    AuthError::Message(_) => true,
+                    AuthError::OAuth(response) => matches!(
+                        response.code,
+                        OAuthErrorCode::ServerError
+                            | OAuthErrorCode::TemporarilyUnavailable
+                            | OAuthErrorCode::TooManyRequests
+                    ),
+                };
+                if temporary {
+                    *self.refresh_failure.lock().unwrap() = Some(std::time::Instant::now());
+                    if rejected.is_none() && current.expires_at > now_ms() {
+                        return Ok(Some(current.tokens));
+                    }
+                }
+                Err(error)
+            }
         }
     }
 }
@@ -541,12 +577,26 @@ impl OAuthClientProvider for McpOAuthProvider {
             Some(b) => b,
             None => return Ok(None),
         };
+        if bundle.tokens.refresh_token.is_none() && bundle.expires_at <= now_ms() {
+            return Ok(None);
+        }
         let needs_refresh = bundle.tokens.refresh_token.is_some()
             && (bundle.expires_at - now_ms()) <= refresh_leeway_ms(&bundle.tokens);
         if !needs_refresh {
             return Ok(Some(bundle.tokens));
         }
-        Ok(Some(self.refresh_locked(bundle).await))
+        self.refresh_locked(None).await
+    }
+
+    async fn tokens_for_authorization(&self) -> Result<Option<OAuthTokens>, AuthError> {
+        Ok(self.load_bundle().await?.map(|b| b.tokens))
+    }
+
+    async fn refresh_rejected(
+        &self,
+        rejected: &RuntimeString,
+    ) -> Result<Option<OAuthTokens>, AuthError> {
+        self.refresh_locked(Some(rejected)).await
     }
 
     async fn save_tokens(&self, tokens: OAuthTokens) -> Result<(), AuthError> {
@@ -984,6 +1034,69 @@ mod tests {
             .unwrap()
             .contains(&"refresh_token".to_string()));
         assert_eq!(tokens.access_token, "AT1");
+        let rejected = RuntimeString::from("AT1");
+        let (left, right) = tokio::join!(
+            provider.refresh_rejected(&rejected),
+            provider.refresh_rejected(&rejected)
+        );
+        assert_eq!(left.unwrap().unwrap().access_token, "AT2");
+        assert_eq!(right.unwrap().unwrap().access_token, "AT2");
+        assert_eq!(grants.lock().unwrap().len(), 2);
+        // Neither a network interruption nor an unavailable authorization server
+        // invalidates a live grant. An expired bearer must not be sent.
+        for (status, expired) in [(503, false), (503, true), (400, true)] {
+            let mut failing = make_provider(
+                store.clone(),
+                fetch.clone(),
+                Arc::new(|_| panic!("unexpected authorization")),
+                dir.clone(),
+            );
+            struct Reject(u16);
+            #[async_trait]
+            impl McpFetch for Reject {
+                async fn fetch(
+                    &self,
+                    _: &str,
+                    _: FetchRequest,
+                ) -> Result<FetchResponse, FetchError> {
+                    let body = if self.0 == 400 {
+                        r#"{"error":"invalid_grant"}"#
+                    } else {
+                        r#"{"error":"temporarily_unavailable"}"#
+                    };
+                    Ok(FetchResponse {
+                        status: self.0,
+                        headers: vec![],
+                        body: body.to_string(),
+                    })
+                }
+            }
+            failing.opts.fetch = Some(Arc::new(Reject(status)));
+            let mut candidate = seeded.clone();
+            candidate.expires_at = now_ms() + if expired { -1000 } else { 10_000 };
+            store
+                .set(
+                    &provider.key("tokens"),
+                    &runtime_oauth_credential_json_to_store_host(
+                        &runtime_codec::encode_text(&candidate).unwrap(),
+                    )
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let result = failing.tokens().await;
+            if status == 400 {
+                assert!(result.unwrap().is_none());
+            } else if expired {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result.unwrap().unwrap().access_token, "STALE");
+            }
+            assert_eq!(
+                failing.load_bundle().await.unwrap().is_some(),
+                status != 400
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

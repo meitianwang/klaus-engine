@@ -75,7 +75,7 @@ impl Tool for SleepTool {
     }
 
     fn is_concurrency_safe(&self, _input: &Json) -> bool {
-        true
+        false
     }
 
     fn is_read_only(&self, _input: &Json) -> bool {
@@ -268,7 +268,7 @@ mod tests {
         );
         let input = exact_json(r#"{"seconds":5}"#);
         assert!(tool.is_read_only(&input));
-        assert!(tool.is_concurrency_safe(&input));
+        assert!(!tool.is_concurrency_safe(&input));
         assert!(tool.is_enabled());
         assert_eq!(tool.is_destructive(&input), Some(false));
         assert_eq!(

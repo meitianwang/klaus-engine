@@ -233,6 +233,16 @@ pub fn build_bwrap_plan(
         synthetic_roots.extend([PathBuf::from("/dev"), PathBuf::from("/")]);
     }
     arguments.extend([RuntimeString::from("--dev"), RuntimeString::from("/dev")]);
+    if restricted_reads {
+        // Keep POSIX shared memory private and writable when /dev is sealed.
+        // Install it before policy mounts so explicit masks still win.
+        arguments.extend([
+            RuntimeString::from("--perms"),
+            RuntimeString::from("1777"),
+            RuntimeString::from("--tmpfs"),
+            RuntimeString::from("/dev/shm"),
+        ]);
+    }
 
     if !has_unconfined_writes(policy) {
         for root in &roots {
@@ -361,6 +371,9 @@ pub fn build_bwrap_plan(
         });
     }
 
+    // A deny replaces an exact writable grant too. Only final, visible binds
+    // may participate in descriptor verification or reopen a denied ancestor.
+    roots.retain(|root| !existing_denied_dirs.contains(root) && !raw_denied_files.contains(root));
     let mut granted_mounts = roots.clone();
     if restricted_reads {
         for mount in &readable_mounts {
@@ -702,6 +715,9 @@ mod tests {
 
         assert!(args.windows(2).any(|w| w == ["--tmpfs", "/"]));
         assert!(args.windows(2).any(|w| w == ["--dev", "/dev"]));
+        assert!(args
+            .windows(4)
+            .any(|w| w == ["--perms", "1777", "--tmpfs", "/dev/shm"]));
         let proc_idx = args
             .windows(2)
             .position(|w| w == ["--proc", "/proc"])
@@ -747,6 +763,37 @@ mod tests {
         assert!(args.windows(3).any(|w| w == ["--ro-bind", "/", "/"]));
         assert!(!args.windows(2).any(|w| w == ["--remount-ro", "/"]));
         assert!(!args.windows(2).any(|w| w == ["--remount-ro", "/dev"]));
+    }
+
+    #[test]
+    fn deny_replaces_exact_writable_bind_without_an_obsolete_verifier() {
+        let temp = tempfile::tempdir().unwrap();
+        let denied = temp.path().join("hidden");
+        std::fs::create_dir(&denied).unwrap();
+        let denied = runtime(&denied.canonicalize().unwrap());
+        let request = ExecRequest {
+            argv: vec!["true".into()],
+            cwd: runtime(temp.path()).into(),
+            env: None,
+            timeout_ms: None,
+        };
+        for readable_roots in [None, Some(vec![denied.clone()])] {
+            let policy = SandboxPolicy {
+                readable_roots,
+                writable_roots: vec![denied.clone()],
+                deny_read_subpaths: Some(vec![denied.clone()]),
+                ..Default::default()
+            };
+            let plan = build_bwrap_plan(&request, &policy, &RuntimeEnv::new()).unwrap();
+            assert!(!plan
+                .arguments
+                .windows(3)
+                .any(|w| (w[0] == "--bind" || w[0] == "--ro-bind") && w[2] == denied));
+            assert!(plan
+                .arguments
+                .windows(2)
+                .any(|w| w[0] == "--tmpfs" && w[1] == denied));
+        }
     }
 
     #[test]

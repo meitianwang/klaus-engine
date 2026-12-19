@@ -195,7 +195,7 @@ fn wrap_registered_mcp_tool(
 
     // MCP `annotations` are SERVER-ASSERTED behavior hints (untrusted). They drive both
     // scheduling AND the permission gate:
-    //  - is_concurrency_safe ← `readOnlyHint` alone: a read-only tool may run in PARALLEL
+    //  - is_concurrency_safe: a read-only non-waiting tool may run in PARALLEL
     //    with other concurrency-safe tools — even one also flagged destructive.
     //  - is_read_only ← `readOnlyHint` AND NOT `destructiveHint` (destructive wins over
     //    read-only). is_read_only feeds the permission engine's read-only auto-allow, so a
@@ -303,7 +303,7 @@ impl Tool for WrappedMcpTool {
     }
 
     fn is_concurrency_safe(&self, _input: &Json) -> bool {
-        self.read_only_hint
+        self.read_only_hint && !crate::tools::is_wait_tool(&self.mcp_tool_name)
     }
 
     fn is_read_only(&self, _input: &Json) -> bool {
@@ -1116,6 +1116,17 @@ mod tests {
     }
 
     // ---- annotation-driven exec hints ------------------------------------------
+
+    #[test]
+    fn read_only_waits_still_order_siblings() {
+        for name in ["wait_for", "browser_wait_for", "job_wait"] {
+            let mut d = desc(name);
+            d.annotations = Some(annot(Some(true), None, None, None));
+            let t = wrap_mcp_tool("srv", d, noop_call(), None);
+            assert!(t.is_read_only(&json!({})));
+            assert!(!t.is_concurrency_safe(&json!({})));
+        }
+    }
 
     #[test]
     fn marks_read_only_and_concurrency_safe_when_read_only_hint_true() {

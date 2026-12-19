@@ -1120,6 +1120,7 @@ struct PartialTool {
     name: RuntimeString,
     raw_input: RuntimeString,
     parsed_input: Option<Json>,
+    input_too_deep: bool,
     thought_signature: Option<RuntimeString>,
     tool_kind: Option<ProviderToolCallKind>,
     input_format: ToolInputFormat,
@@ -1131,6 +1132,14 @@ impl PartialTool {
             // A failed parse must remain distinguishable from a valid empty object.
             // Dispatch and truncation recovery both depend on this state.
             self.parsed_input = crate::runtime_values::runtime_json::parse(&self.raw_input).ok();
+            self.input_too_deep = self
+                .parsed_input
+                .as_ref()
+                .is_some_and(crate::provider::util::tool_input_too_deep);
+            if self.input_too_deep {
+                // Retain the pairing without ever dispatching the placeholder.
+                self.parsed_input = Some(Json::Object(Default::default()));
+            }
         }
     }
 
@@ -1147,11 +1156,14 @@ impl PartialTool {
     /// escapes still fail the runtime parser and leave the call dropped; tool
     /// validation also applies before any recovered values can reach the disk.
     fn salvage_truncated_input(&mut self) -> Option<Json> {
-        if self.input_format != ToolInputFormat::Json {
+        if self.input_too_deep || self.input_format != ToolInputFormat::Json {
             return None;
         }
         let repaired = repair_truncated_json(&self.raw_input, Some("content"))?;
         let parsed = crate::runtime_values::runtime_json::parse(&repaired).ok()?;
+        if crate::provider::util::tool_input_too_deep(&parsed) {
+            return None;
+        }
         self.parsed_input = Some(parsed.clone());
         Some(parsed)
     }
@@ -1185,6 +1197,9 @@ impl PartialTool {
     /// through verbatim by design, and an empty payload is a legitimate no-argument
     /// call.
     fn arguments_are_parseable(&self) -> bool {
+        if self.input_too_deep {
+            return false;
+        }
         match self.input_format {
             ToolInputFormat::Raw => true,
             ToolInputFormat::Json => {

@@ -298,6 +298,10 @@ pub(crate) fn project_request_media(
     })?;
     if let std::borrow::Cow::Owned(projected) = projected {
         request.messages = projected;
+        request
+            .wire_caps
+            .get_or_insert_with(Default::default)
+            .media_trimmed = true;
     }
     Ok(())
 }
@@ -792,6 +796,7 @@ fn group_by_concurrency(
     let mut current: Vec<ResolvedToolCall> = Vec::new();
     for call in calls {
         let safe = !is_blocking_question_tool(&call.internal_name)
+            && !crate::tools::is_wait_tool(&call.internal_name)
             && find_runtime_tool(tools, &call.internal_name)
                 .map(|tool| safe_is_concurrency_safe(tool.as_ref(), &call.initial_internal_input))
                 .unwrap_or(false);

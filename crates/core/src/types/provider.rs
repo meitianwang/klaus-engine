@@ -807,6 +807,8 @@ impl RuntimeDecode for CacheTtl {
 /// providers fall back to host-declared capabilities and offline defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WireCapabilityPolicy {
+    /// Native request projection removed media before adapter serialization.
+    pub media_trimmed: bool,
     /// Model accepts system messages after the conversation started
     /// (precondition of the in-place tool-change transports).
     pub mid_convo_system_messages: Option<bool>,
@@ -896,6 +898,7 @@ impl WireCapabilityPolicy {
             cache_control_format: capabilities.cache_control_format.clone(),
             responses_lite: capabilities.responses_lite,
             default_reasoning_summary: capabilities.default_reasoning_summary,
+            media_trimmed: existing.is_some_and(|policy| policy.media_trimmed),
             reasoning_summary_explicit: existing
                 .is_some_and(|policy| policy.reasoning_summary_explicit),
             transport_session_id: existing.and_then(|policy| policy.transport_session_id.clone()),

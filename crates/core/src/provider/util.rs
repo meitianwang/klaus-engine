@@ -80,6 +80,24 @@ pub(crate) fn retry_err_to_provider(err: RetryError) -> ProviderError {
     }
 }
 
+/// Count JSON containers, including the argument object. Limit the walk itself
+/// so even deeply nested history cannot exhaust the native stack.
+pub(crate) fn tool_input_too_deep(input: &RuntimeJson) -> bool {
+    fn exceeds(value: &RuntimeJson, remaining: usize) -> bool {
+        match value {
+            RuntimeJson::Array(items) => {
+                remaining == 0 || items.iter().any(|item| exceeds(item, remaining - 1))
+            }
+            RuntimeJson::Object(fields) => {
+                remaining == 0 || fields.values().any(|item| exceeds(item, remaining - 1))
+            }
+            _ => false,
+        }
+    }
+    // A non-object replay acquires a wrapper object on object-only wires.
+    exceeds(input, if input.is_object() { 64 } else { 63 })
+}
+
 /// Make a replayed tool-call input acceptable to a wire that requires an object.
 ///
 /// Freeform tools (apply_patch and friends) carry their input as a raw TEXT

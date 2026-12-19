@@ -14,10 +14,10 @@ use serde_json::json;
 
 use crate::fs::node_path::{posix_rendered_runtime, project_runtime_path, resolve_runtime};
 use crate::fs::path_safety::{assert_writable, writes_are_unconfined, PathContext};
-use crate::fs::text_file::{read_text_file, write_text_file};
+use crate::fs::text_file::{read_text_file, write_verified_text};
 use crate::runtime_values::{runtime_json, RuntimeJson, RuntimeObject, RuntimePath, RuntimeString};
 use crate::tools::build_tool::text_result;
-use crate::tools::freshness::check_read_before_write;
+use crate::tools::freshness::check_write_snapshot;
 use crate::types::errors::ToolError;
 use crate::types::events::{FileChange, FileChangeKind, ToolDomainEvent};
 use crate::types::file_state::RecordOptions;
@@ -326,9 +326,8 @@ impl Tool for NotebookEditTool {
         // Read-before-write + stale-write guard, identical to write: a cell is
         // replaced by id, with no old content to match, so an unread notebook
         // could lose a cell silently.
-        if let Some(blocked) =
-            check_read_before_write(&abs, mtime_ms(&metadata), ctx.file_state.as_ref(), None)
-        {
+        let previous = ctx.file_state.get(&abs);
+        if let Some(blocked) = check_write_snapshot(previous.as_ref(), mtime_ms(&metadata), None) {
             return Ok(text_result(
                 edit_output(&abs, &edit_mode_str),
                 RuntimeString::from(blocked),
@@ -339,6 +338,17 @@ impl Tool for NotebookEditTool {
         let notebook_file = read_text_file(&os_abs)
             .await
             .map_err(|error| ToolError::new(error.to_string()))?;
+        if let Some(blocked) = check_write_snapshot(
+            previous.as_ref(),
+            mtime_ms(&metadata),
+            Some(&notebook_file.content),
+        ) {
+            return Ok(text_result(
+                edit_output(&abs, &edit_mode_str),
+                blocked,
+                true,
+            ));
+        }
         let mut notebook = runtime_json::parse(&notebook_file.content)
             .map_err(|_| ToolError::new("notebook is not valid JSON".to_string()))?;
         let notebook_object = notebook
@@ -376,17 +386,23 @@ impl Tool for NotebookEditTool {
         };
 
         let serialized = runtime_json::stringify_pretty(&notebook);
-        let written = write_text_file(
+        let Some((written, st_after)) = write_verified_text(
             &os_abs,
+            Some(&notebook_file.content),
+            None,
             &serialized,
             notebook_file.encoding,
             notebook_file.line_endings,
         )
         .await
-        .map_err(|error| ToolError::new(error.to_string()))?;
-        let st_after = tokio::fs::metadata(&os_abs)
-            .await
-            .map_err(|error| ToolError::new(error.to_string()))?;
+        .map_err(|error| ToolError::new(error.to_string()))?
+        else {
+            return Ok(text_result(
+                edit_output(&abs, &edit_mode_str),
+                crate::tools::freshness::STALE_MESSAGE,
+                true,
+            ));
+        };
         ctx.file_state.record(
             &abs,
             mtime_ms(&st_after),
@@ -595,6 +611,30 @@ mod tests {
             panic!("expected array");
         };
         assert_eq!(single.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn notebook_rejects_changed_cell_with_preserved_mtime() {
+        let dir = temp_dir();
+        let (ctx, _) = ctx_with_read_notebook(&dir, &dir.to_string_lossy());
+        let path = dir.join("nb.ipynb");
+        let modified = path.metadata().unwrap().modified().unwrap();
+        let saved = NOTEBOOK.replace("print(1)", "print(2)");
+        std::fs::write(&path, &saved).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let input = runtime_json::parse(&RuntimeString::from(r#"{"notebook_path":"nb.ipynb","cell_id":"aaa","new_source":"print(3)","edit_mode":"replace"}"#)).unwrap();
+        let res = create_notebook_edit_tool()
+            .call(input, &ctx, None)
+            .await
+            .unwrap();
+        assert_eq!(res.serializable.is_error, Some(true));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

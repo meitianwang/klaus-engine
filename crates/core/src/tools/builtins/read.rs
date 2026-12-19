@@ -297,6 +297,7 @@ impl Tool for ReadTool {
             mtime_ms,
             RecordOptions {
                 size: Some(size),
+                partial_view: true,
                 ..Default::default()
             },
         );
@@ -609,6 +610,7 @@ impl Tool for ReadTool {
             4
         };
         let start = (offset.unwrap_or(1) - 1) as usize;
+        let mut trailing_byte = None;
         let window = if offset.is_some() || limit.is_some() {
             let budget = self
                 .max_tokens
@@ -631,6 +633,9 @@ impl Tool for ReadTool {
                 .await
                 .map_err(|error| ToolError::new(error.to_string()))?;
             let decoded = decode_text_buffer(&buf);
+            if decoded.encoding == FsEncoding::Utf16Le && !buf.len().is_multiple_of(2) {
+                trailing_byte = buf.last().copied();
+            }
             TextWindow {
                 binary: looks_binary_text(&decoded.content),
                 bytes: decoded.content.utf8_byte_len(),
@@ -639,6 +644,17 @@ impl Tool for ReadTool {
                 text: decoded.content,
             }
         };
+        // A changing file can yield a mix of versions, even for an empty or ranged read.
+        if !tokio::fs::metadata(&os_abs)
+            .await
+            .is_ok_and(|after| same_read_version(&st, &after))
+        {
+            return Ok(text_result(
+                read_output(&abs, true, Some("text"), []),
+                "File changed while being read. Read it again before editing.",
+                true,
+            ));
+        }
         if window.lines_seen == 0 {
             // A full read of an empty file is a COMPLETE view — record empty
             // content (not just mtime+size) so a later Write/Edit isn't wrongly
@@ -748,8 +764,15 @@ impl Tool for ReadTool {
 
         let selected = split_runtime_lines(&window.text);
         let numbered = number_lines(&selected, start);
-        // Record the RAW full content as the external-edit baseline — only for a
-        // complete read (no offset/limit).
+        let (numbered, truncated) = if goal_snapshot.is_some() || whole_read_allowed {
+            (numbered, false)
+        } else {
+            crate::tools::output_truncation::formatted_truncate_runtime_text(
+                &numbered,
+                crate::tools::output_truncation::DEFAULT_OUTPUT_TRUNCATION_POLICY,
+            )
+        };
+        // Retain the complete diff baseline without authorizing a blind rewrite.
         if offset.is_none() && limit.is_none() {
             ctx.file_state.record(
                 &abs,
@@ -757,34 +780,20 @@ impl Tool for ReadTool {
                 RecordOptions {
                     size: Some(size),
                     content: Some(window.text),
-                    encoding: Some(to_state_encoding(window.encoding)),
-                    partial_view: false,
+                    encoding: Some(match trailing_byte {
+                        Some(byte) => StateEncoding::Utf16LeWithTrailingByte(byte),
+                        None => to_state_encoding(window.encoding),
+                    }),
+                    partial_view: truncated,
                 },
             );
         }
-
-        // Model-visible budget: middle-truncate an oversize text body with the
-        // shared policy and keep pagination as the recovery path for the elided
-        // middle. The raw baseline above records the FULL content, so edit
-        // freshness is unaffected by what the model gets to see in one call.
-        // Goal-owned snapshot reads keep their complete-text contract: a
-        // confined session must see the entire objective body in one read, so
-        // the model-visible budget does not apply to them.
-        let numbered = if goal_snapshot.is_some() || whole_read_allowed {
-            numbered
+        let numbered = if truncated {
+            numbered.concat(&RuntimeString::from(
+                "\nContent truncated. Read a section with the offset and limit parameters, or search it with grep.",
+            ))
         } else {
-            let (truncated, read_truncated) =
-                crate::tools::output_truncation::formatted_truncate_runtime_text(
-                    &numbered,
-                    crate::tools::output_truncation::DEFAULT_OUTPUT_TRUNCATION_POLICY,
-                );
-            if read_truncated {
-                truncated.concat(&RuntimeString::from(
-                    "\nContent truncated. Read a section with the offset and limit parameters, or search it with grep.",
-                ))
-            } else {
-                truncated
-            }
+            numbered
         };
 
         Ok(text_result(
@@ -942,6 +951,31 @@ pub(crate) fn render_numbered_line_slice(
         .map(|line| RuntimeString::from(*line))
         .collect::<Vec<_>>();
     number_lines(&exact[start..end], start)
+}
+
+fn same_read_version(before: &std::fs::Metadata, after: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (
+            before.dev(),
+            before.ino(),
+            before.ctime(),
+            before.ctime_nsec(),
+        ) != (after.dev(), after.ino(), after.ctime(), after.ctime_nsec())
+        {
+            return false;
+        }
+    }
+    #[cfg(windows)]
+    if before.created().ok() != after.created().ok() {
+        return false;
+    }
+    after.is_file()
+        && before.len() == after.len()
+        && before
+            .modified()
+            .is_ok_and(|time| Some(time) == after.modified().ok())
 }
 
 /// mtime in milliseconds (whole + fractional), matching Node's `stat.mtimeMs`.
@@ -1229,6 +1263,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingFileState {
         records: Mutex<Vec<(RuntimePath, f64, RecordOptions)>>,
+        save_during_read: Option<std::path::PathBuf>,
     }
 
     impl FileStateCache for RecordingFileState {
@@ -1236,6 +1271,9 @@ mod tests {
             None
         }
         fn record(&self, path: &RuntimePath, mtime_ms: f64, opts: RecordOptions) {
+            if let Some(target) = &self.save_during_read {
+                std::fs::write(target, "saved during read").unwrap();
+            }
             self.records
                 .lock()
                 .unwrap()
@@ -1420,6 +1458,30 @@ mod tests {
             "additionalProperties": false
         });
         assert_eq!(tool.input_schema(), runtime(expected));
+    }
+
+    #[tokio::test]
+    async fn save_during_read_does_not_grant_a_write_baseline() {
+        let dir = temp_dir();
+        let path = dir.join("changing.txt");
+        std::fs::write(&path, "before").unwrap();
+        let state = Arc::new(RecordingFileState {
+            save_during_read: Some(path),
+            ..Default::default()
+        });
+        let ctx = make_ctx(&dir.to_string_lossy(), state.clone(), None);
+        let res = create_read_tool()
+            .call(runtime(json!({"path":"changing.txt"})), &ctx, None)
+            .await
+            .unwrap();
+        assert_eq!(res.serializable.is_error, Some(true));
+        assert!(state
+            .records
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, _, entry)| entry.content.is_none()));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

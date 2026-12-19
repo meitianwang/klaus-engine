@@ -463,6 +463,7 @@ impl RecoverableRemoteConnection {
         });
         self.install_listener(&client);
         let old = old.clone();
+        *old.inner.catalog_revision.lock().unwrap() = None;
         *state = RemoteLiveState::Connected {
             generation: *generation + 1,
             client: client.clone(),
@@ -574,52 +575,55 @@ impl RecoverableRemoteConnection {
     }
 
     fn install_listener(self: &Arc<Self>, client: &Client) {
-        {
-            let weak = Arc::downgrade(self);
-            *client.inner.on_tools_refreshed.lock().unwrap() = Some(Arc::new(move |listed| {
-                let Some(remote) = weak.upgrade() else {
-                    return;
-                };
-                let Some(tools) = remote.tools.upgrade() else {
-                    return;
-                };
-                let _guard = remote.tool_refresh_lock.lock().unwrap();
-                let config = remote.tool_config.lock().unwrap().clone();
-                *remote.raw_tools.lock().unwrap() = listed.clone();
-                *tools.lock().unwrap() = wrap_listed_with_call(
-                    make_recoverable_tool_call(remote.clone()),
-                    config_name(&config),
-                    config_always_load(&config),
-                    listed,
-                    &config,
-                );
-            }));
-        }
-        // The handler is installed regardless of the advertised `listChanged`
-        // capability: a server that pushes anyway gets its catalog refreshed
-        // immediately instead of waiting for a reconnect, and a server that never
-        // pushes still converges through the periodic pull refresh.
         let weak = Arc::downgrade(self);
-        let client_handle = client.clone();
-        client.set_notification_handler("notifications/tools/list_changed", Arc::new(move |_| {
-            let weak = weak.clone(); let client = client_handle.clone();
-            Box::pin(async move {
-                let Some(remote) = weak.upgrade() else { return; };
-                let Ok(listed) = client.list_tools(timeout_opts(remote.connect_timeout_ms)).await else { return; };
-                let state = remote.live.lock().await;
-                if !matches!(&*state, RemoteLiveState::Connected { client: current, .. } if Arc::ptr_eq(&current.inner, &client.inner)) { return; }
-                let Some(tools) = remote.tools.upgrade() else { return; };
-                let _guard = remote.tool_refresh_lock.lock().unwrap();
-                let config = remote.tool_config.lock().unwrap().clone();
-                *remote.raw_tools.lock().unwrap() = listed.clone();
-                *tools.lock().unwrap() = wrap_listed_with_call(make_recoverable_tool_call(remote.clone()), config_name(&config), config_always_load(&config), listed, &config);
-            }) as BoxFuture<'static, ()>
+        *client.inner.on_tools_refreshed.lock().unwrap() = Some(Arc::new(move |read, listed| {
+            let Some(remote) = weak.upgrade() else {
+                return;
+            };
+            let Some(tools) = remote.tools.upgrade() else {
+                return;
+            };
+            let _guard = remote.tool_refresh_lock.lock().unwrap();
+            let revision = read.client.catalog_revision.lock().unwrap();
+            if *revision != Some(read.revision) {
+                tracing::debug!(
+                    revision = read.revision,
+                    "Discarding superseded MCP catalog notification"
+                );
+                return;
+            }
+            let config = remote.tool_config.lock().unwrap().clone();
+            *remote.raw_tools.lock().unwrap() = listed.clone();
+            *tools.lock().unwrap() = wrap_listed_with_call(
+                make_recoverable_tool_call(remote.clone()),
+                config_name(&config),
+                config_always_load(&config),
+                listed,
+                &config,
+            );
         }));
+        let inner = Arc::downgrade(&client.inner);
+        let timeout = self.connect_timeout_ms;
+        client.set_notification_handler(
+            "notifications/tools/list_changed",
+            Arc::new(move |_| {
+                let Some(inner) = inner.upgrade() else {
+                    return Box::pin(async {});
+                };
+                let client = Client { inner };
+                // Reserve in notification order before the scheduler can reorder tasks.
+                let read = client.begin_catalog_read();
+                Box::pin(async move {
+                    let _ = client.relist_and_publish(read, timeout_opts(timeout)).await;
+                })
+            }),
+        );
     }
 
     async fn close(&self) {
         let prior = std::mem::replace(&mut *self.live.lock().await, RemoteLiveState::Closed);
         if let RemoteLiveState::Connected { client, .. } = prior {
+            *client.inner.catalog_revision.lock().unwrap() = None;
             safe_close_client(&client).await;
         }
     }
@@ -974,7 +978,7 @@ impl ManagedClient {
             .raw_tools
             .as_ref()
             .map(|cell| cell.lock().unwrap().clone());
-        let listed = self.list_tools_for_refresh(force, signal).await?;
+        let (listed, read) = self.list_tools_for_refresh(force, signal).await?;
         let (Some(raw_cell), Some(config_cell), Some(refresh_lock)) =
             (&self.raw_tools, &self.tool_config, &self.tool_refresh_lock)
         else {
@@ -983,10 +987,20 @@ impl ManagedClient {
         let _guard = refresh_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if started_raw
+        let revision = read
             .as_ref()
-            .is_some_and(|initial| *initial != *raw_cell.lock().unwrap())
+            .map(|r| r.client.catalog_revision.lock().unwrap());
+        let stale = read
+            .as_ref()
+            .zip(revision.as_ref())
+            .is_some_and(|(r, current)| **current != Some(r.revision));
+        if stale
+            || (read.is_none()
+                && started_raw
+                    .as_ref()
+                    .is_some_and(|initial| *initial != *raw_cell.lock().unwrap()))
         {
+            tracing::debug!("Discarding superseded MCP catalog pull");
             // A notification or newer connection already published after this
             // request began. Its result wins over the older in-flight pull.
             return Ok(ToolsRefreshOutcome {
@@ -1092,20 +1106,25 @@ impl ManagedClient {
         &self,
         force: bool,
         signal: Option<AbortSignal>,
-    ) -> Result<Vec<McpToolDescriptor>, McpError> {
+    ) -> Result<(Vec<McpToolDescriptor>, Option<CatalogRead>), McpError> {
         if let Some(remote) = &self.recoverable_remote {
             return remote
                 .run_with_recovery(signal, |client, timeout, signal| async move {
                     // The recovery loop's `timeout` is the CALL budget; a catalog
                     // re-list belongs to connect-time policy, so it keeps the row's
                     // connect-scale ceiling (never shorter than one call window).
+                    let read = client.begin_catalog_read();
                     client
-                        .list_tools(RequestOptions {
-                            timeout_ms: self.call_timeout_ms.max(timeout),
-                            signal,
-                            ..Default::default()
-                        })
+                        .list_tools_at(
+                            &read,
+                            RequestOptions {
+                                timeout_ms: self.call_timeout_ms.max(timeout),
+                                signal,
+                                ..Default::default()
+                            },
+                        )
                         .await
+                        .map(|listed| (listed, Some(read)))
                         .map_err(classify_list_error)
                 })
                 .await;
@@ -1120,7 +1139,8 @@ impl ManagedClient {
                     signal,
                     ..Default::default()
                 })
-                .await;
+                .await
+                .map(|listed| (listed, None));
         }
         if let Some(lazy) = &self.lazy_stdio {
             if !force && matches!(*lazy.live.lock().await, LazyLiveState::Standby) {
@@ -1136,7 +1156,8 @@ impl ManagedClient {
                     signal,
                     ..Default::default()
                 })
-                .await;
+                .await
+                .map(|listed| (listed, None));
         }
         Err(McpError::new("mcp_server_unavailable: no live connection"))
     }
@@ -1388,7 +1409,12 @@ pub struct RequestOptions {
     pub max_total_timeout_ms: Option<u64>,
 }
 
-type ToolsRefreshedCallback = Arc<dyn Fn(Vec<McpToolDescriptor>) + Send + Sync>;
+struct CatalogRead {
+    client: Arc<ClientInner>,
+    revision: u64,
+}
+
+type ToolsRefreshedCallback = Arc<dyn Fn(&CatalogRead, Vec<McpToolDescriptor>) + Send + Sync>;
 
 const AUTOMATIC_ELICITATION_NOTICE: &str = "An input request was automatically declined or cancelled without prompting the user. This is not user authorization or approval.";
 
@@ -1435,6 +1461,8 @@ struct ClientInner {
     stateless_handshake_rejected: AtomicBool,
     stateless_log_level: Mutex<Option<String>>,
     http_tool_bindings: Mutex<HashMap<String, Vec<ToolHeaderBinding>>>,
+    // None permanently retires this connection's in-flight catalog responses.
+    catalog_revision: Mutex<Option<u64>>,
     on_tools_refreshed: Mutex<Option<ToolsRefreshedCallback>>,
 }
 
@@ -1545,6 +1573,7 @@ impl Client {
             stateless_handshake_rejected: AtomicBool::new(false),
             stateless_log_level: Mutex::new(None),
             http_tool_bindings: Mutex::new(HashMap::new()),
+            catalog_revision: Mutex::new(Some(0)),
             on_tools_refreshed: Mutex::new(None),
         });
         let ru = root_uri;
@@ -1925,6 +1954,36 @@ impl Client {
         &self,
         opts: RequestOptions,
     ) -> Result<Vec<McpToolDescriptor>, McpError> {
+        self.list_tools_at(&self.begin_catalog_read(), opts).await
+    }
+
+    fn begin_catalog_read(&self) -> CatalogRead {
+        let mut revision = self.inner.catalog_revision.lock().unwrap();
+        *revision = revision.map(|n| n.wrapping_add(1));
+        CatalogRead {
+            client: self.inner.clone(),
+            revision: revision.unwrap_or_default(),
+        }
+    }
+
+    async fn relist_and_publish(
+        &self,
+        read: CatalogRead,
+        opts: RequestOptions,
+    ) -> Result<(), McpError> {
+        let listed = self.list_tools_at(&read, opts).await?;
+        let callback = self.inner.on_tools_refreshed.lock().unwrap().clone();
+        if let Some(callback) = callback {
+            callback(&read, listed);
+        }
+        Ok(())
+    }
+
+    async fn list_tools_at(
+        &self,
+        read: &CatalogRead,
+        opts: RequestOptions,
+    ) -> Result<Vec<McpToolDescriptor>, McpError> {
         let result = request(&self.inner, "tools/list", None, opts).await?;
         let mut tools: Vec<McpToolDescriptor> = result
             .get("tools")
@@ -1947,7 +2006,10 @@ impl Client {
                     Err(_) => false,
                 }
             });
-            *self.inner.http_tool_bindings.lock().unwrap() = bindings_map;
+            let revision = self.inner.catalog_revision.lock().unwrap();
+            if *revision == Some(read.revision) {
+                *self.inner.http_tool_bindings.lock().unwrap() = bindings_map;
+            }
         }
         Ok(tools)
     }
@@ -2036,34 +2098,32 @@ impl Client {
             Some(automatic.clone()),
         )
         .await;
-        if let Err(ref failure) = raw {
-            if self.inner.is_stateless_http()
-                && failure.error.code == Some(HEADER_MISMATCH_ERROR_CODE)
-                && !failure.error.aborted
-            {
-                if let Ok(relisted) = self
-                    .list_tools(RequestOptions {
+        let needs_headers = self.inner.is_stateless_http()
+            && raw.as_ref().is_err_and(|failure| {
+                failure.error.code == Some(HEADER_MISMATCH_ERROR_CODE) && !failure.error.aborted
+            });
+        if needs_headers
+            && self
+                .relist_and_publish(
+                    self.begin_catalog_read(),
+                    RequestOptions {
                         timeout_ms,
                         signal: opts.signal.clone(),
                         ..Default::default()
-                    })
-                    .await
-                {
-                    let cb = self.inner.on_tools_refreshed.lock().unwrap().clone();
-                    if let Some(cb) = cb {
-                        cb(relisted);
-                    }
-                    raw = request_stateless_capable(
-                        &self.inner,
-                        "tools/call",
-                        Some(call_params),
-                        opts,
-                        build_param_headers(),
-                        Some(automatic.clone()),
-                    )
-                    .await;
-                }
-            }
+                    },
+                )
+                .await
+                .is_ok()
+        {
+            raw = request_stateless_capable(
+                &self.inner,
+                "tools/call",
+                Some(call_params),
+                opts,
+                build_param_headers(),
+                Some(automatic.clone()),
+            )
+            .await;
         }
         // request sends cancellation before this wait, so physical cancellation
         // remains reachable while accepted progress is waiting for persistence.
@@ -6391,6 +6451,7 @@ mod tests {
             shutdown: Arc<AtomicBool>,
             token_grants: Arc<Mutex<Vec<String>>>,
             authorization_headers: Arc<Mutex<Vec<String>>>,
+            rejection: Arc<AtomicU64>,
         }
 
         impl OAuthHttpTestServer {
@@ -6408,12 +6469,14 @@ mod tests {
                 let authorization_headers = Arc::new(Mutex::new(Vec::new()));
                 let reject_unexpired_tools_token =
                     Arc::new(AtomicBool::new(reject_unexpired_tools_token));
+                let rejection = Arc::new(AtomicU64::new(0));
                 {
                     let base_url = base_url.clone();
                     let shutdown = shutdown.clone();
                     let token_grants = token_grants.clone();
                     let authorization_headers = authorization_headers.clone();
                     let reject_unexpired_tools_token = reject_unexpired_tools_token.clone();
+                    let rejection = rejection.clone();
                     std::thread::spawn(move || loop {
                         if shutdown.load(Ordering::SeqCst) {
                             break;
@@ -6429,6 +6492,7 @@ mod tests {
                                 let base_url = base_url.clone();
                                 let token_grants = token_grants.clone();
                                 let authorization_headers = authorization_headers.clone();
+                                let rejection = rejection.clone();
                                 let reject_unexpired_tools_token =
                                     reject_unexpired_tools_token.clone();
                                 std::thread::spawn(move || {
@@ -6438,6 +6502,7 @@ mod tests {
                                         token_grants,
                                         authorization_headers,
                                         reject_unexpired_tools_token,
+                                        rejection,
                                     )
                                 });
                             }
@@ -6457,7 +6522,12 @@ mod tests {
                     shutdown,
                     token_grants,
                     authorization_headers,
+                    rejection,
                 }
+            }
+
+            pub fn reject(&self, status: u64) {
+                self.rejection.store(status, Ordering::SeqCst);
             }
 
             pub fn token_grants(&self) -> Vec<String> {
@@ -6481,6 +6551,7 @@ mod tests {
             token_grants: Arc<Mutex<Vec<String>>>,
             authorization_headers: Arc<Mutex<Vec<String>>>,
             reject_unexpired_tools_token: Arc<AtomicBool>,
+            rejection: Arc<AtomicU64>,
         ) {
             let mut reader = StdBufReader::new(stream);
             let mut request_line = String::new();
@@ -6581,7 +6652,10 @@ mod tests {
                 let reject_runtime_token = is_message_method("tools/list")
                     && authorization == "Bearer unexpired-access-secret"
                     && reject_unexpired_tools_token.swap(false, Ordering::SeqCst);
-                if !accepted_bearer || reject_runtime_token {
+                let status = rejection.load(Ordering::SeqCst);
+                if status != 0 {
+                    json_response(status as u16, json!({}))
+                } else if !accepted_bearer || reject_runtime_token {
                     format!(
                         "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer resource_metadata=\"{base_url}/.well-known/oauth-protected-resource\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     )
@@ -7082,6 +7156,57 @@ mod tests {
             .authorization_headers()
             .iter()
             .any(|value| value == "Bearer oauth-access-secret"));
+        // Simulate a long-lived session reaching its refresh window without a 401.
+        provider
+            .save_tokens(OAuthTokens {
+                access_token: RuntimeString::from("unexpired-access-secret"),
+                refresh_token: Some(RuntimeString::from("persisted-refresh-secret")),
+                token_type: RuntimeString::from("Bearer"),
+                expires_in: Some(0.0),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let remote = client.recoverable_remote.as_ref().unwrap();
+        let live = match &*remote.live.lock().await {
+            RemoteLiveState::Connected { client, .. } => client.clone(),
+            _ => panic!("expected an initialized remote"),
+        };
+        let list = || live.list_tools(timeout_opts(3000));
+        let (a, b, c) = tokio::join!(list(), list(), list());
+        a.unwrap();
+        b.unwrap();
+        c.unwrap();
+        assert_eq!(
+            server.token_grants(),
+            vec!["refresh_token", "refresh_token"]
+        );
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            remote_catalog_orders_responses(&client),
+        )
+        .await
+        .unwrap();
+        server.reject(403);
+        assert_eq!(list().await.unwrap_err().http_status, Some(403));
+        assert_eq!(server.token_grants().len(), 2);
+        server.reject(401);
+        let before = server.authorization_headers().len();
+        assert_eq!(list().await.unwrap_err().http_status, Some(401));
+        assert_eq!(server.authorization_headers().len() - before, 2);
+        assert_eq!(server.token_grants().len(), 3);
+        let before = server.authorization_headers().len();
+        let failure = live
+            .call_tool(&"example".into(), json!({}), 3000, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.http_status, Some(401));
+        assert_eq!(server.authorization_headers().len() - before, 1);
+        assert_eq!(server.token_grants().len(), 4);
+        server.reject(503);
+        assert_eq!(list().await.unwrap_err().http_status, Some(503));
+        assert_eq!(server.token_grants().len(), 4);
+        server.reject(0);
         client.close().await;
         let _ = std::fs::remove_dir_all(lock_dir);
     }
@@ -7399,6 +7524,77 @@ mod tests {
         client.close().await;
     }
 
+    // Use an initialized remote row, then control only list response delivery.
+    async fn remote_catalog_orders_responses(row: &ManagedClient) {
+        let remote = row.recoverable_remote.as_ref().unwrap();
+        let client = match &*remote.live.lock().await {
+            RemoteLiveState::Connected { client, .. } => client.clone(),
+            _ => panic!("expected a connected remote"),
+        };
+        let handler =
+            client.inner.notif_handlers.lock().unwrap()["notifications/tools/list_changed"].clone();
+        let (outbound, peer) = InMemoryTransport::create_linked_pair();
+        let (sender, mut messages) = tokio::sync::mpsc::unbounded_channel();
+        peer.start(sender).await.unwrap();
+        let original = client
+            .inner
+            .transport
+            .lock()
+            .unwrap()
+            .replace(Arc::new(outbound));
+        let receive =
+            async |messages: &mut tokio::sync::mpsc::UnboundedReceiver<TransportEvent>| {
+                let Some(TransportEvent::Message(message)) = messages.recv().await else {
+                    panic!("missing list request")
+                };
+                message.get("id").unwrap().clone()
+            };
+        let reply = async |id: Value, name: &str| {
+            dispatch(&client.inner,json!({"jsonrpc":"2.0","id":id,"result":{"tools":[{"name":name,"inputSchema":{"type":"object"}}]}})).await;
+        };
+        let first = tokio::spawn(handler(Value::Null));
+        let old = receive(&mut messages).await;
+        let second = tokio::spawn(handler(Value::Null));
+        let latest = receive(&mut messages).await;
+        reply(latest, "latest").await;
+        second.await.unwrap();
+        reply(old, "old").await;
+        first.await.unwrap();
+        assert_eq!(remote.raw_tools.lock().unwrap()[0].name, "latest");
+        let notification = tokio::spawn(handler(Value::Null));
+        let old = receive(&mut messages).await;
+        let pull = row.refresh_tools(true, None);
+        let (result, ()) = tokio::join!(pull, async {
+            reply(receive(&mut messages).await, "pulled").await;
+        });
+        result.unwrap();
+        reply(old, "late").await;
+        notification.await.unwrap();
+        assert_eq!(remote.raw_tools.lock().unwrap()[0].name, "pulled");
+        assert!(row.tools()[0].name().ends_with("__pulled"));
+        *client.inner.transport.lock().unwrap() = original;
+    }
+
+    #[tokio::test]
+    async fn remote_catalog_orders_sse_lists() {
+        let srv = sse_server::SseTestServer::start(tokio::runtime::Handle::current());
+        let config = McpServerConfig::Sse {
+            name: "order".into(),
+            url: srv.url.clone(),
+            headers: None,
+            oauth: None,
+            options: McpServerOptions::default(),
+        };
+        let client = connect_mcp_server(&config, &test_connect_options()).await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            remote_catalog_orders_responses(&client),
+        )
+        .await
+        .unwrap();
+        client.close().await;
+    }
+
     #[tokio::test]
     async fn sse_stream_disconnect_recovers_automatically_on_next_call() {
         let srv = sse_server::SseTestServer::start(tokio::runtime::Handle::current());
@@ -7419,11 +7615,28 @@ mod tests {
         assert!(call_text(&echo, json!({"msg": "first"}))
             .await
             .contains("echo:first"));
+        let remote = client.recoverable_remote.as_ref().unwrap();
+        let (read, publish) = match &*remote.live.lock().await {
+            RemoteLiveState::Connected { client, .. } => (
+                client.begin_catalog_read(),
+                client
+                    .inner
+                    .on_tools_refreshed
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap(),
+            ),
+            _ => panic!("SSE client disconnected"),
+        };
         let old = srv.drop_active_sessions().await;
         assert_eq!(old.len(), 1);
         assert!(call_text(&echo, json!({"msg": "second"}))
             .await
             .contains("echo:second"));
+        client.refresh_tools(true, None).await.unwrap();
+        publish(&read, Vec::new());
+        assert!(client.tools().iter().any(|t| t.name() == "mcp__fix__echo"));
         let replacement = srv.drop_active_sessions().await;
         assert_eq!(replacement.len(), 1);
         assert_ne!(old, replacement);

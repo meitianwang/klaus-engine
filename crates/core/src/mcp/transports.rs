@@ -29,7 +29,7 @@ use crate::types::abort::AbortSignal;
 use async_trait::async_trait;
 use futures::StreamExt;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -574,7 +574,7 @@ enum RemoteTransportKind {
 
 /// Wraps a remote transport with the existing MCP OAuth state machine.
 ///
-/// A 401/403 drives discovery, dynamic registration, PKCE, refresh, and either
+/// A 401 drives discovery, dynamic registration, PKCE, refresh, and either
 /// an interactive redirect or an authenticated retry. Interactive code exchange
 /// happens on this same wrapper so its in-memory PKCE verifier is retained; the
 /// caller then creates a fresh transport which reads the persisted token bundle.
@@ -589,8 +589,7 @@ pub struct OAuthTransport {
     stateless: AtomicBool,
     sink: Mutex<Option<mpsc::UnboundedSender<TransportEvent>>>,
     started: AtomicBool,
-    auth_lock: AsyncMutex<()>,
-    auth_generation: AtomicU64,
+    auth_lock: AsyncMutex<OAuthSession>,
 }
 
 impl OAuthTransport {
@@ -642,8 +641,7 @@ impl OAuthTransport {
             stateless: AtomicBool::new(false),
             sink: Mutex::new(None),
             started: AtomicBool::new(false),
-            auth_lock: AsyncMutex::new(()),
-            auth_generation: AtomicU64::new(0),
+            auth_lock: AsyncMutex::new(OAuthSession::default()),
         }
     }
 
@@ -654,8 +652,9 @@ impl OAuthTransport {
                 McpError::new(format!("MCP OAuth credential read failed: {error}"))
             })?;
         if let Some(OAuthTokens { access_token, .. }) = tokens {
-            let access_token = runtime_oauth_access_token_to_header_host(&access_token)?;
-            replace_bearer_header(&mut headers, &access_token);
+            let header = runtime_oauth_access_token_to_header_host(&access_token)?;
+            self.auth_lock.lock().await.bearer = Some(access_token);
+            replace_bearer_header(&mut headers, &header);
         }
         let transport: Arc<dyn Transport> = match self.kind {
             RemoteTransportKind::Http => {
@@ -695,62 +694,100 @@ impl OAuthTransport {
         .map_err(|error| McpError::new(format!("MCP OAuth authorization failed: {error}")))
     }
 
-    async fn retry_after_auth<T, F, Fut>(
-        &self,
-        observed_generation: u64,
-        operation: F,
-    ) -> Result<T, TransportSendError>
-    where
-        F: FnOnce(Arc<dyn Transport>) -> Fut,
-        Fut: std::future::Future<Output = Result<T, TransportSendError>>,
-    {
-        let guard = self.auth_lock.lock().await;
-        let transport = self
-            .inner
-            .lock()
-            .await
-            .clone()
-            .ok_or_else(|| McpError::new("OAuth transport is not started"))?;
-        if self.auth_generation.load(Ordering::SeqCst) == observed_generation {
-            match self.authenticate_after_unauthorized().await? {
-                AuthResult::Redirect => {
-                    return Err(McpError::with_code("MCP authorization required", 401).into());
-                }
-                AuthResult::Authorized => {}
+    async fn recover_bearer(&self, rejected: Option<&RuntimeString>) -> McpResult<RuntimeString> {
+        if let Some(token) = rejected {
+            if let Some(tokens) = self
+                .provider
+                .refresh_rejected(token)
+                .await
+                .map_err(|_| McpError::new("MCP OAuth refresh failed; retry later"))?
+            {
+                return Ok(tokens.access_token);
             }
-            let access_token = self
+        }
+        match self.authenticate_after_unauthorized().await? {
+            AuthResult::Redirect => Err(McpError::with_code("MCP authorization required", 401)),
+            AuthResult::Authorized => self
                 .provider
                 .tokens()
                 .await
-                .map_err(|error| {
-                    McpError::new(format!(
-                        "MCP OAuth credential read after refresh failed: {error}"
-                    ))
-                })?
+                .map_err(|_| McpError::new("MCP OAuth credential read failed"))?
                 .map(|tokens| tokens.access_token)
-                .ok_or_else(|| {
-                    McpError::new("MCP OAuth refresh returned no usable access token")
-                })?;
-            let access_token = runtime_oauth_access_token_to_header_host(&access_token)?;
-            if access_token.trim().is_empty() {
-                return Err(
-                    McpError::new("MCP OAuth refresh returned no usable access token").into(),
-                );
-            }
-            if !transport.replace_bearer_token(access_token) {
-                return Err(
-                    McpError::new("MCP OAuth transport cannot update its bearer in place").into(),
-                );
-            }
-            self.auth_generation.fetch_add(1, Ordering::SeqCst);
+                .ok_or_else(|| McpError::new("MCP OAuth refresh returned no access token")),
         }
-        drop(guard);
-        operation(transport).await
+    }
+
+    /// Only credential work is serialized. No lock spans a server operation.
+    async fn prepare_send(
+        &self,
+        transport: &dyn Transport,
+        rejected_generation: Option<u64>,
+    ) -> McpResult<u64> {
+        let mut session = self.auth_lock.lock().await;
+        if let Some((failed_at, error)) = &session.failure {
+            if failed_at.elapsed() < std::time::Duration::from_secs(1) {
+                return Err(error.clone());
+            }
+            session.failure = None;
+        }
+        let next = match rejected_generation {
+            Some(generation) if generation != session.generation => return Ok(session.generation),
+            Some(_) => self.recover_bearer(session.bearer.as_ref()).await,
+            None => match self.provider.tokens().await {
+                Ok(Some(tokens)) if session.bearer.as_ref() == Some(&tokens.access_token) => {
+                    return Ok(session.generation)
+                }
+                Ok(Some(tokens)) => Ok(tokens.access_token),
+                Ok(None) if session.bearer.is_none() => return Ok(session.generation),
+                Ok(None) => Err(McpError::with_code("MCP authorization required", 401)),
+                Err(_) => Err(McpError::new(
+                    "MCP OAuth credential refresh failed; retry later",
+                )),
+            },
+        };
+        let token = next.inspect_err(|error| {
+            session.failure = Some((std::time::Instant::now(), error.clone()));
+        })?;
+        let header = runtime_oauth_access_token_to_header_host(&token)?;
+        if header.trim().is_empty() || !transport.replace_bearer_token(header) {
+            return Err(McpError::new(
+                "MCP OAuth transport cannot install the refreshed bearer",
+            ));
+        }
+        session.bearer = Some(token);
+        session.generation += 1;
+        Ok(session.generation)
     }
 }
 
+#[derive(Default)]
+struct OAuthSession {
+    bearer: Option<RuntimeString>,
+    generation: u64,
+    failure: Option<(std::time::Instant, McpError)>,
+}
+
+fn can_replay_after_auth(message: &RuntimeJson) -> bool {
+    is_rpc_request(message)
+        && message
+            .get("method")
+            .and_then(RuntimeJson::as_str)
+            .is_some_and(|method| {
+                [
+                    "initialize",
+                    "ping",
+                    "tools/list",
+                    "resources/list",
+                    "resources/templates/list",
+                    "prompts/list",
+                ]
+                .iter()
+                .any(|name| method == *name)
+            })
+}
+
 fn is_auth_error(error: &McpError) -> bool {
-    matches!(error.code, Some(401 | 403))
+    error.http_status == Some(401)
 }
 
 #[async_trait]
@@ -768,21 +805,15 @@ impl Transport for OAuthTransport {
                 Ok(())
             }
             Err(error) if is_auth_error(&error) => {
-                let _guard = self.auth_lock.lock().await;
-                match self.authenticate_after_unauthorized().await? {
-                    AuthResult::Redirect => {
-                        Err(McpError::with_code("MCP authorization required", 401))
-                    }
-                    AuthResult::Authorized => {
-                        let sink = self
-                            .sink
-                            .lock()
-                            .unwrap()
-                            .clone()
-                            .ok_or_else(|| McpError::new("OAuth transport is not started"))?;
-                        self.install_fresh_inner(sink).await.map(|_| ())
-                    }
-                }
+                let rejected = self.auth_lock.lock().await.bearer.clone();
+                self.recover_bearer(rejected.as_ref()).await?;
+                let sink = self
+                    .sink
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .ok_or_else(|| McpError::new("OAuth transport is not started"))?;
+                self.install_fresh_inner(sink).await.map(|_| ())
             }
             Err(error) => Err(error),
         }
@@ -803,28 +834,29 @@ impl Transport for OAuthTransport {
         message: RuntimeJson,
         extra_headers: Option<&HashMap<String, String>>,
     ) -> Result<(), TransportSendError> {
-        let auth_generation = self.auth_generation.load(Ordering::SeqCst);
         let transport = self
             .inner
             .lock()
             .await
             .clone()
             .ok_or_else(|| McpError::new("OAuth transport is not started"))?;
+        let generation = self.prepare_send(transport.as_ref(), None).await?;
         match transport
             .send_classified_with_headers(message.clone(), extra_headers)
             .await
         {
-            Ok(()) => Ok(()),
             Err(error) if is_auth_error(&error.error) => {
-                let extra_owned = extra_headers.cloned();
-                self.retry_after_auth(auth_generation, move |transport| async move {
-                    transport
-                        .send_classified_with_headers(message, extra_owned.as_ref())
-                        .await
-                })
-                .await
+                self.prepare_send(transport.as_ref(), Some(generation))
+                    .await?;
+                // A tool invocation or reply may have had effects before the rejection.
+                if !can_replay_after_auth(&message) {
+                    return Err(error);
+                }
+                transport
+                    .send_classified_with_headers(message, extra_headers)
+                    .await
             }
-            Err(error) => Err(error),
+            result => result,
         }
     }
 

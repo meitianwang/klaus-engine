@@ -21,6 +21,7 @@ struct CountingTool {
     concurrency_safe: bool,
     calls: Arc<AtomicUsize>,
     started_during_stream: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
+    completes_wait: Option<Arc<AtomicBool>>,
 }
 
 impl CountingTool {
@@ -32,6 +33,7 @@ impl CountingTool {
             concurrency_safe: true,
             calls,
             started_during_stream: None,
+            completes_wait: None,
         })
     }
 
@@ -48,6 +50,7 @@ impl CountingTool {
             concurrency_safe: true,
             calls,
             started_during_stream: Some((stream_finished, prestarted_flag)),
+            completes_wait: None,
         })
     }
 
@@ -59,6 +62,7 @@ impl CountingTool {
             concurrency_safe: false,
             calls,
             started_during_stream: None,
+            completes_wait: None,
         })
     }
 }
@@ -96,6 +100,10 @@ impl Tool for CountingTool {
         _on_progress: Option<ToolProgress>,
     ) -> Result<ToolResult, ToolError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(finished) = &self.completes_wait {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            finished.store(true, Ordering::SeqCst);
+        }
         if let Some((stream_finished, prestarted_flag)) = &self.started_during_stream {
             if !stream_finished.load(Ordering::SeqCst) {
                 prestarted_flag.store(true, Ordering::SeqCst);
@@ -523,6 +531,106 @@ async fn blocking_request_user_input_blocks_streaming_prestart_and_skips_sibling
             .expect("paired tool result");
         assert!(!res.is_error);
         assert!(res.skipped);
+    }
+}
+
+#[tokio::test]
+async fn deep_tool_input_is_paired_but_never_executed() {
+    let read_count = Arc::new(AtomicUsize::new(0));
+    let write_count = Arc::new(AtomicUsize::new(0));
+    let tools = vec![
+        CountingTool::read_only("inspect", read_count.clone()),
+        CountingTool::mutating("change", write_count.clone()),
+    ];
+    let step = AtomicUsize::new(0);
+    let deps = deps_with(Box::new(move |_, _| {
+        let mut events = vec![ev::message_start(None)];
+        if step.fetch_add(1, Ordering::SeqCst) == 0 {
+            for (id, name, depth) in [
+                ("valid", "inspect", 63),
+                ("early", "inspect", 64),
+                ("late", "change", 137),
+            ] {
+                let input = format!(r#"{{"items":{}1{}}}"#, "[".repeat(depth), "]".repeat(depth));
+                events.extend(stream_tool_call(id, name, &input));
+            }
+            events.push(ev::stop(Some(ModelStopReason::ToolUse), None));
+        } else {
+            events.extend([ev::text("Done"), ev::stop(None, None)]);
+        }
+        Box::pin(futures::stream::iter(events))
+    }));
+    let persisted = Arc::new(Mutex::new(Vec::new()));
+    let saved = persisted.clone();
+    let mut params = mk_params(vec![user_msg("inspect")], tools);
+    params.on_message = Some(immediate_message_observer(move |m| {
+        saved.lock().unwrap().push(m)
+    }));
+    let _: Vec<_> = query(params, deps).collect().await;
+    assert_eq!(read_count.load(Ordering::SeqCst), 1);
+    assert_eq!(write_count.load(Ordering::SeqCst), 0);
+    let history = persisted.lock().unwrap();
+    for id in ["early", "late"] {
+        let results: Vec<_> = history
+            .iter()
+            .filter_map(|m| match m {
+                Message::ToolResult(r) if r.tool_use_id == id => Some(r),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_error && tool_result_text(results[0]).contains("nesting"));
+    }
+}
+
+#[tokio::test]
+async fn waits_hold_later_reads_without_skipping_them() {
+    for wait in [
+        "sleep",
+        "mcp__example__browser_wait_for",
+        "mcp__example__job_wait",
+    ] {
+        let finished = Arc::new(AtomicBool::new(false));
+        let early = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tools = vec![
+            Arc::new(CountingTool {
+                name: wait,
+                schema: empty_schema(),
+                read_only: true,
+                concurrency_safe: true,
+                calls: Arc::default(),
+                started_during_stream: None,
+                completes_wait: Some(finished.clone()),
+            }) as Arc<dyn Tool>,
+            CountingTool::read_only_observing_stream(
+                "read_after",
+                calls.clone(),
+                finished.clone(),
+                early.clone(),
+            ),
+        ];
+        let step = AtomicUsize::new(0);
+        let deps = deps_with(Box::new(move |_, _| {
+            if step.fetch_add(1, Ordering::SeqCst) != 0 {
+                return Box::pin(futures::stream::iter(vec![
+                    ev::message_start(None),
+                    ev::text("Done"),
+                    ev::stop(None, None),
+                ]));
+            }
+            Box::pin(async_stream::stream! {
+                yield ev::message_start(None);
+                for event in stream_tool_call("a", wait, "{}") {yield event;}
+                for event in stream_tool_call("b", "read_after", "{}") {yield event;}
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                yield ev::stop(Some(ModelStopReason::ToolUse),None);
+            })
+        }));
+        let params = mk_params(vec![user_msg("wait then read")], tools);
+        let _: Vec<_> = query(params, deps).collect().await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{wait}");
+        assert!(!early.load(Ordering::SeqCst), "{wait}");
     }
 }
 

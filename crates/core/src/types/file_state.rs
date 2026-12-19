@@ -13,6 +13,9 @@ pub enum Encoding {
     Utf8,
     /// utf16le — for a BOM'd file, preserved on overwrite.
     Utf16Le,
+    /// A full inspection saw an incomplete final unit. A deliberate full rewrite
+    /// may repair it only if this otherwise invisible byte still matches.
+    Utf16LeWithTrailingByte(u8),
 }
 
 /// A tracked file's last-seen state.

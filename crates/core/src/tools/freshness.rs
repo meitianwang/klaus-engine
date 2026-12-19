@@ -34,31 +34,32 @@ pub const STALE_MESSAGE: &str = "File has been modified since read, either by th
 ///
 /// - Not fully read (no captured content, or a content baseline the model only
 ///   saw a processed view of) → [`NOT_READ_MESSAGE`].
-/// - On-disk mtime later than the recorded baseline → [`STALE_MESSAGE`], UNLESS
-///   `disk_content` is supplied and still matches the recorded full content
-///   (the content fallback that prevents mtime-only false positives).
+/// - Supplied disk content must always match. Without it, a later mtime
+///   blocks early, before opening the file for writing.
 pub fn check_read_before_write(
     abs: &RuntimePath,
     st_mtime_ms: f64,
     file_state: &dyn FileStateCache,
     disk_content: Option<&RuntimeString>,
 ) -> Option<&'static str> {
-    let entry = match file_state.get(abs) {
+    check_write_snapshot(file_state.get(abs).as_ref(), st_mtime_ms, disk_content)
+}
+
+pub(crate) fn check_write_snapshot(
+    baseline: Option<&crate::types::file_state::FileStateEntry>,
+    st_mtime_ms: f64,
+    disk_content: Option<&RuntimeString>,
+) -> Option<&'static str> {
+    let entry = match baseline {
         // A partial-view baseline holds raw disk bytes the model never saw in
         // full, so it cannot stand in for the read this guard demands.
         Some(e) if e.content.is_some() && !e.partial_view => e,
         _ => return Some(NOT_READ_MESSAGE),
     };
-    // Floor both sides to whole ms to avoid sub-ms jitter.
-    if st_mtime_ms.floor() > entry.mtime_ms.floor() {
-        if let Some(disk) = disk_content {
-            if entry.content.as_ref() == Some(disk) {
-                return None; // content fallback: mtime moved but content identical
-            }
-        }
-        return Some(STALE_MESSAGE);
+    if let Some(disk) = disk_content {
+        return (entry.content.as_ref() != Some(disk)).then_some(STALE_MESSAGE);
     }
-    None
+    (st_mtime_ms.floor() > entry.mtime_ms.floor()).then_some(STALE_MESSAGE)
 }
 
 /// The stale-write guard for the string-replacing tools. Returns a blocking
@@ -67,7 +68,7 @@ pub fn check_read_before_write(
 /// Never reports "not read": these tools resolve `oldString` against
 /// `disk_content`, the text they just read, so a file with no baseline cannot be
 /// clobbered by them. It reports [`STALE_MESSAGE`] when the agent DID capture a
-/// full baseline, the on-disk mtime is later, and the content really differs —
+/// full baseline and the content really differs —
 /// the model is reasoning about a version that no longer exists, so it is sent
 /// back to read again. A baseline without content (a ranged or truncated read)
 /// holds nothing to compare against and proceeds. A partial-view baseline holds
@@ -75,17 +76,13 @@ pub fn check_read_before_write(
 /// as any other full baseline.
 pub fn check_stale_write(
     abs: &RuntimePath,
-    st_mtime_ms: f64,
+    _st_mtime_ms: f64,
     file_state: &dyn FileStateCache,
     disk_content: &RuntimeString,
 ) -> Option<&'static str> {
     let entry = file_state.get(abs)?;
     let baseline = entry.content?;
-    // Floor both sides to whole ms to avoid sub-ms jitter.
-    if st_mtime_ms.floor() > entry.mtime_ms.floor() && &baseline != disk_content {
-        return Some(STALE_MESSAGE);
-    }
-    None
+    (&baseline != disk_content).then_some(STALE_MESSAGE)
 }
 
 /// Command-text prefilter for the post-command stale-read sweep: only a

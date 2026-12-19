@@ -965,7 +965,7 @@ impl AnthropicProvider {
                 }
             }
         }
-        let params = build_params_with_media_limits(
+        let (params, _) = build_params_with_media_limits(
             &req,
             req.output_schema.is_some(),
             false,
@@ -1123,7 +1123,7 @@ impl ModelProvider for AnthropicProvider {
         let cache_scope_enabled = self.cache_scope_enabled_for(&wire_caps);
         request.wire_caps = Some(wire_caps);
         let output_mode = self.structured_output_mode(&request);
-        let mut params = build_params_with_media_limits(
+        let (mut params, _) = build_params_with_media_limits(
             &request,
             request.output_schema.is_some(),
             cache_scope_enabled,
@@ -1421,7 +1421,7 @@ impl ModelProvider for AnthropicProvider {
                 ),
                 _ => (metadata_user_id.clone(), affinity_session_id.clone()),
             };
-            let params = match build_params_with_media_limits(
+            let (params, media_trimmed) = match build_params_with_media_limits(
                 &effective_req, structured, cache_scope_enabled, defer_loading_supported,
                 tool_change_mode, output_mode,
                 require_claude_code_identity, image_limits, media_budget,
@@ -1607,6 +1607,8 @@ impl ModelProvider for AnthropicProvider {
                 api_key_scheme,
                 custom_headers,
                 body: Mutex::new(body),
+                media_trimmed,
+                signature_repaired: std::sync::atomic::AtomicBool::new(false),
                 media_repair: Mutex::new(MediaRepairState::default()),
                 media_repair_observer: crate::context::media_budget::media_repair_observer(),
                 request_attempt: AtomicU32::new(0),
@@ -2499,7 +2501,7 @@ fn rebuild_subscription_attempt_payload(
             }
             None => Cow::Borrowed(&iso.req),
         };
-    let params = build_params_with_media_limits(
+    let (params, _) = build_params_with_media_limits(
         &effective_req,
         iso.structured,
         iso.cache_scope_enabled,
@@ -2601,6 +2603,71 @@ fn ensure_attempt_subscription_isolated(
     Ok(())
 }
 
+/// Only a pre-stream rejection may change replay. Neither persisted history
+/// nor the account ownership ledger is modified by this request-local repair.
+fn repair_trimmed_signatures(body: &mut Value, raw: &RawProviderError) -> bool {
+    if raw.status != Some(400) {
+        return false;
+    }
+    let prefix_error = [
+        raw.code.as_deref(),
+        raw.error_type.as_deref(),
+        raw.body_type.as_deref(),
+        raw.inner_type.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|code| code.eq_ignore_ascii_case("anthropic-thinking-prefix-mismatch"));
+    let message = raw.message.to_ascii_lowercase();
+    let signature_error = message.contains("signature")
+        && [
+            "invalid",
+            "mismatch",
+            "does not match",
+            "verification failed",
+        ]
+        .iter()
+        .any(|phrase| message.contains(phrase));
+    let thinking_error = message.contains("thinking")
+        && (message.contains("binding mismatch")
+            || message.contains("prefix mismatch")
+            || message.contains("anthropic-thinking-prefix-mismatch")
+            || message.contains("cannot be modified")
+            || signature_error);
+    if !prefix_error && !thinking_error {
+        return false;
+    }
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    messages.retain_mut(|message| {
+        if message
+            .get("role")
+            .and_then(Value::as_str)
+            .is_none_or(|role| role != "assistant")
+        {
+            return true;
+        }
+        let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            return true;
+        };
+        let before = blocks.len();
+        blocks.retain(|block| {
+            !block
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| {
+                    kind == "redacted_thinking"
+                        || (kind == "thinking" && block.get("signature").is_some())
+                })
+        });
+        changed |= blocks.len() != before;
+        before == 0 || !blocks.is_empty()
+    });
+    changed
+}
+
 fn is_foreign_signature_rejection(status: Option<u16>, message: &str) -> bool {
     if status != Some(400) {
         return false;
@@ -2676,6 +2743,8 @@ struct AttemptCtx {
     api_key_scheme: ApiKeyScheme,
     custom_headers: Vec<(String, String)>,
     body: Mutex<Value>,
+    media_trimmed: bool,
+    signature_repaired: std::sync::atomic::AtomicBool,
     media_repair: Mutex<MediaRepairState>,
     media_repair_observer: Option<Arc<std::sync::atomic::AtomicBool>>,
     request_attempt: AtomicU32,
@@ -2935,7 +3004,19 @@ async fn attempt_with_media_remediation(
                     continue;
                 }
             }
-            if !signal.is_cancelled() && remediate_cold_foreign_signature_rejection(ctx, raw) {
+            if ctx.media_trimmed
+                && !signal.is_cancelled()
+                && !ctx.signature_repaired.load(Ordering::Relaxed)
+                && repair_trimmed_signatures(&mut ctx.body.lock_recover(), raw)
+            {
+                ctx.signature_repaired.store(true, Ordering::Relaxed);
+                crate::observability::provider_timing::note_stream_liveness();
+                continue;
+            }
+            if !ctx.signature_repaired.load(Ordering::Relaxed)
+                && !signal.is_cancelled()
+                && remediate_cold_foreign_signature_rejection(ctx, raw)
+            {
                 tracing::warn!(
                     "Retrying subscription request with isolated conversation state after foreign signature rejection"
                 );
@@ -4159,6 +4240,7 @@ fn build_params(
         MediaBudget::for_anthropic(true, None),
     )
     .expect("request assembly fixture must contain valid image payloads")
+    .0
 }
 
 #[derive(Clone, Copy)]
@@ -4179,9 +4261,17 @@ fn build_params_with_media_limits(
     require_claude_code_identity: bool,
     image_limits: ImageLimits,
     media_budget: MediaBudget,
-) -> Result<Map, ImagePayloadError> {
-    let mut system: Vec<Value> = req
+) -> Result<(Map, bool), ImagePayloadError> {
+    // Cache breakpoints must use the same indexes as the emitted system blocks.
+    let system_parts: Vec<_> = req
         .system
+        .iter()
+        .filter(|part| {
+            !char::decode_utf16(part.text.as_utf16().iter().copied())
+                .all(|c| c.is_ok_and(char::is_whitespace))
+        })
+        .collect();
+    let mut system: Vec<Value> = system_parts
         .iter()
         .map(|p| vobj(vec![("type", vs("text")), ("text", vs(p.text.clone()))]))
         .collect();
@@ -4319,7 +4409,12 @@ fn build_params_with_media_limits(
     // The final per-image ceiling precedes aggregate shedding. Otherwise an
     // invalid historical image could be silently discarded instead of refused.
     validate_final_images(&messages, image_limits.max_base64_chars)?;
+    let mut media_trimmed = req
+        .wire_caps
+        .as_ref()
+        .is_some_and(|caps| caps.media_trimmed);
     if let std::borrow::Cow::Owned(trimmed) = trim_media(&messages, media_budget) {
+        media_trimmed = true;
         messages = trimmed;
     }
 
@@ -4404,7 +4499,7 @@ fn build_params_with_media_limits(
         .unwrap_or(true);
     let ttl = ttl_1h_supported && req.cache_ttl == Some(CacheTtl::OneHour);
     apply_cache_breakpoints_with_options(
-        &req.system,
+        &system_parts,
         &mut system,
         &mut tools,
         &mut messages,
@@ -4506,7 +4601,7 @@ fn build_params_with_media_limits(
     if let Some(tc) = tool_choice {
         map.insert("tool_choice", tc);
     }
-    Ok(map)
+    Ok((map, media_trimmed))
 }
 
 fn effective_effort_level(
@@ -4718,7 +4813,7 @@ enum CacheTarget {
 /// `scope:'global'` parts reserves one always-kept breakpoint.
 #[allow(clippy::too_many_arguments)]
 fn apply_cache_breakpoints_with_options(
-    parts: &[SystemPromptPart],
+    parts: &[&SystemPromptPart],
     system: &mut [Value],
     tools: &mut [Value],
     messages: &mut [Value],
@@ -6063,7 +6158,19 @@ fn map_block(b: &ContentBlock, tools: &[ToolSpec]) -> Vec<Value> {
             ("type", vs("tool_use")),
             ("id", vs(tu.id.clone())),
             ("name", vs(tu.name.clone())),
-            ("input", objectified_tool_input(&tu.input, tools)),
+            // Old persisted calls may predate dispatch validation. Only project
+            // their historical input; preserve the original call ID and result.
+            (
+                "input",
+                if super::util::tool_input_too_deep(&tu.input) {
+                    vobj(vec![(
+                        "_omitted",
+                        vs("Historical tool input exceeded the nesting limit"),
+                    )])
+                } else {
+                    objectified_tool_input(&tu.input, tools)
+                },
+            ),
         ])],
         ContentBlock::ToolResult(tr) => {
             let content: Vec<Value> = tr.content.iter().map(map_output_block).collect();
@@ -6667,7 +6774,7 @@ mod tests {
     }
 
     fn inline_build(req: &ModelRequest) -> Value {
-        let params = build_params_with_media_limits(
+        let (params, _) = build_params_with_media_limits(
             req,
             false,
             false,
@@ -6901,7 +7008,7 @@ mod tests {
     }
 
     fn reference_build(req: &ModelRequest) -> Value {
-        let params = build_params_with_media_limits(
+        let (params, _) = build_params_with_media_limits(
             req,
             false,
             false,
@@ -7448,7 +7555,7 @@ mod tests {
     fn matrix_params(provider: &AnthropicProvider, req: &ModelRequest) -> Value {
         let defer = provider.native_deferred_tools_enabled(&req.model, req.native_deferred_tools);
         let mode = provider.tool_change_mode(&req.model, req);
-        let params = build_params_with_media_limits(
+        let (params, _) = build_params_with_media_limits(
             req,
             false,
             false,
@@ -7883,7 +7990,7 @@ mod tests {
         let req = matrix_request("claude-sonnet-5-5", false);
         let defer = provider.native_deferred_tools_enabled(&req.model, None);
         assert!(defer);
-        let params = build_params_with_media_limits(
+        let (params, _) = build_params_with_media_limits(
             &req,
             false,
             false,
@@ -8388,7 +8495,7 @@ mod tests {
     }
 
     fn deferred_wire_tools(req: &ModelRequest, structured: bool, supported: bool) -> Vec<Value> {
-        let params = build_params_with_media_limits(
+        let (params, _) = build_params_with_media_limits(
             req,
             structured,
             false,
@@ -9039,6 +9146,74 @@ mod tests {
             ),
             stop,
         )
+    }
+
+    #[test]
+    fn blank_system_parts_do_not_shift_cache_targets() {
+        let mut req = base_req();
+        let mut blank = req.system[0].clone();
+        blank.text = " \t\n\u{3000}".into();
+        blank.cacheable = Some(true);
+        req.system.insert(0, blank);
+        let params = build_params(&req, false, false, false, false);
+        let blocks = params.get("system").unwrap().as_array().unwrap();
+        assert_eq!(blocks.len(), req.system.len() - 1);
+        assert_eq!(blocks[0].get("text"), Some(&vs("You are helpful.")));
+        req.system.truncate(1);
+        let only_blank = build_params(&req, false, false, false, false);
+        assert!(only_blank
+            .get("system")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn signature_repair_needs_an_explicit_rejection_and_preserves_pairs() {
+        let mut body = exact_json!({"messages":[
+            {"role":"assistant","content":[{"type":"thinking","signature":"signed"},{"type":"redacted_thinking","data":"opaque"},{"type":"text","text":"kept"},{"type":"tool_use","id":"call"}]},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"call","content":"result"}]}
+        ]});
+        let mut error = RawProviderError {
+            status: Some(400),
+            message: "invalid parameter".into(),
+            ..Default::default()
+        };
+        let original = body.clone();
+        assert!(!repair_trimmed_signatures(&mut body, &error));
+        assert_eq!(body, original);
+        for rejection in [
+            RawProviderError {
+                status: Some(400),
+                message: "anthropic-thinking-prefix-mismatch".into(),
+                ..Default::default()
+            },
+            raw_from_http(
+                400,
+                r#"{"error":{"code":"anthropic-thinking-prefix-mismatch","message":"invalid request"}}"#,
+                HashMap::new(),
+            ),
+        ] {
+            assert!(repair_trimmed_signatures(&mut original.clone(), &rejection));
+            assert!(!repair_trimmed_signatures(
+                &mut original.clone(),
+                &RawProviderError {
+                    status: Some(503),
+                    ..rejection
+                }
+            ));
+        }
+        error.message = "thinking block prefix mismatch".into();
+        assert!(repair_trimmed_signatures(&mut body, &error));
+        assert!(!repair_trimmed_signatures(&mut body, &error));
+        assert_eq!(
+            body,
+            exact_json!({"messages":[
+                {"role":"assistant","content":[{"type":"text","text":"kept"},{"type":"tool_use","id":"call"}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"call","content":"result"}]}
+            ]})
+        );
     }
 
     #[test]
@@ -10143,7 +10318,7 @@ mod tests {
             removed: vec![],
         }];
 
-        let body = build_params_with_media_limits(
+        let (body, _) = build_params_with_media_limits(
             &req,
             false,
             true,

@@ -179,6 +179,68 @@ pub async fn write_text_file(
     Ok(canonical)
 }
 
+/// Recheck the snapshot after any async admission steps. Compare and write on
+/// one handle so a concurrent pathname replacement cannot redirect the write.
+/// None means the file changed, including a newly occupied creation target.
+pub(crate) async fn write_verified_text(
+    path: &Path,
+    expected: Option<&RuntimeString>,
+    trailing_byte: Option<u8>,
+    content: &RuntimeString,
+    encoding: Encoding,
+    line_endings: LineEndings,
+) -> io::Result<Option<(RuntimeString, std::fs::Metadata)>> {
+    let path = path.to_owned();
+    let expected = expected.cloned();
+    let content = content.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .write(true)
+            .read(expected.is_some())
+            .create_new(expected.is_none());
+        let mut file = match options.open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if let Some(expected) = expected {
+            if !matches_text_snapshot(&mut file, &expected, encoding, trailing_byte)? {
+                return Ok(None);
+            }
+        }
+        let written = write_text_file_to_file(&mut file, &content, encoding, line_endings)?;
+        Ok(Some((written, file.metadata()?)))
+    })
+    .await?
+}
+
+pub(crate) fn matches_text_snapshot(
+    file: &mut std::fs::File,
+    expected: &RuntimeString,
+    encoding: Encoding,
+    trailing_byte: Option<u8>,
+) -> io::Result<bool> {
+    // Bound a re-read even if the file grew after admission. One LF can
+    // represent four bytes of UTF-16LE CRLF.
+    let limit = (expected.len_utf16() as u64)
+        .saturating_mul(4)
+        .saturating_add(4);
+    file.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Ok(false);
+    }
+    let current = decode_text_buffer(&bytes);
+    let tail = if current.encoding == Encoding::Utf16Le && !bytes.len().is_multiple_of(2) {
+        bytes.last().copied()
+    } else {
+        None
+    };
+    Ok(current.encoding == encoding && current.content == *expected && tail == trailing_byte)
+}
+
 /// Handle-owned equivalent of [`write_text_file`]. The caller must retain and
 /// join the blocking owner that holds `file`; opening `/dev/fd/N` or
 /// `/proc/self/fd/N` from a detachable `tokio::fs` task would let cancellation

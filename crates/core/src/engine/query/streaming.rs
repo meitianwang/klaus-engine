@@ -1121,6 +1121,7 @@ async fn stream_and_dispatch_inner(
                         name,
                         raw_input: RuntimeString::default(),
                         parsed_input: None,
+                        input_too_deep: false,
                         thought_signature: thought_signature.filter(|s| !s.is_empty()),
                         tool_kind,
                         input_format: input_format.unwrap_or(ToolInputFormat::Json),
@@ -1228,6 +1229,9 @@ async fn stream_and_dispatch_inner(
                 }
             }
             ModelStreamEvent::ToolUseInputDelta { id, partial_json } => {
+                if resolved_calls.contains_key(&id) {
+                    continue;
+                }
                 if let Some(p) = partial.get_mut(&id) {
                     p.raw_input = p.raw_input.concat(&partial_json);
                     p.parsed_input = None;
@@ -1240,8 +1244,8 @@ async fn stream_and_dispatch_inner(
                 if resolved_calls.contains_key(&id) {
                     continue;
                 }
-                let blocked_by_prior_question =
-                    has_prior_blocking_question_tool(&assembly, &partial, profile, &id);
+                let blocked_by_prior_barrier =
+                    has_prior_prestart_barrier(&assembly, &partial, profile, &id);
                 if let Some(p) = partial.get_mut(&id) {
                     p.finalize_input();
                     let mut call = ResolvedToolCall::new(p.to_tool_use_block(&id), profile.clone());
@@ -1280,8 +1284,9 @@ async fn stream_and_dispatch_inner(
                             ld.observe_tool_call();
                         }
                         if let Some(tool) = tool {
-                            if !blocked_by_prior_question
+                            if !blocked_by_prior_barrier
                                 && !is_blocking_question_tool(&call.internal_name)
+                                && !crate::tools::is_wait_tool(&call.internal_name)
                                 && p.arguments_are_parseable()
                                 && !call.not_loaded
                                 && tool.mcp_server().is_none()
@@ -1543,8 +1548,9 @@ async fn stream_and_dispatch_inner(
                 }));
             }
             Assembly::Tool { id } => {
-                if let Some(p) = partial.get(&id) {
+                if let Some(p) = partial.get_mut(&id) {
                     if !resolved_calls.contains_key(&id) {
+                        p.finalize_input();
                         let mut call =
                             ResolvedToolCall::new(p.to_tool_use_block(&id), profile.clone());
                         let tools = shared.tools.lock_recover().clone();
@@ -1930,8 +1936,15 @@ async fn stream_and_dispatch_inner(
             (Some(_), 0) => vec![tool_over_limit_halve_text()],
             _ => Vec::new(),
         };
-        tool_results
-            .push(truncated_call_result(call, shared, dropped_base_message.clone(), &extra).await);
+        let reason = if partial
+            .get(&call.visible.id)
+            .is_some_and(|p| p.input_too_deep)
+        {
+            RuntimeString::from("The tool did not run. Its JSON arguments exceeded the nesting limit of 64. Submit a shallower input.")
+        } else {
+            dropped_base_message.clone()
+        };
+        tool_results.push(truncated_call_result(call, shared, reason, &extra).await);
     }
     if calls.is_empty() {
         messages.extend(tool_results.iter().cloned().map(Message::ToolResult));
@@ -1996,10 +2009,8 @@ async fn stream_and_dispatch_inner(
     }
 }
 
-/// Returns true when an earlier tool block in the same assistant response
-/// resolves to a blocking question tool (`ask_user` or `request_user_input`),
-/// which acts as a streaming prestart barrier for all later siblings.
-fn has_prior_blocking_question_tool(
+/// Check stream order even when an earlier block has not finished parsing.
+fn has_prior_prestart_barrier(
     assembly: &[Assembly],
     partial: &HashMap<RuntimeString, PartialTool>,
     profile: &ProviderBehaviorProfile,
@@ -2014,7 +2025,9 @@ fn has_prior_blocking_question_tool(
         }
         if let Some(prior) = partial.get(id) {
             let internal_name = resolve_internal_tool_name(&prior.name, profile);
-            if is_blocking_question_tool(&internal_name) {
+            if is_blocking_question_tool(&internal_name)
+                || crate::tools::is_wait_tool(&internal_name)
+            {
                 return true;
             }
         }

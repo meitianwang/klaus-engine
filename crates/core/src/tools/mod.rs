@@ -21,3 +21,12 @@ pub mod subagent_stream;
 pub mod tool_schema;
 
 pub mod builtins;
+
+/// Waiting is read-only but orders the observations that follow it.
+pub(crate) fn is_wait_tool(name: &crate::runtime_values::RuntimeString) -> bool {
+    name == "sleep"
+        || name == "wait_for"
+        || name == "wait"
+        || name.ends_with("_wait_for")
+        || name.ends_with("_wait")
+}

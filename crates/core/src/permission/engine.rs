@@ -965,6 +965,12 @@ impl StaticPermissionEngine {
         ask_rules: &[PermissionRule],
         ctx: &ToolContext,
     ) -> PermissionDecision {
+        if crate::permission::bash::decision::find_prunes_and_deletes(command) {
+            return PermissionDecision::Deny {
+                message: "Refusing find with both -prune and -delete: depth-first deletion can include files in excluded directories. List the intended targets first.".into(),
+                reason: PermissionReason::SafetyCheck,
+            };
+        }
         let result = evaluate_bash_command(
             command,
             &BashRuleSets {
@@ -1570,6 +1576,56 @@ mod ignored_allow_prefix_tests {
                 engine.evaluate(tool.as_ref(), &command, &ctx).await,
                 PermissionDecision::Allow { .. }
             ));
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_prune_and_delete_on_the_same_find_even_with_a_grant() {
+        let mut config = default_config();
+        config.allow = vec!["Bash".into()];
+        let engine = StaticPermissionEngine::new(&config);
+        let tool = create_bash_tool();
+        let mut ctx = make_ctx("/tmp/klaus-find-policy");
+        for mode in [
+            None,
+            Some(SandboxMode::DangerFullAccess),
+            Some(SandboxMode::WorkspaceWrite),
+        ] {
+            ctx.sandbox_mode = mode;
+            for command in [
+                "find . -name cache -prune -o -delete",
+                "echo ok && /usr/bin/find . '-delete' -o -prune",
+                "env LANG=C find . -prune -delete",
+                "timeout 5 find . -delete -prune",
+            ] {
+                assert!(
+                    matches!(
+                        engine
+                            .evaluate(tool.as_ref(), &input("command", command), &ctx)
+                            .await,
+                        PermissionDecision::Deny { .. }
+                    ),
+                    "{command}"
+                );
+            }
+        }
+        ctx.sandbox_mode = Some(SandboxMode::DangerFullAccess);
+        for command in [
+            "find . -prune -print",
+            "find . -name '-delete' -prune",
+            "echo 'find . -prune -delete'",
+            "find . -prune && find . -delete",
+            "find . -prune # -delete",
+        ] {
+            assert!(
+                matches!(
+                    engine
+                        .evaluate(tool.as_ref(), &input("command", command), &ctx)
+                        .await,
+                    PermissionDecision::Allow { .. }
+                ),
+                "{command}"
+            );
         }
     }
 

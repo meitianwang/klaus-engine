@@ -83,6 +83,52 @@ static GIT_INTERNAL: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     ]
 });
 
+/// A delete action implies depth-first traversal, which disables pruning.
+/// Match actions on the same invocation, not filenames, quoted text or siblings.
+pub(crate) fn find_prunes_and_deletes(command: &str) -> bool {
+    use crate::permission::bash::match_rule::strip_all_leading_env_vars;
+    use crate::permission::shell_quote::{parse_with_env, ParseEntry};
+    if !command.contains("find") {
+        return false;
+    }
+    split_bash_command(command).into_iter().any(|part| {
+        let stripped = strip_safe_wrappers(&strip_all_leading_env_vars(&part, None));
+        let Ok(tokens) = parse_with_env(&stripped, &|name| Some(format!("${name}"))) else {
+            return false;
+        };
+        let mut words = tokens.iter().filter_map(|entry| match entry {
+            ParseEntry::Word(word) | ParseEntry::Glob(word) => Some(word.as_str()),
+            _ => None,
+        });
+        for word in words.by_ref() {
+            match word.rsplit('/').next() {
+                Some("find" | "gfind") => break,
+                Some("env" | "command" | "sudo" | "exec" | "--" | "!") => continue,
+                _ if word.contains('=') || word.starts_with('-') => continue,
+                _ => return false,
+            }
+        }
+        let mut prune = false;
+        let mut delete = false;
+        while let Some(word) = words.next() {
+            match word {
+                "-prune" => prune = true,
+                "-delete" => delete = true,
+                "-name" | "-iname" | "-path" | "-ipath" | "-regex" | "-iregex" | "-lname"
+                | "-ilname" | "-wholename" | "-iwholename" | "-printf" | "-fprint" | "-fprint0"
+                | "-newer" | "-f" => {
+                    words.next();
+                }
+                "-exec" | "-execdir" | "-ok" | "-okdir" => {
+                    words.find(|arg| matches!(*arg, ";" | "+"));
+                }
+                _ => {}
+            }
+        }
+        prune && delete
+    })
+}
+
 pub fn evaluate_bash_command(
     command: &str,
     rules: &BashRuleSets,
