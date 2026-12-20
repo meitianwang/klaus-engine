@@ -10,6 +10,9 @@
 //! - The file header records what broke, the one-line root cause, and the
 //!   fixing commit / work item for traceability.
 
+#[path = "regressions/r20261220_plugin_archive_windows_path_validation.rs"]
+mod r20261220_plugin_archive_windows_path_validation;
+
 #[path = "regressions/r20261218_worktree_mount_guard.rs"]
 mod r20261218_worktree_mount_guard;
 
