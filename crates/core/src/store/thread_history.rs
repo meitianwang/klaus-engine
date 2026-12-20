@@ -321,15 +321,27 @@ fn is_edit_tool_name(name: &str) -> bool {
 }
 
 fn pool_content_inline_images(row: &mut RuntimeJson, media_dir: &Path) {
-    let Some(content) = row.get_mut("content").and_then(RuntimeJson::as_array_mut) else {
-        return;
-    };
-    for block in content {
-        if block
+    if let Some(content) = row.get_mut("content").and_then(RuntimeJson::as_array_mut) {
+        pool_inline_media_blocks_in_slice(content, media_dir);
+    }
+    if let Some(extra) = row
+        .get_mut("extraUserBlocks")
+        .and_then(RuntimeJson::as_array_mut)
+    {
+        pool_inline_media_blocks_in_slice(extra, media_dir);
+    }
+}
+
+fn pool_inline_media_blocks_in_slice(blocks: &mut [RuntimeJson], media_dir: &Path) {
+    for block in blocks {
+        let kind = block
             .get("type")
             .and_then(RuntimeJson::as_string)
-            .is_none_or(|kind| kind != "image")
-        {
+            .and_then(|value| value.try_to_utf8().ok());
+        let Some(kind) = kind.as_deref() else {
+            continue;
+        };
+        if !matches!(kind, "image" | "document" | "media") {
             continue;
         }
         if block
@@ -352,18 +364,60 @@ fn pool_content_inline_images(row: &mut RuntimeJson, media_dir: &Path) {
         }
         let declared_mime = block
             .get("mimeType")
+            .or_else(|| block.get("mime_type"))
             .and_then(RuntimeJson::as_string)
             .and_then(|mime| mime.try_to_utf8().ok());
-        let Some(pooled) =
-            media_pool::pool_base64_image_in(media_dir, &base64, declared_mime.as_deref())
-        else {
-            continue;
-        };
-        let mut reference = RuntimeObject::new();
-        reference.insert("type", RuntimeJson::String("image".into()));
-        reference.insert("path", RuntimeJson::String(pooled.path.into()));
-        reference.insert("mimeType", RuntimeJson::String(pooled.mime_type.into()));
-        *block = RuntimeJson::Object(reference);
+        match kind {
+            "image" => {
+                let Some(pooled) =
+                    media_pool::pool_base64_image_in(media_dir, &base64, declared_mime.as_deref())
+                else {
+                    continue;
+                };
+                let mut reference = RuntimeObject::new();
+                reference.insert("type", RuntimeJson::String("image".into()));
+                reference.insert("path", RuntimeJson::String(pooled.path.into()));
+                reference.insert("mimeType", RuntimeJson::String(pooled.mime_type.into()));
+                *block = RuntimeJson::Object(reference);
+            }
+            "document" => {
+                let Some(pooled) = media_pool::pool_base64_document_in(
+                    media_dir,
+                    &base64,
+                    declared_mime.as_deref(),
+                ) else {
+                    continue;
+                };
+                let filename = block.get("filename").filter(|v| !v.is_null()).cloned();
+                let mut reference = RuntimeObject::new();
+                reference.insert("type", RuntimeJson::String("document".into()));
+                reference.insert("path", RuntimeJson::String(pooled.path.into()));
+                reference.insert("mimeType", RuntimeJson::String(pooled.mime_type.into()));
+                if let Some(filename) = filename {
+                    reference.insert("filename", filename);
+                }
+                *block = RuntimeJson::Object(reference);
+            }
+            "media" => {
+                let Some(pooled) = media_pool::pool_base64_native_media_in(
+                    media_dir,
+                    &base64,
+                    declared_mime.as_deref(),
+                ) else {
+                    continue;
+                };
+                let filename = block.get("filename").filter(|v| !v.is_null()).cloned();
+                let mut reference = RuntimeObject::new();
+                reference.insert("type", RuntimeJson::String("media".into()));
+                reference.insert("path", RuntimeJson::String(pooled.path.into()));
+                reference.insert("mimeType", RuntimeJson::String(pooled.mime_type.into()));
+                if let Some(filename) = filename {
+                    reference.insert("filename", filename);
+                }
+                *block = RuntimeJson::Object(reference);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1126,5 +1180,88 @@ mod tests {
             .get("dataUrl")
             .is_none());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn display_bounding_pools_large_documents_native_media_and_extra_user_blocks() {
+        use base64::Engine as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw_mp4 = Vec::with_capacity(64 * 1024);
+        raw_mp4.extend_from_slice(b"\x00\x00\x00\x18ftypmp42");
+        raw_mp4.resize(64 * 1024, 0x33);
+        let large_mp4 = base64::engine::general_purpose::STANDARD.encode(&raw_mp4);
+
+        let mut raw_pdf = Vec::with_capacity(64 * 1024);
+        raw_pdf.extend_from_slice(b"%PDF-1.7\n");
+        raw_pdf.resize(64 * 1024, 0x25);
+        let large_pdf = base64::engine::general_purpose::STANDARD.encode(&raw_pdf);
+
+        let user_source = serde_json::json!({
+            "type": "user",
+            "uuid": "u-media",
+            "content": [
+                { "type": "text", "text": "Review clip" },
+                { "type": "media", "mimeType": "video/mp4", "filename": "clip.mp4", "base64": large_mp4 },
+                { "type": "document", "mimeType": "application/pdf", "filename": "spec.pdf", "base64": large_pdf }
+            ]
+        })
+        .to_string();
+        let mut user_row = runtime_json::parse(&user_source.into()).unwrap();
+        bound_history_row_for_display_in(&mut user_row, dir.path());
+
+        let media_block = &user_row["content"][1];
+        let media_path = media_block["path"]
+            .as_string()
+            .unwrap()
+            .try_to_utf8()
+            .unwrap();
+        assert!(media_path.ends_with(".mp4"));
+        assert!(Path::new(&media_path).is_file());
+        assert_eq!(media_block["mimeType"].as_string().unwrap(), "video/mp4");
+        assert_eq!(media_block["filename"].as_string().unwrap(), "clip.mp4");
+        assert!(media_block.get("base64").is_none());
+
+        let doc_block = &user_row["content"][2];
+        let doc_path = doc_block["path"]
+            .as_string()
+            .unwrap()
+            .try_to_utf8()
+            .unwrap();
+        assert!(doc_path.ends_with(".pdf"));
+        assert!(Path::new(&doc_path).is_file());
+        assert_eq!(
+            doc_block["mimeType"].as_string().unwrap(),
+            "application/pdf"
+        );
+        assert_eq!(doc_block["filename"].as_string().unwrap(), "spec.pdf");
+        assert!(doc_block.get("base64").is_none());
+
+        let tool_pdf_source = serde_json::json!({
+            "type": "tool_result",
+            "uuid": "r-pdf",
+            "toolUseId": "c-read",
+            "isError": false,
+            "content": [{ "type": "text", "text": "Read PDF" }],
+            "extraUserBlocks": [
+                { "type": "document", "mimeType": "application/pdf", "filename": "spec.pdf", "base64": large_pdf }
+            ]
+        })
+        .to_string();
+        let mut tool_pdf_row = runtime_json::parse(&tool_pdf_source.into()).unwrap();
+        bound_history_row_for_display_in(&mut tool_pdf_row, dir.path());
+        assert_eq!(
+            tool_pdf_row["extraUserBlocks"][0]["path"]
+                .as_string()
+                .unwrap(),
+            doc_path.as_str()
+        );
+        assert_eq!(
+            tool_pdf_row["extraUserBlocks"][0]["filename"]
+                .as_string()
+                .unwrap(),
+            "spec.pdf"
+        );
+        assert!(tool_pdf_row["extraUserBlocks"][0].get("base64").is_none());
     }
 }

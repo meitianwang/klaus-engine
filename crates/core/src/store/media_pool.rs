@@ -1,9 +1,9 @@
 //! Content-addressed shared media pool for display-time history projection.
 //!
-//! Inline base64 image payloads without a surviving file on disk are stored
-//! once under `<config_home>/media/<sha256-16hex>.<ext>` so paged history reads
-//! pass compact file references instead of repeating multi-megabyte base64
-//! strings across IPC frames.
+//! Inline base64 image, document, audio, and video payloads without a surviving
+//! file on disk are stored once under `<config_home>/media/<sha256-16hex>.<ext>`
+//! so paged history reads pass compact file references instead of repeating
+//! multi-megabyte base64 strings across IPC frames.
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -17,6 +17,13 @@ use std::path::Path;
 pub struct PooledImage {
     pub path: String,
     pub mime_type: &'static str,
+}
+
+/// A pooled document, audio, or video file stored in the shared media directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PooledMedia {
+    pub path: String,
+    pub mime_type: String,
 }
 
 /// Map a declared image MIME type to its canonical extension and normalized MIME.
@@ -59,6 +66,111 @@ pub fn resolve_image_mime_and_ext(
     declared_mime
         .and_then(image_mime_and_ext)
         .or_else(|| sniff_image_mime(bytes))
+}
+
+/// Map a declared document MIME type to its canonical MIME and extension.
+pub fn document_mime_and_ext(mime: &str) -> Option<(&'static str, &'static str)> {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "application/pdf" => Some(("application/pdf", "pdf")),
+        _ => None,
+    }
+}
+
+/// Sniff supported document formats from leading magic bytes.
+pub fn sniff_document_mime(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.starts_with(b"%PDF-") {
+        return Some(("application/pdf", "pdf"));
+    }
+    None
+}
+
+/// Resolve a document's canonical MIME and extension from declared type or magic bytes.
+pub fn resolve_document_mime_and_ext(
+    declared_mime: Option<&str>,
+    bytes: &[u8],
+) -> Option<(&'static str, &'static str)> {
+    declared_mime
+        .and_then(document_mime_and_ext)
+        .or_else(|| sniff_document_mime(bytes))
+}
+
+fn canonical_audio_video_ext(lowered_mime: &str) -> Option<&'static str> {
+    match lowered_mime {
+        "video/mp4" => Some("mp4"),
+        "video/webm" => Some("webm"),
+        "video/quicktime" => Some("mov"),
+        "video/x-m4v" => Some("m4v"),
+        "audio/mpeg" => Some("mp3"),
+        "audio/wav" => Some("wav"),
+        "audio/mp4" => Some("m4a"),
+        "audio/aac" => Some("aac"),
+        "audio/flac" => Some("flac"),
+        "audio/ogg" => Some("ogg"),
+        "audio/opus" => Some("opus"),
+        _ => None,
+    }
+}
+
+fn is_valid_native_media_mime(lowered_mime: &str) -> bool {
+    if matches!(
+        lowered_mime,
+        "video/audio/s16le"
+            | "video/audio/wav"
+            | "video/videoframe/jpeg2000"
+            | "video/text/timestamp"
+    ) {
+        return true;
+    }
+    let rest = lowered_mime
+        .strip_prefix("audio/")
+        .or_else(|| lowered_mime.strip_prefix("video/"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let (subtype, params) = match rest.split_once(';') {
+        Some((sub, tail)) => (sub, Some(tail)),
+        None => (rest, None),
+    };
+    if subtype.is_empty()
+        || !subtype.bytes().all(|b| {
+            b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || matches!(
+                    b,
+                    b'!' | b'#' | b'$' | b'&' | b'^' | b'_' | b'.' | b'+' | b'-'
+                )
+        })
+    {
+        return false;
+    }
+    params.is_none_or(|tail| !tail.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')))
+}
+
+/// Resolve the pooled file extension for a declared native audio or video MIME
+/// while preserving the caller's exact MIME string (including codec parameters).
+pub fn resolve_native_media_mime_and_ext(declared_mime: &str) -> Option<(String, &'static str)> {
+    let trimmed = declared_mime.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if let Some(ext) = canonical_audio_video_ext(&lowered) {
+        return Some((trimmed.to_owned(), ext));
+    }
+    if !is_valid_native_media_mime(&lowered) {
+        return None;
+    }
+    let base = lowered.split(';').next().unwrap_or(lowered.as_str());
+    let ext = canonical_audio_video_ext(base)
+        .or(match base {
+            "audio/webm" => Some("webm"),
+            "audio/mp3" => Some("mp3"),
+            "audio/m4a" => Some("m4a"),
+            "audio/wave" | "audio/x-wav" | "audio/vnd.wave" => Some("wav"),
+            _ => None,
+        })
+        .unwrap_or("bin");
+    Some((trimmed.to_owned(), ext))
 }
 
 /// Parse a `data:[<mime>];base64,<payload>` URL into its optional MIME and base64 body.
@@ -116,6 +228,35 @@ pub fn pool_data_url_image_in(dir: &Path, data_url: &str) -> Option<PooledImage>
     pool_base64_image_in(dir, payload, declared)
 }
 
+/// Store a base64 document (such as a native PDF) in an explicit media pool directory.
+pub fn pool_base64_document_in(
+    dir: &Path,
+    encoded: &str,
+    declared_mime: Option<&str>,
+) -> Option<PooledMedia> {
+    let bytes = decode_base64_payload(encoded)?;
+    let (canonical_mime, ext) = resolve_document_mime_and_ext(declared_mime, &bytes)?;
+    let mime_type = declared_mime
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && document_mime_and_ext(m).is_some())
+        .unwrap_or(canonical_mime)
+        .to_owned();
+    let path = write_pooled_bytes_in(dir, &bytes, ext)?;
+    Some(PooledMedia { path, mime_type })
+}
+
+/// Store a base64 native audio or video payload in an explicit media pool directory.
+pub fn pool_base64_native_media_in(
+    dir: &Path,
+    encoded: &str,
+    declared_mime: Option<&str>,
+) -> Option<PooledMedia> {
+    let (mime_type, ext) = resolve_native_media_mime_and_ext(declared_mime?)?;
+    let bytes = decode_base64_payload(encoded)?;
+    let path = write_pooled_bytes_in(dir, &bytes, ext)?;
+    Some(PooledMedia { path, mime_type })
+}
+
 /// Atomically store image bytes under `<dir>/<sha256-16hex>.<ext>` and return the path.
 /// Existing files at the content-addressed destination are reused without rewriting.
 pub fn pool_bytes_in(dir: &Path, bytes: &[u8], declared_mime: Option<&str>) -> Option<PooledImage> {
@@ -123,6 +264,14 @@ pub fn pool_bytes_in(dir: &Path, bytes: &[u8], declared_mime: Option<&str>) -> O
         return None;
     }
     let (mime_type, ext) = resolve_image_mime_and_ext(declared_mime, bytes)?;
+    let path = write_pooled_bytes_in(dir, bytes, ext)?;
+    Some(PooledImage { path, mime_type })
+}
+
+fn write_pooled_bytes_in(dir: &Path, bytes: &[u8], ext: &str) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
     let digest = Sha256::digest(bytes);
     let mut hex = String::with_capacity(16);
     for byte in &digest[..8] {
@@ -131,10 +280,7 @@ pub fn pool_bytes_in(dir: &Path, bytes: &[u8], declared_mime: Option<&str>) -> O
     }
     let target = dir.join(format!("{hex}.{ext}"));
     if target.is_file() {
-        return Some(PooledImage {
-            path: target.to_string_lossy().into_owned(),
-            mime_type,
-        });
+        return Some(target.to_string_lossy().into_owned());
     }
     ensure_pool_dir(dir).ok()?;
     let tmp_name = format!(".{}.tmp", uuid::Uuid::new_v4());
@@ -162,10 +308,7 @@ pub fn pool_bytes_in(dir: &Path, bytes: &[u8], declared_mime: Option<&str>) -> O
             return None;
         }
     }
-    Some(PooledImage {
-        path: target.to_string_lossy().into_owned(),
-        mime_type,
-    })
+    Some(target.to_string_lossy().into_owned())
 }
 
 fn ensure_pool_dir(dir: &Path) -> std::io::Result<()> {
@@ -232,5 +375,48 @@ mod tests {
         assert_eq!(pooled.mime_type, "image/jpeg");
         assert!(pooled.path.ends_with(".jpg"));
         assert_eq!(fs::read(&pooled.path).unwrap(), jpeg_bytes);
+    }
+
+    #[test]
+    fn pools_documents_and_native_audio_video_with_exact_mime_preservation() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let pdf_bytes = b"%PDF-1.7\nsynthetic document payload";
+        let pdf_b64 = STANDARD.encode(pdf_bytes);
+        let doc = pool_base64_document_in(dir.path(), &pdf_b64, Some("application/pdf")).unwrap();
+        assert_eq!(doc.mime_type, "application/pdf");
+        assert!(doc.path.ends_with(".pdf"));
+        assert_eq!(fs::read(&doc.path).unwrap(), pdf_bytes);
+        let sniffed_doc = pool_base64_document_in(dir.path(), &pdf_b64, None).unwrap();
+        assert_eq!(sniffed_doc.path, doc.path);
+
+        let mp4_bytes = b"\x00\x00\x00\x18ftypmp42synthetic video";
+        let mp4_b64 = STANDARD.encode(mp4_bytes);
+        let video = pool_base64_native_media_in(dir.path(), &mp4_b64, Some("video/mp4")).unwrap();
+        assert_eq!(video.mime_type, "video/mp4");
+        assert!(video.path.ends_with(".mp4"));
+        assert_eq!(fs::read(&video.path).unwrap(), mp4_bytes);
+
+        let codec_audio = pool_base64_native_media_in(
+            dir.path(),
+            &STANDARD.encode(b"opus-webm-stream"),
+            Some("audio/webm;codecs=opus"),
+        )
+        .unwrap();
+        assert_eq!(codec_audio.mime_type, "audio/webm;codecs=opus");
+        assert!(codec_audio.path.ends_with(".webm"));
+
+        let opaque_media = pool_base64_native_media_in(
+            dir.path(),
+            &STANDARD.encode(b"pcm16le-frames"),
+            Some("video/audio/s16le"),
+        )
+        .unwrap();
+        assert_eq!(opaque_media.mime_type, "video/audio/s16le");
+        assert!(opaque_media.path.ends_with(".bin"));
+
+        assert!(pool_base64_native_media_in(dir.path(), &mp4_b64, Some("audio/*")).is_none());
+        assert!(pool_base64_native_media_in(dir.path(), &mp4_b64, Some("text/plain")).is_none());
+        assert!(pool_base64_native_media_in(dir.path(), &mp4_b64, None).is_none());
     }
 }

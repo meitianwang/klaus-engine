@@ -480,6 +480,106 @@ async fn unindexed_history_fallback_enforces_page_byte_guard() {
     client.close().await;
 }
 
+#[tokio::test]
+async fn paged_history_pools_oversized_native_video_and_pdf_messages_below_page_guard() {
+    use base64::Engine as _;
+
+    let _lock = HISTORY_CONFIG_LOCK.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let _config_guard = HistoryConfigGuard::new(dir.path());
+
+    // ~14.25 MiB raw MP4 -> ~19.0 MiB base64 (> 16 MiB MAX_DECODED_ITEMS_PAGE_BYTES).
+    let mut raw_mp4 = vec![0x4D; 14_250_000];
+    raw_mp4[..12].copy_from_slice(b"\x00\x00\x00\x18ftypmp42");
+    let huge_mp4_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_mp4);
+    assert!(huge_mp4_b64.len() > 18 * 1024 * 1024);
+
+    let mut raw_pdf = Vec::with_capacity(96 * 1024);
+    raw_pdf.extend_from_slice(b"%PDF-1.7\n");
+    raw_pdf.resize(96 * 1024, 0x25);
+    let large_pdf_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_pdf);
+
+    let rows = vec![
+        json!({"kind":"session_meta","schemaVersion":2,"meta":{"id":"media-bounded","createdAt":1700000000000i64,"cwd":"/tmp","model":"fixture-model","title":"Media Bounded"}}),
+        json!({"kind":"turn_context","ctx":{"cwd":"/tmp","model":"fixture-model","permissionMode":"default","turnId":"t-media","startedAtMs":1700000000100i64}}),
+        json!({"kind":"message","message":{"type":"user","uuid":"u-video","content":[
+            {"type":"text","text":"Check clip"},
+            {"type":"media","mimeType":"video/mp4","filename":"demo.mp4","base64":huge_mp4_b64}
+        ]}}),
+        json!({"kind":"message","message":{"type":"system","uuid":"sys-display","subtype":"user_display","text":"{\"messageUuid\":\"u-video\",\"localRender\":{\"displayText\":\"Check clip\",\"attachments\":[{\"type\":\"file\",\"name\":\"demo.mp4\",\"path\":\"/tmp/demo.mp4\",\"mimeType\":\"video/mp4\"}]}}"}}),
+        json!({"kind":"message","message":{"type":"assistant","uuid":"a-read","model":"fixture-model","content":[{"type":"tool_use","id":"call-pdf","name":"Read","input":{"path":"/tmp/report.pdf"}}]}}),
+        json!({"kind":"message","message":{"type":"tool_result","uuid":"r-pdf","toolUseId":"call-pdf","isError":false,"content":[{"type":"text","text":"Loaded PDF"}],"extraUserBlocks":[{"type":"document","mimeType":"application/pdf","filename":"report.pdf","base64":large_pdf_b64}]}}),
+        json!({"kind":"message","message":{"type":"assistant","uuid":"a-final","model":"fixture-model","content":[{"type":"text","text":"Reviewed video and PDF."}]}}),
+    ];
+    let rollout_path = dir.path().join("1700000000000-media-bounded.jsonl");
+    write_rows(&rollout_path, &rows);
+    let file_len_before = std::fs::metadata(&rollout_path).unwrap().len();
+    assert!(file_len_before > 18 * 1024 * 1024);
+
+    let mut client = read_only_client(dir.path(), Arc::new(AtomicUsize::new(0)));
+    client.initialize().await;
+
+    for view in ["full", "summary"] {
+        let reply = read(
+            &mut client,
+            960,
+            "engine/readThreadHistory",
+            json!({"threadId":"media-bounded","limit":5,"itemsView":view,"sortDirection":"desc"}),
+        )
+        .await;
+        assert!(reply.get("error").is_none(), "view={view}: {reply}");
+        let history = reply["result"]["history"].as_array().unwrap();
+        let media_block = &history[0]["content"][1];
+        let media_path = media_block["path"].as_str().unwrap();
+        assert!(media_path.ends_with(".mp4"), "{media_block}");
+        assert!(std::path::Path::new(media_path).is_file());
+        assert_eq!(media_block["mimeType"], "video/mp4");
+        assert_eq!(media_block["filename"], "demo.mp4");
+        assert!(media_block.get("base64").is_none());
+    }
+
+    let items_reply = read(
+        &mut client,
+        961,
+        "engine/readThreadItems",
+        json!({"threadId":"media-bounded","turnId":"t-media","limit":10}),
+    )
+    .await;
+    assert!(items_reply.get("error").is_none(), "{items_reply}");
+    let item_rows = items_reply["result"]["history"].as_array().unwrap();
+    let tool_pdf_row = item_rows
+        .iter()
+        .find(|row| row["uuid"] == "r-pdf")
+        .expect("tool_result row r-pdf");
+    let pdf_block = &tool_pdf_row["extraUserBlocks"][0];
+    let pdf_path = pdf_block["path"].as_str().unwrap();
+    assert!(pdf_path.ends_with(".pdf"), "{pdf_block}");
+    assert!(std::path::Path::new(pdf_path).is_file());
+    assert_eq!(pdf_block["filename"], "report.pdf");
+    assert!(pdf_block.get("base64").is_none());
+
+    assert_eq!(
+        std::fs::metadata(&rollout_path).unwrap().len(),
+        file_len_before
+    );
+    let store = JsonlSessionStore::new(JsonlSessionStoreOptions {
+        dir: Some(dir.path().to_string_lossy().into_owned()),
+        archive_dir: None,
+    });
+    let resumed = store.resume("media-bounded").await.unwrap();
+    let resumed_user_json = klaus_agent_core::runtime_values::runtime_json::stringify(
+        &klaus_agent_core::runtime_values::runtime_codec::encode_value(&resumed.messages[0])
+            .unwrap(),
+    )
+    .try_to_utf8()
+    .unwrap();
+    assert!(
+        resumed_user_json.len() > 17 * 1024 * 1024,
+        "model resume context retains the complete inline video payload"
+    );
+    client.close().await;
+}
+
 fn write_rows(path: &std::path::Path, rows: &[Value]) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     for row in rows {
