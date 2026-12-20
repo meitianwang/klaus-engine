@@ -21,6 +21,7 @@ use std::path::Path;
 
 /// The same refusal budget used by the message-page facade.
 pub const MAX_ITEMS_PAGE_BYTES: u64 = 16 * 1024 * 1024;
+const CURRENT_SCHEMA_VERSION: i64 = 10;
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -133,76 +134,142 @@ impl TurnIndexDb {
         }
         conn.pragma_update(None, "synchronous", "FULL")
             .map_err(sql_error)?;
-        let version: i64 = conn
+        let mut version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(sql_error)?;
+        if version < CURRENT_SCHEMA_VERSION {
+            // Established readers skip schema upgrades without taking any lock.
+            // When an upgrade is needed, serialize on the writer lease and re-read
+            // `user_version` so concurrent readers wait cleanly instead of racing
+            // into `BEGIN IMMEDIATE` and hitting `SQLITE_BUSY`.
+            let lease_file = lock.try_clone()?;
+            fs2::FileExt::lock_exclusive(&lease_file)?;
+            let _lease = ProjectionLease(lease_file);
+            version = conn
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .map_err(sql_error)?;
+            if version < CURRENT_SCHEMA_VERSION {
+                Self::upgrade_schema(&conn, version)?;
+            }
+        }
+        Ok(Self { conn, _lock: lock })
+    }
+
+    fn with_immediate_tx<T>(
+        conn: &Connection,
+        run: impl FnOnce(&Connection) -> io::Result<T>,
+    ) -> io::Result<T> {
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(sql_error)?;
+        match run(conn) {
+            Ok(value) => match conn.execute_batch("COMMIT") {
+                Ok(()) => Ok(value),
+                Err(error) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    Err(sql_error(error))
+                }
+            },
+            Err(error) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(error)
+            }
+        }
+    }
+
+    fn upgrade_schema(conn: &Connection, mut version: i64) -> io::Result<()> {
         if version < 4 {
             // Upgrade derived caches without changing the source rollout. Established
             // readers skip DDL so a live projection transaction cannot block opening.
-            conn.execute_batch("BEGIN IMMEDIATE").map_err(sql_error)?;
-            conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS page_epochs_v1 (thread TEXT PRIMARY KEY, epoch TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS page_threads_v2 (
-                id TEXT PRIMARY KEY, path TEXT NOT NULL, indexed_len INTEGER NOT NULL,
-                stamp INTEGER NOT NULL, newline INTEGER NOT NULL,
-                record_count INTEGER NOT NULL, turn_count INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS page_turns_v2 (
-                thread TEXT NOT NULL, id TEXT NOT NULL, offset INTEGER NOT NULL,
-                PRIMARY KEY(thread,id)
-             );
-             CREATE INDEX IF NOT EXISTS page_turn_order_v2 ON page_turns_v2(thread,offset);
-             CREATE TABLE IF NOT EXISTS page_records_v2 (
-                thread TEXT NOT NULL, offset INTEGER NOT NULL, len INTEGER NOT NULL,
-                position INTEGER NOT NULL, turn TEXT NOT NULL, kind TEXT NOT NULL,
-                message_id TEXT, message_type TEXT, tool TEXT, event TEXT, event_turn TEXT,
-                boundary INTEGER, retained INTEGER NOT NULL DEFAULT 1,
-                PRIMARY KEY(thread,offset)
-             );
-             CREATE INDEX IF NOT EXISTS page_record_turn_v2 ON page_records_v2(thread,turn,retained,offset);
-             CREATE INDEX IF NOT EXISTS page_record_message_v2 ON page_records_v2(thread,turn,message_id,retained);
-             CREATE INDEX IF NOT EXISTS page_record_position_v2 ON page_records_v2(thread,retained,position);
-             CREATE INDEX IF NOT EXISTS page_record_eventturn_v2 ON page_records_v2(thread,event_turn,retained);
-             CREATE INDEX IF NOT EXISTS page_record_output_v2 ON page_records_v2(thread,tool,event,retained,offset);"
-        ).map_err(sql_error)?;
-            projection::create_schema(&conn)?;
-            conn.pragma_update(None, "user_version", 4)
+            Self::with_immediate_tx(conn, |conn| {
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS page_epochs_v1 (thread TEXT PRIMARY KEY, epoch TEXT NOT NULL);
+                     CREATE TABLE IF NOT EXISTS page_threads_v2 (
+                        id TEXT PRIMARY KEY, path TEXT NOT NULL, indexed_len INTEGER NOT NULL,
+                        stamp INTEGER NOT NULL, newline INTEGER NOT NULL,
+                        record_count INTEGER NOT NULL, turn_count INTEGER NOT NULL
+                     );
+                     CREATE TABLE IF NOT EXISTS page_turns_v2 (
+                        thread TEXT NOT NULL, id TEXT NOT NULL, offset INTEGER NOT NULL,
+                        PRIMARY KEY(thread,id)
+                     );
+                     CREATE INDEX IF NOT EXISTS page_turn_order_v2 ON page_turns_v2(thread,offset);
+                     CREATE TABLE IF NOT EXISTS page_records_v2 (
+                        thread TEXT NOT NULL, offset INTEGER NOT NULL, len INTEGER NOT NULL,
+                        position INTEGER NOT NULL, turn TEXT NOT NULL, kind TEXT NOT NULL,
+                        message_id TEXT, message_type TEXT, tool TEXT, event TEXT, event_turn TEXT,
+                        boundary INTEGER, retained INTEGER NOT NULL DEFAULT 1,
+                        PRIMARY KEY(thread,offset)
+                     );
+                     CREATE INDEX IF NOT EXISTS page_record_turn_v2 ON page_records_v2(thread,turn,retained,offset);
+                     CREATE INDEX IF NOT EXISTS page_record_message_v2 ON page_records_v2(thread,turn,message_id,retained);
+                     CREATE INDEX IF NOT EXISTS page_record_position_v2 ON page_records_v2(thread,retained,position);
+                     CREATE INDEX IF NOT EXISTS page_record_eventturn_v2 ON page_records_v2(thread,event_turn,retained);
+                     CREATE INDEX IF NOT EXISTS page_record_output_v2 ON page_records_v2(thread,tool,event,retained,offset);",
+                )
                 .map_err(sql_error)?;
-            conn.execute_batch("COMMIT").map_err(sql_error)?;
+                projection::create_schema(conn)?;
+                conn.pragma_update(None, "user_version", 4)
+                    .map_err(sql_error)
+            })?;
+            version = 4;
         }
         if version < 5 {
-            presentation::upgrade(&conn)?;
+            presentation::upgrade(conn)?;
+            version = 5;
         }
         if version < 6 {
-            conn.execute_batch("CREATE INDEX IF NOT EXISTS history_turn_order ON history_turn_projection(thread,ordinal); PRAGMA user_version=6;").map_err(sql_error)?;
+            Self::with_immediate_tx(conn, |conn| {
+                conn.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS history_turn_order ON history_turn_projection(thread,ordinal);
+                     PRAGMA user_version=6;",
+                )
+                .map_err(sql_error)
+            })?;
+            version = 6;
         }
         if version < 7 {
-            conn.execute_batch(                "BEGIN IMMEDIATE;
-                 CREATE TABLE IF NOT EXISTS history_side_task_state (
-                    thread TEXT PRIMARY KEY, prefix_open INTEGER NOT NULL
-                 );
-                 CREATE TEMP TABLE IF NOT EXISTS _stale_preamble_threads AS
-                    SELECT DISTINCT thread FROM page_turns_v2 WHERE id LIKE '%-preamble';
-                 DELETE FROM history_item_chunks WHERE thread IN (SELECT thread FROM _stale_preamble_threads);
-                 DELETE FROM history_turn_projection WHERE thread IN (SELECT thread FROM _stale_preamble_threads);
-                 DELETE FROM history_projection_state WHERE thread IN (SELECT thread FROM _stale_preamble_threads);
-                 DELETE FROM history_rollout_ordinals WHERE thread IN (SELECT thread FROM _stale_preamble_threads);
-                 DELETE FROM history_goal_projection WHERE thread IN (SELECT thread FROM _stale_preamble_threads);
-                 DELETE FROM history_control_projection WHERE thread IN (SELECT thread FROM _stale_preamble_threads);
-                 DELETE FROM history_message_turns WHERE thread IN (SELECT thread FROM _stale_preamble_threads);
-                 DELETE FROM history_items WHERE thread IN (SELECT thread FROM _stale_preamble_threads);
-                 DELETE FROM history_user_presentations WHERE thread IN (SELECT thread FROM _stale_preamble_threads);
-                 DELETE FROM history_presentation_backfill WHERE thread IN (SELECT thread FROM _stale_preamble_threads);
-                 DELETE FROM history_legacy_imports WHERE thread IN (SELECT thread FROM _stale_preamble_threads);
-                 DELETE FROM page_records_v2 WHERE thread IN (SELECT thread FROM _stale_preamble_threads);
-                 DELETE FROM page_turns_v2 WHERE thread IN (SELECT thread FROM _stale_preamble_threads);
-                 DELETE FROM page_threads_v2 WHERE id IN (SELECT thread FROM _stale_preamble_threads);
-                 DELETE FROM page_epochs_v1 WHERE thread IN (SELECT thread FROM _stale_preamble_threads);
-                 DROP TABLE _stale_preamble_threads;
-                 PRAGMA user_version=7;
-                 COMMIT;",
-            )
-            .map_err(sql_error)?;
+            let stale_threads: Vec<String> = conn
+                .prepare("SELECT DISTINCT thread FROM page_turns_v2 WHERE id LIKE '%-preamble'")
+                .map_err(sql_error)?
+                .query_map([], |row| row.get(0))
+                .map_err(sql_error)?
+                .collect::<Result<_, _>>()
+                .map_err(sql_error)?;
+            Self::with_immediate_tx(conn, |conn| {
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS history_side_task_state (
+                        thread TEXT PRIMARY KEY, prefix_open INTEGER NOT NULL
+                     );",
+                )
+                .map_err(sql_error)?;
+                for thread in &stale_threads {
+                    for (table, key) in [
+                        ("history_item_chunks", "thread"),
+                        ("history_turn_projection", "thread"),
+                        ("history_projection_state", "thread"),
+                        ("history_rollout_ordinals", "thread"),
+                        ("history_goal_projection", "thread"),
+                        ("history_control_projection", "thread"),
+                        ("history_message_turns", "thread"),
+                        ("history_items", "thread"),
+                        ("history_user_presentations", "thread"),
+                        ("history_presentation_backfill", "thread"),
+                        ("history_legacy_imports", "thread"),
+                        ("page_records_v2", "thread"),
+                        ("page_turns_v2", "thread"),
+                        ("page_threads_v2", "id"),
+                        ("page_epochs_v1", "thread"),
+                    ] {
+                        conn.execute(
+                            &format!("DELETE FROM {table} WHERE {key}=?1"),
+                            params![thread],
+                        )
+                        .map_err(sql_error)?;
+                    }
+                }
+                conn.pragma_update(None, "user_version", 7)
+                    .map_err(sql_error)
+            })?;
+            version = 7;
         }
         if version < 8 {
             // The revision token lives on the projection checkpoint row. Old rows
@@ -215,47 +282,98 @@ impl TurnIndexDb {
                 .map_err(sql_error)?
                 .collect::<Result<_, _>>()
                 .map_err(sql_error)?;
-            conn.execute_batch("BEGIN IMMEDIATE").map_err(sql_error)?;
-            if !columns.iter().any(|name| name == "items_revision") {
-                conn.execute_batch(
-                    "ALTER TABLE history_projection_state ADD COLUMN items_revision TEXT",
-                )
-                .map_err(sql_error)?;
-            }
-            if !columns.iter().any(|name| name == "items_revision_offset") {
-                conn.execute_batch(
-                    "ALTER TABLE history_projection_state ADD COLUMN items_revision_offset INTEGER",
-                )
-                .map_err(sql_error)?;
-            }
-            conn.execute_batch("PRAGMA user_version=8; COMMIT;")
-                .map_err(sql_error)?;
+            Self::with_immediate_tx(conn, |conn| {
+                if !columns.iter().any(|name| name == "items_revision") {
+                    conn.execute_batch(
+                        "ALTER TABLE history_projection_state ADD COLUMN items_revision TEXT",
+                    )
+                    .map_err(sql_error)?;
+                }
+                if !columns.iter().any(|name| name == "items_revision_offset") {
+                    conn.execute_batch(
+                        "ALTER TABLE history_projection_state ADD COLUMN items_revision_offset INTEGER",
+                    )
+                    .map_err(sql_error)?;
+                }
+                conn.pragma_update(None, "user_version", 8)
+                    .map_err(sql_error)
+            })?;
+            version = 8;
         }
         if version < 9 {
             // Pre-v9 control projections discarded turn directories. Expire
             // only the derived checkpoints so each rollout rebuilds on demand.
-            conn.execute_batch(r#"BEGIN IMMEDIATE;
-                DELETE FROM history_projection_state WHERE thread IN (
-                    SELECT thread FROM history_control_projection
-                    WHERE instr(payload, '"contextTurnId":') > 0 AND instr(payload, '"turnCwds":') = 0
-                );
-                PRAGMA user_version=9; COMMIT;"#).map_err(sql_error)?;
+            let stale_threads: Vec<String> = conn
+                .prepare(
+                    r#"SELECT DISTINCT thread FROM history_control_projection
+                       WHERE instr(payload, '"contextTurnId":') > 0
+                         AND instr(payload, '"turnCwds":') = 0"#,
+                )
+                .map_err(sql_error)?
+                .query_map([], |row| row.get(0))
+                .map_err(sql_error)?
+                .collect::<Result<_, _>>()
+                .map_err(sql_error)?;
+            Self::with_immediate_tx(conn, |conn| {
+                for thread in &stale_threads {
+                    conn.execute(
+                        "DELETE FROM history_projection_state WHERE thread=?1",
+                        params![thread],
+                    )
+                    .map_err(sql_error)?;
+                }
+                conn.pragma_update(None, "user_version", 9)
+                    .map_err(sql_error)
+            })?;
+            version = 9;
         }
         if version < 10 {
             // Old large-row projections could treat an answer as a new turn.
-            // Rebuild only affected derived histories, on their next read.
-            conn.execute_batch("BEGIN IMMEDIATE").map_err(sql_error)?;
-            conn.execute(
-                "DELETE FROM history_projection_state WHERE thread IN (
-                SELECT thread FROM page_records_v2 WHERE message_type='user'
-                AND boundary IS NOT NULL AND len > ?1)",
-                params![MAX_ITEMS_PAGE_BYTES],
-            )
-            .map_err(sql_error)?;
-            conn.execute_batch("PRAGMA user_version=10; COMMIT;")
+            // Discover affected threads in a read pass outside `BEGIN IMMEDIATE`:
+            // only threads whose total indexed rollout exceeds `MAX_ITEMS_PAGE_BYTES`
+            // can contain an oversized record, and probing `page_record_boundary_tail_v3`
+            // avoids a multi-gigabyte full-table scan of `page_records_v2`.
+            let has_boundary_index: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='page_record_boundary_tail_v3')",
+                    [],
+                    |row| row.get(0),
+                )
                 .map_err(sql_error)?;
+            let query = if has_boundary_index {
+                "SELECT t.id
+                 FROM page_threads_v2 t
+                 WHERE t.indexed_len > ?1
+                   AND EXISTS (
+                     SELECT 1 FROM page_records_v2 r INDEXED BY page_record_boundary_tail_v3
+                     WHERE r.thread = t.id AND r.retained = 1 AND r.boundary IS NOT NULL
+                       AND r.message_type = 'user' AND r.len > ?1
+                   )"
+            } else {
+                "SELECT DISTINCT thread FROM page_records_v2
+                 WHERE retained = 1 AND message_type = 'user'
+                   AND boundary IS NOT NULL AND len > ?1"
+            };
+            let stale_threads: Vec<String> = conn
+                .prepare(query)
+                .map_err(sql_error)?
+                .query_map(params![MAX_ITEMS_PAGE_BYTES], |row| row.get(0))
+                .map_err(sql_error)?
+                .collect::<Result<_, _>>()
+                .map_err(sql_error)?;
+            Self::with_immediate_tx(conn, |conn| {
+                for thread in &stale_threads {
+                    conn.execute(
+                        "DELETE FROM history_projection_state WHERE thread=?1",
+                        params![thread],
+                    )
+                    .map_err(sql_error)?;
+                }
+                conn.pragma_update(None, "user_version", 10)
+                    .map_err(sql_error)
+            })?;
         }
-        Ok(Self { conn, _lock: lock })
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

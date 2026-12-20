@@ -1673,3 +1673,109 @@ fn checkpoint_advanced_without_a_token_degrades_the_head_to_unknown() {
         "a token whose offset no longer matches the checkpoint is never trusted"
     );
 }
+
+#[test]
+fn version_10_upgrade_invalidates_only_oversized_user_boundary_threads() {
+    let dir = TempDir::new();
+    let small_dir = dir.path().join("small");
+    let large_dir = dir.path().join("large");
+    std::fs::create_dir_all(&small_dir).unwrap();
+    std::fs::create_dir_all(&large_dir).unwrap();
+    let (small_path, small_len) = save(&small_dir, &[context("s1"), message("su1", "hello")]);
+    let (large_path, large_len) = save(&large_dir, &[context("l1"), message("lu1", "oversized")]);
+    let index = dir.path().join("v10-upgrade.sqlite3");
+    {
+        let mut db = TurnIndexDb::open(index.to_str().unwrap()).unwrap();
+        db.window("small", &small_path, small_len, 1, None, 10, true, "full")
+            .unwrap();
+        db.window("large", &large_path, large_len, 1, None, 10, true, "full")
+            .unwrap();
+    }
+    {
+        let conn = Connection::open(&index).unwrap();
+        let oversized = (MAX_ITEMS_PAGE_BYTES + 1024) as i64;
+        conn.execute(
+            "UPDATE page_threads_v2 SET indexed_len=?1 WHERE id='large'",
+            params![oversized],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE page_records_v2 SET len=?1 WHERE thread='large' AND message_type='user' AND boundary IS NOT NULL",
+            params![oversized],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 9).unwrap();
+    }
+    let db = TurnIndexDb::open(index.to_str().unwrap()).unwrap();
+    let version: i64 = db
+        .conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 10);
+    let remaining: Vec<String> = db
+        .conn
+        .prepare("SELECT thread FROM history_projection_state ORDER BY thread")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        remaining,
+        vec!["small".to_string()],
+        "unaffected projections remain intact while oversized user-boundary threads rebuild on demand"
+    );
+}
+
+#[test]
+fn concurrent_opens_during_schema_upgrade_serialize_without_busy_errors() {
+    let dir = TempDir::new();
+    let index = dir.path().join("concurrent-upgrade.sqlite3");
+    let mut threads = Vec::new();
+    {
+        let mut db = TurnIndexDb::open(index.to_str().unwrap()).unwrap();
+        for idx in 0..8 {
+            let sub = dir.path().join(format!("t-{idx}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            let (path, len) = save(
+                &sub,
+                &[
+                    context(&format!("turn-{idx}")),
+                    message(&format!("u-{idx}"), "ready"),
+                ],
+            );
+            let id = format!("thread-{idx}");
+            db.window(&id, &path, len, 1, None, 10, true, "full")
+                .unwrap();
+            threads.push((id, path, len));
+        }
+    }
+    {
+        // Rewind across DDL + derived-cache invalidation steps (`7 -> 8 -> 9 -> 10`)
+        // so unsynchronized concurrent openers would collide on `ALTER TABLE` or `SQLITE_BUSY`.
+        let conn = Connection::open(&index).unwrap();
+        conn.pragma_update(None, "user_version", 7).unwrap();
+    }
+    let db_path = index.to_string_lossy().into_owned();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads.len()));
+    let handles: Vec<_> = threads
+        .into_iter()
+        .map(|(id, path, len)| {
+            let db_path = db_path.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                let mut db = TurnIndexDb::open(&db_path)?;
+                let page = db.window(&id, &path, len, 1, None, 10, true, "full")?;
+                Ok::<usize, io::Error>(page.history.history.len())
+            })
+        })
+        .collect();
+    for handle in handles {
+        let count = handle
+            .join()
+            .unwrap()
+            .expect("concurrent readers must wait cleanly on schema upgrade without SQLITE_BUSY");
+        assert_eq!(count, 1);
+    }
+}
