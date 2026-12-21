@@ -2050,10 +2050,7 @@ pub fn is_legacy_default_stream_total_timeout_ms(value: u64) -> bool {
     matches!(value, 900_000 | 1_200_000)
 }
 
-pub fn is_legacy_default_stream_total_timeout_entry(
-    key: &str,
-    value: &serde_json::Value,
-) -> bool {
+pub fn is_legacy_default_stream_total_timeout_entry(key: &str, value: &serde_json::Value) -> bool {
     matches!(key, "streamTotalTimeoutMs" | "stream_total_timeout_ms")
         && value
             .as_u64()

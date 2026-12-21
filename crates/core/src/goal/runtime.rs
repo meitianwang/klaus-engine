@@ -106,9 +106,9 @@ impl GoalStopReason {
             Self::TurnError | Self::UsageLimit => None,
             Self::TransientTechnical(reason)
             | Self::Unrecoverable(reason)
-            | Self::UsageLimitWithReason(reason) => sanitize_stop_reason(
-                reason.try_to_utf8().as_deref().unwrap_or_default(),
-            ),
+            | Self::UsageLimitWithReason(reason) => {
+                sanitize_stop_reason(reason.try_to_utf8().as_deref().unwrap_or_default())
+            }
         }
     }
 
@@ -1424,12 +1424,7 @@ impl GoalRuntime {
         }
         true
     }
-    fn arm_transient_backoff(
-        &self,
-        goal_id: RuntimeString,
-        intent_revision: i64,
-        delay: Duration,
-    ) {
+    fn arm_transient_backoff(&self, goal_id: RuntimeString, intent_revision: i64, delay: Duration) {
         self.cancel_transient_backoff();
         let token = self
             .transient_backoff_seq
@@ -4758,8 +4753,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transient_technical_failures_retry_with_bounded_backoff_reset_on_progress_and_persist_stop_reason_when_exhausted()
-    {
+    async fn transient_technical_failures_retry_with_bounded_backoff_reset_on_progress_and_persist_stop_reason_when_exhausted(
+    ) {
         let _g = EnvGuard::temp_home("transient-backoff");
         let h = harness("transient-backoff");
         assert_eq!(

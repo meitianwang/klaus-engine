@@ -795,7 +795,11 @@ fn persist_record(
         if let Some(resources) = preserved_resources {
             write_owned_resources(transaction, thread_id, &goal.goal_id, &resources)?;
         }
-        if let Some(reason) = goal.stop_reason.as_ref().filter(|reason| !reason.is_empty()) {
+        if let Some(reason) = goal
+            .stop_reason
+            .as_ref()
+            .filter(|reason| !reason.is_empty())
+        {
             transaction
                 .execute(
                     "INSERT INTO goal_stop_reasons (thread_id, goal_id, stop_reason) VALUES (?1, ?2, ?3)",

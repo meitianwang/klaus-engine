@@ -203,7 +203,8 @@ mod tests {
             );
             assert!(reminder.contains("carry out what the user's current message asks"));
             if status == ThreadGoalStatus::Blocked {
-                assert!(reminder.contains("Stall reason: Network connection interrupted &lt;timeout&gt;"));
+                assert!(reminder
+                    .contains("Stall reason: Network connection interrupted &lt;timeout&gt;"));
             }
         }
     }

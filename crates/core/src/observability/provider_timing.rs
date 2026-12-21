@@ -296,7 +296,8 @@ impl RequestTiming {
         total_deadline: Option<Instant>,
         watch_cancellation: bool,
     ) -> StreamStep {
-        let retry_allowance = Duration::from_millis(std::mem::take(&mut self.pending_retry_delay_ms));
+        let retry_allowance =
+            Duration::from_millis(std::mem::take(&mut self.pending_retry_delay_ms));
         let idle_budget = Duration::from_millis(self.effective_idle_ms());
         let mut idle_deadline = Instant::now() + idle_budget.saturating_add(retry_allowance);
         let liveness = self.liveness.clone();
@@ -713,7 +714,11 @@ mod tests {
         let path = timing.test_path.clone().unwrap();
         let mut stream: ModelStream = Box::pin(futures::stream::pending());
         let step = timing
-            .next_event(&mut stream, Some(Instant::now() + Duration::from_secs(120)), true)
+            .next_event(
+                &mut stream,
+                Some(Instant::now() + Duration::from_secs(120)),
+                true,
+            )
             .await;
         assert!(matches!(step, StreamStep::Timeout { total: false }));
         assert_eq!(timing.started.elapsed(), Duration::from_secs(65));

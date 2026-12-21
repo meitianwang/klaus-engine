@@ -1050,10 +1050,7 @@ impl From<&klaus_agent_core::goal::types::ThreadGoal> for ProtocolThreadGoal {
             goal_id: goal.goal_id.clone(),
             objective: goal.objective.clone(),
             status: RuntimeString::from(goal.status.wire_name()),
-            stop_reason: goal
-                .stop_reason
-                .clone()
-                .filter(|reason| !reason.is_empty()),
+            stop_reason: goal.stop_reason.clone().filter(|reason| !reason.is_empty()),
             token_budget: goal.token_budget,
             tokens_used: goal.tokens_used,
             time_used_seconds: goal.time_used_seconds,
