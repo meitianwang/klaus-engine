@@ -3428,6 +3428,9 @@ impl Session {
             }
             self.repl_runtime.clear_all();
         }
+        if let Some(goal) = self.goal.as_ref() {
+            goal.cancel_transient_backoff();
+        }
         self.lifecycle.shutdown_completion.get_or_init(|| {
             let (send, receive) = tokio::sync::watch::channel(None);
             let session = self.clone();

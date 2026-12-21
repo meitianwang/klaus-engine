@@ -678,7 +678,19 @@ async fn persistent_agent_goal_bills_actual_http_partial_usage_on_final_transpor
             goal.tokens_used, 35,
             "failed request usage is retained exactly once: {protocol:?}"
         );
-        assert_eq!(goal.status, ThreadGoalStatus::Blocked);
+        assert_eq!(
+            goal.status,
+            ThreadGoalStatus::Active,
+            "a single transient transport drop keeps the goal active with scheduled backoff: {protocol:?}"
+        );
+        assert!(
+            agent
+                .session
+                .goal_runtime()
+                .expect("goal runtime is active")
+                .has_pending_transient_backoff(),
+            "transient transport drop arms cross-turn backoff: {protocol:?}"
+        );
         agent.close().await;
         assert_eq!(
             persisted_goal(&created.goal.thread_id).await.tokens_used,

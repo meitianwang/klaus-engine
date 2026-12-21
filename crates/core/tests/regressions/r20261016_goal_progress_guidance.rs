@@ -12,6 +12,7 @@ fn automatic_continuation_requires_evidence_before_treating_a_wait_as_terminal()
         goal_id: "progress-goal".into(),
         objective: "Finish the authorized task.".into(),
         status: ThreadGoalStatus::Active,
+        stop_reason: None,
         token_budget: None,
         tokens_used: 0,
         time_used_seconds: 0,

@@ -97,6 +97,10 @@ pub(crate) struct RequestTiming {
     last_event_kind: Option<&'static str>,
     idle_ms: u64,
     active_output_idle_ms: u64,
+    in_network_wait: bool,
+    network_wait_started_at: Option<Instant>,
+    network_wait_paused: Duration,
+    pending_retry_delay_ms: u64,
     liveness: StreamLiveness,
     signal: AbortSignal,
     finished: bool,
@@ -144,6 +148,10 @@ impl RequestTiming {
             last_event_kind: None,
             idle_ms,
             active_output_idle_ms,
+            in_network_wait: false,
+            network_wait_started_at: None,
+            network_wait_paused: Duration::ZERO,
+            pending_retry_delay_ms: 0,
             liveness: StreamLiveness::default(),
             signal,
             finished: false,
@@ -160,6 +168,14 @@ impl RequestTiming {
         } else {
             self.idle_ms
         }
+    }
+
+    pub(crate) fn in_network_wait(&self) -> bool {
+        self.in_network_wait
+    }
+
+    pub(crate) fn take_network_wait_pause(&mut self) -> Duration {
+        std::mem::take(&mut self.network_wait_paused)
     }
 
     fn record(&self, kind: &str) {
@@ -238,15 +254,37 @@ impl RequestTiming {
             network_wait,
         } = event
         {
+            if *network_wait {
+                self.in_network_wait = true;
+                self.network_wait_started_at.get_or_insert(now);
+                self.pending_retry_delay_ms = 0;
+            } else {
+                if let Some(started) = self.network_wait_started_at.take() {
+                    self.network_wait_paused = self
+                        .network_wait_paused
+                        .saturating_add(now.saturating_duration_since(started));
+                }
+                self.in_network_wait = false;
+                self.pending_retry_delay_ms = *delay_ms;
+            }
             self.fields["providerRetryAttempt"] = json!(attempt);
             self.fields["providerRetryLimit"] = json!(max_attempts);
             self.fields["retryDelayMs"] = json!(delay_ms);
             self.fields["lastRetryNetworkWait"] = json!(network_wait);
             self.fields["errorKind"] = json!(format!("{:?}", error.kind));
             self.record("retry");
-        } else if !matches!(event, ModelStreamEvent::Error { .. }) && !self.first_model_event {
-            self.first_model_event = true;
-            self.record("first_event");
+        } else {
+            if let Some(started) = self.network_wait_started_at.take() {
+                self.network_wait_paused = self
+                    .network_wait_paused
+                    .saturating_add(now.saturating_duration_since(started));
+            }
+            self.in_network_wait = false;
+            self.pending_retry_delay_ms = 0;
+            if !matches!(event, ModelStreamEvent::Error { .. }) && !self.first_model_event {
+                self.first_model_event = true;
+                self.record("first_event");
+            }
         }
     }
 
@@ -255,26 +293,52 @@ impl RequestTiming {
     pub(crate) async fn next_event(
         &mut self,
         stream: &mut ModelStream,
-        total_deadline: Instant,
+        total_deadline: Option<Instant>,
         watch_cancellation: bool,
     ) -> StreamStep {
+        let retry_allowance = Duration::from_millis(std::mem::take(&mut self.pending_retry_delay_ms));
         let idle_budget = Duration::from_millis(self.effective_idle_ms());
-        let mut idle_deadline = Instant::now() + idle_budget;
+        let mut idle_deadline = Instant::now() + idle_budget.saturating_add(retry_allowance);
         let liveness = self.liveness.clone();
         let _ = liveness.take_activity();
         let next = STREAM_LIVENESS.scope(liveness.clone(), stream.next());
         tokio::pin!(next);
         loop {
+            if self.in_network_wait {
+                tokio::select! {
+                    biased;
+                    _ = self.signal.cancelled(), if watch_cancellation => return StreamStep::Cancelled,
+                    event = &mut next => {
+                        if let Some(event) = &event {
+                            self.observe(event);
+                        }
+                        return StreamStep::Event(event);
+                    }
+                    _ = liveness.notified() => {
+                        let _ = liveness.take_activity();
+                        self.last_activity_at = Instant::now();
+                    }
+                    _ = tokio::time::sleep_until(self.next_progress) => {
+                        self.record("progress");
+                        self.next_progress = Instant::now() + PROGRESS_INTERVAL;
+                    }
+                }
+                continue;
+            }
             let now = Instant::now();
-            if now >= total_deadline {
-                return StreamStep::Timeout { total: true };
+            if let Some(total_deadline) = total_deadline {
+                if now >= total_deadline {
+                    return StreamStep::Timeout { total: true };
+                }
             }
             if liveness.take_activity() {
                 self.last_activity_at = now;
                 idle_deadline = now + idle_budget;
             }
-            let total_is_next = total_deadline <= idle_deadline;
-            let deadline = total_deadline.min(idle_deadline);
+            let (total_is_next, deadline) = match total_deadline {
+                Some(total_deadline) if total_deadline <= idle_deadline => (true, total_deadline),
+                _ => (false, idle_deadline),
+            };
             tokio::select! {
                 biased;
                 _ = self.signal.cancelled(), if watch_cancellation => return StreamStep::Cancelled,
@@ -649,7 +713,7 @@ mod tests {
         let path = timing.test_path.clone().unwrap();
         let mut stream: ModelStream = Box::pin(futures::stream::pending());
         let step = timing
-            .next_event(&mut stream, Instant::now() + Duration::from_secs(120), true)
+            .next_event(&mut stream, Some(Instant::now() + Duration::from_secs(120)), true)
             .await;
         assert!(matches!(step, StreamStep::Timeout { total: false }));
         assert_eq!(timing.started.elapsed(), Duration::from_secs(65));
@@ -741,7 +805,7 @@ mod tests {
             timing
                 .next_event(
                     &mut stream,
-                    Instant::now() + Duration::from_millis(200),
+                    Some(Instant::now() + Duration::from_millis(200)),
                     true,
                 )
                 .await,
@@ -773,7 +837,7 @@ mod tests {
             timing
                 .next_event(
                     &mut stream,
-                    Instant::now() + Duration::from_millis(200),
+                    Some(Instant::now() + Duration::from_millis(200)),
                     true
                 )
                 .await,
@@ -1083,7 +1147,7 @@ mod tests {
         match timing
             .next_event(
                 &mut alive_then_event,
-                start + Duration::from_millis(500),
+                Some(start + Duration::from_millis(500)),
                 false,
             )
             .await
@@ -1111,7 +1175,7 @@ mod tests {
         match timing
             .next_event(
                 &mut endless_keepalives,
-                total_start + Duration::from_millis(260),
+                Some(total_start + Duration::from_millis(260)),
                 false,
             )
             .await
@@ -1180,7 +1244,7 @@ mod tests {
         });
 
         match timing
-            .next_event(&mut stream, start + Duration::from_secs(5), false)
+            .next_event(&mut stream, Some(start + Duration::from_secs(5)), false)
             .await
         {
             StreamStep::Event(Some(ModelStreamEvent::ToolUseInputDelta { .. })) => {}
@@ -1191,7 +1255,7 @@ mod tests {
 
         let stall_start = Instant::now();
         match timing
-            .next_event(&mut stream, start + Duration::from_secs(5), false)
+            .next_event(&mut stream, Some(start + Duration::from_secs(5)), false)
             .await
         {
             StreamStep::Timeout { total: false } => {}
@@ -1216,5 +1280,100 @@ mod tests {
             last["idleElapsedMs"].as_u64().is_some_and(|ms| ms >= 80),
             "timing log must record idleElapsedMs alongside elapsedMs: {last}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn active_deltas_sustain_stream_without_total_deadline_and_idle_stall_times_out() {
+        let mut timing = timing(100, 0);
+        let path = timing.test_path.clone().unwrap();
+        let mut stream: ModelStream = Box::pin(async_stream::stream! {
+            for index in 0..8 {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                if index % 2 == 0 {
+                    yield ModelStreamEvent::ThinkingDelta {
+                        text: "step".into(),
+                    };
+                } else {
+                    yield ModelStreamEvent::TextDelta {
+                        text: "chunk".into(),
+                    };
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            yield ModelStreamEvent::TextDelta {
+                text: "unreachable".into(),
+            };
+        });
+
+        for _ in 0..8 {
+            let step = timing.next_event(&mut stream, None, false).await;
+            assert!(matches!(step, StreamStep::Event(Some(_))));
+        }
+        let step = timing.next_event(&mut stream, None, false).await;
+        assert!(matches!(step, StreamStep::Timeout { total: false }));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn network_wait_suspends_outer_idle_and_total_deadlines_until_recovery() {
+        use crate::types::errors::{ProviderError, ProviderErrorKind};
+
+        let mut timing = timing(80, 120);
+        let path = timing.test_path.clone().unwrap();
+        let mut total_deadline = Some(Instant::now() + Duration::from_millis(120));
+        let mut stream: ModelStream = Box::pin(async_stream::stream! {
+            yield ModelStreamEvent::RetryScheduled {
+                attempt: 3,
+                max_attempts: 3,
+                delay_ms: 60_000,
+                error: ProviderError {
+                    kind: ProviderErrorKind::Network,
+                    message: "offline".into(),
+                    status: None,
+                    code: None,
+                    error_type: None,
+                    media_origins: None,
+                    media_repair_complete: false,
+                    credential_recovery: None,
+                    retry_after_ms: None,
+                    request_id: None,
+                },
+                network_wait: true,
+            };
+            // Remain offline far past both the 80ms idle budget and 120ms total deadline.
+            tokio::time::sleep(Duration::from_secs(180)).await;
+            yield ModelStreamEvent::TextDelta {
+                text: "recovered".into(),
+            };
+        });
+
+        let first = timing.next_event(&mut stream, total_deadline, false).await;
+        assert!(matches!(
+            first,
+            StreamStep::Event(Some(ModelStreamEvent::RetryScheduled {
+                network_wait: true,
+                ..
+            }))
+        ));
+        assert!(timing.in_network_wait());
+
+        let second = timing.next_event(&mut stream, total_deadline, false).await;
+        let paused = timing.take_network_wait_pause();
+        if let Some(deadline) = &mut total_deadline {
+            *deadline += paused;
+        }
+        assert!(!timing.in_network_wait());
+        assert!(paused >= Duration::from_secs(180));
+        match second {
+            StreamStep::Event(Some(ModelStreamEvent::TextDelta { text })) => {
+                assert_eq!(text, "recovered");
+            }
+            _ => panic!("network_wait recovery must not be killed by outer stream timeout"),
+        }
+        assert!(
+            total_deadline.unwrap() > Instant::now(),
+            "explicit total deadline must pause while waiting for network recovery"
+        );
+        let _ = std::fs::remove_file(path);
     }
 }

@@ -143,17 +143,21 @@ async fn run_with_first_event(delay: Option<Duration>, idle_ms: u64) -> Option<S
 fn new_sessions_allow_five_minutes_without_a_model_event() {
     let config = resolve_config(json!({})).unwrap();
     assert_eq!(config.stream_idle_timeout_ms, 300_000);
-    assert_eq!(config.stream_total_timeout_ms, 1_200_000);
-    // The idle bound must stay STRICTLY below the total bound. At equality the
-    // stream loop's `remaining_total <= idle_wait` test classifies every timeout
-    // as the (non-retryable) total deadline, so a recoverable silent stream
-    // would stop being retried as a network error.
-    assert!(
-        config.stream_idle_timeout_ms < config.stream_total_timeout_ms,
-        "idle {} must stay below total {} so idle timeouts remain retryable",
-        config.stream_idle_timeout_ms,
-        config.stream_total_timeout_ms
-    );
+    // Single-request total deadline is disabled by default (`0`) so active
+    // streams rely solely on per-event `stream_idle_timeout_ms`.
+    assert_eq!(config.stream_total_timeout_ms, 0);
+}
+
+#[test]
+fn legacy_persisted_default_stream_total_timeouts_are_ignored() {
+    for legacy in [900_000_u64, 1_200_000_u64] {
+        let camel = resolve_config(json!({ "streamTotalTimeoutMs": legacy })).unwrap();
+        assert_eq!(camel.stream_total_timeout_ms, 0, "legacy={legacy}");
+        let snake = resolve_config(json!({ "stream_total_timeout_ms": legacy })).unwrap();
+        assert_eq!(snake.stream_total_timeout_ms, 0, "legacy={legacy}");
+    }
+    let explicit = resolve_config(json!({ "streamTotalTimeoutMs": 45_000 })).unwrap();
+    assert_eq!(explicit.stream_total_timeout_ms, 45_000);
 }
 
 #[test]

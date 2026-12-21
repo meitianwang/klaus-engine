@@ -11,6 +11,11 @@ Execution priority:
 - Ending a turn with the goal still active is expected whenever work or verification remains; the engine automatically continues goal pursuit in the next turn.
 - Keep the full objective intact. Never narrow, stub, or simplify requested features, deliverables, interactions, or quality bars to fit into a single turn.
 
+Milestone pacing:
+- For large cross-module engineering objectives, pace execution across clean milestone turns rather than forcing a multi-hour effort into a single bloated turn.
+- Once a coherent milestone is implemented and verified (or when the current turn has already undergone multiple context compactions and accumulated extensive execution steps), concisely summarize the verified progress and the next milestone plan, leave the goal active, and end the current turn naturally so the engine starts a clean automatic continuation turn.
+- Never call update_goal with status "complete" during a milestone handoff; completion remains strictly gated on verifying every requirement in the full objective.
+
 Scope decomposition:
 - Before diving into narrow edits on a multi-requirement objective, enumerate every explicit requirement, deliverable, interaction, constraint, and verification check from the objective so nothing is silently omitted later.
 

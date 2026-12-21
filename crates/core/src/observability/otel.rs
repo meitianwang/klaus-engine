@@ -964,6 +964,7 @@ mod tests {
             goal_id: "g1".into(),
             objective: "ship it".into(),
             status,
+            stop_reason: None,
             token_budget: Some(1_000),
             tokens_used: tokens,
             time_used_seconds: seconds,

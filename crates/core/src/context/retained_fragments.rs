@@ -1446,6 +1446,7 @@ mod tests {
             goal_id: "goal-gen-1".into(),
             objective: "Implement every stage of the pipeline and verify each check.".into(),
             status: ThreadGoalStatus::Active,
+            stop_reason: None,
             token_budget: Some(150_000),
             tokens_used: 1_200,
             time_used_seconds: 15,

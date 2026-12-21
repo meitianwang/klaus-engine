@@ -149,10 +149,16 @@ pub(crate) fn config_layer_from_value_with_base(
                 source,
                 values: map
                     .into_iter()
-                    // Main conversations no longer have a global model-turn cap.
-                    // Ignore the retired key at every config boundary so an older
-                    // host or saved file cannot prevent a session from starting.
-                    .filter(|(key, _)| key != "maxTurns")
+                    // Main conversations no longer have a global model-turn cap,
+                    // and historical persisted default stream-total deadlines
+                    // (`900000` / `1200000`) are retired so upgraded configs do
+                    // not truncate long active streams.
+                    .filter(|(key, value)| {
+                        key != "maxTurns"
+                            && !crate::schemas::config::is_legacy_default_stream_total_timeout_entry(
+                                key, value,
+                            )
+                    })
                     .collect::<BTreeMap<_, _>>(),
             })
         }

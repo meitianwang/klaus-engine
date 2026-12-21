@@ -8,6 +8,7 @@ fn native_goal() -> ThreadGoal {
         goal_id: "native-generation".into(),
         objective: "Preserve native numeric state".into(),
         status: ThreadGoalStatus::Complete,
+        stop_reason: None,
         token_budget: None,
         tokens_used: 250,
         time_used_seconds: 30,

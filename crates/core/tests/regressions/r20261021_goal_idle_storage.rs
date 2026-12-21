@@ -115,6 +115,7 @@ fn goal(thread: &str, objective: &str) -> klaus_agent_core::goal::ThreadGoal {
         goal_id: "generation".into(),
         objective: objective.into(),
         status: klaus_agent_core::goal::ThreadGoalStatus::Active,
+        stop_reason: None,
         token_budget: None,
         tokens_used: 0,
         time_used_seconds: 0,

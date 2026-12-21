@@ -157,8 +157,10 @@ impl Session {
         if parent_signal.is_cancelled() || self.is_disposed() {
             return Err(ToolError::new("advisor consultation cancelled"));
         }
-        let deadline = tokio::time::Instant::now()
-            + Duration::from_millis(captured.config.stream_total_timeout_ms.max(1));
+        let deadline = (captured.config.stream_total_timeout_ms > 0).then(|| {
+            tokio::time::Instant::now()
+                + Duration::from_millis(captured.config.stream_total_timeout_ms)
+        });
         let target = match &captured.advisor_target {
             None => return Err(ToolError::new("advisor is disabled")),
             Some(InferenceTargetState::Unavailable {
@@ -341,7 +343,7 @@ impl Session {
         question: &RuntimeString,
         summary_budget: u64,
         signal: AbortSignal,
-        deadline: tokio::time::Instant,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<RuntimeString, ToolError> {
         // A per-turn model override can differ from the session's default.
         let mut billing = (*Arc::new(captured.clone())
@@ -416,23 +418,28 @@ impl Session {
         request: ModelRequest,
         parent_signal: AbortSignal,
         phase: AdvisorPhase,
-        deadline: tokio::time::Instant,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<RuntimeString, ToolError> {
         self.check_advisor_spend_limit(billing)?;
         let label = phase.label();
         if parent_signal.is_cancelled() || self.is_disposed() {
             return Err(ToolError::new(format!("{label} cancelled")));
         }
-        if tokio::time::Instant::now() >= deadline {
+        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
             return Err(ToolError::new(format!("{label} timed out")));
         }
         let signal = parent_signal.child_token();
         let _cancel_on_drop = CancelAdvisor(signal.clone());
         let request_id = (self.deps.uuid)().into();
-        let slot = tokio::time::timeout_at(deadline, self.reserve_usage_receipt(&signal))
-            .await
-            .map_err(|_| ToolError::new(format!("{label} timed out")))?
-            .map_err(|error| ToolError::new(format!("{label} usage admission failed: {error}")))?;
+        let slot = match deadline {
+            Some(deadline) => {
+                tokio::time::timeout_at(deadline, self.reserve_usage_receipt(&signal))
+                    .await
+                    .map_err(|_| ToolError::new(format!("{label} timed out")))?
+            }
+            None => self.reserve_usage_receipt(&signal).await,
+        }
+        .map_err(|error| ToolError::new(format!("{label} usage admission failed: {error}")))?;
         let mut receipt = AdvisorUsageReceipt {
             session: self,
             billing,
@@ -448,13 +455,16 @@ impl Session {
         let mut text = RuntimeString::default();
         let mut invalid_action = false;
         let mut stop = None;
-        let total = tokio::time::sleep_until(deadline);
+        let has_deadline = deadline.is_some();
+        let total = tokio::time::sleep_until(
+            deadline.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(86_400)),
+        );
         tokio::pin!(total);
         loop {
             let event = tokio::select! {
                 biased;
                 _ = signal.cancelled() => return Err(ToolError::new(format!("{label} cancelled"))),
-                _ = &mut total => return Err(ToolError::new(format!("{label} timed out"))),
+                _ = &mut total, if has_deadline => return Err(ToolError::new(format!("{label} timed out"))),
                 event = tokio::time::timeout(Duration::from_millis(billing.config.stream_idle_timeout_ms.max(1)), events.next()) =>
                     event.map_err(|_| ToolError::new(format!("{label} response stream timed out")))?,
             };

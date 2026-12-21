@@ -213,10 +213,10 @@ async fn background_child_recovers_after_one_total_timeout() {
 }
 
 #[tokio::test]
-async fn background_child_stops_after_bounded_total_timeout_retry() {
-    let (status, calls) = run_child(false, 5).await;
+async fn background_child_stops_after_configured_total_timeout_retries() {
+    let (status, calls) = run_child(false, 2).await;
     assert_eq!(status, "failed");
-    assert_eq!(calls, 2);
+    assert_eq!(calls, 3);
 }
 
 #[tokio::test]

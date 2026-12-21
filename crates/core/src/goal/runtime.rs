@@ -4,16 +4,72 @@ use crate::goal::accounting::{BudgetLimitedGoalDisposition, GoalAccountingState}
 use crate::goal::steering::{budget_limit_prompt, objective_updated_prompt};
 use crate::goal::store;
 use crate::goal::types::{
-    GoalAccountingMode, GoalAccountingOutcome, GoalUpdate, ThreadGoal, ThreadGoalStatus,
-    GOAL_OBJECTIVE_MAX_LENGTH,
+    sanitize_stop_reason, GoalAccountingMode, GoalAccountingOutcome, GoalUpdate, ThreadGoal,
+    ThreadGoalStatus, GOAL_OBJECTIVE_MAX_LENGTH,
 };
 use crate::runtime_values::RuntimeString;
+use crate::types::errors::{EngineError, EngineErrorCode, ProviderErrorKind, TerminalReason};
 use crate::types::tool::UuidFn;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::{OwnedMutexGuard, Semaphore, SemaphorePermit};
+
+/// Default cross-turn exponential backoff delays for transient technical failures.
+pub const DEFAULT_TRANSIENT_BACKOFF_SCHEDULE: [Duration; 3] = [
+    Duration::from_secs(15),
+    Duration::from_secs(60),
+    Duration::from_secs(180),
+];
+
+const CONCISE_STOP_SUMMARY_MAX_CHARS: usize = 220;
+
+fn concise_stop_summary(raw: &str, fallback: &str) -> RuntimeString {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let source = if collapsed.is_empty() {
+        fallback
+    } else {
+        collapsed.as_str()
+    };
+    let bounded = if source.chars().count() > CONCISE_STOP_SUMMARY_MAX_CHARS {
+        let mut out: String = source
+            .chars()
+            .take(CONCISE_STOP_SUMMARY_MAX_CHARS - 1)
+            .collect();
+        out.push('…');
+        out
+    } else {
+        source.to_string()
+    };
+    sanitize_stop_reason(&bounded).unwrap_or_else(|| RuntimeString::from(fallback))
+}
+
+fn message_looks_transient_technical(lower: &str) -> bool {
+    [
+        "timeout",
+        "timed out",
+        "network",
+        "connection",
+        "reset",
+        "broken pipe",
+        "eof",
+        "stream",
+        "interrupted",
+        "overload",
+        "temporarily",
+        "unavailable",
+        "rate limit",
+        "too many requests",
+        "502",
+        "503",
+        "504",
+        "529",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
 
 /// An ordered authoritative snapshot. A clear retains its revision tombstone.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,16 +79,118 @@ pub struct GoalSnapshot {
 }
 pub type GoalObserver = Arc<dyn Fn(GoalSnapshot) + Send + Sync>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GoalStopReason {
     TurnError,
     UsageLimit,
+    TransientTechnical(RuntimeString),
+    Unrecoverable(RuntimeString),
+    UsageLimitWithReason(RuntimeString),
 }
 impl GoalStopReason {
-    fn status(self) -> ThreadGoalStatus {
+    fn status(&self) -> ThreadGoalStatus {
         match self {
-            Self::TurnError => ThreadGoalStatus::Blocked,
-            Self::UsageLimit => ThreadGoalStatus::UsageLimited,
+            Self::TurnError | Self::TransientTechnical(_) | Self::Unrecoverable(_) => {
+                ThreadGoalStatus::Blocked
+            }
+            Self::UsageLimit | Self::UsageLimitWithReason(_) => ThreadGoalStatus::UsageLimited,
+        }
+    }
+
+    fn is_usage_limit(&self) -> bool {
+        matches!(self, Self::UsageLimit | Self::UsageLimitWithReason(_))
+    }
+
+    fn summary(&self) -> Option<RuntimeString> {
+        match self {
+            Self::TurnError | Self::UsageLimit => None,
+            Self::TransientTechnical(reason)
+            | Self::Unrecoverable(reason)
+            | Self::UsageLimitWithReason(reason) => sanitize_stop_reason(
+                reason.try_to_utf8().as_deref().unwrap_or_default(),
+            ),
+        }
+    }
+
+    pub fn from_engine_error(error: &EngineError) -> Self {
+        let raw = error.message.try_to_utf8().unwrap_or_default();
+        if error.provider_kind == Some(ProviderErrorKind::Quota) {
+            return Self::UsageLimitWithReason(concise_stop_summary(
+                &raw,
+                "Model usage quota reached",
+            ));
+        }
+        if error.code == EngineErrorCode::AuthFailed
+            || error.provider_kind == Some(ProviderErrorKind::Auth)
+        {
+            return Self::Unrecoverable(concise_stop_summary(
+                &raw,
+                "Authentication failed (401/403)",
+            ));
+        }
+        if matches!(
+            error.code,
+            EngineErrorCode::InvalidInput
+                | EngineErrorCode::PromptTooLong
+                | EngineErrorCode::BudgetExhausted
+                | EngineErrorCode::CompactionThrash
+                | EngineErrorCode::LoopDetected
+        ) || matches!(
+            error.provider_kind,
+            Some(
+                ProviderErrorKind::InvalidRequest
+                    | ProviderErrorKind::PromptTooLong
+                    | ProviderErrorKind::RequestTooLarge
+                    | ProviderErrorKind::Withheld
+            )
+        ) {
+            return Self::Unrecoverable(concise_stop_summary(
+                &raw,
+                "Unrecoverable request or model configuration error",
+            ));
+        }
+        if matches!(
+            error.provider_kind,
+            Some(
+                ProviderErrorKind::Network
+                    | ProviderErrorKind::Timeout
+                    | ProviderErrorKind::Overloaded
+                    | ProviderErrorKind::RateLimit
+            )
+        ) {
+            return Self::TransientTechnical(concise_stop_summary(
+                &raw,
+                "Transient network or service interruption",
+            ));
+        }
+        if error.code == EngineErrorCode::ProviderError {
+            let lower = raw.to_ascii_lowercase();
+            if message_looks_transient_technical(&lower) {
+                return Self::TransientTechnical(concise_stop_summary(
+                    &raw,
+                    "Transient provider connection interruption",
+                ));
+            }
+            return Self::Unrecoverable(concise_stop_summary(&raw, "Provider request failed"));
+        }
+        Self::Unrecoverable(concise_stop_summary(&raw, "Internal turn error"))
+    }
+
+    pub fn from_terminal_reason(reason: TerminalReason) -> Self {
+        match reason {
+            TerminalReason::AuthFailed => {
+                Self::Unrecoverable(RuntimeString::from("Authentication failed"))
+            }
+            TerminalReason::PromptTooLong => {
+                Self::Unrecoverable(RuntimeString::from("Context exceeded model input limit"))
+            }
+            TerminalReason::TurnLimitExhausted => {
+                Self::Unrecoverable(RuntimeString::from("Turn step limit reached"))
+            }
+            TerminalReason::SpendLimitExhausted => {
+                Self::UsageLimitWithReason(RuntimeString::from("Session spend limit reached"))
+            }
+            _ => Self::TurnError,
         }
     }
 }
@@ -79,6 +237,7 @@ struct SafetyState {
     successful_tool: bool,
     empty_turns: u8,
     failed_execution_turns: u8,
+    consecutive_transient_failures: usize,
     work_steps: u64,
     file_edit_steps: u64,
     audit_challenged_at_file_edit_step: Option<u64>,
@@ -130,13 +289,13 @@ impl GoalProviderLease {
 #[cfg(any(test, feature = "testing"))]
 pub type GoalAdmissionBarrier =
     Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) enum GoalTurnSettlement {
     Completed,
     Aborted,
     Failed(GoalStopReason),
 }
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct GoalPendingCleanup {
     epoch: u64,
     settlement: GoalTurnSettlement,
@@ -152,14 +311,14 @@ impl GoalTurnGuard {
     }
     pub(crate) async fn finish(mut self) -> io::Result<()> {
         self.armed = false;
-        self.runtime.enqueue_cleanup(self.cleanup);
+        self.runtime.enqueue_cleanup(self.cleanup.clone());
         self.runtime.wait_for_idle_cleanup().await
     }
 }
 impl Drop for GoalTurnGuard {
     fn drop(&mut self) {
         if self.armed {
-            self.runtime.enqueue_cleanup(self.cleanup);
+            self.runtime.enqueue_cleanup(self.cleanup.clone());
         }
     }
 }
@@ -193,6 +352,14 @@ type GoalOwnedResourceCache = (
 
 type OpenProgressReader = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
+struct PendingTransientBackoff {
+    token: u64,
+    goal_id: RuntimeString,
+    intent_revision: i64,
+    due_at: tokio::time::Instant,
+    abort: tokio::task::AbortHandle,
+}
+
 pub struct GoalRuntime {
     thread_id: RuntimeString,
     accounting: Arc<GoalAccountingState>,
@@ -225,14 +392,17 @@ pub struct GoalRuntime {
     #[cfg(any(test, feature = "testing"))]
     frozen_elapsed: Mutex<Option<i64>>,
     maximum_budget: Mutex<Option<i64>>,
-    enabled: AtomicBool,
-    idle: tokio::sync::Notify,
+    enabled: Arc<AtomicBool>,
+    idle: Arc<tokio::sync::Notify>,
     progress_enabled: AtomicBool,
     callback_epoch: AtomicU64,
     watching: AtomicBool,
     pursuit: Arc<Mutex<GoalPursuitState>>,
-    execution_enabled: AtomicBool,
-    idle_observer: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    execution_enabled: Arc<AtomicBool>,
+    idle_observer: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    transient_backoff_seq: AtomicU64,
+    pending_transient_backoff: Arc<Mutex<Option<PendingTransientBackoff>>>,
+    transient_backoff_schedule: Mutex<Vec<Duration>>,
     pending_submission: Mutex<Option<RuntimeString>>,
     pending_submission_message: Mutex<Option<RuntimeString>>,
     descendants: Mutex<HashMap<String, Option<RuntimeString>>>,
@@ -245,6 +415,11 @@ impl std::fmt::Debug for GoalRuntime {
         f.debug_struct("GoalRuntime")
             .field("thread_id", &self.thread_id)
             .finish_non_exhaustive()
+    }
+}
+impl Drop for GoalRuntime {
+    fn drop(&mut self) {
+        self.cancel_transient_backoff();
     }
 }
 impl GoalRuntime {
@@ -313,14 +488,17 @@ impl GoalRuntime {
             #[cfg(any(test, feature = "testing"))]
             frozen_elapsed: Mutex::new(None),
             maximum_budget: Mutex::new(maximum_budget),
-            enabled: AtomicBool::new(true),
-            idle: tokio::sync::Notify::new(),
+            enabled: Arc::new(AtomicBool::new(true)),
+            idle: Arc::new(tokio::sync::Notify::new()),
             progress_enabled: AtomicBool::new(false),
             callback_epoch: AtomicU64::new(0),
             watching: AtomicBool::new(false),
             pursuit: Arc::new(Mutex::new(GoalPursuitState::default())),
-            execution_enabled: AtomicBool::new(true),
-            idle_observer: Mutex::new(None),
+            execution_enabled: Arc::new(AtomicBool::new(true)),
+            idle_observer: Arc::new(Mutex::new(None)),
+            transient_backoff_seq: AtomicU64::new(0),
+            pending_transient_backoff: Arc::new(Mutex::new(None)),
+            transient_backoff_schedule: Mutex::new(DEFAULT_TRANSIENT_BACKOFF_SCHEDULE.to_vec()),
             pending_submission: Mutex::new(None),
             pending_submission_message: Mutex::new(None),
             descendants: Mutex::new(HashMap::new()),
@@ -357,10 +535,11 @@ impl GoalRuntime {
     pub async fn wait_for_idle_cleanup(&self) -> io::Result<()> {
         let _serial = self.cleanup_task.lock().await;
         loop {
-            let cleanup = *self
+            let cleanup = self
                 .pending_cleanup
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
             let Some(cleanup) = cleanup else {
                 return Ok(());
             };
@@ -425,6 +604,9 @@ impl GoalRuntime {
         self.intent.fetch_add(1, Ordering::SeqCst);
         self.execution_enabled
             .store(enabled && executing, Ordering::SeqCst);
+        if !enabled || !executing {
+            self.cancel_transient_backoff();
+        }
         if enabled {
             let record = store::get_record(&self.thread_key()).await?;
             if executing
@@ -1030,6 +1212,7 @@ impl GoalRuntime {
     }
     /// Capture Stop authority without changing a replacement turn's pursuit state.
     pub fn begin_stop(&self) -> GoalStopCapture {
+        self.cancel_transient_backoff();
         let mut pursuit = self
             .pursuit
             .lock()
@@ -1074,6 +1257,7 @@ impl GoalRuntime {
         }
         pursuit.suppressed = true;
         drop(pursuit);
+        self.cancel_transient_backoff();
         self.idle.notify_one();
         true
     }
@@ -1197,6 +1381,115 @@ impl GoalRuntime {
         if let Some(observer) = observer {
             observer();
         }
+    }
+    /// Cancel any scheduled cross-turn transient backoff retry immediately.
+    pub fn cancel_transient_backoff(&self) {
+        if let Some(pending) = self
+            .pending_transient_backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            pending.abort.abort();
+        }
+    }
+    pub fn has_pending_transient_backoff(&self) -> bool {
+        self.pending_transient_backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+    pub fn set_transient_backoff_schedule(&self, schedule: Vec<Duration>) {
+        *self
+            .transient_backoff_schedule
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = schedule;
+    }
+    fn has_active_transient_backoff(&self, goal_id: &RuntimeString, intent_revision: i64) -> bool {
+        let mut slot = self
+            .pending_transient_backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(entry) = slot.as_ref() else {
+            return false;
+        };
+        if &entry.goal_id != goal_id
+            || entry.intent_revision != intent_revision
+            || tokio::time::Instant::now() >= entry.due_at
+        {
+            if let Some(stale) = slot.take() {
+                stale.abort.abort();
+            }
+            return false;
+        }
+        true
+    }
+    fn arm_transient_backoff(
+        &self,
+        goal_id: RuntimeString,
+        intent_revision: i64,
+        delay: Duration,
+    ) {
+        self.cancel_transient_backoff();
+        let token = self
+            .transient_backoff_seq
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        let due_at = tokio::time::Instant::now() + delay;
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let slot = self.pending_transient_backoff.clone();
+        let enabled = self.enabled.clone();
+        let execution_enabled = self.execution_enabled.clone();
+        let pursuit = self.pursuit.clone();
+        let idle = self.idle.clone();
+        let idle_observer = self.idle_observer.clone();
+        let join = handle.spawn(async move {
+            tokio::time::sleep_until(due_at).await;
+            let should_fire = {
+                let mut guard = slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.as_ref().is_some_and(|entry| entry.token == token) {
+                    guard.take();
+                    true
+                } else {
+                    false
+                }
+            };
+            if !should_fire {
+                return;
+            }
+            let suppressed = pursuit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .suppressed;
+            if suppressed
+                || !enabled.load(Ordering::SeqCst)
+                || !execution_enabled.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            idle.notify_one();
+            let observer = idle_observer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(observer) = observer {
+                observer();
+            }
+        });
+        *self
+            .pending_transient_backoff
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(PendingTransientBackoff {
+            token,
+            goal_id,
+            intent_revision,
+            due_at,
+            abort: join.abort_handle(),
+        });
     }
     pub async fn idle_event(&self) {
         self.idle.notified().await;
@@ -1437,6 +1730,7 @@ impl GoalRuntime {
                 }
             }
         }
+        self.cancel_transient_backoff();
         self.accounting.start_turn(self.elapsed_ms());
         {
             let mut safety = self.safety();
@@ -1693,6 +1987,7 @@ impl GoalRuntime {
         receipt: Option<store::GoalControlReceipt>,
         resources: Option<Option<crate::goal::owned_resources::GoalOwnedResourcesManifest>>,
     ) -> io::Result<store::GoalControlOutcome> {
+        self.cancel_transient_backoff();
         let serial = self.accounting_jobs.clone().lock_owned().await;
         let accounting = self.accounting.clone();
         let pending = self.pending_descendant.clone();
@@ -1811,7 +2106,7 @@ impl GoalRuntime {
         if self.release_stale_intent_turn().await? {
             return Ok(GoalContinuation::Stop);
         }
-        let stop_for_safety = {
+        let safety_stop_reason = {
             let mut safety = self.safety();
             safety.in_flight = false;
             if safety.automatic && !safety.activity && safety.empty_final {
@@ -1824,10 +2119,23 @@ impl GoalRuntime {
             } else if safety.executed_failure {
                 safety.failed_execution_turns = safety.failed_execution_turns.saturating_add(1);
             }
-            safety.empty_turns >= 3 || safety.failed_execution_turns >= 3
+            if safety.empty_turns >= 3 {
+                Some(GoalStopReason::Unrecoverable(RuntimeString::from(
+                    "Stopped after 3 consecutive empty turns without progress",
+                )))
+            } else if safety.failed_execution_turns >= 3 {
+                Some(GoalStopReason::Unrecoverable(RuntimeString::from(
+                    "Stopped after 3 consecutive turns with tool execution failures",
+                )))
+            } else {
+                if safety.activity || safety.successful_tool {
+                    safety.consecutive_transient_failures = 0;
+                }
+                None
+            }
         };
-        if stop_for_safety {
-            self.stop_locked(GoalStopReason::TurnError).await?;
+        if let Some(reason) = safety_stop_reason {
+            self.stop_locked(reason).await?;
             return Ok(GoalContinuation::Stop);
         }
         self.finish_run().await?;
@@ -1879,6 +2187,9 @@ impl GoalRuntime {
         if !goal.status.is_active() || goal.budget_exhausted() {
             return Ok(GoalContinuation::Stop);
         }
+        if self.has_active_transient_backoff(&goal.goal_id, record.intent_revision) {
+            return Ok(GoalContinuation::Stop);
+        }
         let is_submission = self
             .pending_submission
             .lock()
@@ -1919,6 +2230,66 @@ impl GoalRuntime {
         if self.release_stale_intent_turn().await? {
             return self.goal().await;
         }
+        if let GoalStopReason::TransientTechnical(summary) = reason {
+            let record = store::get_record(&self.thread_key()).await?;
+            let (expected_generation, turn_intent, attempt_index) = {
+                let mut safety = self.safety();
+                safety.in_flight = false;
+                let attempt = safety.consecutive_transient_failures;
+                (safety.generation.clone(), safety.turn_intent, attempt)
+            };
+            self.accounting.clear_active_goal_at(self.elapsed_ms());
+            if let Some(existing) = record.goal {
+                let matches_generation = expected_generation
+                    .as_ref()
+                    .is_none_or(|id| id == &existing.goal_id);
+                let eligible = existing.status.is_active()
+                    && !existing.budget_exhausted()
+                    && matches_generation
+                    && record.intent_revision == turn_intent
+                    && self.enabled()
+                    && self.execution_enabled.load(Ordering::SeqCst)
+                    && !self.continuation_suppressed();
+                if eligible {
+                    let schedule = self
+                        .transient_backoff_schedule
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    if let Some(delay) = schedule.get(attempt_index).copied() {
+                        self.safety().consecutive_transient_failures =
+                            attempt_index.saturating_add(1);
+                        self.finish_run().await?;
+                        self.arm_transient_backoff(
+                            existing.goal_id.clone(),
+                            record.intent_revision,
+                            delay,
+                        );
+                        return Ok(Some(existing));
+                    }
+                    self.safety().consecutive_transient_failures = 0;
+                    let retries = schedule.len();
+                    let detail = summary.try_to_utf8().unwrap_or_default();
+                    let final_reason = if retries > 0 {
+                        concise_stop_summary(
+                            &format!("{detail} (persisted after {retries} automatic retries)"),
+                            "Transient technical failure persisted after automatic retries",
+                        )
+                    } else {
+                        summary
+                    };
+                    let result = self
+                        .stop_locked(GoalStopReason::Unrecoverable(final_reason))
+                        .await?;
+                    self.finish_run().await?;
+                    return Ok(result);
+                }
+            }
+            self.finish_run().await?;
+            return self.goal().await;
+        }
+        self.safety().consecutive_transient_failures = 0;
+        self.cancel_transient_backoff();
         let result = self.stop_locked(reason).await?;
         self.finish_run().await?;
         Ok(result)
@@ -1933,8 +2304,8 @@ impl GoalRuntime {
         if expected.as_ref().is_some_and(|id| id != &existing.goal_id) {
             return Ok(Some(existing));
         }
-        let quota_over_budget = reason == GoalStopReason::UsageLimit
-            && existing.status == ThreadGoalStatus::BudgetLimited;
+        let quota_over_budget =
+            reason.is_usage_limit() && existing.status == ThreadGoalStatus::BudgetLimited;
         if !existing.status.is_active() && !quota_over_budget {
             return Ok(Some(existing));
         }
@@ -1943,6 +2314,7 @@ impl GoalRuntime {
             &self.thread_key(),
             GoalUpdate {
                 status: Some(reason.status()),
+                stop_reason: Some(reason.summary()),
                 expected_goal_id: Some(existing.goal_id.clone()),
                 expected_intent_revision: Some(expected_intent),
                 ..Default::default()
@@ -1988,7 +2360,10 @@ impl GoalRuntime {
             safety.empty_turns >= 3
         };
         if exhausted {
-            self.stop_locked(GoalStopReason::TurnError).await?;
+            self.stop_locked(GoalStopReason::Unrecoverable(RuntimeString::from(
+                "Stopped after 3 consecutive aborted turns without progress",
+            )))
+            .await?;
         }
         if self.continuation_suppressed()
             || !self.enabled()
@@ -2009,6 +2384,9 @@ impl GoalRuntime {
             return Ok(());
         }
         let executing = executing && self.enabled();
+        if !executing {
+            self.cancel_transient_backoff();
+        }
         let was_executing = self.execution_enabled.swap(executing, Ordering::SeqCst);
         self.account_progress_locked(
             GoalAccountingMode::ActiveOnly,
@@ -2240,6 +2618,7 @@ impl GoalRuntime {
             goal_id: (self.uuid)().into(),
             objective,
             status: ThreadGoalStatus::Active,
+            stop_reason: None,
             token_budget: budget,
             tokens_used: 0,
             time_used_seconds: 0,
@@ -2274,6 +2653,7 @@ impl GoalRuntime {
                     safety.generation = Some(created.goal_id.clone());
                     safety.empty_turns = 0;
                     safety.failed_execution_turns = 0;
+                    safety.consecutive_transient_failures = 0;
                     safety.work_steps = 0;
                     safety.file_edit_steps = 0;
                     safety.audit_challenged_at_file_edit_step = None;
@@ -2329,6 +2709,7 @@ impl GoalRuntime {
                     )
                 })?,
                 status: ThreadGoalStatus::Active,
+                stop_reason: None,
                 token_budget: self
                     .valid_budget(mutation.token_budget.flatten())
                     .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?,
@@ -2430,6 +2811,7 @@ impl GoalRuntime {
                 goal_id: (self.uuid)().into(),
                 objective,
                 status,
+                stop_reason: None,
                 token_budget,
                 tokens_used: 0,
                 time_used_seconds: 0,
@@ -2458,6 +2840,7 @@ impl GoalRuntime {
                 update: GoalUpdate {
                     objective,
                     status,
+                    stop_reason: None,
                     token_budget: budget,
                     expected_goal_id: mutation
                         .expected_goal_id
@@ -2539,6 +2922,7 @@ impl GoalRuntime {
             let mut safety = self.safety();
             safety.empty_turns = 0;
             safety.failed_execution_turns = 0;
+            safety.consecutive_transient_failures = 0;
             if creating {
                 safety.work_steps = 0;
                 safety.file_edit_steps = 0;
@@ -2666,6 +3050,7 @@ impl GoalRuntime {
             goal_id: (self.uuid)().into(),
             objective,
             status,
+            stop_reason: None,
             token_budget,
             tokens_used: 0,
             time_used_seconds: 0,
@@ -2975,6 +3360,8 @@ impl GoalRuntime {
         .await
         {
             Ok(Ok(Some(goal))) => {
+                self.cancel_transient_backoff();
+                self.safety().consecutive_transient_failures = 0;
                 self.accounting.clear_active_goal_at(self.elapsed_ms());
                 match self.publish().await {
                     Ok(_) => GoalUpdateOutcome::Updated(goal),
@@ -3074,6 +3461,7 @@ impl GoalRuntime {
             let mut safety = self.safety();
             safety.empty_turns = 0;
             safety.failed_execution_turns = 0;
+            safety.consecutive_transient_failures = 0;
             if objective_changed || (!previous.status.is_active() && goal.status.is_active()) {
                 safety.audit_challenged_at_file_edit_step = None;
             }
@@ -4367,5 +4755,239 @@ mod tests {
         assert_eq!(paused.goal.tokens_used, 7);
         assert_eq!(paused.goal.time_used_seconds, 1);
         assert_eq!(paused.goal.status, ThreadGoalStatus::Paused);
+    }
+
+    #[tokio::test]
+    async fn transient_technical_failures_retry_with_bounded_backoff_reset_on_progress_and_persist_stop_reason_when_exhausted()
+    {
+        let _g = EnvGuard::temp_home("transient-backoff");
+        let h = harness("transient-backoff");
+        assert_eq!(
+            DEFAULT_TRANSIENT_BACKOFF_SCHEDULE,
+            [
+                Duration::from_secs(15),
+                Duration::from_secs(60),
+                Duration::from_secs(180),
+            ]
+        );
+        h.runtime.set_transient_backoff_schedule(vec![
+            Duration::from_millis(20),
+            Duration::from_millis(35),
+            Duration::from_millis(50),
+        ]);
+        let idle_signals = Arc::new(AtomicU64::new(0));
+        let observed_signals = idle_signals.clone();
+        h.runtime.set_idle_observer(Some(Arc::new(move || {
+            observed_signals.fetch_add(1, Ordering::SeqCst);
+        })));
+        let created = h
+            .runtime
+            .create_host_goal("Finish multi-turn work".into(), None, None, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .goal;
+        // Drain any buffered Notify permit emitted during initial host goal creation.
+        let _ = tokio::time::timeout(Duration::from_millis(1), h.runtime.idle_event()).await;
+        idle_signals.store(0, Ordering::SeqCst);
+
+        // First two transient failures stay Active, suppress immediate continuation
+        // during the backoff window, then wake idle continuation when due.
+        let transient_err = EngineError {
+            code: EngineErrorCode::ProviderError,
+            message: "Stream idle timeout after 300000ms".into(),
+            cause: None,
+            request_id: None,
+            provider_kind: Some(ProviderErrorKind::Timeout),
+            retry_after_ms: None,
+        };
+        for expected_signals in 1..=2 {
+            h.runtime
+                .on_turn_start_for(true, Some(&created.goal_id), true)
+                .await
+                .unwrap();
+            let after_fail = h
+                .runtime
+                .on_turn_failed(GoalStopReason::from_engine_error(&transient_err))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(after_fail.status, ThreadGoalStatus::Active);
+            assert!(h.runtime.has_pending_transient_backoff());
+            assert_eq!(
+                h.runtime.continuation_if_idle(false).await.unwrap(),
+                GoalContinuation::Stop,
+                "continuation must wait for the scheduled backoff delay"
+            );
+            tokio::time::timeout(Duration::from_secs(1), h.runtime.idle_event())
+                .await
+                .expect("backoff timer fires");
+            assert!(!h.runtime.has_pending_transient_backoff());
+            assert_eq!(idle_signals.load(Ordering::SeqCst), expected_signals);
+            assert!(matches!(
+                h.runtime.continuation_if_idle(false).await.unwrap(),
+                GoalContinuation::Continue { .. }
+            ));
+        }
+
+        // A subsequent turn that makes progress resets the transient failure streak.
+        h.runtime
+            .on_turn_start_for(true, Some(&created.goal_id), true)
+            .await
+            .unwrap();
+        h.runtime.note_activity();
+        assert!(matches!(
+            h.runtime.on_turn_end(false).await.unwrap(),
+            GoalContinuation::Continue { .. }
+        ));
+
+        // After reset, three full backoff retries run before the fourth consecutive
+        // failure transitions the goal to Blocked with a persisted stop reason.
+        for _ in 0..3 {
+            h.runtime
+                .on_turn_start_for(true, Some(&created.goal_id), true)
+                .await
+                .unwrap();
+            let after_fail = h
+                .runtime
+                .on_turn_failed(GoalStopReason::from_engine_error(&transient_err))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(after_fail.status, ThreadGoalStatus::Active);
+            tokio::time::timeout(Duration::from_secs(1), h.runtime.idle_event())
+                .await
+                .expect("backoff timer fires");
+        }
+        h.runtime
+            .on_turn_start_for(true, Some(&created.goal_id), true)
+            .await
+            .unwrap();
+        let stalled = h
+            .runtime
+            .on_turn_failed(GoalStopReason::from_engine_error(&transient_err))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stalled.status, ThreadGoalStatus::Blocked);
+        let reason = stalled
+            .stop_reason
+            .as_ref()
+            .and_then(|value| value.try_to_utf8().ok())
+            .expect("stop reason is recorded");
+        assert!(
+            reason.contains("Stream idle timeout") && reason.contains("3 automatic retries"),
+            "unexpected stop reason: {reason}"
+        );
+        let persisted = store::get_goal("transient-backoff").await.unwrap().unwrap();
+        assert_eq!(persisted.status, ThreadGoalStatus::Blocked);
+        assert_eq!(persisted.stop_reason, stalled.stop_reason);
+
+        // Resuming the stalled goal clears stop_reason automatically.
+        let resumed = h
+            .runtime
+            .apply_host_update(GoalUpdate {
+                status: Some(ThreadGoalStatus::Active),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.goal.status, ThreadGoalStatus::Active);
+        assert_eq!(resumed.goal.stop_reason, None);
+        assert_eq!(
+            store::get_goal("transient-backoff")
+                .await
+                .unwrap()
+                .unwrap()
+                .stop_reason,
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn pause_or_stop_cancels_pending_transient_backoff_and_hard_errors_stall_immediately() {
+        let _g = EnvGuard::temp_home("backoff-cancel-and-hard-error");
+        let h = harness("backoff-cancel-and-hard-error");
+        h.runtime
+            .set_transient_backoff_schedule(vec![Duration::from_millis(80)]);
+        let idle_signals = Arc::new(AtomicU64::new(0));
+        let observed = idle_signals.clone();
+        h.runtime.set_idle_observer(Some(Arc::new(move || {
+            observed.fetch_add(1, Ordering::SeqCst);
+        })));
+        let created = h
+            .runtime
+            .create_host_goal("Ship safely".into(), None, None, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .goal;
+        idle_signals.store(0, Ordering::SeqCst);
+
+        h.runtime
+            .on_turn_start_for(true, Some(&created.goal_id), true)
+            .await
+            .unwrap();
+        let network_err = EngineError {
+            code: EngineErrorCode::ProviderError,
+            message: "connection reset by peer".into(),
+            cause: None,
+            request_id: None,
+            provider_kind: Some(ProviderErrorKind::Network),
+            retry_after_ms: None,
+        };
+        let active = h
+            .runtime
+            .on_turn_failed(GoalStopReason::from_engine_error(&network_err))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(active.status, ThreadGoalStatus::Active);
+        assert!(h.runtime.has_pending_transient_backoff());
+
+        // User stop / pause cancels the pending backoff timer immediately.
+        h.runtime.suppress_continuation();
+        assert!(!h.runtime.has_pending_transient_backoff());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(idle_signals.load(Ordering::SeqCst), 0);
+
+        // Resume and verify an unrecoverable 401/403 authentication failure stalls immediately.
+        h.runtime
+            .apply_host_update(GoalUpdate {
+                status: Some(ThreadGoalStatus::Active),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        h.runtime
+            .on_turn_start_for(true, Some(&created.goal_id), true)
+            .await
+            .unwrap();
+        let auth_err = EngineError {
+            code: EngineErrorCode::AuthFailed,
+            message: "HTTP 401 Unauthorized: token expired".into(),
+            cause: None,
+            request_id: None,
+            provider_kind: Some(ProviderErrorKind::Auth),
+            retry_after_ms: None,
+        };
+        let stalled = h
+            .runtime
+            .on_turn_failed(GoalStopReason::from_engine_error(&auth_err))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stalled.status, ThreadGoalStatus::Blocked);
+        assert!(!h.runtime.has_pending_transient_backoff());
+        assert_eq!(
+            stalled
+                .stop_reason
+                .as_ref()
+                .and_then(|s| s.try_to_utf8().ok())
+                .as_deref(),
+            Some("HTTP 401 Unauthorized: token expired")
+        );
     }
 }

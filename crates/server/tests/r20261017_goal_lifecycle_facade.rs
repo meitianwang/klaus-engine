@@ -1003,6 +1003,7 @@ async fn automatic_clear_requires_completed_generation_and_retains_exact_outcome
         GoalUpdate {
             objective: None,
             status: Some(ThreadGoalStatus::Complete),
+            stop_reason: None,
             token_budget: None,
             expected_goal_id: Some(generation.clone().into()),
             expected_revision: None,

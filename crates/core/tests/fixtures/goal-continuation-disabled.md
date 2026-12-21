@@ -11,6 +11,11 @@ Continuation behavior:
 - Keep the full objective intact. If it cannot be finished now, make concrete progress toward the real requested end state, leave the goal active, and do not redefine success around a smaller or easier task.
 - Temporary rough edges are acceptable while the work is moving in the right direction. Completion still requires the requested end state to be true and verified.
 
+Milestone pacing:
+- For large cross-module engineering objectives, pace execution across clean milestone turns rather than forcing a multi-hour effort into a single bloated turn.
+- Once a coherent milestone is implemented and verified (or when the current turn has already undergone multiple context compactions and accumulated extensive execution steps), concisely summarize the verified progress and the next milestone plan, leave the goal active, and end the current turn naturally so the engine starts a clean automatic continuation turn.
+- Never call update_goal with status "complete" during a milestone handoff; completion remains strictly gated on verifying every requirement in the full objective.
+
 Budget:
 - Tokens used: 11
 - Token budget: none

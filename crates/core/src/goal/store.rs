@@ -10,7 +10,7 @@ use crate::fs::paths::{config_home, sanitize_path_component};
 use crate::goal::owned_resources::GoalOwnedResourcesManifest;
 use crate::goal::types::{
     GoalAccountingMode, GoalAccountingOutcome, GoalUpdate, ThreadGoal, ThreadGoalStatus,
-    GOAL_OBJECTIVE_MAX_LENGTH,
+    GOAL_OBJECTIVE_MAX_LENGTH, GOAL_STOP_REASON_MAX_LENGTH,
 };
 use crate::runtime_values::{runtime_json, BomPolicy, RuntimeDecode, RuntimeJson, RuntimeString};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -23,7 +23,7 @@ use std::time::Duration;
 mod storage_worker;
 
 const WORK_QUEUE_CAPACITY: usize = 64;
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 const MAX_SAFE_JSON_REVISION: i64 = 9_007_199_254_740_991;
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS goal_threads (
@@ -85,6 +85,15 @@ CREATE TABLE IF NOT EXISTS goal_budget_wrapups (
     thread_id TEXT PRIMARY KEY NOT NULL,
     goal_id BLOB NOT NULL,
     delivered INTEGER NOT NULL CHECK (delivered IN (0, 1)),
+    FOREIGN KEY (thread_id, goal_id) REFERENCES goals(thread_id, goal_id) ON DELETE CASCADE
+);
+";
+
+const STOP_REASON_TABLE_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS goal_stop_reasons (
+    thread_id TEXT PRIMARY KEY NOT NULL,
+    goal_id BLOB NOT NULL,
+    stop_reason BLOB NOT NULL CHECK (length(stop_reason) > 0 AND length(stop_reason) <= 4096 AND length(stop_reason) % 2 = 0),
     FOREIGN KEY (thread_id, goal_id) REFERENCES goals(thread_id, goal_id) ON DELETE CASCADE
 );
 ";
@@ -318,6 +327,9 @@ fn validate_database(connection: &Connection, version: i64) -> io::Result<()> {
         if version >= 9 {
             required_tables.push("goal_thread_eligibility");
         }
+        if version >= 10 {
+            required_tables.push("goal_stop_reasons");
+        }
         for table in required_tables {
             let exists: bool = connection.query_row(
                 "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)", [table], |row| row.get(0),
@@ -394,6 +406,9 @@ fn open_database(root: &Path) -> io::Result<Connection> {
         .map_err(sql_error)?;
     transaction
         .execute_batch(ELIGIBILITY_TABLE_SCHEMA)
+        .map_err(sql_error)?;
+    transaction
+        .execute_batch(STOP_REASON_TABLE_SCHEMA)
         .map_err(sql_error)?;
     if version < 7 {
         transaction
@@ -584,6 +599,14 @@ fn validate_goal(goal: &ThreadGoal, thread_id: &str) -> io::Result<()> {
             .take(GOAL_OBJECTIVE_MAX_LENGTH + 1)
             .count()
             > GOAL_OBJECTIVE_MAX_LENGTH
+        || goal.stop_reason.as_ref().is_some_and(|reason| {
+            reason.is_empty()
+                || reason
+                    .code_points()
+                    .take(GOAL_STOP_REASON_MAX_LENGTH + 1)
+                    .count()
+                    > GOAL_STOP_REASON_MAX_LENGTH
+        })
         || goal.token_budget.is_some_and(|budget| budget <= 0)
         || goal.tokens_used < 0
         || goal.time_used_seconds < 0
@@ -617,16 +640,38 @@ fn read_record(transaction: &Transaction<'_>, thread_id: &str) -> io::Result<Goa
         }
         None => (0, 0),
     };
-    let goal = transaction.query_row(
+    let mut goal = transaction.query_row(
         "SELECT goal_id, objective, status, token_budget, tokens_used, time_used_seconds, created_at_ms, updated_at_ms FROM goals WHERE thread_id = ?1", [thread_id],
         |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<i64>>(3)?, row.get::<_, i64>(4)?, row.get::<_, i64>(5)?, row.get::<_, i64>(6)?, row.get::<_, i64>(7)?)),
     ).optional().map_err(sql_error)?
     .map(|(goal_id, objective, status, token_budget, tokens_used, time_used_seconds, created_at_ms, updated_at_ms)| {
         let status = ThreadGoalStatus::decode_runtime(&RuntimeJson::String(status.into())).map_err(|error| invalid_record(format!("invalid stored goal status: {error}")))?;
-        let goal = ThreadGoal { thread_id: thread_id.into(), goal_id: decode_string(goal_id)?, objective: decode_string(objective)?, status, token_budget, tokens_used, time_used_seconds, created_at_ms, updated_at_ms };
+        let goal = ThreadGoal { thread_id: thread_id.into(), goal_id: decode_string(goal_id)?, objective: decode_string(objective)?, status, stop_reason: None, token_budget, tokens_used, time_used_seconds, created_at_ms, updated_at_ms };
         validate_goal(&goal, thread_id)?;
         Ok::<_, io::Error>(goal)
     }).transpose()?;
+    let stored_stop_reason: Option<(Vec<u8>, Vec<u8>)> = transaction
+        .query_row(
+            "SELECT goal_id, stop_reason FROM goal_stop_reasons WHERE thread_id = ?1",
+            [thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(sql_error)?;
+    if let Some((owner, reason_bytes)) = stored_stop_reason {
+        let Some(goal_ref) = goal.as_mut() else {
+            return Err(invalid_record(
+                "goal stop reason does not reference the current goal",
+            ));
+        };
+        if goal_ref.goal_id.to_utf16le(BomPolicy::Omit) != owner {
+            return Err(invalid_record(
+                "goal stop reason does not reference the current goal",
+            ));
+        }
+        goal_ref.stop_reason = Some(decode_string(reason_bytes)?);
+        validate_goal(goal_ref, thread_id)?;
+    }
     let deferral: Option<Vec<u8>> = transaction
         .query_row(
             "SELECT goal_id FROM goal_continuation_deferrals WHERE thread_id = ?1",
@@ -749,6 +794,18 @@ fn persist_record(
         }
         if let Some(resources) = preserved_resources {
             write_owned_resources(transaction, thread_id, &goal.goal_id, &resources)?;
+        }
+        if let Some(reason) = goal.stop_reason.as_ref().filter(|reason| !reason.is_empty()) {
+            transaction
+                .execute(
+                    "INSERT INTO goal_stop_reasons (thread_id, goal_id, stop_reason) VALUES (?1, ?2, ?3)",
+                    params![
+                        thread_id,
+                        goal.goal_id.to_utf16le(BomPolicy::Omit),
+                        reason.to_utf16le(BomPolicy::Omit),
+                    ],
+                )
+                .map_err(sql_error)?;
         }
     }
     Ok(())
@@ -1776,6 +1833,14 @@ fn update_record(
     if let Some(status) = update.status {
         goal.status = status;
     }
+    if let Some(stop_reason) = update.stop_reason {
+        goal.stop_reason = stop_reason.filter(|reason| !reason.is_empty());
+    } else if matches!(
+        update.status,
+        Some(ThreadGoalStatus::Active | ThreadGoalStatus::Complete)
+    ) {
+        goal.stop_reason = None;
+    }
     if let Some(budget) = update.token_budget {
         goal.token_budget = budget;
     }
@@ -1807,13 +1872,19 @@ fn encode_request_snapshot(goal: &ThreadGoal) -> Vec<u8> {
         goal_id,
         objective,
         status,
+        stop_reason,
         token_budget,
         tokens_used,
         time_used_seconds,
         created_at_ms,
         updated_at_ms,
     } = goal;
-    let mut bytes = b"KGR\x01".to_vec();
+    let normalized_reason = stop_reason.as_ref().filter(|reason| !reason.is_empty());
+    let mut bytes = if normalized_reason.is_some() {
+        b"KGR\x02".to_vec()
+    } else {
+        b"KGR\x01".to_vec()
+    };
     let status = RuntimeString::from(status.wire_name());
     for string in [thread_id, goal_id, objective, &status] {
         let encoded = string.to_utf16le(BomPolicy::Omit);
@@ -1829,6 +1900,11 @@ fn encode_request_snapshot(goal: &ThreadGoal) -> Vec<u8> {
     }
     for integer in [tokens_used, time_used_seconds, created_at_ms, updated_at_ms] {
         bytes.extend_from_slice(&integer.to_le_bytes());
+    }
+    if let Some(reason) = normalized_reason {
+        let encoded = reason.to_utf16le(BomPolicy::Omit);
+        bytes.extend_from_slice(&(encoded.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&encoded);
     }
     bytes
 }
@@ -1869,9 +1945,11 @@ impl<'a> RequestSnapshotDecoder<'a> {
 
 fn decode_request_snapshot(bytes: &[u8], thread_id: &str) -> io::Result<ThreadGoal> {
     let mut decoder = RequestSnapshotDecoder { remaining: bytes };
-    if decoder.take(4)? != b"KGR\x01" {
-        return Err(invalid_record("unsupported goal request snapshot format"));
-    }
+    let version = match decoder.take(4)? {
+        b"KGR\x01" => 1,
+        b"KGR\x02" => 2,
+        _ => return Err(invalid_record("unsupported goal request snapshot format")),
+    };
     let stored_thread_id = decoder.string()?;
     let goal_id = decoder.string()?;
     let objective = decoder.string()?;
@@ -1884,16 +1962,26 @@ fn decode_request_snapshot(bytes: &[u8], thread_id: &str) -> io::Result<ThreadGo
         1 => Some(decoder.integer()?),
         _ => return Err(invalid_record("invalid goal request snapshot budget flag")),
     };
+    let tokens_used = decoder.integer()?;
+    let time_used_seconds = decoder.integer()?;
+    let created_at_ms = decoder.integer()?;
+    let updated_at_ms = decoder.integer()?;
+    let stop_reason = if version == 2 {
+        Some(decoder.string()?)
+    } else {
+        None
+    };
     let goal = ThreadGoal {
         thread_id: stored_thread_id,
         goal_id,
         objective,
         status,
+        stop_reason,
         token_budget,
-        tokens_used: decoder.integer()?,
-        time_used_seconds: decoder.integer()?,
-        created_at_ms: decoder.integer()?,
-        updated_at_ms: decoder.integer()?,
+        tokens_used,
+        time_used_seconds,
+        created_at_ms,
+        updated_at_ms,
     };
     if !decoder.remaining.is_empty() {
         return Err(invalid_record(

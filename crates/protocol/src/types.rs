@@ -1035,6 +1035,7 @@ pub struct ProtocolThreadGoal {
     pub goal_id: RuntimeString,
     pub objective: RuntimeString,
     pub status: RuntimeString,
+    pub stop_reason: Option<RuntimeString>,
     pub token_budget: Option<i64>,
     pub tokens_used: i64,
     pub time_used_seconds: i64,
@@ -1049,6 +1050,10 @@ impl From<&klaus_agent_core::goal::types::ThreadGoal> for ProtocolThreadGoal {
             goal_id: goal.goal_id.clone(),
             objective: goal.objective.clone(),
             status: RuntimeString::from(goal.status.wire_name()),
+            stop_reason: goal
+                .stop_reason
+                .clone()
+                .filter(|reason| !reason.is_empty()),
             token_budget: goal.token_budget,
             tokens_used: goal.tokens_used,
             time_used_seconds: goal.time_used_seconds,

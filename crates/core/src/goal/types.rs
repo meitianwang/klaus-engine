@@ -13,6 +13,28 @@ use crate::runtime_values::{
 /// Objective length cap. Beyond this the tool layer rejects the create.
 pub const GOAL_OBJECTIVE_MAX_LENGTH: usize = 4_000;
 
+/// Concise stop-reason summary length cap.
+pub const GOAL_STOP_REASON_MAX_LENGTH: usize = 512;
+
+/// Normalize a stop-reason summary to a single-line bounded string.
+pub fn sanitize_stop_reason(raw: &str) -> Option<RuntimeString> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let truncated = if collapsed.chars().count() > GOAL_STOP_REASON_MAX_LENGTH {
+        let mut out: String = collapsed
+            .chars()
+            .take(GOAL_STOP_REASON_MAX_LENGTH - 1)
+            .collect();
+        out.push('…');
+        out
+    } else {
+        collapsed
+    };
+    Some(RuntimeString::from(truncated))
+}
+
 fn decode_unit_enum<T: Copy>(
     value: &RuntimeJson,
     variants: &[RuntimeEnumVariant<'_>],
@@ -120,6 +142,8 @@ pub struct ThreadGoal {
     pub goal_id: RuntimeString,
     pub objective: RuntimeString,
     pub status: ThreadGoalStatus,
+    /// Optional concise summary explaining why automatic goal pursuit stopped.
+    pub stop_reason: Option<RuntimeString>,
     /// Optional token ceiling. `None` means "no budget", which is also the
     /// only shape with no automatic stop.
     pub token_budget: Option<i64>,
@@ -154,6 +178,7 @@ impl RuntimeEncode for ThreadGoal {
             goal_id,
             objective,
             status,
+            stop_reason,
             token_budget,
             tokens_used,
             time_used_seconds,
@@ -165,6 +190,9 @@ impl RuntimeEncode for ThreadGoal {
         object.field("goalId", goal_id)?;
         object.field("objective", objective)?;
         object.field("status", status)?;
+        if let Some(reason) = stop_reason.as_ref().filter(|reason| !reason.is_empty()) {
+            object.field("stopReason", reason)?;
+        }
         if let Some(value) = token_budget {
             object.field("tokenBudget", value)?;
         }
@@ -179,11 +207,13 @@ impl RuntimeEncode for ThreadGoal {
 impl RuntimeDecode for ThreadGoal {
     fn decode_runtime(value: &RuntimeJson) -> Result<Self, RuntimeCodecError> {
         runtime_codec::decode_object(value, false, |object| {
+            let stop_reason: Option<RuntimeString> = object.optional("stopReason", &[])?;
             Ok(Self {
                 thread_id: object.required("threadId", &[])?,
                 goal_id: object.required("goalId", &[])?,
                 objective: object.required("objective", &[])?,
                 status: object.required("status", &[])?,
+                stop_reason: stop_reason.filter(|reason| !reason.is_empty()),
                 token_budget: object.optional("tokenBudget", &[])?,
                 tokens_used: object.required("tokensUsed", &[])?,
                 time_used_seconds: object.required("timeUsedSeconds", &[])?,
@@ -200,6 +230,9 @@ impl RuntimeDecode for ThreadGoal {
 pub struct GoalUpdate {
     pub objective: Option<RuntimeString>,
     pub status: Option<ThreadGoalStatus>,
+    /// Outer `None` leaves the stop reason untouched (except clearing on
+    /// transition to `Active` or `Complete`); `Some(None)` clears it explicitly.
+    pub stop_reason: Option<Option<RuntimeString>>,
     /// Two levels of optional on purpose: outer `None` leaves the budget as it
     /// is, `Some(None)` REMOVES it.
     pub token_budget: Option<Option<i64>>,
@@ -289,6 +322,7 @@ mod tests {
             goal_id: "goal_1".into(),
             objective: "ship it".into(),
             status: ThreadGoalStatus::Active,
+            stop_reason: None,
             token_budget: Some(1_000),
             tokens_used: 400,
             time_used_seconds: 12,

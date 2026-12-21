@@ -101,6 +101,7 @@ fn goal(thread: &str) -> ThreadGoal {
         goal_id: "generation-1".into(),
         objective: "Finish the work".into(),
         status: ThreadGoalStatus::Active,
+        stop_reason: None,
         token_budget: Some(1_000),
         tokens_used: 0,
         time_used_seconds: 0,

@@ -2981,6 +2981,13 @@ pub struct ThreadGoal {
     #[schemars(with = "String")]
     pub objective: RuntimeString,
     pub status: ThreadGoalStatus,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "super::runtime_wire::optional_string"
+    )]
+    #[schemars(with = "Option<String>")]
+    pub stop_reason: Option<RuntimeString>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_budget: Option<i64>,
     pub tokens_used: i64,

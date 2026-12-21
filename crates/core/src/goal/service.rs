@@ -150,6 +150,7 @@ pub async fn apply_host_update(
                 GoalUpdate {
                     objective: mutation.objective,
                     status,
+                    stop_reason: None,
                     token_budget: mutation.token_budget,
                     expected_goal_id: mutation.expected_goal_id,
                     expected_revision: mutation.expected_revision,

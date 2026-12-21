@@ -739,11 +739,11 @@ impl Session {
                 while let Some(event)=events.next().await {
                     goal.note_event(&event);
                     match &event {
-                        EngineEvent::TurnFailed{error,..}=>failure=Some(if error.provider_kind==Some(crate::types::errors::ProviderErrorKind::Quota){GoalStopReason::UsageLimit}else{GoalStopReason::TurnError}),
-                        EngineEvent::TurnCompleted{stop_reason,..}=>{aborted=*stop_reason==TerminalReason::Aborted;if !matches!(stop_reason,TerminalReason::Completed|TerminalReason::Aborted){failure=Some(GoalStopReason::TurnError);}},
+                        EngineEvent::TurnFailed{error,..}=>failure=Some(GoalStopReason::from_engine_error(error)),
+                        EngineEvent::TurnCompleted{stop_reason,..}=>{aborted=*stop_reason==TerminalReason::Aborted;if !matches!(stop_reason,TerminalReason::Completed|TerminalReason::Aborted){failure=Some(GoalStopReason::from_terminal_reason(*stop_reason));}},
                         _=>{}
                     }
-                    if let Some(reason)=failure {settlement.note_terminal(crate::goal::runtime::GoalTurnSettlement::Failed(reason));}
+                    if let Some(reason)=failure.clone() {settlement.note_terminal(crate::goal::runtime::GoalTurnSettlement::Failed(reason));}
                     else if matches!(&event,EngineEvent::TurnCompleted{..}) {settlement.note_terminal(if aborted {crate::goal::runtime::GoalTurnSettlement::Aborted}else{crate::goal::runtime::GoalTurnSettlement::Completed});}
                     yield event;
                 }

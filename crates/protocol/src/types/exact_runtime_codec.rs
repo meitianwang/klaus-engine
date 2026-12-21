@@ -401,6 +401,7 @@ impl_runtime_struct!(ProtocolThreadGoal, deny_unknown: false, {
     goal_id => "goalId": required,
     objective => "objective": required,
     status => "status": required,
+    stop_reason => "stopReason": optional,
     token_budget => "tokenBudget": optional_goal_integer,
     tokens_used => "tokensUsed": goal_integer,
     time_used_seconds => "timeUsedSeconds": goal_integer,

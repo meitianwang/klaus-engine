@@ -480,8 +480,13 @@ fn engine_values_for_path(
 ) -> Result<Map<String, Value>, ConfigStoreError> {
     let mut engine_values = values
         .iter()
-        // A retired main-conversation cap remains readable without affecting sessions.
-        .filter(|(key, _)| !is_product_section(key) && key.as_str() != "maxTurns")
+        // A retired main-conversation cap and historical persisted default
+        // stream-total bounds remain readable without truncating active streams.
+        .filter(|(key, value)| {
+            !is_product_section(key)
+                && key.as_str() != "maxTurns"
+                && !crate::schemas::config::is_legacy_default_stream_total_timeout_entry(key, value)
+        })
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     retain_supported_sandbox_features(&mut engine_values);

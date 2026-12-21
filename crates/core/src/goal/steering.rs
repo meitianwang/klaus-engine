@@ -200,6 +200,7 @@ mod tests {
             goal_id: "g1".into(),
             objective: "make <b>&</b> safe".into(),
             status: ThreadGoalStatus::Active,
+            stop_reason: None,
             token_budget: Some(1_000),
             tokens_used: 250,
             time_used_seconds: 42,

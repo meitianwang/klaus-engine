@@ -1789,15 +1789,12 @@ impl Default for EngineConfig {
             max_tool_concurrency: 10,
             tool_timeout_ms: 120_000,
             background_terminal_max_timeout: 300_000,
-            // `stream_idle_timeout_ms` must stay STRICTLY BELOW
-            // `stream_total_timeout_ms`. The stream loop classifies a timeout by
-            // `remaining_total <= idle_wait`, so at equality every timeout is
-            // reported as the total deadline — which is not retryable — while a
-            // genuine silent stream (an idle timeout, classified as Network) is
-            // retryable. Equal values would therefore turn recoverable stalls
-            // into hard failures, not merely make the idle bound unreachable.
+            // Stream liveness is governed by per-event `stream_idle_timeout_ms`
+            // (reset whenever reasoning, text, or tool-argument deltas arrive).
+            // Single-request total deadline defaults to `0` (disabled) so long
+            // active reasoning or large tool-output streams are not truncated.
             stream_idle_timeout_ms: 300_000,
-            stream_total_timeout_ms: 1_200_000,
+            stream_total_timeout_ms: 0,
             approval_timeout_ms: None,
             max_aggregated_output_bytes: 256 * 1024,
             max_tool_results_per_message_chars: 200_000,
@@ -2043,6 +2040,24 @@ pub fn normalize_legacy_ultra_fields(
         fields.insert("ultraMode".to_string(), serde_json::Value::Bool(true));
     }
     true
+}
+
+/// Historical default values for `streamTotalTimeoutMs` (`15m` and `20m`) that
+/// older installations persisted into `config.toml`. Ignoring them lets upgraded
+/// machines inherit the unbounded-active-stream default (`0`) without breaking
+/// explicit custom bounds.
+pub fn is_legacy_default_stream_total_timeout_ms(value: u64) -> bool {
+    matches!(value, 900_000 | 1_200_000)
+}
+
+pub fn is_legacy_default_stream_total_timeout_entry(
+    key: &str,
+    value: &serde_json::Value,
+) -> bool {
+    matches!(key, "streamTotalTimeoutMs" | "stream_total_timeout_ms")
+        && value
+            .as_u64()
+            .is_some_and(is_legacy_default_stream_total_timeout_ms)
 }
 
 /// A fully-resolved engine config (an alias of `EngineConfig`).

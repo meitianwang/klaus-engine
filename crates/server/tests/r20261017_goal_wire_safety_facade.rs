@@ -463,6 +463,7 @@ fn strict_goal_wire_encoding_refuses_unsafe_native_fields_and_revision() {
         goal_id: "safe-goal".into(),
         objective: "Exact objective".into(),
         status: ThreadGoalStatus::Paused,
+        stop_reason: None,
         token_budget: Some(MAX_SAFE_INTEGER),
         tokens_used: 0,
         time_used_seconds: 0,

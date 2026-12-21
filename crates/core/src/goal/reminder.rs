@@ -36,6 +36,25 @@ pub fn render_controlled(
     let mut text = format!(
         "Current thread goal context for this user turn.\n\nRespond to the current user input while preserving the complete saved objective and its authoritative state. This context does not itself authorize a status change.\n\nCurrent status: {status}\n"
     );
+    if matches!(
+        goal.status,
+        ThreadGoalStatus::Blocked | ThreadGoalStatus::UsageLimited
+    ) {
+        if let Some(reason) = goal
+            .stop_reason
+            .as_ref()
+            .and_then(|value| value.try_to_utf8().ok())
+        {
+            let trimmed = reason.trim();
+            if !trimmed.is_empty() {
+                let escaped = trimmed
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;");
+                text.push_str(&format!("Stall reason: {escaped}\n"));
+            }
+        }
+    }
     if goal.status == ThreadGoalStatus::Active && executing && !stopped {
         text.push_str(&format!(
             "Time spent pursuing goal: {} seconds\n\n",
@@ -63,9 +82,9 @@ pub fn render_controlled(
     text.push_str(match goal.status {
         ThreadGoalStatus::Active if stopped => "A user or system stop has suspended goal pursuit while the saved state remains active. Respond to the current user input without pursuing this goal or starting automatic goal work. An explicit resume or new goal authorization is required before pursuit may continue; this context does not change the saved state.\n",
         ThreadGoalStatus::Active => "The saved goal remains active, but this turn is in Plan mode. Investigate and discuss the current user request within Plan mode's read-only boundaries. Do not execute goal work or start automatic goal work. Goal execution requires leaving Plan mode while the goal is still active; this context does not change either state.\n",
-        ThreadGoalStatus::Paused => "The goal remains paused. Do not pursue the saved objective or start automatic goal work. An explicit user request to resume is required before goal work may continue; answering this follow-up does not resume it.\n",
-        ThreadGoalStatus::Blocked => "The goal remains blocked. Do not pursue the saved objective or start automatic goal work. An explicit user request to resume is required before goal work may continue; answering this follow-up does not resume it.\n",
-        ThreadGoalStatus::UsageLimited => "The goal remains usage_limited. Do not pursue the saved objective or start automatic goal work. An explicit user request to resume and available provider usage are required before goal work may continue; answering this follow-up does not resume it.\n",
+        ThreadGoalStatus::Paused => "The goal remains paused, and automatic goal work is currently suspended. Respond normally and carry out what the user's current message asks without starting automatic goal work or changing the saved goal status; an explicit user request to resume is required before automatic pursuit continues, and answering this follow-up does not resume it.\n",
+        ThreadGoalStatus::Blocked => "The goal is currently stalled (status: blocked), and automatic goal work is currently suspended. Respond normally and carry out what the user's current message asks, including troubleshooting or continuing requested work, without starting automatic goal work or changing the saved goal status; an explicit user request to resume is required before automatic pursuit continues, and answering this follow-up does not resume it.\n",
+        ThreadGoalStatus::UsageLimited => "The goal remains usage_limited, and automatic goal work is currently suspended. Respond normally and carry out what the user's current message asks without starting automatic goal work; an explicit user request to resume and available provider usage are required before automatic pursuit continues, and answering this follow-up does not resume it.\n",
         ThreadGoalStatus::BudgetLimited => "The goal remains budget_limited. Do not start substantive goal work or automatic goal work. An explicit user request to resume and an available token budget are required before goal work may continue. Resuming alone cannot bypass an exhausted budget; answering this follow-up does not resume it.\n",
         ThreadGoalStatus::Complete => "The goal remains complete. Do not continue the completed objective or start automatic goal work. A completed goal cannot be resumed; an explicit user request with a new or replacement objective is required for further goal work. Answering this follow-up does not create another goal.\n",
     });
@@ -85,6 +104,7 @@ mod tests {
             goal_id: "goal".into(),
             objective: "Preserve <artifact> & {{ tokens_used }}".into(),
             status,
+            stop_reason: None,
             token_budget: Some(100),
             tokens_used: 40,
             time_used_seconds: 12,
@@ -162,5 +182,29 @@ mod tests {
         assert!(reminder.contains("goal state is unavailable"));
         assert!(reminder.contains("does not mean the goal was cleared or completed"));
         assert!(!reminder.contains("private storage path"));
+    }
+
+    #[test]
+    fn paused_and_stalled_reminders_do_not_forbid_user_requested_work_and_surface_stall_reason() {
+        for status in [
+            ThreadGoalStatus::Paused,
+            ThreadGoalStatus::Blocked,
+            ThreadGoalStatus::UsageLimited,
+        ] {
+            let mut goal = snapshot(status);
+            if status == ThreadGoalStatus::Blocked {
+                goal.stop_reason = Some("Network connection interrupted <timeout>".into());
+            }
+            let reminder = render(Ok(Some(goal)), true, true).unwrap();
+            assert!(
+                !reminder.contains("Do not pursue the saved objective"),
+                "reminder for {:?} must not forbid user-directed troubleshooting or work: {reminder}",
+                status
+            );
+            assert!(reminder.contains("carry out what the user's current message asks"));
+            if status == ThreadGoalStatus::Blocked {
+                assert!(reminder.contains("Stall reason: Network connection interrupted &lt;timeout&gt;"));
+            }
+        }
     }
 }

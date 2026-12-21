@@ -838,7 +838,8 @@ async fn stream_and_dispatch_inner(
         return Outcome::ProviderAdmissionError { message };
     }
     let total = shared.config().stream_total_timeout_ms;
-    let stream_deadline = tokio::time::Instant::now() + Duration::from_millis(total);
+    let mut stream_deadline =
+        (total > 0).then(|| tokio::time::Instant::now() + Duration::from_millis(total));
     let prediction_query = shared
         .params
         .agent_type
@@ -846,33 +847,53 @@ async fn stream_and_dispatch_inner(
         .is_some_and(|kind| kind == "prediction");
 
     'stream: loop {
-        let remaining = stream_deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            attempt.cancel();
-            timing.finish("total_timeout");
-            if let Some(receipt) = &mut usage_receipt {
-                receipt.settle();
+        let paused = timing.take_network_wait_pause();
+        if !paused.is_zero() {
+            if let Some(deadline) = &mut stream_deadline {
+                *deadline += paused;
             }
-            persist_aborted_partial_message(shared, req, assistant_uuid, &assembly, &usage).await;
-            return Outcome::Error {
-                error: ProviderError {
-                    kind: ProviderErrorKind::Timeout,
-                    message: format!("stream total timeout: model response exceeded {total}ms")
-                        .into(),
-                    status: None,
-                    code: Some("stream_total_timeout".into()),
-                    error_type: None,
-                    media_origins: None,
-                    media_repair_complete: crate::context::media_budget::request_media_repaired(),
-                    credential_recovery: None,
-                    retry_after_ms: None,
-                    request_id: None,
-                },
-                emitted_text: !text_buf.is_empty(),
-                partial_uuid: assistant_uuid.into(),
-            };
+        }
+        if !timing.in_network_wait() {
+            if let Some(deadline) = stream_deadline {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    attempt.cancel();
+                    timing.finish("total_timeout");
+                    if let Some(receipt) = &mut usage_receipt {
+                        receipt.settle();
+                    }
+                    persist_aborted_partial_message(shared, req, assistant_uuid, &assembly, &usage)
+                        .await;
+                    return Outcome::Error {
+                        error: ProviderError {
+                            kind: ProviderErrorKind::Timeout,
+                            message: format!(
+                                "stream total timeout: model response exceeded {total}ms"
+                            )
+                            .into(),
+                            status: None,
+                            code: Some("stream_total_timeout".into()),
+                            error_type: None,
+                            media_origins: None,
+                            media_repair_complete:
+                                crate::context::media_budget::request_media_repaired(),
+                            credential_recovery: None,
+                            retry_after_ms: None,
+                            request_id: None,
+                        },
+                        emitted_text: !text_buf.is_empty(),
+                        partial_uuid: assistant_uuid.into(),
+                    };
+                }
+            }
         }
         let step = timing.next_event(&mut stream, stream_deadline, false).await;
+        let paused = timing.take_network_wait_pause();
+        if !paused.is_zero() {
+            if let Some(deadline) = &mut stream_deadline {
+                *deadline += paused;
+            }
+        }
         let ev = match step {
             StreamStep::Timeout {
                 total: total_deadline_is_next,
