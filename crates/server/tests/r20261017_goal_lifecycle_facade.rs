@@ -2699,6 +2699,9 @@ mod goal_continuation_disposition;
 #[path = "r20261017_goal_mode_ack_facade.rs"]
 mod goal_mode_ack;
 
+#[path = "r20261222_goal_read_failure.rs"]
+mod goal_read_failure;
+
 #[path = "r20261017_goal_terminal_presentation_facade.rs"]
 mod goal_terminal_presentation;
 

@@ -10559,7 +10559,9 @@ impl ServerInner {
                 inner: Arc::downgrade(self),
                 submission_id,
                 reservation_token: token,
-                goal_reschedule: true,
+                // Only a real turn can wake another idle check. In particular,
+                // a failed preflight must not recursively enqueue itself on drop.
+                goal_reschedule: false,
                 goal_decision,
             },
         }
@@ -10734,7 +10736,48 @@ impl ServerInner {
             *self.last_run_options.lock().unwrap() = options.clone();
         }
         let planning_input = input.clone();
-        let goal_before = session.thread_goal().await?;
+        let goal_before = match session.thread_goal().await {
+            Ok(goal) => goal,
+            Err(error) => {
+                submission_guard.goal_reschedule = false;
+                self.finish_steer_turn(submission_guard.reservation_token);
+                submission_guard.settle_goal_decision(false).await;
+                if input.is_none() {
+                    // A probe or pending-resume waiter has no accepted user turn.
+                    return Err(error.into());
+                }
+                // turn/submit has already acknowledged this submission. A raw
+                // operation error alone cannot settle the client's running turn.
+                let message = if error
+                    .to_string()
+                    .contains("unsupported goal database schema version ")
+                {
+                    "This version of Klaus can't read your saved goals. Update Klaus, then resend your message."
+                } else {
+                    "Klaus couldn't read your saved goals. Restart Klaus, then resend your message."
+                };
+                self.write(ProtocolEvent {
+                    submission_id: submission_id.into(),
+                    terminal_notification_disposition: Some(
+                        crate::types::ProtocolTerminalNotificationDisposition::Inherit,
+                    ),
+                    event: Some(EngineEvent::TurnFailed {
+                        inference: None,
+                        error: EngineError {
+                            code: EngineErrorCode::Internal,
+                            message: message.into(),
+                            cause: Some(Box::new(error)),
+                            request_id: None,
+                            provider_kind: None,
+                            retry_after_ms: None,
+                        },
+                    }),
+                    ..Default::default()
+                })
+                .await;
+                return Ok(());
+            }
+        };
 
         let pending_owner = Arc::downgrade(self);
         let owner_token = submission_guard.reservation_token;
@@ -10900,9 +10943,11 @@ impl ServerInner {
                 .run_goal_idle_streamed_for(expected_goal.as_ref(), turn_options)
                 .await
             {
-                Ok(Some(turn)) => turn,
+                Ok(Some(turn)) => {
+                    submission_guard.goal_reschedule = true;
+                    turn
+                }
                 Ok(None) => {
-                    submission_guard.goal_reschedule = false;
                     if let Some(expected) = expected_goal.as_ref() {
                         if let Some(current) = session.thread_goal().await? {
                             // The rejected candidate cannot own another generation.
@@ -10915,7 +10960,6 @@ impl ServerInner {
                     return Ok(());
                 }
                 Err(error) => {
-                    submission_guard.goal_reschedule = false;
                     submission_guard.settle_goal_decision(false).await;
                     return Err(error.try_to_utf8().unwrap_or_default().into());
                 }
