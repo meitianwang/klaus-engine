@@ -256,6 +256,10 @@ impl TurnIndexDb {
 
     /// Explicit import/recovery entry point, also used after durable live writes.
     pub(crate) fn materialize_rollout(&mut self, thread: &str, path: &str) -> io::Result<()> {
+        self.with_corruption_recovery(|db| db.materialize_rollout_once(thread, path))
+    }
+
+    fn materialize_rollout_once(&mut self, thread: &str, path: &str) -> io::Result<()> {
         let _lease = self.projection_lease()?;
         let source = crate::store::compression::open_seekable(Path::new(path))?;
         let metadata = source.metadata()?;
@@ -553,6 +557,10 @@ impl TurnIndexDb {
         })
     }
     pub(crate) fn delete_thread(&mut self, thread: &str) -> io::Result<()> {
+        self.with_corruption_recovery(|db| db.delete_thread_once(thread))
+    }
+
+    pub(super) fn delete_thread_once(&mut self, thread: &str) -> io::Result<()> {
         self.conn
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(sql_error)?;

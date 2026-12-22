@@ -13,6 +13,9 @@
 #[path = "regressions/r20261222_test_profile_isolation.rs"]
 mod r20261222_test_profile_isolation;
 
+#[path = "regressions/r20261222_corrupt_thread_index_rebuild.rs"]
+mod r20261222_corrupt_thread_index_rebuild;
+
 #[path = "regressions/r20261220_plugin_archive_windows_path_validation.rs"]
 mod r20261220_plugin_archive_windows_path_validation;
 

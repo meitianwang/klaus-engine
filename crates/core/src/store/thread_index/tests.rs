@@ -1779,3 +1779,340 @@ fn concurrent_opens_during_schema_upgrade_serialize_without_busy_errors() {
         assert_eq!(count, 1);
     }
 }
+
+#[test]
+fn corrupt_headers_truncation_and_wal_sidecars_quarantine_boundedly_and_rebuild_from_rollout() {
+    let dir = TempDir::new();
+    let rows = [
+        context("turn-1"),
+        message("u-1", "first prompt"),
+        json!({"kind":"message","message":{"type":"assistant","uuid":"a-1","model":"m","content":[{"type":"text","text":"first answer"}]}}).to_string(),
+        context("turn-2"),
+        message("u-2", "second prompt"),
+        json!({"kind":"message","message":{"type":"assistant","uuid":"a-2","model":"m","content":[{"type":"text","text":"second answer"}]}}).to_string(),
+    ];
+    let (rollout_path, rollout_len) = save(dir.path(), &rows);
+    let db_path = dir.path().join("threads-index.sqlite3");
+    let db_str = db_path.to_str().unwrap();
+
+    // Seed a multi-page index with large payload rows so mid-page truncation exercises SHORT_READ.
+    {
+        let mut db = TurnIndexDb::open(db_str).unwrap();
+        let page = db
+            .window(
+                "thread-a",
+                &rollout_path,
+                rollout_len,
+                1,
+                None,
+                10,
+                false,
+                "full",
+            )
+            .unwrap();
+        assert_eq!(page.history.history.len(), 4);
+    }
+
+    let corrupt_backup = dir.path().join("threads-index.sqlite3.corrupt");
+    let corrupt_wal_backup = dir.path().join("threads-index.sqlite3.corrupt-wal");
+
+    // Case 1: Invalid non-SQLite file header plus an orphan `-wal` sidecar.
+    std::fs::write(&db_path, vec![0xff_u8; 512]).unwrap();
+    std::fs::write(
+        dir.path().join("threads-index.sqlite3-wal"),
+        b"corrupt-wal-frames",
+    )
+    .unwrap();
+    {
+        let mut db = TurnIndexDb::open(db_str).unwrap();
+        assert!(
+            corrupt_backup.exists(),
+            "corrupt main db must be quarantined"
+        );
+        assert!(
+            corrupt_wal_backup.exists(),
+            "companion -wal sidecar must be quarantined alongside main db"
+        );
+        let page = db
+            .window(
+                "thread-a",
+                &rollout_path,
+                rollout_len,
+                1,
+                None,
+                10,
+                false,
+                "full",
+            )
+            .unwrap();
+        assert_eq!(page.history.history.len(), 4);
+        assert_eq!(page.shells.len(), 2);
+    }
+
+    // Case 2: Sub-100-byte truncated SQLite magic header overwrites bounded backup without piling up files.
+    std::fs::write(&db_path, &b"SQLite format 3\0truncated"[..]).unwrap();
+    {
+        let mut db = TurnIndexDb::open(db_str).unwrap();
+        assert_eq!(
+            std::fs::read(&corrupt_backup).unwrap(),
+            b"SQLite format 3\0truncated"
+        );
+        assert!(
+            !corrupt_wal_backup.exists(),
+            "stale sidecar backup from an earlier incident must be cleared on next quarantine"
+        );
+        let page = db
+            .window(
+                "thread-a",
+                &rollout_path,
+                rollout_len,
+                1,
+                None,
+                10,
+                false,
+                "full",
+            )
+            .unwrap();
+        assert_eq!(page.history.history.len(), 4);
+    }
+
+    // Case 3: Mid-page truncation of a multi-page database (`SQLITE_IOERR_SHORT_READ` / `SQLITE_CORRUPT`).
+    let full_bytes = std::fs::read(&db_path).unwrap();
+    assert!(
+        full_bytes.len() >= 4096,
+        "expected at least one full SQLite page"
+    );
+    std::fs::write(&db_path, &full_bytes[..1500]).unwrap();
+    {
+        let mut db = TurnIndexDb::open(db_str).unwrap();
+        let page = db
+            .window(
+                "thread-a",
+                &rollout_path,
+                rollout_len,
+                1,
+                None,
+                10,
+                false,
+                "full",
+            )
+            .unwrap();
+        assert_eq!(page.history.history.len(), 4);
+    }
+
+    // Case 4: Active WAL database with uncheckpointed WAL frames + corrupted B-tree page on disk.
+    {
+        let raw_conn = Connection::open(&db_path).unwrap();
+        raw_conn
+            .pragma_update(None, "wal_autocheckpoint", 0)
+            .unwrap();
+        raw_conn
+            .execute(
+                "INSERT OR REPLACE INTO page_epochs_v1(thread, epoch) VALUES ('wal-probe', 'e1')",
+                [],
+            )
+            .unwrap();
+        assert!(
+            dir.path().join("threads-index.sqlite3-wal").exists(),
+            "uncheckpointed write must leave active -wal frames on disk"
+        );
+        let page_size: usize = raw_conn
+            .pragma_query_value(None, "page_size", |row| row.get::<_, i64>(0))
+            .unwrap() as usize;
+        drop(raw_conn);
+
+        let mut db_bytes = std::fs::read(&db_path).unwrap();
+        assert!(db_bytes.len() > page_size);
+        for b in &mut db_bytes[page_size..] {
+            *b = 0xef;
+        }
+        std::fs::write(&db_path, &db_bytes).unwrap();
+    }
+    {
+        let mut db = TurnIndexDb::open(db_str).unwrap();
+        let page = db
+            .window(
+                "thread-a",
+                &rollout_path,
+                rollout_len,
+                1,
+                None,
+                10,
+                false,
+                "full",
+            )
+            .unwrap();
+        assert_eq!(page.history.history.len(), 4);
+    }
+
+    // Ensure backup file set in directory stays bounded (at most one `.corrupt` + optional `.corrupt-wal` / `.corrupt-shm`).
+    let mut backup_entries: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".corrupt"))
+        .collect();
+    backup_entries.sort();
+    assert!(
+        backup_entries.iter().all(|name| matches!(
+            name.as_str(),
+            "threads-index.sqlite3.corrupt"
+                | "threads-index.sqlite3.corrupt-wal"
+                | "threads-index.sqlite3.corrupt-shm"
+                | "threads-index.sqlite3.corrupt-journal"
+        )),
+        "unexpected backup files: {backup_entries:?}"
+    );
+    assert!(backup_entries.contains(&"threads-index.sqlite3.corrupt".to_string()));
+}
+
+#[test]
+fn concurrent_dual_handles_rebuild_corrupt_index_only_once_via_file_identity() {
+    let dir = TempDir::new();
+    let rows = [
+        context("turn-1"),
+        message("u-1", "hello"),
+        json!({"kind":"message","message":{"type":"assistant","uuid":"a-1","model":"m","content":[{"type":"text","text":"world"}]}}).to_string(),
+    ];
+    let (rollout_path, rollout_len) = save(dir.path(), &rows);
+    let db_path = dir.path().join("threads-index.sqlite3");
+    let db_str = db_path.to_str().unwrap().to_string();
+
+    // Populate the database and checkpoint WAL into the main database pages so
+    // two independent handles hold `IndexFileIdentity` for the same multi-page file.
+    {
+        let mut seed = TurnIndexDb::open(&db_str).unwrap();
+        seed.window(
+            "thread-race",
+            &rollout_path,
+            rollout_len,
+            1,
+            None,
+            10,
+            false,
+            "full",
+        )
+        .unwrap();
+        seed.conn
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+    }
+
+    let mut handle_a = TurnIndexDb::open(&db_str).unwrap();
+    let mut handle_b = TurnIndexDb::open(&db_str).unwrap();
+    let broken_id = index_file_identity(&db_path)
+        .unwrap()
+        .expect("existing file id");
+    assert_eq!(handle_a.file_id, Some(broken_id));
+    assert_eq!(handle_b.file_id, Some(broken_id));
+
+    // Corrupt every page after page 1 so open handles hit `SQLITE_CORRUPT` on table reads.
+    let mut raw = std::fs::read(&db_path).unwrap();
+    let page_size: usize = handle_a
+        .conn
+        .pragma_query_value(None, "page_size", |row| row.get::<_, i64>(0))
+        .unwrap() as usize;
+    assert!(
+        raw.len() > page_size,
+        "checkpointed database must span multiple pages (len={}, page_size={})",
+        raw.len(),
+        page_size
+    );
+    for byte in &mut raw[page_size..] {
+        *byte = 0xde;
+    }
+    std::fs::write(&db_path, &raw).unwrap();
+    assert_eq!(index_file_identity(&db_path).unwrap(), Some(broken_id));
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let rp_a = rollout_path.clone();
+    let b_a = barrier.clone();
+    let join_a = std::thread::spawn(move || {
+        b_a.wait();
+        let page = handle_a
+            .window(
+                "thread-race",
+                &rp_a,
+                rollout_len,
+                1,
+                None,
+                10,
+                false,
+                "full",
+            )
+            .expect("first racing handle recovers and projects rollout");
+        (page.history.history.len(), handle_a.file_id)
+    });
+
+    let rp_b = rollout_path.clone();
+    let b_b = barrier.clone();
+    let join_b = std::thread::spawn(move || {
+        b_b.wait();
+        let page = handle_b
+            .window(
+                "thread-race",
+                &rp_b,
+                rollout_len,
+                1,
+                None,
+                10,
+                false,
+                "full",
+            )
+            .expect("second racing handle adopts rebuilt index without re-quarantining");
+        (page.history.history.len(), handle_b.file_id)
+    });
+
+    let (count_a, id_a) = join_a.join().unwrap();
+    let (count_b, id_b) = join_b.join().unwrap();
+    assert_eq!(count_a, 2);
+    assert_eq!(count_b, 2);
+
+    let rebuilt_id = index_file_identity(&db_path)
+        .unwrap()
+        .expect("rebuilt file id");
+    let quarantined_id = index_file_identity(&dir.path().join("threads-index.sqlite3.corrupt"))
+        .unwrap()
+        .expect("quarantined file id");
+    assert_ne!(rebuilt_id, broken_id);
+    assert_eq!(
+        quarantined_id, broken_id,
+        "second handle must not overwrite .corrupt with the newly rebuilt index"
+    );
+    assert_eq!(id_a, Some(rebuilt_id));
+    assert_eq!(id_b, Some(rebuilt_id));
+}
+
+#[test]
+fn sqlite_busy_lock_contention_returns_would_block_without_quarantining_index() {
+    let dir = TempDir::new();
+    let db_path = dir.path().join("threads-index.sqlite3");
+    let db_str = db_path.to_str().unwrap();
+
+    let mut db = TurnIndexDb::open(db_str).unwrap();
+    db.conn
+        .busy_timeout(std::time::Duration::from_millis(15))
+        .unwrap();
+    let original_id = index_file_identity(&db_path)
+        .unwrap()
+        .expect("original file id");
+
+    let locker = Connection::open(&db_path).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let err = db
+        .invalidate_all()
+        .expect_err("active external write transaction must trigger SQLITE_BUSY");
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+    assert!(
+        !is_sqlite_corruption_error(&err),
+        "SQLITE_BUSY must never classify as database corruption"
+    );
+    assert!(
+        !dir.path().join("threads-index.sqlite3.corrupt").exists(),
+        "lock contention must never quarantine or replace threads-index.sqlite3"
+    );
+    assert_eq!(index_file_identity(&db_path).unwrap(), Some(original_id));
+
+    locker.execute_batch("ROLLBACK").unwrap();
+    db.invalidate_all().unwrap();
+}

@@ -93,16 +93,53 @@ pub struct MessageWindow<'a> {
 }
 
 pub struct TurnIndexDb {
+    path: std::path::PathBuf,
+    file_id: Option<IndexFileIdentity>,
     conn: Connection,
     // Serialize materializers and explicit compatibility imports. Ordinary
     // page readers use SQLite snapshots without taking this writer lease.
     _lock: std::fs::File,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IndexFileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    volume_serial_number: u32,
+    #[cfg(windows)]
+    file_index: u64,
+    #[cfg(not(any(unix, windows)))]
+    len: u64,
+    #[cfg(not(any(unix, windows)))]
+    modified: Option<std::time::SystemTime>,
+}
+
 struct ProjectionLease(std::fs::File);
 impl Drop for ProjectionLease {
     fn drop(&mut self) {
         let _ = fs2::FileExt::unlock(&self.0);
     }
+}
+
+#[derive(Debug)]
+struct CorruptIndexFileError(String);
+
+impl std::fmt::Display for CorruptIndexFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CorruptIndexFileError {}
+
+fn corrupt_index_error(message: impl Into<String>) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        CorruptIndexFileError(message.into()),
+    )
 }
 
 #[derive(Debug)]
@@ -113,16 +150,62 @@ struct Record {
 
 impl TurnIndexDb {
     pub fn open(path: &str) -> io::Result<Self> {
-        if let Some(parent) = Path::new(path).parent() {
-            std::fs::create_dir_all(parent)?;
+        let db_path = std::path::PathBuf::from(path);
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
-        let lock = std::fs::OpenOptions::new()
+        let lock = Self::open_lock_file(&db_path)?;
+        let observed_id = index_file_identity(&db_path).ok().flatten();
+        let (conn, file_id) = match Self::open_connection(&db_path, false) {
+            Ok(opened) => opened,
+            Err(error) if is_sqlite_corruption_error(&error) => {
+                Self::quarantine_and_reopen_locked(&db_path, observed_id)?
+            }
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            path: db_path,
+            file_id,
+            conn,
+            _lock: lock,
+        })
+    }
+
+    fn open_lock_file(db_path: &Path) -> io::Result<std::fs::File> {
+        let mut lock_path = db_path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(format!("{path}.lock"))?;
-        let conn = Connection::open(path).map_err(sql_error)?;
+            .open(lock_path)
+    }
+
+    fn open_connection(
+        db_path: &Path,
+        holds_exclusive_lock: bool,
+    ) -> io::Result<(Connection, Option<IndexFileIdentity>)> {
+        if let Ok(meta) = std::fs::metadata(db_path) {
+            if meta.len() > 0 && meta.len() < 100 {
+                return Err(corrupt_index_error(
+                    "truncated sqlite database header in thread index",
+                ));
+            }
+            if meta.len() >= 100 {
+                let mut file = std::fs::File::open(db_path)?;
+                let mut magic = [0u8; 16];
+                file.read_exact(&mut magic)?;
+                if &magic != b"SQLite format 3\0" {
+                    return Err(corrupt_index_error(
+                        "invalid sqlite database header magic in thread index",
+                    ));
+                }
+            }
+        }
+        let conn = Connection::open(db_path).map_err(sql_error)?;
         conn.busy_timeout(std::time::Duration::from_millis(3000))
             .map_err(sql_error)?;
         let journal: String = conn
@@ -137,22 +220,135 @@ impl TurnIndexDb {
         let mut version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(sql_error)?;
+        if !(0..=CURRENT_SCHEMA_VERSION).contains(&version) {
+            return Err(corrupt_index_error(format!(
+                "corrupt or unsupported thread index schema version {version}"
+            )));
+        }
         if version < CURRENT_SCHEMA_VERSION {
             // Established readers skip schema upgrades without taking any lock.
             // When an upgrade is needed, serialize on the writer lease and re-read
             // `user_version` so concurrent readers wait cleanly instead of racing
             // into `BEGIN IMMEDIATE` and hitting `SQLITE_BUSY`.
-            let lease_file = lock.try_clone()?;
-            fs2::FileExt::lock_exclusive(&lease_file)?;
-            let _lease = ProjectionLease(lease_file);
-            version = conn
-                .pragma_query_value(None, "user_version", |row| row.get(0))
-                .map_err(sql_error)?;
+            let _lease = if holds_exclusive_lock {
+                None
+            } else {
+                let lease_file = Self::open_lock_file(db_path)?;
+                fs2::FileExt::lock_exclusive(&lease_file)?;
+                version = conn
+                    .pragma_query_value(None, "user_version", |row| row.get(0))
+                    .map_err(sql_error)?;
+                if !(0..=CURRENT_SCHEMA_VERSION).contains(&version) {
+                    return Err(corrupt_index_error(format!(
+                        "corrupt or unsupported thread index schema version {version}"
+                    )));
+                }
+                Some(ProjectionLease(lease_file))
+            };
             if version < CURRENT_SCHEMA_VERSION {
                 Self::upgrade_schema(&conn, version)?;
             }
         }
-        Ok(Self { conn, _lock: lock })
+        let core_tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('page_threads_v2','history_projection_state','history_turn_projection','history_items')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        if core_tables != 4 {
+            return Err(corrupt_index_error(
+                "thread index header claims current schema without required tables",
+            ));
+        }
+        let file_id = index_file_identity(db_path)?;
+        Ok((conn, file_id))
+    }
+
+    fn quarantine_and_reopen_locked(
+        db_path: &Path,
+        observed_id: Option<IndexFileIdentity>,
+    ) -> io::Result<(Connection, Option<IndexFileIdentity>)> {
+        let lease_file = Self::open_lock_file(db_path)?;
+        fs2::FileExt::lock_exclusive(&lease_file)?;
+        let _lease = ProjectionLease(lease_file);
+
+        let current_id = index_file_identity(db_path)?;
+        if observed_id.is_none() || current_id != observed_id {
+            match Self::open_connection(db_path, true) {
+                Ok(opened) => return Ok(opened),
+                Err(error) if !is_sqlite_corruption_error(&error) => return Err(error),
+                Err(_) => {}
+            }
+        }
+
+        Self::quarantine_index_files(db_path)?;
+        tracing::warn!(
+            path = %db_path.display(),
+            "quarantined corrupt thread index database and created a fresh index"
+        );
+        Self::open_connection(db_path, true)
+    }
+
+    fn quarantine_index_files(db_path: &Path) -> io::Result<()> {
+        let sidecar = |suffix: &str| -> std::path::PathBuf {
+            let mut os = db_path.as_os_str().to_os_string();
+            os.push(suffix);
+            std::path::PathBuf::from(os)
+        };
+        for backup_suffix in [
+            ".corrupt",
+            ".corrupt-wal",
+            ".corrupt-shm",
+            ".corrupt-journal",
+        ] {
+            match std::fs::remove_file(sidecar(backup_suffix)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        for (src_suffix, dst_suffix) in [
+            ("", ".corrupt"),
+            ("-wal", ".corrupt-wal"),
+            ("-shm", ".corrupt-shm"),
+            ("-journal", ".corrupt-journal"),
+        ] {
+            let src = if src_suffix.is_empty() {
+                db_path.to_path_buf()
+            } else {
+                sidecar(src_suffix)
+            };
+            match std::fs::rename(&src, sidecar(dst_suffix)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn recover_from_corruption(&mut self) -> io::Result<()> {
+        let observed_id = self.file_id;
+        self.conn = Connection::open_in_memory().map_err(sql_error)?;
+        let (conn, file_id) = Self::quarantine_and_reopen_locked(&self.path, observed_id)?;
+        self.conn = conn;
+        self.file_id = file_id;
+        Ok(())
+    }
+
+    pub(crate) fn with_corruption_recovery<T>(
+        &mut self,
+        mut op: impl FnMut(&mut Self) -> io::Result<T>,
+    ) -> io::Result<T> {
+        match op(self) {
+            Ok(value) => Ok(value),
+            Err(error) if is_sqlite_corruption_error(&error) => {
+                self.recover_from_corruption()?;
+                op(self)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn with_immediate_tx<T>(
@@ -391,9 +587,11 @@ impl TurnIndexDb {
         if !matches!(view, "full" | "summary" | "notLoaded") {
             return Err(invalid_input("unknown itemsView"));
         }
-        self.import_if_missing(thread, path, len, stamp)?;
-        self.backfill_presentations(thread)?;
-        self.read_snapshot(|db| db.window_snapshot(thread, cursor, limit, desc, view))
+        self.with_corruption_recovery(|db| {
+            db.import_if_missing(thread, path, len, stamp)?;
+            db.backfill_presentations(thread)?;
+            db.read_snapshot(|db| db.window_snapshot(thread, cursor, limit, desc, view))
+        })
     }
     fn window_snapshot(
         &self,
@@ -446,9 +644,11 @@ impl TurnIndexDb {
         turn: &str,
         window: MessageWindow<'_>,
     ) -> io::Result<Option<ThreadPageSnapshot>> {
-        self.import_if_missing(thread, path, len, stamp)?;
-        self.backfill_presentations(thread)?;
-        self.read_snapshot(|db| db.turn_slice_snapshot(thread, turn, window))
+        self.with_corruption_recovery(|db| {
+            db.import_if_missing(thread, path, len, stamp)?;
+            db.backfill_presentations(thread)?;
+            db.read_snapshot(|db| db.turn_slice_snapshot(thread, turn, window))
+        })
     }
     /// Resolve a stable item identity inside the same snapshot used to read its older page.
     #[allow(clippy::too_many_arguments)]
@@ -465,22 +665,24 @@ impl TurnIndexDb {
         if before_item_id.trim().is_empty() {
             return Err(invalid_input("beforeItemId must be nonempty"));
         }
-        self.import_if_missing(thread, path, len, stamp)?;
-        self.backfill_presentations(thread)?;
-        self.read_snapshot(|db| {
-            let cursor = match db.epoch(thread)? {
-                Some(epoch) => format!("migration:{epoch}:{before_item_id}"),
-                None => before_item_id.to_owned(),
-            };
-            db.turn_slice_snapshot(
-                thread,
-                turn,
-                MessageWindow {
-                    cursor: Some(&cursor),
-                    limit,
-                    desc: true,
-                },
-            )
+        self.with_corruption_recovery(|db| {
+            db.import_if_missing(thread, path, len, stamp)?;
+            db.backfill_presentations(thread)?;
+            db.read_snapshot(|db| {
+                let cursor = match db.epoch(thread)? {
+                    Some(epoch) => format!("migration:{epoch}:{before_item_id}"),
+                    None => before_item_id.to_owned(),
+                };
+                db.turn_slice_snapshot(
+                    thread,
+                    turn,
+                    MessageWindow {
+                        cursor: Some(&cursor),
+                        limit,
+                        desc: true,
+                    },
+                )
+            })
         })
     }
     fn turn_slice_snapshot(
@@ -586,40 +788,42 @@ impl TurnIndexDb {
         len: u64,
         stamp: i64,
     ) -> io::Result<crate::engine::session::SessionFileChanges> {
-        self.import_if_missing(thread, path, len, stamp)?;
-        self.read_snapshot(|db| {
-            let mut statement = db
-                .conn
-                .prepare(
-                    "SELECT payload FROM history_turn_projection WHERE thread=?1 ORDER BY ordinal",
-                )
-                .map_err(sql_error)?;
-            let mut rows = statement.query(params![thread]).map_err(sql_error)?;
-            let mut changes = crate::engine::session::SessionFileChanges::default();
-            while let Some(row) = rows.next().map_err(sql_error)? {
-                let text: String = row.get(0).map_err(sql_error)?;
-                let value = crate::runtime_values::runtime_json::parse(&text.into())
-                    .map_err(io::Error::other)?;
-                for change in value
-                    .get("fileChanges")
-                    .and_then(crate::runtime_values::RuntimeJson::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    let turn: Option<RuntimeString> =
-                        crate::runtime_values::runtime_codec::decode_value(
-                            change
-                                .get("turnId")
-                                .ok_or_else(|| io::Error::other("missing file turn"))?,
-                        )
+        self.with_corruption_recovery(|db| {
+            db.import_if_missing(thread, path, len, stamp)?;
+            db.read_snapshot(|db| {
+                let mut statement = db
+                    .conn
+                    .prepare(
+                        "SELECT payload FROM history_turn_projection WHERE thread=?1 ORDER BY ordinal",
+                    )
+                    .map_err(sql_error)?;
+                let mut rows = statement.query(params![thread]).map_err(sql_error)?;
+                let mut changes = crate::engine::session::SessionFileChanges::default();
+                while let Some(row) = rows.next().map_err(sql_error)? {
+                    let text: String = row.get(0).map_err(sql_error)?;
+                    let value = crate::runtime_values::runtime_json::parse(&text.into())
                         .map_err(io::Error::other)?;
-                    let change: crate::types::events::FileChange =
-                        crate::runtime_values::runtime_codec::decode_value(change)
+                    for change in value
+                        .get("fileChanges")
+                        .and_then(crate::runtime_values::RuntimeJson::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        let turn: Option<RuntimeString> =
+                            crate::runtime_values::runtime_codec::decode_value(
+                                change
+                                    .get("turnId")
+                                    .ok_or_else(|| io::Error::other("missing file turn"))?,
+                            )
                             .map_err(io::Error::other)?;
-                    changes.record_change(turn.as_ref(), &change);
+                        let change: crate::types::events::FileChange =
+                            crate::runtime_values::runtime_codec::decode_value(change)
+                                .map_err(io::Error::other)?;
+                        changes.record_change(turn.as_ref(), &change);
+                    }
                 }
-            }
-            Ok(changes)
+                Ok(changes)
+            })
         })
     }
 
@@ -653,7 +857,9 @@ impl TurnIndexDb {
         }
     }
     pub(crate) fn invalidate_all(&mut self) -> io::Result<()> {
-        self.conn.execute_batch("BEGIN IMMEDIATE; DELETE FROM history_user_presentations; DELETE FROM history_presentation_backfill; DELETE FROM history_item_chunks; DELETE FROM history_turn_projection; DELETE FROM history_projection_state; DELETE FROM history_rollout_ordinals; DELETE FROM history_control_projection; DELETE FROM history_message_turns; DELETE FROM history_goal_projection; DELETE FROM history_items; DELETE FROM history_legacy_imports; DELETE FROM page_records_v2; DELETE FROM page_turns_v2; DELETE FROM page_threads_v2; DELETE FROM page_epochs_v1; COMMIT;").map_err(sql_error)
+        self.with_corruption_recovery(|db| {
+            db.conn.execute_batch("BEGIN IMMEDIATE; DELETE FROM history_user_presentations; DELETE FROM history_presentation_backfill; DELETE FROM history_item_chunks; DELETE FROM history_turn_projection; DELETE FROM history_projection_state; DELETE FROM history_rollout_ordinals; DELETE FROM history_control_projection; DELETE FROM history_message_turns; DELETE FROM history_goal_projection; DELETE FROM history_items; DELETE FROM history_legacy_imports; DELETE FROM page_records_v2; DELETE FROM page_turns_v2; DELETE FROM page_threads_v2; DELETE FROM page_epochs_v1; COMMIT;").map_err(sql_error)
+        })
     }
     fn epoch(&self, thread: &str) -> io::Result<Option<String>> {
         self.conn
@@ -725,6 +931,10 @@ impl TurnIndexDb {
     /// indexed bookkeeping — no item payload is decoded. `None` revision means
     /// "cannot prove freshness"; callers must re-read instead of reusing.
     pub fn history_head(&mut self, thread: &str) -> io::Result<ThreadHistoryHead> {
+        self.with_corruption_recovery(|db| db.history_head_once(thread))
+    }
+
+    fn history_head_once(&mut self, thread: &str) -> io::Result<ThreadHistoryHead> {
         // A head read never waits on the projection writer and never launches a
         // catch-up scan: it reports the committed checkpoint as-is. When another
         // writer holds the projection lock or the durable file has moved past the
@@ -1224,6 +1434,9 @@ impl TurnIndexDb {
             }
         };
         if let Err(error) = self.ensure(thread, path, len, stamp, &source) {
+            if is_sqlite_corruption_error(&error) {
+                return Err(error);
+            }
             let _ = self.record_projection_failure(thread, &error.to_string());
             tracing::warn!(%error, %thread, "history projection catch-up failed");
         }
@@ -1319,7 +1532,7 @@ impl TurnIndexDb {
                 crate::store::jsonl_store::file_stamp(&raw),
             );
             if pending.is_some_and(|previous| previous != revision) {
-                self.delete_thread(thread)?;
+                self.delete_thread_once(thread)?;
             }
             self.conn.execute("INSERT INTO history_legacy_imports(thread,source_len,source_stamp) VALUES(?1,?2,?3) ON CONFLICT(thread) DO UPDATE SET source_len=excluded.source_len,source_stamp=excluded.source_stamp",params![thread,revision.0,revision.1]).map_err(sql_error)?;
             let source = crate::store::compression::open_seekable(Path::new(path))?;
@@ -1329,7 +1542,9 @@ impl TurnIndexDb {
                 len
             };
             if let Err(error) = self.ensure(thread, path, len, stamp, &source) {
-                let _ = self.record_projection_failure(thread, &error.to_string());
+                if !is_sqlite_corruption_error(&error) {
+                    let _ = self.record_projection_failure(thread, &error.to_string());
+                }
                 return Err(error);
             }
             let after = std::fs::metadata(path)?;
@@ -1703,5 +1918,111 @@ fn invalid_input(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 fn sql_error(error: rusqlite::Error) -> io::Error {
-    io::Error::other(error.to_string())
+    use rusqlite::ErrorCode;
+    let kind = match error.sqlite_error_code() {
+        Some(
+            ErrorCode::DatabaseCorrupt
+            | ErrorCode::NotADatabase
+            | ErrorCode::TypeMismatch
+            | ErrorCode::ConstraintViolation,
+        ) => io::ErrorKind::InvalidData,
+        Some(
+            ErrorCode::PermissionDenied
+            | ErrorCode::ReadOnly
+            | ErrorCode::AuthorizationForStatementDenied,
+        ) => io::ErrorKind::PermissionDenied,
+        Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => io::ErrorKind::WouldBlock,
+        _ => match &error {
+            rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::IntegralValueOutOfRange(..) => io::ErrorKind::InvalidData,
+            _ => io::ErrorKind::Other,
+        },
+    };
+    io::Error::new(kind, error)
+}
+
+pub(crate) fn is_sqlite_corruption_error(error: &io::Error) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = error
+        .get_ref()
+        .map(|inner| inner as &(dyn std::error::Error + 'static));
+    while let Some(cause) = current {
+        if cause.downcast_ref::<CorruptIndexFileError>().is_some() {
+            return true;
+        }
+        if let Some(rusqlite::Error::SqliteFailure(ffi_err, _)) =
+            cause.downcast_ref::<rusqlite::Error>()
+        {
+            if matches!(
+                ffi_err.code,
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            ) || matches!(
+                ffi_err.extended_code,
+                rusqlite::ffi::SQLITE_IOERR_SHORT_READ | rusqlite::ffi::SQLITE_IOERR_CORRUPTFS
+            ) {
+                return true;
+            }
+        }
+        current = cause.source();
+    }
+    false
+}
+
+#[cfg(unix)]
+fn index_file_identity(path: &Path) -> io::Result<Option<IndexFileIdentity>> {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(Some(IndexFileIdentity {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        })),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+fn index_file_identity(path: &Path) -> io::Result<Option<IndexFileIdentity>> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+
+    let open_shared = |share_mode: u32| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(share_mode)
+            .open(path)
+    };
+    let file = match open_shared(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => match open_shared(FILE_SHARE_READ | FILE_SHARE_WRITE) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        },
+    };
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let file_index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+    Ok(Some(IndexFileIdentity {
+        volume_serial_number: info.dwVolumeSerialNumber,
+        file_index,
+    }))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn index_file_identity(path: &Path) -> io::Result<Option<IndexFileIdentity>> {
+    match std::fs::metadata(path) {
+        Ok(metadata) => Ok(Some(IndexFileIdentity {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        })),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
