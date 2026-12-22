@@ -95,5 +95,6 @@ fn provider_unit_runtime_codecs_match_native_contract_and_reject_non_unit_shapes
         ModelStopReason::MaxTokens => "max_tokens",
         ModelStopReason::StopSequence => "stop_sequence",
         ModelStopReason::Refusal => "refusal",
+        ModelStopReason::SchemaEnforcementFailed => "schema_enforcement_failed",
     );
 }

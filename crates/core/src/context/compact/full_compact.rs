@@ -1192,6 +1192,9 @@ impl FullCompactor {
                     .into()
             }
             ModelStopReason::Refusal => "The model refused the summary request.".into(),
+            ModelStopReason::SchemaEnforcementFailed => {
+                "The summary response failed structured output schema enforcement.".into()
+            }
             ModelStopReason::ToolUse => {
                 "The summary response stopped with a tool call and produced no usable text.".into()
             }

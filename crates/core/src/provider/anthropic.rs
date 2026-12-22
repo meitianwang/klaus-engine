@@ -866,9 +866,10 @@ impl AnthropicProvider {
             review_tool_loop: self.review_tool_loop,
             // Mandatory reasoning alone says nothing about tool-choice support.
             auto_result_tool: capabilities.forced_tool_choice_with_thinking == Some(false)
-                && capabilities
-                    .thinking
-                    .is_some_and(|thinking| !thinking.can_disable_thinking),
+                && (crate::provider::model_catalog::is_claude_adaptive_only_model(&req.model)
+                    || capabilities
+                        .thinking
+                        .is_some_and(|thinking| !thinking.can_disable_thinking)),
         }
     }
 
@@ -4205,6 +4206,7 @@ fn map_stop_reason(sr: &RuntimeString) -> ModelStopReason {
         }
         sr if sr == "stop_sequence" => ModelStopReason::StopSequence,
         sr if sr == "refusal" => ModelStopReason::Refusal,
+        sr if sr == "schema_enforcement_failed" => ModelStopReason::SchemaEnforcementFailed,
         sr if sr == "pause_turn" => ModelStopReason::EndTurn,
         _ => ModelStopReason::EndTurn,
     }
@@ -6399,6 +6401,13 @@ fn resolve_effort_level(effort: EffortValue, caps: &ModelCapabilities) -> Option
     cap.clamp(requested)
 }
 
+fn adaptive_thinking_locked(model: &RuntimeString, caps: &ModelCapabilities) -> bool {
+    crate::provider::model_catalog::is_claude_adaptive_only_model(model)
+        || caps
+            .thinking
+            .is_some_and(|thinking| thinking.adaptive && !thinking.can_disable_thinking)
+}
+
 /// Resolve thinking after selecting native or forced-tool structured output.
 fn resolve_wire_thinking(
     req: &ModelRequest,
@@ -6406,6 +6415,7 @@ fn resolve_wire_thinking(
     is_first_party: bool,
     forced_structured: bool,
 ) -> Option<Value> {
+    let locked_adaptive = adaptive_thinking_locked(&req.model, caps);
     if forced_structured {
         // Compatible endpoints may enable thinking by default. Turn it off only
         // when the selected model declares that shape. A model that requires
@@ -6413,6 +6423,9 @@ fn resolve_wire_thinking(
         // request is rejected before the title can be produced.
         if is_first_party {
             return None;
+        }
+        if locked_adaptive {
+            return Some(vobj(vec![("type", vs("adaptive"))]));
         }
         let thinking = caps.thinking.as_ref()?;
         if thinking.can_disable_thinking {
@@ -6422,8 +6435,18 @@ fn resolve_wire_thinking(
             .adaptive
             .then(|| vobj(vec![("type", vs("adaptive"))]));
     }
-    req.thinking
-        .and_then(|thinking| resolve_thinking(thinking, caps, req.max_output_tokens))
+    req.thinking.and_then(|thinking| {
+        if locked_adaptive {
+            match thinking {
+                ThinkingConfig::Disabled => None,
+                ThinkingConfig::Adaptive | ThinkingConfig::Enabled { .. } => {
+                    Some(vobj(vec![("type", vs("adaptive"))]))
+                }
+            }
+        } else {
+            resolve_thinking(thinking, caps, req.max_output_tokens)
+        }
+    })
 }
 
 /// Resolve enabled thinking only when the client declared the capability.
@@ -6436,7 +6459,7 @@ fn resolve_thinking(
         return None;
     }
     let think = caps.thinking.as_ref()?;
-    if matches!(cfg, ThinkingConfig::Adaptive) && think.adaptive {
+    if think.adaptive && (!think.can_disable_thinking || matches!(cfg, ThinkingConfig::Adaptive)) {
         return Some(vobj(vec![("type", vs("adaptive"))]));
     }
     let ceiling = std::cmp::max(1, max_output_tokens.saturating_sub(1));
@@ -7356,7 +7379,7 @@ mod tests {
     // id change without a matrix update fails the drift guard.
     // ------------------------------------------------------------------
 
-    fn matrix_deferred_catalog() -> [&'static str; 18] {
+    fn matrix_deferred_catalog() -> [&'static str; 20] {
         [
             "claude-sonnet-4-5",
             "claude-sonnet-4-5-20250929",
@@ -7367,6 +7390,7 @@ mod tests {
             "claude-sonnet-4-9",
             "claude-sonnet-5",
             "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
             "claude-opus-4-5",
             "claude-opus-4-5-20251101",
             "claude-opus-4-5-latest",
@@ -7376,15 +7400,18 @@ mod tests {
             "claude-opus-4-9",
             "claude-opus-5",
             "claude-opus-5-5",
+            "claude-opus-5-6",
         ]
     }
 
-    fn matrix_mid_convo_catalog() -> [&'static str; 11] {
+    fn matrix_mid_convo_catalog() -> [&'static str; 13] {
         [
             "claude-opus-4-8",
             "claude-opus-5",
             "claude-opus-5-5",
+            "claude-opus-5-6",
             "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
             "claude-haiku-5-5",
             "claude-fable-5",
             "claude-fable-5-1",
@@ -9996,6 +10023,10 @@ mod tests {
             ModelStopReason::Refusal
         );
         assert_eq!(
+            map_stop_reason(&RuntimeString::from("schema_enforcement_failed")),
+            ModelStopReason::SchemaEnforcementFailed
+        );
+        assert_eq!(
             map_stop_reason(&RuntimeString::from("pause_turn")),
             ModelStopReason::EndTurn
         );
@@ -10007,6 +10038,76 @@ mod tests {
             map_stop_reason(&RuntimeString::from("whatever")),
             ModelStopReason::EndTurn
         );
+    }
+
+    #[test]
+    fn claude_56_and_adaptive_only_models_never_emit_disabled_or_manual_budget_thinking() {
+        use crate::types::provider::ThinkingCapability;
+        let stale_disableable_caps = ModelCapabilities {
+            thinking: Some(ThinkingCapability {
+                adaptive: false,
+                interleaved: true,
+                can_disable_thinking: true,
+            }),
+            ..Default::default()
+        };
+        let adaptive_locked_caps = ModelCapabilities {
+            thinking: Some(ThinkingCapability {
+                adaptive: true,
+                interleaved: true,
+                can_disable_thinking: false,
+            }),
+            ..Default::default()
+        };
+
+        for (model, caps) in [
+            ("claude-opus-5-6", &ModelCapabilities::default()),
+            ("claude-opus-5-6-20261201", &stale_disableable_caps),
+            ("claude-sonnet-5-6", &ModelCapabilities::default()),
+            ("claude-sonnet-5-6-latest[1m]", &stale_disableable_caps),
+            ("claude-opus-5-5", &adaptive_locked_caps),
+        ] {
+            let mut req = base_req();
+            req.model = model.into();
+            req.max_output_tokens = 8192;
+
+            // Forced structured output on a third-party endpoint must keep adaptive thinking
+            // rather than emitting `{"type": "disabled"}`.
+            assert_eq!(
+                resolve_wire_thinking(&req, caps, false, true),
+                Some(exact_json!({ "type": "adaptive" })),
+                "{model}: non-first-party forced structured"
+            );
+            assert_eq!(
+                resolve_wire_thinking(&req, caps, true, true),
+                None,
+                "{model}: first-party forced structured"
+            );
+
+            // Legacy manual budget config must coerce to adaptive without `budget_tokens`.
+            req.thinking = Some(ThinkingConfig::Enabled {
+                budget_tokens: Some(4096),
+            });
+            let resolved_enabled =
+                resolve_wire_thinking(&req, caps, true, false).expect("adaptive thinking block");
+            assert_eq!(
+                resolved_enabled,
+                exact_json!({ "type": "adaptive" }),
+                "{model}: manual budget normalized to adaptive"
+            );
+            let encoded = resolved_enabled.to_string();
+            assert!(!encoded.contains("budget_tokens"), "{model}: {encoded}");
+            assert!(!encoded.contains("between_tools"), "{model}: {encoded}");
+            assert!(!encoded.contains("disabled"), "{model}: {encoded}");
+
+            // Disabled auxiliary requests omit the wire thinking block completely.
+            req.thinking = Some(ThinkingConfig::Disabled);
+            assert_eq!(
+                resolve_wire_thinking(&req, caps, true, false),
+                None,
+                "{model}: disabled omits wire block instead of sending disabled"
+            );
+        }
     }
 
     #[test]

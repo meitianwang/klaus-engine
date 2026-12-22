@@ -98,6 +98,7 @@ pub static DEFAULT_PRICING: LazyLock<PricingTable> = LazyLock::new(|| {
         ("claude-fable".to_string(), pricing(8.0, 40.0, 0.2, 10.0)),
         // Opus 5.5 cut Opus pricing to $4/$20 and the cache-read multiplier to
         // 0.05x; 4.5 through 5.0 all sit at $5/$25, and 4/4.1 at $15/$75.
+        ("claude-opus-5-6".to_string(), pricing(4.0, 20.0, 0.2, 5.0)),
         ("claude-opus-5-5".to_string(), pricing(4.0, 20.0, 0.2, 5.0)),
         ("claude-opus-5".to_string(), pricing(5.0, 25.0, 0.5, 6.25)),
         ("claude-opus-4-8".to_string(), pricing(5.0, 25.0, 0.5, 6.25)),
@@ -111,6 +112,10 @@ pub static DEFAULT_PRICING: LazyLock<PricingTable> = LazyLock::new(|| {
         ("claude-opus-4".to_string(), pricing(15.0, 75.0, 1.5, 18.75)),
         ("claude-opus".to_string(), pricing(4.0, 20.0, 0.2, 5.0)),
         // Sonnet 5.5 keeps the 5.0 base price but halves the cache-read rate.
+        (
+            "claude-sonnet-5-6".to_string(),
+            pricing(2.0, 10.0, 0.1, 2.5),
+        ),
         (
             "claude-sonnet-5-5".to_string(),
             pricing(2.0, 10.0, 0.1, 2.5),
@@ -778,7 +783,11 @@ mod tests {
         for (model, input, output, cache_read, cache_write) in [
             // The lineup the subscription actually resolves to.
             ("claude-fable-5-2", 8.0, 40.0, 0.2, 10.0),
+            ("claude-opus-5-6", 4.0, 20.0, 0.2, 5.0),
+            ("claude-opus-5-6-20261201", 4.0, 20.0, 0.2, 5.0),
             ("claude-opus-5-5", 4.0, 20.0, 0.2, 5.0),
+            ("claude-sonnet-5-6", 2.0, 10.0, 0.1, 2.5),
+            ("claude-sonnet-5-6-20261201", 2.0, 10.0, 0.1, 2.5),
             ("claude-sonnet-5-5", 2.0, 10.0, 0.1, 2.5),
             ("claude-haiku-5-5", 0.1, 0.5, 0.01, 0.125),
             // Older ids a stored session can still name. These must keep their own
@@ -799,6 +808,11 @@ mod tests {
             assert_eq!(p.output_per_m_tok, output, "{model} output");
             assert_eq!(p.cache_read_per_m_tok, cache_read, "{model} cache read");
             assert_eq!(p.cache_write_per_m_tok, cache_write, "{model} cache write");
+            let mut tracker = CostTracker::new();
+            let sample = usage(10_000, 1_000, 2_000, 500);
+            let record = tracker.record("req", "msg", model, &sample);
+            assert!(record.cost_usd > 0.0, "{model} cost must not be zero");
+            assert!((record.cost_usd - cost_of(&sample, &p)).abs() < 1e-12);
         }
     }
 

@@ -2026,6 +2026,28 @@ async fn run_turn(
             }
         }
 
+        if !signal.is_cancelled() && stop_reason == ModelStopReason::SchemaEnforcementFailed {
+            emit_provider_failure(
+                &shared,
+                ProviderError {
+                    kind: ProviderErrorKind::InvalidRequest,
+                    message:
+                        "the model stopped because structured output failed schema enforcement"
+                            .into(),
+                    status: None,
+                    code: Some("schema_enforcement_failed".into()),
+                    error_type: Some("schema_enforcement_failed".into()),
+                    media_origins: None,
+                    media_repair_complete: false,
+                    credential_recovery: None,
+                    retry_after_ms: None,
+                    request_id: None,
+                },
+                "schema_enforcement_failed: structured output rejected by provider",
+            );
+            return;
+        }
+
         // 4.8) Empty closing response that stopped NORMALLY (not at the output
         // ceiling) after the turn already produced visible work. The truncation
         // ladder above does not cover this shape: nothing was cut off, the model

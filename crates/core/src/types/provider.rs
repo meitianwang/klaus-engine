@@ -1162,6 +1162,7 @@ pub enum ModelStopReason {
     MaxTokens,
     StopSequence,
     Refusal,
+    SchemaEnforcementFailed,
 }
 
 impl RuntimeEncode for ModelStopReason {
@@ -1173,6 +1174,7 @@ impl RuntimeEncode for ModelStopReason {
             Self::MaxTokens => "max_tokens",
             Self::StopSequence => "stop_sequence",
             Self::Refusal => "refusal",
+            Self::SchemaEnforcementFailed => "schema_enforcement_failed",
         };
         runtime_codec::encode_external_unit(out, tag)
     }
@@ -1189,6 +1191,7 @@ impl RuntimeDecode for ModelStopReason {
                 RuntimeEnumVariant::new("max_tokens", &[]),
                 RuntimeEnumVariant::new("stop_sequence", &[]),
                 RuntimeEnumVariant::new("refusal", &[]),
+                RuntimeEnumVariant::new("schema_enforcement_failed", &[]),
             ],
             &[
                 Self::EndTurn,
@@ -1197,6 +1200,7 @@ impl RuntimeDecode for ModelStopReason {
                 Self::MaxTokens,
                 Self::StopSequence,
                 Self::Refusal,
+                Self::SchemaEnforcementFailed,
             ],
         )
     }

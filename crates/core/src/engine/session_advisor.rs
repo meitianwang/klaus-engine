@@ -514,6 +514,9 @@ impl Session {
             Some(ModelStopReason::Refusal) => {
                 Err(ToolError::new(format!("{label} declined the consultation")))
             }
+            Some(ModelStopReason::SchemaEnforcementFailed) => Err(ToolError::new(format!(
+                "{label} response failed structured output schema enforcement"
+            ))),
             _ => Err(ToolError::new(format!(
                 "{label} returned no complete text response"
             ))),

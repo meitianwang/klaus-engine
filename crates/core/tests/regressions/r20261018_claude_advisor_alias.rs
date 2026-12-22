@@ -37,7 +37,7 @@ fn assert_opus_target(target: &Value) {
     assert_eq!(target["type"], "ready", "{target}");
     assert_eq!(target["source"], "subscription", "{target}");
     assert_eq!(target["modelId"], "opus", "{target}");
-    assert_eq!(target["model"], "claude-opus-5-5", "{target}");
+    assert_eq!(target["model"], "claude-opus-5-6", "{target}");
     for key in ["provider", "auth", "pricing"] {
         assert!(target.get(key).is_none(), "{target}");
     }
@@ -66,11 +66,13 @@ fn only_declared_source_aliases_may_change_target_model_identity() {
             "different-provider-model"
         ));
         for source in ["codex", "qoder", "cursor", "kimi"] {
-            assert!(!model_target_matches_provider(
-                source,
-                alias,
-                provider_model
-            ));
+            if alias != provider_model {
+                assert!(!model_target_matches_provider(
+                    source,
+                    alias,
+                    provider_model
+                ));
+            }
             assert!(model_target_matches_provider(
                 source,
                 provider_model,
@@ -115,12 +117,31 @@ async fn subscription_advisor_alias_is_ready_after_live_reconfigure() {
     init["modelTierTargets"] = json!({"high":subscription_target("opus")});
     let reply = reconfigure(&mut fixture, 100, init, Some(0)).await;
     assert_eq!(reply["result"]["revision"], 1, "{reply}");
-    let runtime = runtime(&mut fixture, 101).await;
-    assert_opus_target(&runtime["advisorTarget"]);
-    assert_opus_target(&runtime["modelTierTargets"]["high"]);
-    assert_eq!(runtime["model"], "fixture-main", "{runtime}");
-    assert!(!runtime.to_string().contains("fixture-subscription-"));
+    let runtime_state = runtime(&mut fixture, 101).await;
+    assert_opus_target(&runtime_state["advisorTarget"]);
+    assert_opus_target(&runtime_state["modelTierTargets"]["high"]);
+    assert_eq!(runtime_state["model"], "fixture-main", "{runtime_state}");
+    assert!(!runtime_state.to_string().contains("fixture-subscription-"));
     assert!(main.requests.lock().unwrap().is_empty());
+    let mut init_55 = main.init("fixture-main");
+    init_55["advisorTarget"] = subscription_target("claude-opus-5-5");
+    init_55["modelTierTargets"] = json!({"medium":subscription_target("claude-sonnet-5-5")});
+    let reply_55 = reconfigure(&mut fixture, 102, init_55, Some(1)).await;
+    assert_eq!(reply_55["result"]["revision"], 2, "{reply_55}");
+    let runtime_55 = runtime(&mut fixture, 103).await;
+    assert_eq!(runtime_55["advisorTarget"]["type"], "ready", "{runtime_55}");
+    assert_eq!(
+        runtime_55["advisorTarget"]["model"], "claude-opus-5-5",
+        "{runtime_55}"
+    );
+    assert_eq!(
+        runtime_55["modelTierTargets"]["medium"]["type"], "ready",
+        "{runtime_55}"
+    );
+    assert_eq!(
+        runtime_55["modelTierTargets"]["medium"]["model"], "claude-sonnet-5-5",
+        "{runtime_55}"
+    );
     fixture.close().await;
 }
 

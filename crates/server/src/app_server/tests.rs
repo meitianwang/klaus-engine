@@ -817,10 +817,16 @@ async fn the_subscription_catalog_exposes_the_current_haiku_with_its_effort_ladd
         .iter()
         .find(|entry| entry["alias"] == "sonnet")
         .expect("sonnet entry");
-    assert_eq!(sonnet["model"], json!("claude-sonnet-5-5"));
-    assert_eq!(sonnet["label"], json!("Sonnet 5.5"));
+    assert_eq!(sonnet["model"], json!("claude-sonnet-5-6"));
+    assert_eq!(sonnet["label"], json!("Sonnet 5.6"));
     assert_eq!(sonnet["tier"], json!("medium"));
     assert_eq!(sonnet["effortLevels"], haiku["effortLevels"]);
+    let sonnet_55 = models
+        .iter()
+        .find(|entry| entry["alias"] == "claude-sonnet-5-5")
+        .expect("sonnet 5.5 fallback entry");
+    assert_eq!(sonnet_55["model"], json!("claude-sonnet-5-5"));
+    assert_eq!(sonnet_55["label"], json!("Sonnet 5.5"));
     client.close().await;
 }
 
@@ -929,7 +935,7 @@ async fn a_subscription_selection_lands_capabilities_and_tiers_on_the_typed_init
     assert_eq!(init["vision"], json!(true), "{init}");
     assert_eq!(init["nativePdf"], json!(true), "{init}");
     assert_eq!(init["low"], json!("claude-haiku-5-5"), "{init}");
-    assert_eq!(init["high"], json!("claude-opus-5-5"), "{init}");
+    assert_eq!(init["high"], json!("claude-opus-5-6"), "{init}");
 
     client.close().await;
     std::fs::remove_dir_all(&dir).ok();

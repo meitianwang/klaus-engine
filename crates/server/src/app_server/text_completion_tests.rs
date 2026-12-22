@@ -29,6 +29,7 @@ async fn complete_text_requires_successful_terminal_reason_without_losing_the_ta
         ModelStopReason::MaxTokens,
         ModelStopReason::Continue,
         ModelStopReason::Refusal,
+        ModelStopReason::SchemaEnforcementFailed,
         ModelStopReason::ToolUse,
     ] {
         assert_eq!(

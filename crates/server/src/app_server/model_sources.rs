@@ -56,14 +56,15 @@ const CLAUDE_SCOPES: &[&str] = &[
 /// subscription instead of a slower one.
 ///
 /// The ids track the vendor's own alias table, not merely "something that works":
-/// the official client resolves its `opus` alias to Opus 5.5 and its `fable` alias
-/// to Fable 5.2, and a subscription that keeps naming the previous point release
-/// silently runs the older model for every user who never picks explicitly.
-const CLAUDE_OPUS: &str = "claude-opus-5-5";
-const CLAUDE_SONNET: &str = "claude-sonnet-5-5";
+/// `opus` resolves to Opus 5.6, `sonnet` resolves to Sonnet 5.6, and `fable`
+/// resolves to Fable 5.2, while explicit 5.5 IDs remain selectable in the lineup.
+const CLAUDE_OPUS: &str = "claude-opus-5-6";
+const CLAUDE_SONNET: &str = "claude-sonnet-5-6";
 const CLAUDE_HAIKU: &str = "claude-haiku-5-5";
+const CLAUDE_OPUS_5_5: &str = "claude-opus-5-5";
+const CLAUDE_SONNET_5_5: &str = "claude-sonnet-5-5";
 
-/// The lineup's top model, above Opus 5.5 on capability.
+/// The lineup's top model, above Opus 5.6 on capability.
 ///
 /// It is deliberately NOT a tier default. The tier map is what auxiliary work
 /// resolves through — sub-agents, summaries, background turns — so promoting the
@@ -1300,9 +1301,12 @@ async fn claude(
 /// shape on a non-first-party wire (see `resolve_wire_thinking`), so the
 /// subscription path never trips it; a capability flag would be dead weight until
 /// something actually needs to disable thinking here.
-fn claude_capabilities(model: &str) -> Value {
+fn claude_capabilities(raw_model: &str) -> Value {
+    let model = klaus_agent_core::provider::model_catalog::normalize_capability_model_id(raw_model);
     let base = |effort_levels: &[&str],
                 default_effort: Option<&str>,
+                adaptive_thinking: bool,
+                can_disable_thinking: bool,
                 one_million: bool,
                 task_budgets: bool,
                 context_window: i64,
@@ -1319,12 +1323,9 @@ fn claude_capabilities(model: &str) -> Value {
             "contextWindow": context_window,
             "maxOutputTokens": max_output_tokens,
             "thinking": {
-                "adaptive": !effort_levels.is_empty(),
+                "adaptive": adaptive_thinking,
                 "interleaved": true,
-                "canDisableThinking": !matches!(
-                    model,
-                    CLAUDE_FABLE | CLAUDE_OPUS | CLAUDE_HAIKU | "claude-fable-5-1"
-                ),
+                "canDisableThinking": can_disable_thinking,
             },
         });
         if !effort_levels.is_empty() {
@@ -1341,39 +1342,68 @@ fn claude_capabilities(model: &str) -> Value {
             &["low", "medium", "high", "xhigh", "max"],
             Some("high"),
             true,
+            true,
+            true,
             false,
             1_000_000,
             128_000,
         ),
-        "claude-haiku-4-5" => base(&[], None, false, false, 200_000, 64_000),
-        // Current 5.2 / 5.5 generation defaults to `medium` effort to balance
+        "claude-haiku-4-5" => base(&[], None, false, true, false, false, 200_000, 64_000),
+        // Current 5.2 / 5.5 / 5.6 generations default to `medium` effort to balance
         // multi-step tool latency and adaptive reasoning depth while keeping
         // `high`, `xhigh`, and `max` selectable on the ladder.
-        CLAUDE_FABLE | CLAUDE_OPUS | CLAUDE_SONNET | CLAUDE_HAIKU => base(
+        CLAUDE_FABLE | CLAUDE_OPUS | CLAUDE_SONNET | CLAUDE_HAIKU | CLAUDE_OPUS_5_5 => base(
+            &["low", "medium", "high", "xhigh", "max"],
+            Some("medium"),
+            true,
+            false,
+            true,
+            true,
+            1_000_000,
+            128_000,
+        ),
+        CLAUDE_SONNET_5_5 => base(
             &["low", "medium", "high", "xhigh", "max"],
             Some("medium"),
             true,
             true,
+            true,
+            true,
             1_000_000,
             128_000,
         ),
-        "claude-fable-5-1" | "claude-opus-5" | "claude-opus-4-8" => base(
+        "claude-fable-5-1" => base(
+            &["low", "medium", "high", "xhigh", "max"],
+            Some("high"),
+            true,
+            false,
+            true,
+            true,
+            1_000_000,
+            128_000,
+        ),
+        "claude-opus-5" | "claude-opus-4-8" => base(
             &["low", "medium", "high", "xhigh", "max"],
             Some("high"),
             true,
             true,
+            true,
+            true,
             1_000_000,
             128_000,
         ),
-        // A newly discovered id must not inherit another model's reasoning ladder.
-        _ => base(&[], None, true, true, 1_000_000, 128_000),
+        // A newly discovered id must not inherit another model's reasoning ladder,
+        // while keeping adaptive-only thinking locked so unknown modern models
+        // never emit forbidden disabled/manual-budget wire fields.
+        _ => base(&[], None, true, false, true, true, 1_000_000, 128_000),
     };
     caps["fastMode"] = json!(matches!(
         model,
         "claude-fable-5-2" | "claude-opus-5-5" | "claude-opus-5" | "claude-opus-4-8"
     ));
     let max_image_dim = match model {
-        CLAUDE_FABLE | CLAUDE_OPUS | CLAUDE_SONNET | CLAUDE_HAIKU => 2576,
+        CLAUDE_FABLE | CLAUDE_OPUS | CLAUDE_SONNET | CLAUDE_HAIKU | CLAUDE_OPUS_5_5
+        | CLAUDE_SONNET_5_5 => 2576,
         _ => 2000,
     };
     caps["imageLimits"] = json!({
@@ -1384,8 +1414,8 @@ fn claude_capabilities(model: &str) -> Value {
     // Only the source's known extended-context models advertise the larger
     // media count. An unknown id keeps a conservative request-view budget.
     caps["maxMediaBlocks"] = json!(match model {
-        CLAUDE_FABLE | CLAUDE_OPUS | CLAUDE_SONNET | CLAUDE_HAIKU | "claude-fable-5-1"
-        | "claude-sonnet-5" => 600,
+        CLAUDE_FABLE | CLAUDE_OPUS | CLAUDE_SONNET | CLAUDE_HAIKU | CLAUDE_OPUS_5_5
+        | CLAUDE_SONNET_5_5 | "claude-fable-5-1" | "claude-sonnet-5" => 600,
         _ => 100,
     });
     caps
@@ -1478,9 +1508,11 @@ pub fn claude_lineup() -> Value {
     json!({
         "models": [
             claude_lineup_entry("fable", "Fable 5.2", CLAUDE_FABLE, None),
-            claude_lineup_entry("opus", "Opus 5.5", CLAUDE_OPUS, Some("high")),
-            claude_lineup_entry("sonnet", "Sonnet 5.5", CLAUDE_SONNET, Some("medium")),
+            claude_lineup_entry("opus", "Opus 5.6", CLAUDE_OPUS, Some("high")),
+            claude_lineup_entry("sonnet", "Sonnet 5.6", CLAUDE_SONNET, Some("medium")),
             claude_lineup_entry("haiku", "Haiku 5.5", CLAUDE_HAIKU, Some("low")),
+            claude_lineup_entry(CLAUDE_OPUS_5_5, "Opus 5.5", CLAUDE_OPUS_5_5, None),
+            claude_lineup_entry(CLAUDE_SONNET_5_5, "Sonnet 5.5", CLAUDE_SONNET_5_5, None),
         ]
     })
 }
@@ -2751,15 +2783,20 @@ mod tests {
     /// vendor's alias table.
     #[test]
     fn the_aliases_name_the_current_point_release() {
-        assert_eq!(CLAUDE_OPUS, "claude-opus-5-5");
+        assert_eq!(CLAUDE_OPUS, "claude-opus-5-6");
         assert_eq!(CLAUDE_FABLE, "claude-fable-5-2");
-        assert_eq!(CLAUDE_SONNET, "claude-sonnet-5-5");
+        assert_eq!(CLAUDE_SONNET, "claude-sonnet-5-6");
         assert_eq!(CLAUDE_HAIKU, "claude-haiku-5-5");
+        assert_eq!(CLAUDE_OPUS_5_5, "claude-opus-5-5");
+        assert_eq!(CLAUDE_SONNET_5_5, "claude-sonnet-5-5");
         // And every one of them resolves through the alias table above, so the
         // constants cannot drift away from what a picker shows.
         assert_eq!(claude_model("opus"), CLAUDE_OPUS);
+        assert_eq!(claude_model("sonnet"), CLAUDE_SONNET);
         assert_eq!(claude_model("fable"), CLAUDE_FABLE);
         assert_eq!(claude_model("auto"), CLAUDE_OPUS);
+        assert_eq!(claude_model("claude-opus-5-5"), CLAUDE_OPUS_5_5);
+        assert_eq!(claude_model("claude-sonnet-5-5"), CLAUDE_SONNET_5_5);
     }
 
     /// Fable shares Opus's declaration by falling through one arm, so pin it: a
@@ -2797,7 +2834,14 @@ mod tests {
                 .iter()
                 .map(|entry| entry["alias"].as_str().unwrap())
                 .collect::<Vec<_>>(),
-            vec!["fable", "opus", "sonnet", "haiku"]
+            vec![
+                "fable",
+                "opus",
+                "sonnet",
+                "haiku",
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+            ]
         );
         for entry in models {
             let model = entry["model"].as_str().unwrap();
@@ -2815,11 +2859,13 @@ mod tests {
             // no-knob model does not appear to lack reasoning.
             assert_eq!(entry["thinking"], json!(true), "{model}");
         }
-        // Fable backs no tier; the other three are the slot defaults.
+        // Fable and explicit previous-generation entries back no tier; the other three are the slot defaults.
         assert_eq!(models[0].get("tier"), None);
         assert_eq!(models[1]["tier"], json!("high"));
         assert_eq!(models[2]["tier"], json!("medium"));
         assert_eq!(models[3]["tier"], json!("low"));
+        assert_eq!(models[4].get("tier"), None);
+        assert_eq!(models[5].get("tier"), None);
         for entry in models {
             assert_eq!(
                 entry["effortLevels"],
@@ -2835,9 +2881,11 @@ mod tests {
             );
         }
         assert_eq!(models[0]["label"], json!("Fable 5.2"));
-        assert_eq!(models[1]["label"], json!("Opus 5.5"));
-        assert_eq!(models[2]["label"], json!("Sonnet 5.5"));
+        assert_eq!(models[1]["label"], json!("Opus 5.6"));
+        assert_eq!(models[2]["label"], json!("Sonnet 5.6"));
         assert_eq!(models[3]["label"], json!("Haiku 5.5"));
+        assert_eq!(models[4]["label"], json!("Opus 5.5"));
+        assert_eq!(models[5]["label"], json!("Sonnet 5.5"));
         let haiku = claude_capabilities(CLAUDE_HAIKU);
         assert_eq!(haiku["thinking"]["adaptive"], json!(true));
         assert_eq!(haiku["contextWindow"], json!(1_000_000));
@@ -3669,7 +3717,7 @@ mod tests {
         assert_eq!(opus.capabilities["nativePdf"], json!(true));
         assert_eq!(opus.capabilities["promptCacheControl"], json!(true));
         assert_eq!(opus.capabilities["taskBudgets"], json!(true));
-        assert_eq!(opus.capabilities["fastMode"], json!(true));
+        assert_eq!(opus.capabilities["fastMode"], json!(false));
         for model in [
             "claude-fable-5-2",
             "claude-opus-5-5",
@@ -3680,8 +3728,10 @@ mod tests {
         }
         for model in [
             "claude-fable-5-1",
+            CLAUDE_OPUS,
             CLAUDE_SONNET,
             CLAUDE_HAIKU,
+            "claude-sonnet-5-5",
             "claude-opus-future",
         ] {
             assert_eq!(claude_capabilities(model)["fastMode"], json!(false));
@@ -4152,14 +4202,58 @@ mod tests {
     }
     #[test]
     fn unknown_models_never_inherit_a_neighboring_reasoning_ladder() {
-        assert!(claude_capabilities("claude-future-unmeasured")
-            .get("effort")
-            .is_none());
+        let unknown = claude_capabilities("claude-future-unmeasured");
+        assert!(unknown.get("effort").is_none());
+        assert_eq!(unknown["thinking"]["adaptive"], json!(true));
+        assert_eq!(unknown["thinking"]["canDisableThinking"], json!(false));
         assert!(
             codex_capabilities(super::super::codex_catalog::ModelLimits::default())
                 .get("effort")
                 .is_none()
         );
         assert!(claude_capabilities(CLAUDE_OPUS).get("effort").is_some());
+    }
+
+    #[test]
+    fn claude_56_capabilities_lock_adaptive_thinking_medium_effort_and_isolate_fast_mode() {
+        for model in [
+            "claude-opus-5-6",
+            "claude-opus-5-6-20261201",
+            "claude-opus-5-6-latest[1m]",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-6-20261201",
+            "claude-sonnet-5-6-latest[1m]",
+        ] {
+            let caps = claude_capabilities(model);
+            assert_eq!(caps["thinking"]["adaptive"], json!(true), "{model}");
+            assert_eq!(
+                caps["thinking"]["canDisableThinking"],
+                json!(false),
+                "{model}"
+            );
+            assert_eq!(
+                caps["effort"]["levels"],
+                json!(["low", "medium", "high", "xhigh", "max"]),
+                "{model}"
+            );
+            assert_eq!(caps["effort"]["default"], json!("medium"), "{model}");
+            assert_eq!(caps["contextWindow"], json!(1_000_000), "{model}");
+            assert_eq!(caps["maxOutputTokens"], json!(128_000), "{model}");
+            assert_eq!(caps["oneMillionContext"], json!(true), "{model}");
+            assert_eq!(caps["taskBudgets"], json!(true), "{model}");
+            assert_eq!(caps["fastMode"], json!(false), "{model}");
+            assert_eq!(caps["imageLimits"]["maxWidth"], json!(2576), "{model}");
+            assert_eq!(caps["maxMediaBlocks"], json!(600), "{model}");
+        }
+
+        let opus_55 = claude_capabilities("claude-opus-5-5");
+        assert_eq!(opus_55["thinking"]["adaptive"], json!(true));
+        assert_eq!(opus_55["thinking"]["canDisableThinking"], json!(false));
+        assert_eq!(opus_55["fastMode"], json!(true));
+
+        let sonnet_55 = claude_capabilities("claude-sonnet-5-5");
+        assert_eq!(sonnet_55["thinking"]["adaptive"], json!(true));
+        assert_eq!(sonnet_55["thinking"]["canDisableThinking"], json!(true));
+        assert_eq!(sonnet_55["fastMode"], json!(false));
     }
 }

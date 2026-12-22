@@ -47,6 +47,7 @@ pub(crate) fn native_deferred_tools_default(provider: &str, model: &RuntimeStrin
             "claude-sonnet-4-9",
             "claude-sonnet-5",
             "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
             "claude-opus-4-5",
             "claude-opus-4-5-20251101",
             "claude-opus-4-5-latest",
@@ -56,6 +57,7 @@ pub(crate) fn native_deferred_tools_default(provider: &str, model: &RuntimeStrin
             "claude-opus-4-9",
             "claude-opus-5",
             "claude-opus-5-5",
+            "claude-opus-5-6",
         ],
         "openai" => &[
             "gpt-5.4",
@@ -89,7 +91,7 @@ pub(crate) fn native_deferred_tools_default(provider: &str, model: &RuntimeStrin
 
 /// Normalize a model id for offline capability lookups: drop the 1M-context
 /// suffix, a trailing `-latest`, and a trailing dated `-YYYYMMDD` suffix.
-pub(crate) fn normalize_capability_model_id(model: &str) -> &str {
+pub fn normalize_capability_model_id(model: &str) -> &str {
     let exact = model.strip_suffix("[1m]").unwrap_or(model);
     let exact = exact.strip_suffix("-latest").unwrap_or(exact);
     let bytes = exact.as_bytes();
@@ -111,7 +113,9 @@ fn claude_mid_convo_model(model: &str) -> bool {
         "claude-opus-4-8"
             | "claude-opus-5"
             | "claude-opus-5-5"
+            | "claude-opus-5-6"
             | "claude-sonnet-5-5"
+            | "claude-sonnet-5-6"
             | "claude-haiku-5-5"
             | "claude-fable-5"
             | "claude-fable-5-1"
@@ -120,6 +124,17 @@ fn claude_mid_convo_model(model: &str) -> bool {
             | "claude-mythos-5-1"
             | "claude-mythos-5-2"
     )
+}
+
+/// Claude models whose protocol forbids `thinking.type = "disabled"` and manual
+/// `budget_tokens` regardless of stale or omitted capability declarations.
+pub(crate) fn is_claude_adaptive_only_model(model: &RuntimeString) -> bool {
+    model.try_to_utf8().is_ok_and(|id| {
+        matches!(
+            normalize_capability_model_id(&id),
+            "claude-opus-5-6" | "claude-sonnet-5-6"
+        )
+    })
 }
 
 /// OpenAI Responses models that accept cumulative tool batch items. Older
@@ -2388,6 +2403,47 @@ mod tests {
             normalize_capability_model_id("模型名称-20261119-latest[1m]"),
             "模型名称"
         );
+    }
+
+    #[test]
+    fn claude_56_offline_wire_facts_and_dated_suffixes() {
+        for alias in [
+            "claude-opus-5-6",
+            "claude-opus-5-6[1m]",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-6[1m]",
+        ] {
+            let model = RuntimeString::from(alias);
+            assert!(
+                native_deferred_tools_default("anthropic", &model),
+                "{alias}: deferred tools"
+            );
+        }
+        for alias in [
+            "claude-opus-5-6",
+            "claude-opus-5-6[1m]",
+            "claude-opus-5-6-latest",
+            "claude-opus-5-6-20261201",
+            "claude-opus-5-6-20261201[1m]",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-6[1m]",
+            "claude-sonnet-5-6-latest",
+            "claude-sonnet-5-6-20261201",
+            "claude-sonnet-5-6-20261201[1m]",
+        ] {
+            let model = RuntimeString::from(alias);
+            assert!(
+                mid_convo_system_messages_default("anthropic", &model),
+                "{alias}: mid-convo system messages"
+            );
+            assert!(
+                is_claude_adaptive_only_model(&model),
+                "{alias}: adaptive-only thinking lock"
+            );
+        }
+        assert!(!is_claude_adaptive_only_model(&RuntimeString::from(
+            "claude-sonnet-5-5"
+        )));
     }
 
     #[tokio::test]

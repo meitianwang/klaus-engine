@@ -6204,6 +6204,7 @@ fn stop_reason_name(reason: ModelStopReason) -> &'static str {
         ModelStopReason::MaxTokens => "max_tokens",
         ModelStopReason::StopSequence => "stop_sequence",
         ModelStopReason::Refusal => "refusal",
+        ModelStopReason::SchemaEnforcementFailed => "schema_enforcement_failed",
     }
 }
 
