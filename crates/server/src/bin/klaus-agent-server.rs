@@ -26,6 +26,10 @@
 //! once listening. Shuts down when stdin reaches EOF (parent process exited)
 //! or on SIGTERM.
 
+#[cfg(test)]
+#[path = "../../../test_profile.rs"]
+mod test_profile;
+
 use std::sync::Arc;
 
 use tokio::io::AsyncReadExt;

@@ -62,13 +62,13 @@
     "runtimeLock": {
       "file": "crates/sdk/assets/exact-browser-runtime-assets-v1/exact-browser-runtime-assets.lock.json",
       "length": 12275,
-      "sha256": "8422906c2f8135fc0f82b9ba181a31eb697c5baa8ff1f0781186aa284e08f368",
-      "candidateSha256": "ec35918d8ba6f0a13fea240e434aea76e594cbcf4f3fbdd8b815b0b0dd507377",
-      "publishedSha256": "286cb8879cd24b0f7df19d4bc3136a1fb677c26ecd60e7bfcb13a722cdb499ac",
+      "sha256": "fd49c734e16a0a912328da199e664ba56624e4c42ced88bc9a006612da8dd046",
+      "candidateSha256": "802fc556b0182af497ab7946b697e8cb2ea862d77b9e1b0fa92b140a900bdc59",
+      "publishedSha256": "08d3dedceb4f691bbfc4b221f5494e7ce536779347009ba7b37637a18750e9d6",
       "sourceGraphSha256": "32ee6f234ce63fd7541d4aefa7530207f0b224d1a1300a4776b65b761f63d710",
       "processPatchSha256": "e8a9b0f23b425c210985bc8c59b0361b90a3bc76f020a510d8ee8c5b13cd3866",
       "patchedGraphSha256": "cc6f05347e0682dcb48867f0731e8ab39b33018503528de153a78fc005e889a0",
-      "addonSourceClosureSha256": "eafe2cbbb154a600a2050db6092123cdb44f0ee5e15ccc0963dc40abe13046bd"
+      "addonSourceClosureSha256": "41779ecafcee5f46d0867fb95b38636d9368b628bd130a8a8db3a7ccca6e19f9"
     },
     "nativeHostDistribution": {
       "manifestFile": "klaus-browser-native-host.distribution.json",

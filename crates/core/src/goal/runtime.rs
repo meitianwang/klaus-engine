@@ -350,6 +350,7 @@ type GoalOwnedResourceCache = (
     Arc<crate::goal::owned_resources::GoalOwnedResources>,
 );
 
+type IdleObserver = Arc<dyn Fn() + Send + Sync>;
 type OpenProgressReader = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
 struct PendingTransientBackoff {
@@ -399,7 +400,7 @@ pub struct GoalRuntime {
     watching: AtomicBool,
     pursuit: Arc<Mutex<GoalPursuitState>>,
     execution_enabled: Arc<AtomicBool>,
-    idle_observer: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    idle_observer: Arc<Mutex<Option<IdleObserver>>>,
     transient_backoff_seq: AtomicU64,
     pending_transient_backoff: Arc<Mutex<Option<PendingTransientBackoff>>>,
     transient_backoff_schedule: Mutex<Vec<Duration>>,
@@ -1365,7 +1366,7 @@ impl GoalRuntime {
             }
         });
     }
-    pub fn set_idle_observer(&self, observer: Option<Arc<dyn Fn() + Send + Sync>>) {
+    pub fn set_idle_observer(&self, observer: Option<IdleObserver>) {
         *self
             .idle_observer
             .lock()

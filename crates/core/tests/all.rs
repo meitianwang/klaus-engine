@@ -8,6 +8,10 @@
 //!
 //! Tests that need the `testing` feature live in `all_testing.rs`.
 
+#[cfg(test)]
+#[path = "../../test_profile.rs"]
+mod test_profile;
+
 #[path = "code_mode_host_wire.rs"]
 mod code_mode_host_wire;
 

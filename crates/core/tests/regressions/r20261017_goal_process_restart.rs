@@ -140,7 +140,7 @@ async fn check_process_restart(kind: &str) {
             .args(["--ignored", "--exact", &worker, "--nocapture"])
             .env(WORKER_KIND, kind)
             .env(WORKER_PHASE, phase.to_string())
-            .env("KLAUS_CONFIG_DIR", &config_root)
+            .env("KLAUS_GOAL_RESTART_FIXTURE", &config_root)
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log))
             .kill_on_drop(true)
@@ -459,7 +459,11 @@ async fn restart_process_worker() {
     assert!(matches!(kind.as_str(), "empty" | "execution"));
     let phase = std::env::var(WORKER_PHASE).unwrap().parse::<u8>().unwrap();
     assert!(matches!(phase, 1 | 2));
-    let root = std::fs::canonicalize(std::env::var_os("KLAUS_CONFIG_DIR").unwrap()).unwrap();
+    let root = crate::test_profile::checked_temp_dir(
+        std::env::var_os("KLAUS_GOAL_RESTART_FIXTURE").unwrap(),
+        "klaus-goal-process-",
+    );
+    klaus_agent_core::runtime_process::set_process_environment_var("KLAUS_CONFIG_DIR", &root);
     let first = if phase == 2 {
         Some(read_receipt(&root, 1))
     } else {

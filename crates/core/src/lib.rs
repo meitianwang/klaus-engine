@@ -2,6 +2,13 @@
 //!
 //! Public surface of the agent engine core.
 
+#[cfg(test)]
+extern crate self as klaus_agent_core;
+
+#[cfg(test)]
+#[path = "../../test_profile.rs"]
+mod test_profile;
+
 /// Package version.
 pub const VERSION: &str = "0.1.0";
 
@@ -28,6 +35,12 @@ pub(crate) mod test_support {
     /// Serializes every test that reads or writes `KLAUS_CONFIG_DIR` or
     /// `KLAUS_TASK_LIST_ID`.
     pub(crate) static CONFIG_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Only explicit re-exec workers share their parent's temporary database.
+    pub(crate) fn use_shared_config(key: &str, prefix: &str) {
+        let root = crate::test_profile::checked_temp_dir(std::env::var_os(key).unwrap(), prefix);
+        crate::runtime_process::set_process_environment_var("KLAUS_CONFIG_DIR", root);
+    }
 
     /// Serializes tests that spawn short-timeout external programs (git, rg,
     /// node). The default Rust test runner can otherwise start enough child

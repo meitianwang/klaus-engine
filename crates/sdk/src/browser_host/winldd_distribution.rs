@@ -27,11 +27,11 @@ const EXACT_RUNTIME_LOCK_BYTES: &[u8] = include_bytes!(
 // and this audited admission boundary together.
 const PROVIDER_RUNTIME_LOCK_SIZE: usize = 12_275;
 const PROVIDER_RUNTIME_LOCK_SHA256: &str =
-    "8422906c2f8135fc0f82b9ba181a31eb697c5baa8ff1f0781186aa284e08f368";
+    "fd49c734e16a0a912328da199e664ba56624e4c42ced88bc9a006612da8dd046";
 const PROVIDER_RUNTIME_CANDIDATE_SHA256: &str =
-    "ec35918d8ba6f0a13fea240e434aea76e594cbcf4f3fbdd8b815b0b0dd507377";
+    "802fc556b0182af497ab7946b697e8cb2ea862d77b9e1b0fa92b140a900bdc59";
 const PROVIDER_RUNTIME_PUBLISHED_SHA256: &str =
-    "286cb8879cd24b0f7df19d4bc3136a1fb677c26ecd60e7bfcb13a722cdb499ac";
+    "08d3dedceb4f691bbfc4b221f5494e7ce536779347009ba7b37637a18750e9d6";
 
 const WINLDD_KIND: &str = "winldd";
 const WINLDD_TARGET: &str = "win-x64";

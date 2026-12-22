@@ -16,6 +16,10 @@
 //! transport, [`render`] turns protocol events into human text, [`turn`] runs one
 //! turn to completion, and [`commands`] maps each subcommand onto its methods.
 
+#[cfg(test)]
+#[path = "../../test_profile.rs"]
+mod test_profile;
+
 pub mod cli;
 pub mod commands;
 pub mod discovery;

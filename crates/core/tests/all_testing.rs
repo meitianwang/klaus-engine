@@ -4,6 +4,10 @@
 //! `testing` feature, so they are a separate target rather than a separate
 //! target each.
 
+#[cfg(test)]
+#[path = "../../test_profile.rs"]
+mod test_profile;
+
 #[path = "config_sandbox_trace.rs"]
 mod config_sandbox_trace;
 

@@ -1911,39 +1911,57 @@ mod tests {
         }
     }
 
+    // Removing HOME exposes the account directory via getpwuid. Run these
+    // checks alone so parallel store tests cannot observe that fallback.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn tilde_uses_passwd_home_when_home_is_unset() {
-        let _g = env_guard().await;
-        let Some(expected) = unix_passwd_home() else {
-            return;
-        };
-        let previous = std::env::var_os("HOME");
-        crate::runtime_process::remove_process_environment_var("HOME");
-        let selected = platform_home_dir();
-        let expanded = expand_path("~", "/tmp/fallback-cwd").unwrap();
-        if let Some(previous) = previous {
-            crate::runtime_process::set_process_environment_var("HOME", previous);
-        } else {
-            crate::runtime_process::remove_process_environment_var("HOME");
-        }
-        assert_eq!(selected, Some(expected.clone()));
-        assert_eq!(expanded, expected.to_string_lossy());
+    fn check_home_in_child(mode: &str) {
+        let module = module_path!().split_once("::").unwrap().1;
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("{module}::unix_home_probe"),
+                "--ignored",
+            ])
+            .env("KLAUS_TEST_UNIX_HOME", mode)
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn empty_home_is_preserved_like_node_os_homedir() {
-        let _g = env_guard().await;
-        let previous = std::env::var_os("HOME");
-        crate::runtime_process::set_process_environment_var("HOME", "");
-        let selected = platform_home_dir();
-        if let Some(previous) = previous {
-            crate::runtime_process::set_process_environment_var("HOME", previous);
-        } else {
-            crate::runtime_process::remove_process_environment_var("HOME");
+    #[test]
+    fn tilde_uses_passwd_home_when_home_is_unset() {
+        check_home_in_child("unset");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_home_is_preserved_like_node_os_homedir() {
+        check_home_in_child("empty");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "isolated process for HOME fallback checks"]
+    fn unix_home_probe() {
+        match std::env::var("KLAUS_TEST_UNIX_HOME").as_deref() {
+            Ok("unset") => {
+                let Some(expected) = unix_passwd_home() else {
+                    return;
+                };
+                crate::runtime_process::remove_process_environment_var("HOME");
+                assert_eq!(platform_home_dir(), Some(expected.clone()));
+                assert_eq!(
+                    expand_path("~", "/tmp/fallback-cwd").unwrap(),
+                    expected.to_string_lossy()
+                );
+            }
+            Ok("empty") => {
+                crate::runtime_process::set_process_environment_var("HOME", "");
+                assert_eq!(platform_home_dir(), Some(PathBuf::new()));
+            }
+            _ => panic!("missing HOME probe mode"),
         }
-        assert_eq!(selected, Some(PathBuf::new()));
     }
 
     #[test]

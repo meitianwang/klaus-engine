@@ -26,6 +26,9 @@ futures = "0.3"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+ctor.workspace = true
+libc = "0.2"
+tempfile = "3"
 insta = { workspace = true }
 # Tests script the engine through the feature-gated test-support surface.
 klaus-agent-core = { path = "../core", features = ["testing"] }

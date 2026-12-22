@@ -4312,7 +4312,7 @@ const proceedPath = process.argv[4];
                 .arg("tasks::task_store::tests::task_external_writer_process_helper")
                 .arg("--ignored")
                 .arg("--test-threads=1")
-                .env("KLAUS_CONFIG_DIR", config)
+                .env("KLAUS_TASK_WRITER_FIXTURE", config)
                 .env("KLAUS_TASK_EXTERNAL_WRITER_LIST", "real-child-process")
                 .output()
                 .unwrap()
@@ -4368,7 +4368,7 @@ const proceedPath = process.argv[4];
                     .arg("tasks::task_store::tests::task_external_writer_process_helper")
                     .arg("--ignored")
                     .arg("--test-threads=1")
-                    .env("KLAUS_CONFIG_DIR", config)
+                    .env("KLAUS_TASK_WRITER_FIXTURE", config)
                     .env("KLAUS_TASK_EXTERNAL_WRITER_LIST", "real-child-plan")
                     .env("KLAUS_TASK_EXTERNAL_WRITER_TASK", task_id)
                     .env(
@@ -4412,6 +4412,7 @@ const proceedPath = process.argv[4];
     #[tokio::test]
     #[ignore = "subprocess helper invoked by real_child_process_mutation_reaches_active_watcher_without_query"]
     async fn task_external_writer_process_helper() {
+        crate::test_support::use_shared_config("KLAUS_TASK_WRITER_FIXTURE", "ae-tasks-");
         let list_id = RuntimeString::from(
             std::env::var("KLAUS_TASK_EXTERNAL_WRITER_LIST").expect("writer list env"),
         );

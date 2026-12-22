@@ -15,6 +15,10 @@
 //! use klaus_agent_sdk::browser_host::OpenChromeProcessPlan;
 //! ```
 
+#[cfg(test)]
+#[path = "../../test_profile.rs"]
+mod test_profile;
+
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;

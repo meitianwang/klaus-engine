@@ -6,6 +6,10 @@
 //! keeps each file where it is and leaves one link. Same convention as
 //! `crates/core/tests/all.rs`.
 
+#[cfg(test)]
+#[path = "../../test_profile.rs"]
+mod test_profile;
+
 #[path = "runtime_media_capability_codecs.rs"]
 mod runtime_media_capability_codecs;
 

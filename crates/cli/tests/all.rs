@@ -4,6 +4,10 @@
 //! `autotests = false` in `Cargo.toml` keeps a new file from quietly becoming its
 //! own target that nobody added to this list.
 
+#[cfg(test)]
+#[path = "../../test_profile.rs"]
+mod test_profile;
+
 #[path = "cli_surface.rs"]
 mod cli_surface;
 

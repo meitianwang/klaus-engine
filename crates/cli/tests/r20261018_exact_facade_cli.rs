@@ -199,10 +199,7 @@ impl Fixture {
         command
             .args(["--ignored", "--exact", WORKER_TEST, "--nocapture"])
             .current_dir(root)
-            .env(FIXTURE_ROOT, root)
-            .env("HOME", root)
-            .env("KLAUS_CONFIG_DIR", root.join("config"))
-            .env("KLAUS_PLUGIN_HOME", root.join("plugins"));
+            .env(FIXTURE_ROOT, root);
         let mut child = OwnedChild::spawn(&mut command);
         let ready = root.join("endpoint-url");
         let deadline = Instant::now() + DEADLINE;
@@ -680,8 +677,14 @@ async fn remote_exec_json_keeps_each_native_delta_and_one_exact_terminal_result(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "private endpoint worker invoked only by the compiled CLI regressions"]
 async fn owned_fixture_endpoint() {
-    let root = PathBuf::from(std::env::var_os(FIXTURE_ROOT).expect("worker needs its owned root"));
-    assert!(root.is_absolute());
+    use klaus_agent_core::runtime_process::set_process_environment_var;
+    let root = crate::test_profile::checked_temp_dir(
+        std::env::var_os(FIXTURE_ROOT).expect("worker needs its owned root"),
+        "klaus-exact-cli-",
+    );
+    set_process_environment_var("HOME", &root);
+    set_process_environment_var("KLAUS_CONFIG_DIR", root.join("config"));
+    set_process_environment_var("KLAUS_PLUGIN_HOME", root.join("plugins"));
     assert_eq!(std::env::var_os("HOME").as_deref(), Some(root.as_os_str()));
     assert_eq!(
         std::env::var_os("KLAUS_CONFIG_DIR").as_deref(),

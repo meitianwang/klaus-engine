@@ -45,6 +45,7 @@ license = "MIT"
 rust-version = "1.93"
 
 [workspace.dependencies]
+ctor = { version = "1.0.13", default-features = false }
 # Internal crates: `=0.0.0` is the engine's fixed unversioned value, not a number
 # anyone bumps. `klaus-agent-cli` is deliberately absent — nothing depends on the
 # CLI crate, so its own version (a real, released one) never has to be mirrored

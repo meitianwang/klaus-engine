@@ -165,6 +165,7 @@ winapi = { version = "0.3.9", features = [
 ] }
 
 [dev-dependencies]
+ctor.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 insta = { workspace = true }
 # The prompt-image regression builds real PNG fixtures to exercise the entry

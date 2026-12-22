@@ -1,3 +1,7 @@
+#[cfg(test)]
+#[path = "../../../test_profile.rs"]
+mod test_profile;
+
 use std::path::PathBuf;
 
 use klaus_agent_core::engine::rewind::BoxError;

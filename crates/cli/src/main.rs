@@ -14,6 +14,10 @@
 //! failures are reported only after the command's own result, which is the one
 //! the user asked for.
 
+#[cfg(test)]
+#[path = "../../test_profile.rs"]
+mod test_profile;
+
 use std::process::ExitCode;
 
 use clap::Parser;

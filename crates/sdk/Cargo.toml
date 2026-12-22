@@ -43,5 +43,8 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+ctor.workspace = true
+libc = "0.2"
+tempfile = "3"
 # Tests script the engine through the feature-gated test-support surface.
 klaus-agent-core = { path = "../core", features = ["testing"] }

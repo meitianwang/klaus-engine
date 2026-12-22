@@ -6,6 +6,10 @@
 //! keeps each file where it is and leaves one link. Same convention as
 //! `crates/core/tests/all.rs`.
 
+#[cfg(test)]
+#[path = "../../test_profile.rs"]
+mod test_profile;
+
 /// The ONE process supervisor this binary may own.
 ///
 /// `RuntimeProcessSupervisor` is a process-level singleton bound to the Tokio

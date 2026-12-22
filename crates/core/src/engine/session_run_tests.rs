@@ -461,8 +461,11 @@ async fn shutdown_stops_and_awaits_session_background_processes() {
 #[ignore = "HTTP preview fixture, invoked only by the publication regression"]
 fn snapshot_preview_http_process_fixture() {
     use std::io::{Read, Write};
-    let port_file = std::env::var_os("KLAUS_SNAPSHOT_TEST_PREVIEW_PORT_FILE")
-        .expect("the owning regression supplies a private port file");
+    let root = crate::test_profile::checked_temp_dir(
+        std::env::var_os("KLAUS_SNAPSHOT_TEST_PREVIEW_DIR").unwrap(),
+        "klaus-session-tool-lifecycle-",
+    );
+    let port_file = root.join("preview-address");
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     std::fs::write(port_file, listener.local_addr().unwrap().to_string()).unwrap();
     for socket in listener.incoming() {
@@ -535,8 +538,8 @@ async fn live_model_reconfigure_publishes_without_stopping_background_processes(
     let port_file = root.join("preview-address");
     let quoted = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
     let command = format!(
-        "KLAUS_SNAPSHOT_TEST_PREVIEW_PORT_FILE={} {} --exact engine::session::turn_tests::snapshot_preview_http_process_fixture --ignored --nocapture --test-threads=1",
-        quoted(&port_file), quoted(&std::env::current_exe().unwrap()),
+        "KLAUS_SNAPSHOT_TEST_PREVIEW_DIR={} {} --exact engine::session::turn_tests::snapshot_preview_http_process_fixture --ignored --nocapture --test-threads=1",
+        quoted(&root), quoted(&std::env::current_exe().unwrap()),
     );
     let session = mk_session(vec![text_turn("Preview service survives a final reply")]);
     let id = session
@@ -12793,14 +12796,12 @@ async fn blocking_todo_callback_reports_typed_cleanup_timeout_before_release_the
 #[cfg(unix)]
 #[tokio::test]
 async fn blocked_todo_callback_cannot_keep_the_runtime_process_alive() {
-    let config = temp_store_dir();
     let executable = std::env::current_exe().unwrap();
     let mut child = std::process::Command::new(executable)
         .arg("--exact")
         .arg("engine::session::turn_tests::todo_blocking_callback_process_helper")
         .arg("--ignored")
         .arg("--test-threads=1")
-        .env("KLAUS_CONFIG_DIR", &config)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -12830,20 +12831,17 @@ async fn blocked_todo_callback_cannot_keep_the_runtime_process_alive() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    std::fs::remove_dir_all(config).ok();
 }
 
 #[cfg(unix)]
 #[tokio::test]
 async fn pre_runtime_todo_subscription_cannot_keep_the_runtime_process_alive() {
-    let config = temp_store_dir();
     let executable = std::env::current_exe().unwrap();
     let mut child = std::process::Command::new(executable)
         .arg("--exact")
         .arg("engine::session::turn_tests::todo_blocking_callback_pre_runtime_process_helper")
         .arg("--ignored")
         .arg("--test-threads=1")
-        .env("KLAUS_CONFIG_DIR", &config)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -12873,7 +12871,6 @@ async fn pre_runtime_todo_subscription_cannot_keep_the_runtime_process_alive() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    std::fs::remove_dir_all(config).ok();
 }
 
 #[cfg(unix)]

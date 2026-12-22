@@ -5,6 +5,10 @@
 //! nested tool call or wants to surface status text. Diagnostics go to stderr
 //! because stdout carries the framed protocol.
 
+#[cfg(test)]
+#[path = "../../../test_profile.rs"]
+mod test_profile;
+
 use klaus_agent_core::engine::code_mode::host_service;
 
 #[tokio::main(flavor = "current_thread")]

@@ -2,6 +2,10 @@
 //! core session, a client that speaks the protocol, and a server-side adapter
 //! that bridges the protocol to a core session.
 
+#[cfg(test)]
+#[path = "../../test_profile.rs"]
+mod test_profile;
+
 mod activity;
 pub mod client;
 pub mod server;

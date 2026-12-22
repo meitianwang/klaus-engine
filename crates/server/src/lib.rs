@@ -21,6 +21,10 @@
 // default macro recursion limit is too small for it.
 #![recursion_limit = "512"]
 
+#[cfg(test)]
+#[path = "../../test_profile.rs"]
+mod test_profile;
+
 pub mod app_server;
 pub mod auth;
 pub mod connect;

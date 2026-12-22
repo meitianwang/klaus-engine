@@ -581,6 +581,7 @@ mod tests {
         let Some(root) = std::env::var_os("KLAUS_TEST_CREDENTIAL_CHILD_ROOT") else {
             return;
         };
+        let root = crate::test_profile::checked_temp_dir(root, "klaus-cred-process-cas-");
         let mode = std::env::var("KLAUS_TEST_CREDENTIAL_CHILD_MODE").unwrap();
         let store = FileCredentialStore::at_config_root(&root);
         tokio::runtime::Runtime::new().unwrap().block_on(async {

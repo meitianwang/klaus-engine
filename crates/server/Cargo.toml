@@ -95,6 +95,8 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [dev-dependencies]
+ctor.workspace = true
+libc = "0.2"
 # Tests script the engine through the feature-gated test-support surface.
 klaus-agent-core = { path = "../core", features = ["testing"] }
 # Credential-location tests read a config root, so they need a real directory

@@ -55,7 +55,7 @@ impl EnvGuard {
                 "--nocapture",
             ])
             .env("KLAUS_GOAL_STORAGE_CHILD", mode)
-            .env("KLAUS_CONFIG_DIR", &self.home)
+            .env("KLAUS_GOAL_STORAGE_FIXTURE", &self.home)
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log))
             .spawn()
@@ -5075,6 +5075,7 @@ fn storage_process_worker() {
     let Ok(mode) = std::env::var("KLAUS_GOAL_STORAGE_CHILD") else {
         return;
     };
+    crate::test_support::use_shared_config("KLAUS_GOAL_STORAGE_FIXTURE", "klaus-goal-sqlite-");
     if mode == "exit-without-commit" {
         let mut connection = open_database(Path::new(&config_home())).unwrap();
         let transaction = connection

@@ -118,6 +118,15 @@ Integration tests are aggregate targets, not one target per file:
 `#[path]`. `autotests = false` keeps a new file from silently becoming its own
 target: add it to the matching aggregate instead.
 
+Engine tests must never use a live user profile. Each test executable that
+links the engine imports `crates/test_profile.rs` under `#[cfg(test)]` so
+direct Cargo runs and nextest both start with a private home. A worktree or
+a session's `user_config_dir` alone cannot isolate process-wide stores. Keep
+child processes inside the temporary profile. When a restart test needs a
+shared fixture, pass a dedicated temporary directory and validate it in the
+worker. Never point a test at an installed client's data, even for a read.
+Opening a database can migrate it.
+
 ## Defect Regression Tests
 
 Every defect fix must land together with a pinned regression test:
