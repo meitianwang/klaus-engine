@@ -23,7 +23,9 @@ use crate::extensions::hooks_loader::load_hooks_json;
 use crate::extensions::output_styles::{
     load_output_style_from_file, load_output_styles_from_dir, OutputStyle,
 };
-use crate::extensions::skills::loader::{load_skills_from_dir, Skill};
+use crate::extensions::skills::loader::{
+    load_skills_from_dir_with_timeout, split_scan_budget, Skill, DEFAULT_SKILL_ROOT_BUDGET_CAP,
+};
 use crate::hooks::types::Hook;
 use crate::mcp::config_file::parse_mcp_server_entry;
 use crate::mcp::types::McpServerConfig;
@@ -843,14 +845,81 @@ fn dup_command_opts(o: &CommandLoadOptions) -> CommandLoadOptions {
 
 // ---- Component loaders (manifest-listed forms) -----------------------------
 
-async fn load_manifest_skills(plugin_dir: &str, spec: &RelPath) -> Vec<Skill> {
+/// Per-plugin timeout budget for scanning a plugin's skill directories so one
+/// slow or stalled plugin skill tree cannot hang plugin loading or starve the
+/// plugin's commands, hooks, agents, and MCP servers.
+pub const DEFAULT_PLUGIN_SKILLS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn load_manifest_skills_with_loader<FLoad, Fut>(
+    plugin_dir: &str,
+    spec: &RelPath,
+    timeout: std::time::Duration,
+    load_dir: FLoad,
+) -> Vec<Skill>
+where
+    FLoad: Fn(String, std::time::Duration) -> Fut,
+    Fut: std::future::Future<Output = (Vec<Skill>, bool)>,
+{
+    let dirs: Vec<String> = spec
+        .as_list()
+        .into_iter()
+        .filter_map(|rel| resolve_under(plugin_dir, rel))
+        .collect();
+    if dirs.is_empty() {
+        return Vec::new();
+    }
+    if timeout.is_zero() {
+        tracing::warn!(
+            plugin_dir = %plugin_dir,
+            "plugin skill discovery timed out before scanning; returning empty partial list"
+        );
+        return Vec::new();
+    }
+    let total_deadline = tokio::time::Instant::now() + timeout;
+    let total_dirs = dirs.len();
     let mut out = Vec::new();
-    for rel in spec.as_list() {
-        if let Some(full) = resolve_under(plugin_dir, rel) {
-            out.extend(load_skills_from_dir(&full).await);
+    for (idx, full) in dirs.into_iter().enumerate() {
+        let remaining = total_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            tracing::warn!(
+                plugin_dir = %plugin_dir,
+                dir = %full,
+                loaded = out.len(),
+                timeout_ms = timeout.as_millis() as u64,
+                "plugin skill discovery exhausted timeout before scanning remaining directories"
+            );
+            break;
         }
+        let remaining_dirs = total_dirs - idx;
+        let dir_budget = if remaining_dirs > 1 {
+            split_scan_budget(remaining, remaining_dirs, DEFAULT_SKILL_ROOT_BUDGET_CAP)
+        } else {
+            remaining
+        };
+        let (skills, timed_out) = load_dir(full.clone(), dir_budget).await;
+        if timed_out {
+            tracing::warn!(
+                plugin_dir = %plugin_dir,
+                dir = %full,
+                loaded = out.len() + skills.len(),
+                dir_timeout_ms = dir_budget.as_millis() as u64,
+                "plugin manifest skill directory timed out; continuing with remaining directories"
+            );
+        }
+        out.extend(skills);
     }
     out
+}
+
+async fn load_manifest_skills(
+    plugin_dir: &str,
+    spec: &RelPath,
+    timeout: std::time::Duration,
+) -> Vec<Skill> {
+    load_manifest_skills_with_loader(plugin_dir, spec, timeout, |dir, budget| async move {
+        load_skills_from_dir_with_timeout(&dir, budget).await
+    })
+    .await
 }
 
 async fn load_manifest_agents(plugin_dir: &str, spec: &RelPath) -> Vec<AgentDefinition> {
@@ -1122,6 +1191,15 @@ async fn load_one_plugin_with_report(
     plugin_dir: &str,
     opts: CommandLoadOptions,
 ) -> PluginLoadOneReport {
+    load_one_plugin_with_report_and_skill_timeout(plugin_dir, opts, DEFAULT_PLUGIN_SKILLS_TIMEOUT)
+        .await
+}
+
+async fn load_one_plugin_with_report_and_skill_timeout(
+    plugin_dir: &str,
+    opts: CommandLoadOptions,
+    skills_timeout: std::time::Duration,
+) -> PluginLoadOneReport {
     let Some((manifest_path, raw)) = read_manifest(plugin_dir).await else {
         return PluginLoadOneReport::default();
     };
@@ -1186,8 +1264,24 @@ async fn load_one_plugin_with_report(
     // loaded from its manifest paths instead.
     let computed_namespace = plugin_namespace(&manifest.name);
     let mut skills = match &manifest.skills {
-        Some(spec) if spec.is_truthy() => load_manifest_skills(plugin_dir, spec).await,
-        _ => load_skills_from_dir(&path_join(&[plugin_dir, "skills"])).await,
+        Some(spec) if spec.is_truthy() => {
+            load_manifest_skills(plugin_dir, spec, skills_timeout).await
+        }
+        _ => {
+            let skills_dir = path_join(&[plugin_dir, "skills"]);
+            let (loaded, timed_out) =
+                load_skills_from_dir_with_timeout(&skills_dir, skills_timeout).await;
+            if timed_out {
+                tracing::warn!(
+                    plugin_dir = %plugin_dir,
+                    dir = %skills_dir,
+                    loaded = loaded.len(),
+                    timeout_ms = skills_timeout.as_millis() as u64,
+                    "plugin skills directory timed out; returning partial skills"
+                );
+            }
+            loaded
+        }
     };
     if !computed_namespace.trim().is_empty() {
         let ns_rt = crate::runtime_values::RuntimeString::from(computed_namespace.clone());
@@ -2129,5 +2223,99 @@ mod tests {
             Some(shaped("/plugin/commands").as_str())
         );
         assert_eq!(resolve_under("/plugin", "../escape"), None);
+    }
+
+    #[tokio::test]
+    async fn plugin_skill_timeout_does_not_block_other_plugin_components() {
+        let root = temp_dir();
+        let plug = root.join("timeout-plugin");
+        write(&plug, "plugin.json", r#"{"name":"timeout-plugin"}"#);
+        write(
+            &plug,
+            "skills/alpha/SKILL.md",
+            "---\nname: alpha\ndescription: Alpha\n---\nbody\n",
+        );
+        write(
+            &plug,
+            "commands/hello.md",
+            "---\ndescription: Say hello\n---\nHello!\n",
+        );
+        write(
+            &plug,
+            "hooks/hooks.json",
+            r#"{"PreToolUse":[{"hooks":[{"type":"command","command":"true"}]}]}"#,
+        );
+
+        let timed_out = load_one_plugin_with_report_and_skill_timeout(
+            plug.to_str().unwrap(),
+            CommandLoadOptions::default(),
+            std::time::Duration::ZERO,
+        )
+        .await
+        .plugin
+        .expect("plugin should still load when skill scan times out");
+        assert!(timed_out.skills.is_empty());
+        assert_eq!(timed_out.commands.len(), 1);
+        assert_eq!(timed_out.hooks.len(), 1);
+
+        let normal = load_one_plugin(plug.to_str().unwrap(), CommandLoadOptions::default())
+            .await
+            .expect("normal plugin load");
+        assert_eq!(normal.skills.len(), 1);
+        assert_eq!(normal.commands.len(), 1);
+        assert_eq!(normal.hooks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn manifest_skills_timeout_skips_stalled_dir_and_loads_next_dir() {
+        let root = temp_dir();
+        let plug = root.join("multi-skill-plugin");
+        let spec = RelPath::Many(vec!["skills-slow".to_string(), "skills-fast".to_string()]);
+
+        let skills = load_manifest_skills_with_loader(
+            plug.to_str().unwrap(),
+            &spec,
+            std::time::Duration::from_millis(200),
+            |dir, budget| async move {
+                if dir.ends_with("skills-slow") {
+                    match tokio::time::timeout(budget, std::future::pending::<Vec<Skill>>()).await {
+                        Ok(s) => (s, false),
+                        Err(_) => (Vec::new(), true),
+                    }
+                } else {
+                    (
+                        vec![Skill {
+                            name: RuntimeString::from("fast-plugin-skill"),
+                            description: RuntimeString::from("fast"),
+                            short_description: None,
+                            when_to_use: None,
+                            argument_hint: None,
+                            allowed_tools: None,
+                            model: None,
+                            effort: None,
+                            ultra_mode: None,
+                            context: None,
+                            agent: None,
+                            arguments: None,
+                            user_invocable: Some(true),
+                            disable_model_invocation: Some(false),
+                            paths: None,
+                            shell: None,
+                            plugin_namespace: None,
+                            body: RuntimeString::from("body"),
+                            path: RuntimeString::from(dir),
+                        }],
+                        false,
+                    )
+                }
+            },
+        )
+        .await;
+
+        let names: Vec<String> = skills
+            .iter()
+            .map(|s| s.name.try_to_utf8().unwrap())
+            .collect();
+        assert_eq!(names, vec!["fast-plugin-skill"]);
     }
 }

@@ -751,23 +751,44 @@ fn skill_filesystem_operand_host(value: &RuntimeString) -> String {
         .expect("Node UTF-8 skill path projection is valid UTF-8")
 }
 
-/// Load every skill in `dir`, and report the directories that looked like skills
-/// but did not load. A skill is a subdirectory containing a `SKILL.md`. Invalid
-/// skills are skipped rather than throwing, so a single malformed skill cannot
-/// break discovery — which is correct, and is also why a broken skill is
-/// otherwise invisible. A missing `dir` yields empty lists.
-pub async fn load_skills_from_dir_reporting(
-    dir: &str,
-) -> (
-    Vec<Skill>,
-    Vec<crate::extensions::failure::ExtensionFailure>,
-) {
+/// Upper bound for any single skill root when multiple roots are scanned so one
+/// stalled root cannot consume the entire session startup budget.
+pub(crate) const DEFAULT_SKILL_ROOT_BUDGET_CAP: std::time::Duration =
+    std::time::Duration::from_secs(10);
+/// Upper bound for loading a single `SKILL.md` inside a skill root so one slow
+/// file cannot starve sibling skills in the same directory.
+const DEFAULT_SKILL_FILE_BUDGET_CAP: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Divide `remaining` across `remaining_items`, capping each item at `cap` when
+/// multiple items remain so a single slow directory or file cannot exhaust the
+/// whole budget.
+pub(crate) fn split_scan_budget(
+    remaining: std::time::Duration,
+    remaining_items: usize,
+    cap: std::time::Duration,
+) -> std::time::Duration {
+    if remaining.is_zero() || remaining_items == 0 {
+        return std::time::Duration::ZERO;
+    }
+    if remaining_items == 1 {
+        return remaining.min(cap);
+    }
+    let divisor = u32::try_from(remaining_items).unwrap_or(u32::MAX);
+    let share = remaining / divisor;
+    let bounded = if share.is_zero() {
+        std::time::Duration::from_nanos(1)
+    } else {
+        share
+    };
+    bounded.min(cap)
+}
+
+async fn list_skill_subdir_names(dir: &str) -> Option<Vec<RuntimeString>> {
     let mut rd = match tokio::fs::read_dir(dir).await {
         Ok(rd) => rd,
-        Err(_) => return (Vec::new(), Vec::new()),
+        Err(_) => return None,
     };
-    let mut skills: Vec<Skill> = Vec::new();
-    let mut skipped: Vec<crate::extensions::failure::ExtensionFailure> = Vec::new();
+    let mut names = Vec::new();
     loop {
         let entry = match rd.next_entry().await {
             Ok(Some(e)) => e,
@@ -779,26 +800,151 @@ pub async fn load_skills_from_dir_reporting(
             Ok(ft) => ft.is_dir(),
             Err(_) => false,
         };
-        if !is_dir {
-            continue;
-        }
-        let runtime_name = runtime_string_from_native(&entry.file_name());
-        let name = skill_filesystem_operand_host(&runtime_name);
-        let skill_path = join_posix(&[dir, &name, SKILL_FILE]);
-        if let Some(skill) = load_one_skill_with_default(&skill_path, runtime_name).await {
-            skills.push(skill);
-        } else {
-            // A directory that looks like a skill but did not load is the case a
-            // user cannot see: discovery just returns one fewer skill. Record it
-            // so a caller that wants to report it can, without changing what
-            // discovery returns.
-            skipped.push(crate::extensions::failure::ExtensionFailure::new(
-                crate::extensions::failure::ExtensionFailureKind::Skill,
-                RuntimeString::from(name.clone()),
-                RuntimeString::from("SKILL.md missing or invalid"),
-            ));
+        if is_dir {
+            names.push(runtime_string_from_native(&entry.file_name()));
         }
     }
+    Some(names)
+}
+
+/// Timeout-bounded core for scanning a single skill root.
+///
+/// Note: `tokio::fs` executes blocking filesystem calls on Tokio's blocking
+/// pool, so a timeout unblocks the async discovery loop and isolates sibling
+/// files/roots without preemptively aborting a kernel-blocked syscall; any
+/// timed-out future is dropped so its late result is never merged.
+async fn load_skills_from_dir_with_ops<FList, FutList, FLoad, FutLoad>(
+    dir: &str,
+    timeout: std::time::Duration,
+    list_subdirs: FList,
+    load_skill: FLoad,
+) -> (
+    Vec<Skill>,
+    Vec<crate::extensions::failure::ExtensionFailure>,
+    bool,
+)
+where
+    FList: FnOnce(String) -> FutList,
+    FutList: std::future::Future<Output = Option<Vec<RuntimeString>>>,
+    FLoad: Fn(String, RuntimeString) -> FutLoad,
+    FutLoad: std::future::Future<Output = Option<Skill>>,
+{
+    if timeout.is_zero() {
+        return (Vec::new(), Vec::new(), true);
+    }
+    let root_deadline = tokio::time::Instant::now() + timeout;
+    let names = match tokio::time::timeout_at(root_deadline, list_subdirs(dir.to_string())).await {
+        Ok(Some(names)) => names,
+        Ok(None) => return (Vec::new(), Vec::new(), false),
+        Err(_) => {
+            tracing::warn!(
+                dir = %dir,
+                timeout_ms = timeout.as_millis() as u64,
+                "listing skill directory exceeded per-root timeout; skipping directory"
+            );
+            return (Vec::new(), Vec::new(), true);
+        }
+    };
+
+    let mut skills: Vec<Skill> = Vec::new();
+    let mut skipped: Vec<crate::extensions::failure::ExtensionFailure> = Vec::new();
+    let mut timed_out = false;
+    let total = names.len();
+
+    for (idx, runtime_name) in names.into_iter().enumerate() {
+        let remaining_root = root_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining_root.is_zero() {
+            timed_out = true;
+            tracing::warn!(
+                dir = %dir,
+                loaded = skills.len(),
+                remaining = total - idx,
+                "skill root budget exhausted; skipping remaining entries in directory"
+            );
+            break;
+        }
+        let name = skill_filesystem_operand_host(&runtime_name);
+        let skill_path = join_posix(&[dir, &name, SKILL_FILE]);
+        let file_budget =
+            split_scan_budget(remaining_root, total - idx, DEFAULT_SKILL_FILE_BUDGET_CAP);
+        match tokio::time::timeout(file_budget, load_skill(skill_path.clone(), runtime_name)).await
+        {
+            Ok(Some(skill)) => skills.push(skill),
+            Ok(None) => {
+                // A directory that looks like a skill but did not load is the case a
+                // user cannot see: discovery just returns one fewer skill. Record it
+                // so a caller that wants to report it can, without changing what
+                // discovery returns.
+                skipped.push(crate::extensions::failure::ExtensionFailure::new(
+                    crate::extensions::failure::ExtensionFailureKind::Skill,
+                    RuntimeString::from(name),
+                    RuntimeString::from("SKILL.md missing or invalid"),
+                ));
+            }
+            Err(_) => {
+                timed_out = true;
+                tracing::warn!(
+                    dir = %dir,
+                    skill_path = %skill_path,
+                    timeout_ms = file_budget.as_millis() as u64,
+                    "reading skill file exceeded per-file timeout; skipping entry"
+                );
+                skipped.push(crate::extensions::failure::ExtensionFailure::new(
+                    crate::extensions::failure::ExtensionFailureKind::Skill,
+                    RuntimeString::from(name),
+                    RuntimeString::from("SKILL.md load timed out"),
+                ));
+            }
+        }
+    }
+    (skills, skipped, timed_out)
+}
+
+/// Load every skill in `dir` within `timeout`, returning `(skills, skipped, timed_out)`.
+/// Each `SKILL.md` read receives a bounded sub-budget so one stalled file is skipped
+/// rather than blocking sibling skills.
+pub async fn load_skills_from_dir_reporting_with_timeout(
+    dir: &str,
+    timeout: std::time::Duration,
+) -> (
+    Vec<Skill>,
+    Vec<crate::extensions::failure::ExtensionFailure>,
+    bool,
+) {
+    load_skills_from_dir_with_ops(
+        dir,
+        timeout,
+        |root| async move { list_skill_subdir_names(&root).await },
+        |path, default_name| async move { load_one_skill_with_default(&path, default_name).await },
+    )
+    .await
+}
+
+/// Timeout-bounded variant of [`load_skills_from_dir`], returning `(skills, timed_out)`.
+pub async fn load_skills_from_dir_with_timeout(
+    dir: &str,
+    timeout: std::time::Duration,
+) -> (Vec<Skill>, bool) {
+    let (skills, _, timed_out) = load_skills_from_dir_reporting_with_timeout(dir, timeout).await;
+    (skills, timed_out)
+}
+
+/// Load every skill in `dir`, and report the directories that looked like skills
+/// but did not load. A skill is a subdirectory containing a `SKILL.md`. Invalid
+/// skills are skipped rather than throwing, so a single malformed skill cannot
+/// break discovery — which is correct, and is also why a broken skill is
+/// otherwise invisible. A missing `dir` yields empty lists.
+pub async fn load_skills_from_dir_reporting(
+    dir: &str,
+) -> (
+    Vec<Skill>,
+    Vec<crate::extensions::failure::ExtensionFailure>,
+) {
+    let (skills, skipped, _) = load_skills_from_dir_reporting_with_timeout(
+        dir,
+        crate::fs::slow_network_fs::DEFAULT_SESSION_SCAN_TIMEOUT,
+    )
+    .await;
     (skills, skipped)
 }
 
@@ -864,42 +1010,60 @@ pub async fn discover_skills(cwd: &str, extra_dirs: &[String]) -> Vec<Skill> {
     .await
 }
 
-/// Timeout-bounded variant of [`discover_skills`]. Returns all skills
-/// discovered before `timeout` elapses and logs a warning on timeout.
-pub async fn discover_skills_with_timeout(
-    cwd: &str,
-    extra_dirs: &[String],
+async fn discover_skills_from_dirs_with_loader<FLoad, Fut>(
+    dirs: &[String],
     timeout: std::time::Duration,
-) -> Vec<Skill> {
-    let mut dirs: Vec<String> = Vec::from(skill_search_roots(cwd));
-    dirs.extend(extra_dirs.iter().cloned());
-
+    load_dir: FLoad,
+) -> Vec<Skill>
+where
+    FLoad: Fn(String, std::time::Duration) -> Fut,
+    Fut: std::future::Future<Output = (Vec<Skill>, bool)>,
+{
     let mut seen: HashSet<RuntimeString> = HashSet::new();
     let mut result: Vec<Skill> = Vec::new();
     if timeout.is_zero() {
-        tracing::warn!(
-            cwd = %cwd,
-            "skill discovery timed out before scanning; returning empty partial list"
-        );
+        tracing::warn!("skill discovery timed out before scanning; returning empty partial list");
         return result;
     }
-    let deadline = tokio::time::Instant::now() + timeout;
-    for dir in &dirs {
-        let skills = match tokio::time::timeout_at(deadline, load_skills_from_dir(dir)).await {
-            Ok(skills) => skills,
-            Err(_) => {
-                let slow_network_fs =
-                    crate::fs::slow_network_fs::is_slow_network_fs(std::path::Path::new(dir)).await;
-                tracing::warn!(
-                    dir = %dir,
-                    loaded = result.len(),
-                    timeout_ms = timeout.as_millis() as u64,
-                    slow_network_fs,
-                    "skill discovery exceeded session startup timeout; returning partial skills"
-                );
-                break;
-            }
+    let total_deadline = tokio::time::Instant::now() + timeout;
+    let total_roots = dirs.len();
+    for (idx, dir) in dirs.iter().enumerate() {
+        let remaining_total = total_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining_total.is_zero() {
+            tracing::warn!(
+                dir = %dir,
+                loaded = result.len(),
+                timeout_ms = timeout.as_millis() as u64,
+                "skill discovery exhausted total timeout before scanning remaining roots"
+            );
+            break;
+        }
+        let remaining_roots = total_roots - idx;
+        let root_budget = if remaining_roots > 1 {
+            split_scan_budget(
+                remaining_total,
+                remaining_roots,
+                DEFAULT_SKILL_ROOT_BUDGET_CAP,
+            )
+        } else {
+            remaining_total
         };
+        let (skills, root_timed_out) = load_dir(dir.clone(), root_budget).await;
+        if root_timed_out {
+            let slow_network_fs = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                crate::fs::slow_network_fs::is_slow_network_fs(std::path::Path::new(dir)),
+            )
+            .await
+            .unwrap_or(false);
+            tracing::warn!(
+                dir = %dir,
+                loaded = result.len() + skills.len(),
+                root_timeout_ms = root_budget.as_millis() as u64,
+                slow_network_fs,
+                "skill discovery root timed out; continuing with remaining roots"
+            );
+        }
         for skill in skills {
             if seen.contains(&skill.name) {
                 continue;
@@ -909,6 +1073,22 @@ pub async fn discover_skills_with_timeout(
         }
     }
     result
+}
+
+/// Timeout-bounded variant of [`discover_skills`]. Splits the total `timeout`
+/// across roots and individual skill files so a slow or stalled directory or
+/// file is skipped rather than starving subsequent skill roots.
+pub async fn discover_skills_with_timeout(
+    cwd: &str,
+    extra_dirs: &[String],
+    timeout: std::time::Duration,
+) -> Vec<Skill> {
+    let mut dirs: Vec<String> = Vec::from(skill_search_roots(cwd));
+    dirs.extend(extra_dirs.iter().cloned());
+    discover_skills_from_dirs_with_loader(&dirs, timeout, |dir, budget| async move {
+        load_skills_from_dir_with_timeout(&dir, budget).await
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -1466,5 +1646,122 @@ mod tests {
         let skills =
             discover_skills_with_timeout(path_str(&project), &[], std::time::Duration::ZERO).await;
         assert!(skills.is_empty());
+    }
+
+    fn synthetic_skill(name: &str, path: &str) -> Skill {
+        Skill {
+            name: RuntimeString::from(name),
+            description: RuntimeString::from(format!("desc-{name}")),
+            short_description: None,
+            when_to_use: None,
+            argument_hint: None,
+            allowed_tools: None,
+            model: None,
+            effort: None,
+            ultra_mode: None,
+            context: None,
+            agent: None,
+            arguments: None,
+            user_invocable: Some(true),
+            disable_model_invocation: Some(false),
+            paths: None,
+            shell: None,
+            plugin_namespace: None,
+            body: RuntimeString::from("body"),
+            path: RuntimeString::from(path),
+        }
+    }
+
+    #[tokio::test]
+    async fn discover_skills_skips_stalled_root_and_continues_to_later_roots() {
+        let dirs = vec![
+            "/stalled-project/.klaus/skills".to_string(),
+            "/healthy-user/skills".to_string(),
+            "/healthy-extra/skills".to_string(),
+        ];
+        let started = std::time::Instant::now();
+        let skills = discover_skills_from_dirs_with_loader(
+            &dirs,
+            std::time::Duration::from_millis(240),
+            |dir, budget| async move {
+                if dir.contains("stalled-project") {
+                    // Simulate a root whose directory listing stalls beyond its per-root budget.
+                    load_skills_from_dir_with_ops(
+                        &dir,
+                        budget,
+                        |_| std::future::pending(),
+                        |_, _| async { None },
+                    )
+                    .await
+                    .0
+                    .pipe_with_timeout(true)
+                } else if dir.contains("healthy-user") {
+                    (vec![synthetic_skill("user-skill", &dir)], false)
+                } else {
+                    (vec![synthetic_skill("extra-skill", &dir)], false)
+                }
+            },
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "discovery should finish promptly after skipping stalled root, took {elapsed:?}"
+        );
+        let names: Vec<String> = skills
+            .iter()
+            .map(|s| s.name.try_to_utf8().unwrap())
+            .collect();
+        assert_eq!(names, vec!["user-skill", "extra-skill"]);
+    }
+
+    trait PairExt {
+        fn pipe_with_timeout(self, timed_out: bool) -> (Self, bool)
+        where
+            Self: Sized;
+    }
+    impl PairExt for Vec<Skill> {
+        fn pipe_with_timeout(self, timed_out: bool) -> (Self, bool) {
+            (self, timed_out)
+        }
+    }
+
+    #[tokio::test]
+    async fn load_skills_from_dir_skips_stalled_file_and_ignores_late_results() {
+        let (skills, skipped, timed_out) = load_skills_from_dir_with_ops(
+            "/repo/.klaus/skills",
+            std::time::Duration::from_millis(200),
+            |_| async {
+                Some(vec![
+                    RuntimeString::from("stalled-skill"),
+                    RuntimeString::from("healthy-skill"),
+                ])
+            },
+            |path, name| async move {
+                let name_utf8 = name.try_to_utf8().unwrap();
+                if name_utf8 == "stalled-skill" {
+                    // Resolves only after the per-file timeout has already expired.
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    Some(synthetic_skill("stalled-skill", &path))
+                } else {
+                    Some(synthetic_skill("healthy-skill", &path))
+                }
+            },
+        )
+        .await;
+
+        assert!(timed_out);
+        let loaded_names: Vec<String> = skills
+            .iter()
+            .map(|s| s.name.try_to_utf8().unwrap())
+            .collect();
+        assert_eq!(loaded_names, vec!["healthy-skill"]);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].id.try_to_utf8().unwrap(), "stalled-skill");
+        assert!(skipped[0]
+            .message
+            .try_to_utf8()
+            .unwrap()
+            .contains("timed out"));
     }
 }
