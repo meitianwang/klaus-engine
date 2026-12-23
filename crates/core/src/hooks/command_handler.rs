@@ -4,7 +4,8 @@
 use crate::hooks::types::{HookDecision, HookInput, HookOutcome, HookResult};
 use crate::runtime_process::{RuntimeProcessContext, RuntimeSpawnRequest, RuntimeStdio};
 use crate::runtime_values::{
-    runtime_codec, runtime_json, RuntimeJson as Json, RuntimeObject, RuntimeString, WhatwgUtf8,
+    runtime_codec, runtime_json, RuntimeJson as Json, RuntimeObject, RuntimePath, RuntimeString,
+    WhatwgUtf8,
 };
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -191,11 +192,71 @@ pub(crate) fn bound_hook_outcome(mut outcome: HookOutcome) -> HookOutcome {
     outcome
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HookCwdPlan {
+    /// Bind the child process working directory to this verified local directory.
+    Local(RuntimePath),
+    /// Remote URI (such as `ssh://...`) or empty cwd: omit `with_cwd` so global
+    /// hooks do not attempt to `chdir` into a non-local URI string.
+    OmitLocalCwd,
+}
+
+/// Returns true when `cwd` carries a remote URI scheme (`scheme://...`, such as
+/// `ssh://user@host/repo`). Single-character prefixes are excluded so Windows
+/// drive paths (including `C://repo`) remain classified as local paths.
+fn is_remote_cwd_uri(cwd: &str) -> bool {
+    let Some((scheme, _)) = cwd.split_once("://") else {
+        return false;
+    };
+    scheme.len() >= 2
+        && scheme.bytes().enumerate().all(|(idx, byte)| match idx {
+            0 => byte.is_ascii_alphabetic(),
+            _ => byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'),
+        })
+}
+
+async fn resolve_hook_cwd(cwd: &RuntimeString) -> Result<HookCwdPlan, RuntimeString> {
+    if cwd.is_empty() {
+        return Ok(HookCwdPlan::OmitLocalCwd);
+    }
+    let text = cwd.try_to_utf8().map_err(|err| {
+        RuntimeString::from(format!("hook working directory is not valid UTF-8: {err}"))
+    })?;
+    if text.contains('\0') {
+        return Err(RuntimeString::from(
+            "hook working directory contains an invalid NUL byte",
+        ));
+    }
+    if is_remote_cwd_uri(&text) {
+        return Ok(HookCwdPlan::OmitLocalCwd);
+    }
+    let metadata = tokio::fs::metadata(std::path::Path::new(&text))
+        .await
+        .map_err(|err| {
+            RuntimeString::from(format!(
+                "hook working directory does not exist or is inaccessible ({text}): {err}"
+            ))
+        })?;
+    if !metadata.is_dir() {
+        return Err(RuntimeString::from(format!(
+            "hook working directory is not a directory: {text}"
+        )));
+    }
+    Ok(HookCwdPlan::Local(RuntimePath::from(cwd.clone())))
+}
+
 /// Run a command hook: the HookInput JSON is written to the command's stdin, and
-/// its stdout (if JSON) is translated into a HookOutcome. Exit code 2 with
-/// non-empty stderr explicitly blocks the action using stderr as the reason;
-/// execution errors and malformed JSON degrade to `failed_continue` with
-/// diagnostic details rather than failing the turn.
+/// its stdout (if JSON) is translated into a HookOutcome.
+///
+/// The child working directory is bound to `input.cwd` when it is an existing
+/// local directory. Remote URIs such as `ssh://...` omit the local `cwd` override
+/// so user-level global hooks can still run without attempting to `chdir` into a
+/// URI string. Missing or non-directory local paths refuse execution with
+/// `failed_continue` instead of silently falling back to the engine process cwd.
+///
+/// Exit code 2 with non-empty stderr explicitly blocks the action using stderr
+/// as the reason; execution errors and malformed JSON degrade to
+/// `failed_continue` with diagnostic details rather than failing the turn.
 pub async fn run_command_hook(
     process_context: &RuntimeProcessContext,
     command: &str,
@@ -209,6 +270,11 @@ pub async fn run_command_hook(
         ..HookOutcome::default()
     };
 
+    let cwd_plan = match resolve_hook_cwd(&input.cwd).await {
+        Ok(plan) => plan,
+        Err(detail) => return failed_continue(detail),
+    };
+
     let payload = match runtime_codec::encode_bytes(input) {
         Ok(payload) => payload,
         Err(err) => {
@@ -219,13 +285,16 @@ pub async fn run_command_hook(
     };
 
     let spawner = process_context.spawner();
-    let request = RuntimeSpawnRequest::new(RuntimeString::from("bash"))
+    let mut request = RuntimeSpawnRequest::new(RuntimeString::from("bash"))
         .with_args(vec![
             RuntimeString::from("-c"),
             RuntimeString::from(command),
         ])
         .with_stdio(RuntimeStdio::Pipe, RuntimeStdio::Pipe, RuntimeStdio::Pipe)
         .with_hard_kill_on_drop(true);
+    if let HookCwdPlan::Local(cwd) = cwd_plan {
+        request = request.with_cwd(cwd);
+    }
     let mut child = match spawner.spawn(request).await {
         Ok(child) => child,
         // Spawn failure (no shell, resource limits) → degrade with OS diagnostics.
@@ -780,10 +849,10 @@ mod tests {
         assert!(bounded.contains(" chars truncated]"));
     }
 
-    fn input() -> HookInput {
+    fn input_with_cwd(cwd: &str) -> HookInput {
         HookInput {
             event: HookEvent::PreToolUse,
-            cwd: RuntimeString::from("/x"),
+            cwd: RuntimeString::from(cwd),
             session_id: RuntimeString::from("s"),
             tool_name: None,
             tool_input: None,
@@ -797,6 +866,11 @@ mod tests {
             agent_id: None,
             trigger: None,
         }
+    }
+
+    fn input() -> HookInput {
+        let dir = std::env::temp_dir().to_string_lossy().into_owned();
+        input_with_cwd(&dir)
     }
 
     #[tokio::test]
@@ -1172,6 +1246,168 @@ mod tests {
         assert!(
             detail.contains("hook exited with code 1") && detail.contains("hook stdout exceeded"),
             "unexpected overflow diagnostic: {detail}"
+        );
+    }
+
+    #[test]
+    fn remote_uri_classification_distinguishes_ssh_from_local_and_windows_paths() {
+        assert!(is_remote_cwd_uri("ssh://user@host/workspace/repo"));
+        assert!(is_remote_cwd_uri("SSH://host:2222/srv/app"));
+        assert!(is_remote_cwd_uri("wsl://Ubuntu/home/dev/repo"));
+        assert!(!is_remote_cwd_uri("/workspace/repo"));
+        assert!(!is_remote_cwd_uri(r"C:\work\repo"));
+        assert!(!is_remote_cwd_uri("C:/work/repo"));
+        assert!(!is_remote_cwd_uri("C://work/repo"));
+        assert!(!is_remote_cwd_uri(r"\\server\share\repo"));
+        assert!(!is_remote_cwd_uri(r"\\?\C:\work\repo"));
+        assert!(!is_remote_cwd_uri("relative/path"));
+    }
+
+    #[tokio::test]
+    async fn command_hook_binds_session_cwd_concurrently_across_projects() {
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+        std::fs::write(dir_a.path().join("marker.txt"), "project-alpha").unwrap();
+        std::fs::write(dir_b.path().join("marker.txt"), "project-beta").unwrap();
+
+        let ctx = crate::runtime_process::test_runtime_process_context();
+        let input_a = input_with_cwd(&dir_a.path().to_string_lossy());
+        let input_b = input_with_cwd(&dir_b.path().to_string_lossy());
+        let cmd = r#"cat >/dev/null; printf '{"additionalContext":"%s|%s"}\n' "$(cat ./marker.txt)" "$(pwd -P)""#;
+
+        let (out_a, out_b) = tokio::join!(
+            run_command_hook(&ctx, cmd, &input_a, None),
+            run_command_hook(&ctx, cmd, &input_b, None),
+        );
+
+        assert_eq!(out_a.result, Some(HookResult::Success));
+        assert_eq!(out_b.result, Some(HookResult::Success));
+        let canon_a = std::fs::canonicalize(dir_a.path()).unwrap();
+        let canon_b = std::fs::canonicalize(dir_b.path()).unwrap();
+        assert_eq!(
+            out_a.additional_context.unwrap().try_to_utf8().unwrap(),
+            format!("project-alpha|{}", canon_a.display())
+        );
+        assert_eq!(
+            out_b.additional_context.unwrap().try_to_utf8().unwrap(),
+            format!("project-beta|{}", canon_b.display())
+        );
+    }
+
+    #[tokio::test]
+    async fn command_hook_follows_switched_session_cwd() {
+        let dir_1 = tempfile::tempdir().expect("tempdir 1");
+        let dir_2 = tempfile::tempdir().expect("tempdir 2");
+        std::fs::write(dir_1.path().join("branch.txt"), "main-wt").unwrap();
+        std::fs::write(dir_2.path().join("branch.txt"), "feature-wt").unwrap();
+
+        let ctx = crate::runtime_process::test_runtime_process_context();
+        let cmd = r#"cat >/dev/null; printf '{"additionalContext":"%s"}\n' "$(cat ./branch.txt)""#;
+
+        let first = run_command_hook(
+            &ctx,
+            cmd,
+            &input_with_cwd(&dir_1.path().to_string_lossy()),
+            None,
+        )
+        .await;
+        let second = run_command_hook(
+            &ctx,
+            cmd,
+            &input_with_cwd(&dir_2.path().to_string_lossy()),
+            None,
+        )
+        .await;
+
+        assert_eq!(first.result, Some(HookResult::Success));
+        assert_eq!(second.result, Some(HookResult::Success));
+        assert_eq!(
+            first.additional_context.unwrap().try_to_utf8().unwrap(),
+            "main-wt"
+        );
+        assert_eq!(
+            second.additional_context.unwrap().try_to_utf8().unwrap(),
+            "feature-wt"
+        );
+    }
+
+    #[tokio::test]
+    async fn command_hook_omits_local_cwd_for_ssh_uri_without_failing() {
+        let ctx = crate::runtime_process::test_runtime_process_context();
+        let ssh_cwd = "ssh://dev@remote.example/srv/project";
+        assert_eq!(
+            resolve_hook_cwd(&RuntimeString::from(ssh_cwd)).await,
+            Ok(HookCwdPlan::OmitLocalCwd)
+        );
+        let outcome = run_command_hook(
+            &ctx,
+            r#"payload="$(cat)"; case "$payload" in *"ssh://dev@remote.example/srv/project"*) printf '{"additionalContext":"ssh-ok"}\n' ;; *) exit 1 ;; esac"#,
+            &input_with_cwd(ssh_cwd),
+            None,
+        )
+        .await;
+        assert_eq!(outcome.result, Some(HookResult::Success));
+        assert_eq!(
+            outcome.additional_context.unwrap().try_to_utf8().unwrap(),
+            "ssh-ok"
+        );
+    }
+
+    #[tokio::test]
+    async fn command_hook_refuses_missing_or_file_cwd_without_falling_back() {
+        let parent = tempfile::tempdir().expect("tempdir parent");
+        let deleted = parent.path().join("deleted-worktree");
+        std::fs::create_dir(&deleted).unwrap();
+        std::fs::remove_dir(&deleted).unwrap();
+        let sentinel = parent.path().join("must-not-be-created");
+        let regular_file = parent.path().join("not-a-dir.txt");
+        std::fs::write(&regular_file, "file").unwrap();
+
+        let ctx = crate::runtime_process::test_runtime_process_context();
+        let cmd = format!("touch '{}'", sentinel.display());
+
+        let missing = run_command_hook(
+            &ctx,
+            &cmd,
+            &input_with_cwd(&deleted.to_string_lossy()),
+            None,
+        )
+        .await;
+        assert_eq!(missing.result, Some(HookResult::FailedContinue));
+        let missing_detail = missing
+            .failure_detail
+            .expect("missing cwd diagnostic")
+            .try_to_utf8()
+            .unwrap();
+        assert!(
+            missing_detail.contains("does not exist or is inaccessible"),
+            "unexpected missing cwd diagnostic: {missing_detail}"
+        );
+        assert!(
+            !sentinel.exists(),
+            "hook must not execute in the parent process cwd when target cwd is missing"
+        );
+
+        let not_dir = run_command_hook(
+            &ctx,
+            &cmd,
+            &input_with_cwd(&regular_file.to_string_lossy()),
+            None,
+        )
+        .await;
+        assert_eq!(not_dir.result, Some(HookResult::FailedContinue));
+        let not_dir_detail = not_dir
+            .failure_detail
+            .expect("non-dir cwd diagnostic")
+            .try_to_utf8()
+            .unwrap();
+        assert!(
+            not_dir_detail.contains("not a directory"),
+            "unexpected non-dir cwd diagnostic: {not_dir_detail}"
+        );
+        assert!(
+            !sentinel.exists(),
+            "hook must not execute when target cwd is a regular file"
         );
     }
 }
