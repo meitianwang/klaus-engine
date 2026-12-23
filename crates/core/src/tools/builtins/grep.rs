@@ -1347,7 +1347,12 @@ impl Tool for GrepTool {
             Some(_) => return Err(ToolError::new("input.pattern.startsWith is not a function")),
         };
 
-        let mut args: Vec<RuntimeString> = vec![RuntimeString::from("--hidden")];
+        let mut args: Vec<RuntimeString> = vec![
+            RuntimeString::from("--hidden"),
+            // Treat CRLF (`\r\n`) and LF (`\n`) uniformly as line terminators so
+            // `$` and empty-line anchors work reliably on Windows-style files.
+            RuntimeString::from("--crlf"),
+        ];
         for dir in VCS_DIRS {
             args.push(RuntimeString::from("--glob"));
             args.push(RuntimeString::from(format!("!{dir}")));
@@ -2814,7 +2819,7 @@ mod tests {
         );
         assert_eq!(
             error.message,
-            "The argument 'args[16]' must be a string without null bytes. Received 'x\\x00'"
+            "The argument 'args[17]' must be a string without null bytes. Received 'x\\x00'"
         );
     }
 
@@ -2857,9 +2862,9 @@ mod tests {
         let mut args = captured.lines();
         assert_eq!(args.next(), Some("--no-config"));
         let argv = args.collect::<Vec<_>>();
-        assert_eq!(argv[16], "\u{fffd}", "pattern was not Node UTF-8 encoded");
-        assert_eq!(argv[18], "\u{fffd}", "type was not Node UTF-8 encoded");
-        assert_eq!(argv[20], "*\u{fffd}*", "glob was not Node UTF-8 encoded");
+        assert_eq!(argv[17], "\u{fffd}", "pattern was not Node UTF-8 encoded");
+        assert_eq!(argv[19], "\u{fffd}", "type was not Node UTF-8 encoded");
+        assert_eq!(argv[21], "*\u{fffd}*", "glob was not Node UTF-8 encoded");
         assert_eq!(
             argv.last().copied(),
             Some(dir.join("\u{fffd}").to_str().unwrap()),
@@ -2897,7 +2902,7 @@ mod tests {
 
         assert_eq!(
             error.message,
-            "The argument 'args[16]' must be a string without null bytes. Received '\\ud800\\x00'"
+            "The argument 'args[17]' must be a string without null bytes. Received '\\ud800\\x00'"
         );
         assert!(!error.message.contains("\u{fdd0}"));
     }
@@ -2923,7 +2928,7 @@ mod tests {
         );
         assert_eq!(
             error.message,
-            "The argument 'args[16]' must be a string without null bytes. Received 'a\\x7F\\x00b'"
+            "The argument 'args[17]' must be a string without null bytes. Received 'a\\x7F\\x00b'"
         );
     }
 
@@ -2936,7 +2941,7 @@ mod tests {
         );
         assert_eq!(
             error.message,
-            "The argument 'args[16]' must be a string without null bytes. Received 'a\\'b\"c${d}\\x00z'"
+            "The argument 'args[17]' must be a string without null bytes. Received 'a\\'b\"c${d}\\x00z'"
         );
     }
 
@@ -2973,7 +2978,7 @@ mod tests {
         );
         assert_eq!(
             error.message,
-            "The argument 'args[20]' must be a string without null bytes. Received '*.rs\\x00'"
+            "The argument 'args[21]' must be a string without null bytes. Received '*.rs\\x00'"
         );
     }
 
@@ -2993,7 +2998,7 @@ mod tests {
         );
         assert_eq!(
             error.message,
-            "The argument 'args[18]' must be a string without null bytes. Received 'rust\\x00'"
+            "The argument 'args[19]' must be a string without null bytes. Received 'rust\\x00'"
         );
     }
 
@@ -3014,7 +3019,7 @@ mod tests {
         );
         assert_eq!(
             error.message,
-            "The argument 'args[18]' must be a string without null bytes. Received 'rust\\x00'"
+            "The argument 'args[19]' must be a string without null bytes. Received 'rust\\x00'"
         );
     }
 
@@ -3034,7 +3039,7 @@ mod tests {
         );
         assert_eq!(
             error.message,
-            "The argument 'args[18]' must be a string without null bytes. Received '*.rs\\x00'"
+            "The argument 'args[19]' must be a string without null bytes. Received '*.rs\\x00'"
         );
     }
 
@@ -3300,6 +3305,152 @@ mod tests {
                 loop_path.display()
             )
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn crlf_lf_and_mixed_line_endings_match_end_of_line_and_blank_anchors() {
+        let _external = crate::test_support::external_process_lock().await;
+        if !rg_available() {
+            return;
+        }
+        let dir = temp_dir();
+        std::fs::write(dir.join("lf.txt"), b"foo\n\nbar\n").unwrap();
+        std::fs::write(dir.join("crlf.txt"), b"foo\r\n\r\nbar\r\n").unwrap();
+        std::fs::write(dir.join("mixed.txt"), b"foo\n\r\nbar\r\n").unwrap();
+
+        let cwd = dir.to_string_lossy().into_owned();
+        let tool = create_grep_tool();
+
+        // `foo$` must match across LF, CRLF, and mixed line endings.
+        let end_anchor = tool
+            .call(
+                rjson!({ "pattern": "foo$", "output_mode": "files_with_matches" }),
+                &make_ctx(&cwd),
+                None,
+            )
+            .await
+            .unwrap();
+        let end_text = text_of(&end_anchor);
+        assert!(
+            end_text.contains("lf.txt"),
+            "LF file missed foo$: {end_text}"
+        );
+        assert!(
+            end_text.contains("crlf.txt"),
+            "CRLF file missed foo$: {end_text}"
+        );
+        assert!(
+            end_text.contains("mixed.txt"),
+            "mixed file missed foo$: {end_text}"
+        );
+
+        // `^$` (empty line) must match `\r\n` empty lines just like `\n` empty lines.
+        let blank_anchor = tool
+            .call(
+                rjson!({ "pattern": "^$", "output_mode": "count" }),
+                &make_ctx(&cwd),
+                None,
+            )
+            .await
+            .unwrap();
+        let blank_text = text_of(&blank_anchor);
+        assert!(
+            blank_text.contains("lf.txt:1"),
+            "LF file missed ^$: {blank_text}"
+        );
+        assert!(
+            blank_text.contains("crlf.txt:1"),
+            "CRLF file missed ^$: {blank_text}"
+        );
+        assert!(
+            blank_text.contains("mixed.txt:1"),
+            "mixed file missed ^$: {blank_text}"
+        );
+
+        // Content mode returns the matched line for CRLF files cleanly.
+        let content = tool
+            .call(
+                rjson!({
+                    "pattern": "bar$",
+                    "path": dir.join("crlf.txt").to_string_lossy().into_owned(),
+                    "output_mode": "content"
+                }),
+                &make_ctx(&cwd),
+                None,
+            )
+            .await
+            .unwrap();
+        let content_text = text_of(&content);
+        assert!(
+            content_text.contains("3:bar"),
+            "CRLF content mode missed bar$: {content_text}"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn crlf_multiline_requires_optional_cr_for_literal_newlines() {
+        let _external = crate::test_support::external_process_lock().await;
+        if !rg_available() {
+            return;
+        }
+        let dir = temp_dir();
+        let crlf_file = dir.join("multi_crlf.txt");
+        let lf_file = dir.join("multi_lf.txt");
+        std::fs::write(&crlf_file, b"foo\r\nbar\r\n").unwrap();
+        std::fs::write(&lf_file, b"foo\nbar\n").unwrap();
+
+        let cwd = dir.to_string_lossy().into_owned();
+        let tool = create_grep_tool();
+
+        // With `-U --crlf`, ripgrep still treats a literal `\n` in the pattern as
+        // matching only `\n`, not `\r\n`. Callers spanning CRLF lines must use `\r?\n`.
+        let optional_cr = tool
+            .call(
+                rjson!({
+                    "pattern": "foo\\r?\\nbar",
+                    "multiline": true,
+                    "output_mode": "files_with_matches"
+                }),
+                &make_ctx(&cwd),
+                None,
+            )
+            .await
+            .unwrap();
+        let optional_cr_text = text_of(&optional_cr);
+        assert!(
+            optional_cr_text.contains("multi_crlf.txt"),
+            "multiline \\r?\\n should match CRLF: {optional_cr_text}"
+        );
+        assert!(
+            optional_cr_text.contains("multi_lf.txt"),
+            "multiline \\r?\\n should match LF: {optional_cr_text}"
+        );
+
+        let literal_lf = tool
+            .call(
+                rjson!({
+                    "pattern": "foo\\nbar",
+                    "multiline": true,
+                    "output_mode": "files_with_matches"
+                }),
+                &make_ctx(&cwd),
+                None,
+            )
+            .await
+            .unwrap();
+        let literal_lf_text = text_of(&literal_lf);
+        assert!(
+            literal_lf_text.contains("multi_lf.txt"),
+            "multiline literal \\n should match LF: {literal_lf_text}"
+        );
+        assert!(
+            !literal_lf_text.contains("multi_crlf.txt"),
+            "multiline literal \\n does not match CRLF even with --crlf: {literal_lf_text}"
+        );
+
         std::fs::remove_dir_all(&dir).ok();
     }
 }
