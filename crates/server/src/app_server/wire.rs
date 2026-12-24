@@ -974,6 +974,9 @@ pub enum ExternalSessionFormat {
 pub struct ExternalSessionMessage {
     pub role: ExternalSessionRole,
     pub text: String,
+    /// A complete summary verified against the source transcript's mainline.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_compact_summary: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timestamp_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

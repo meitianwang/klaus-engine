@@ -10,6 +10,9 @@
 //! - The file header records what broke, the one-line root cause, and the
 //!   fixing commit / work item for traceability.
 
+#[path = "regressions/r20261224_import_compact_boundary.rs"]
+mod r20261224_import_compact_boundary;
+
 #[path = "regressions/r20261222_test_profile_isolation.rs"]
 mod r20261222_test_profile_isolation;
 

@@ -422,6 +422,30 @@ async fn external_import_retry_is_content_based_across_endpoints_and_rejects_con
 }
 
 #[tokio::test]
+async fn external_import_recovers_a_legacy_receipt_without_rewriting_history() {
+    let root = tempfile::tempdir().unwrap();
+    let store = make_store(root.path());
+    let counts = Arc::new(AtomicUsize::new(0));
+    let mut client = client(root.path(), store.clone(), counts.clone(), counts.clone());
+    client.initialize().await;
+    let mut params = import_params(root.path());
+    params["source"]["providerId"] = json!("claude-code");
+    let initial = import(&mut client, 2, params.clone()).await;
+    assert_eq!(initial["result"]["alreadyImported"], false);
+    let before = store.resume(THREAD).await.unwrap();
+    params["messages"][3]["isCompactSummary"] = json!(true);
+    let retry = import(&mut client, 3, params.clone()).await;
+    assert_eq!(retry["result"]["alreadyImported"], true, "{retry}");
+    params["messages"][3]["text"] = json!("changed");
+    assert!(import(&mut client, 4, params).await["error"].is_object());
+    let after = store.resume(THREAD).await.unwrap();
+    assert_eq!(before.raw_items, after.raw_items);
+    assert_eq!(after.messages.len(), 4);
+    assert_eq!(counts.load(Ordering::SeqCst), 0);
+    client.close().await;
+}
+
+#[tokio::test]
 async fn external_import_rejects_invalid_roles_bounds_and_header_sizes_without_creating_threads() {
     let root = tempfile::tempdir().unwrap();
     let store = make_store(root.path());
@@ -439,6 +463,14 @@ async fn external_import_rejects_invalid_roles_bounds_and_header_sizes_without_c
         ("/source/format", json!("raw-rollout")),
         ("/messages", json!([])),
         ("/messages/0/role", json!("tool")),
+        (
+            "/messages",
+            json!([{"role":"assistant", "text":"invalid", "isCompactSummary":true}]),
+        ),
+        (
+            "/messages",
+            json!([{"role":"user", "text":"  ", "isCompactSummary":true}]),
+        ),
         ("/messages/0/text", json!("  \n")),
         ("/messages/0/timestampMs", json!(-1)),
         ("/messages/0/timestampMs", json!(1.5)),
@@ -475,6 +507,13 @@ async fn external_import_rejects_invalid_roles_bounds_and_header_sizes_without_c
             "case {pointer}: {reply}"
         );
     }
+    let mut wrong_format = params.clone();
+    wrong_format["source"]["format"] = json!("codex-jsonl");
+    wrong_format["messages"][0]["isCompactSummary"] = json!(true);
+    assert_eq!(
+        import(&mut client, 98, wrong_format).await["error"]["code"],
+        wire::INVALID_PARAMS
+    );
     let mut unknown = params;
     unknown["messages"][0]["usage"] = json!({"outputTokens":100});
     assert_eq!(
@@ -499,7 +538,7 @@ async fn external_import_cannot_replace_active_or_archived_native_threads_or_acc
     let counts = Arc::new(AtomicUsize::new(0));
     let params = import_params(root.path());
     let prepared =
-        super::super::external_import::prepare(serde_json::from_value(params.clone()).unwrap())
+        super::super::external_import::prepare(&serde_json::from_value(params.clone()).unwrap())
             .unwrap();
     let rollout = store.create(prepared.meta).await.unwrap();
     rollout.shutdown().await.unwrap();

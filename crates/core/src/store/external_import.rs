@@ -3,7 +3,7 @@
 
 use crate::runtime_values::{RuntimeJson, RuntimeString};
 use crate::schemas::message::Message;
-use crate::schemas::rollout::{EventItem, RolloutItem, SessionMeta};
+use crate::schemas::rollout::{CompactedItem, EventItem, RolloutItem, SessionMeta};
 
 pub const IMPORT_EVENT: &str = "external_session_import";
 pub const MESSAGE_EVENT: &str = "external_message";
@@ -49,11 +49,26 @@ impl ExternalSessionImport {
     pub(crate) fn prefix(&self) -> Vec<RolloutItem> {
         let mut items = Vec::with_capacity(self.messages.len() * 2 + 2);
         items.push(event(IMPORT_EVENT, self.provenance.clone()));
+        let mut prompt_len = 0;
         for imported in &self.messages {
             items.push(event(MESSAGE_EVENT, imported.origin.clone()));
-            items.push(RolloutItem::Message {
-                message: imported.message.clone(),
-            });
+            if let Message::CompactBoundary(boundary) = &imported.message {
+                // Ranges address the running prompt, not the full transcript. A
+                // later boundary replaces the previous summary and its tail.
+                items.push(RolloutItem::Compacted(CompactedItem {
+                    summary: boundary.summary.clone(),
+                    replaced_range: (0, prompt_len),
+                    replacement_history: None,
+                    source_message_ids: None,
+                    approval_parent_history: None,
+                }));
+                prompt_len = 1;
+            } else {
+                items.push(RolloutItem::Message {
+                    message: imported.message.clone(),
+                });
+                prompt_len += 1;
+            }
         }
         items.push(event(COMMIT_EVENT, self.receipt.clone()));
         items

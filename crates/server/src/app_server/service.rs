@@ -3208,13 +3208,32 @@ async fn handle_request(state: Arc<AppServerState>, id: Value, method: String, p
                 let _permit = permit;
                 let _guard = guard;
                 let thread_id = params.thread_id.clone();
-                let mut prepared = match super::external_import::prepare(params) {
+                let mut prepared = match super::external_import::prepare(&params) {
                     Ok(prepared) => prepared,
                     Err(error) => return send_invalid_params_message(&state, &id, &error).await,
                 };
                 let reservation = ImportIdentityGuard::acquire(&state, thread_id.clone());
                 prepared.allow_create = !reservation.already_bound;
-                let outcome = import(prepared).await;
+                let mut outcome = import(prepared).await;
+                // A lost receipt can span an upgrade. Verify the original text-only
+                // prefix under the same identity reservation, without creating it.
+                if outcome.as_ref().is_err_and(|error| {
+                    error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists)
+                }) && params.messages.iter().any(|m| m.is_compact_summary)
+                {
+                    let mut legacy = params;
+                    for message in &mut legacy.messages {
+                        message.is_compact_summary = false;
+                    }
+                    if let Ok(mut prior) = super::external_import::prepare(&legacy) {
+                        prior.allow_create = false;
+                        if let Ok(receipt) = import(prior).await {
+                            outcome = Ok(receipt);
+                        }
+                    }
+                }
                 drop(reservation);
                 drop(_permit);
                 match outcome {

@@ -1,9 +1,11 @@
 //! Validation and conversion for the single named external-history import.
 
-use super::wire::{EngineImportExternalSessionParams, ExternalSessionRole};
+use super::wire::{EngineImportExternalSessionParams, ExternalSessionFormat, ExternalSessionRole};
 use klaus_agent_core::runtime_values::{runtime_json, RuntimeJson, RuntimeString};
 use klaus_agent_core::schemas::content::{ContentBlock, TextBlock};
-use klaus_agent_core::schemas::message::{AssistantMessage, Message, UserMessage};
+use klaus_agent_core::schemas::message::{
+    AssistantMessage, CompactBoundaryMessage, Message, UserMessage,
+};
 use klaus_agent_core::schemas::rollout::{SessionMeta, SessionRole};
 use klaus_agent_core::store::external_import::{ExternalImportMessage, ExternalSessionImport};
 use serde_json::{json, Value};
@@ -51,7 +53,7 @@ fn absolute_path(value: &str, name: &str) -> Result<(), String> {
 }
 
 pub(super) fn prepare(
-    params: EngineImportExternalSessionParams,
+    params: &EngineImportExternalSessionParams,
 ) -> Result<ExternalSessionImport, String> {
     let id = uuid::Uuid::parse_str(&params.thread_id)
         .map_err(|_| "threadId must be a canonical UUID")?;
@@ -91,6 +93,12 @@ pub(super) fn prepare(
     }
     let mut total = 0usize;
     for message in &params.messages {
+        if message.is_compact_summary
+            && (!matches!(params.source.format, ExternalSessionFormat::ClaudeJsonl)
+                || !matches!(message.role, ExternalSessionRole::User))
+        {
+            return Err("isCompactSummary requires a user message in claude-jsonl".into());
+        }
         if message.text.trim().is_empty() || message.text.len() > MAX_TEXT {
             return Err("each message text must be nonempty and at most 1 MiB UTF-8".into());
         }
@@ -125,7 +133,7 @@ pub(super) fn prepare(
             return Err("hostMetadata must be at most 64 KiB of JSON".into());
         }
     }
-    let normalized = canonical(serde_json::to_value(&params).map_err(|error| error.to_string())?);
+    let normalized = canonical(serde_json::to_value(params).map_err(|error| error.to_string())?);
     let encoded = serde_json::to_vec(&normalized).map_err(|error| error.to_string())?;
     if encoded.len() > MAX_ENCODED_REQUEST {
         return Err("normalized import must be at most 16 MiB of JSON".into());
@@ -156,23 +164,32 @@ pub(super) fn prepare(
         bytes[6] = (bytes[6] & 0x0f) | 0x50;
         bytes[8] = (bytes[8] & 0x3f) | 0x80;
         let message_id = uuid::Uuid::from_bytes(bytes).hyphenated().to_string();
-        let content = vec![ContentBlock::Text(TextBlock {
-            text: source.text.clone().into(),
-            citations: None,
-            harness_envelope: None,
-            message_id: None,
-            phase: None,
-        })];
+        let content = || {
+            vec![ContentBlock::Text(TextBlock {
+                text: source.text.clone().into(),
+                citations: None,
+                harness_envelope: None,
+                message_id: None,
+                phase: None,
+            })]
+        };
         let message = match source.role {
+            ExternalSessionRole::User if source.is_compact_summary => {
+                Message::CompactBoundary(CompactBoundaryMessage {
+                    uuid: message_id.clone().into(),
+                    summary: source.text.clone().into(),
+                    native_compaction: None,
+                })
+            }
             ExternalSessionRole::User => Message::User(UserMessage {
                 question_answer: None,
                 uuid: message_id.clone().into(),
-                content,
+                content: content(),
                 is_meta: None,
             }),
             ExternalSessionRole::Assistant => Message::Assistant(AssistantMessage {
                 uuid: message_id.clone().into(),
-                content,
+                content: content(),
                 model: "external".into(),
                 usage: None,
             }),
@@ -192,11 +209,11 @@ pub(super) fn prepare(
     let import = ExternalSessionImport {
         allow_create: true,
         meta: SessionMeta {
-            id: params.thread_id.into(),
+            id: params.thread_id.as_str().into(),
             created_at,
-            cwd: params.cwd.into(),
+            cwd: params.cwd.as_str().into(),
             model: "external".into(),
-            title: params.title.map(Into::into),
+            title: params.title.as_deref().map(Into::into),
             originator: Some("external-import".into()),
             cli_version: None,
             source: Some(format!("external:{}", params.source.provider_id).into()),
@@ -206,6 +223,7 @@ pub(super) fn prepare(
             git: None,
             host_metadata: params
                 .host_metadata
+                .clone()
                 .map(|object| runtime(canonical(Value::Object(object))))
                 .transpose()?,
         },
