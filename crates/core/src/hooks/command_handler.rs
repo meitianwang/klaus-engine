@@ -1263,6 +1263,156 @@ mod tests {
         assert!(!is_remote_cwd_uri("relative/path"));
     }
 
+    /// Normalizes a filesystem path string for cross-platform test assertions:
+    /// strips Windows verbatim prefixes (`\\?\`, `\\?\UNC\`), unifies Windows
+    /// separators to `/`, collapses duplicate separators, lowercases Windows
+    /// drive letters, and trims non-root trailing slashes. POSIX paths keep
+    /// their original case sensitivity.
+    fn normalize_path_for_comparison(raw: &str) -> String {
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+
+        let (is_unc, rest) = if let Some(after) = trimmed
+            .strip_prefix(r"\\?\")
+            .or_else(|| trimmed.strip_prefix("//?/"))
+        {
+            let bytes = after.as_bytes();
+            if bytes.len() >= 4
+                && bytes[0..3].eq_ignore_ascii_case(b"UNC")
+                && matches!(bytes[3], b'\\' | b'/')
+            {
+                (true, &after[4..])
+            } else {
+                (false, after)
+            }
+        } else if let Some(after) = trimmed.strip_prefix(r"\\") {
+            (true, after)
+        } else if let Some(after) = trimmed.strip_prefix("//") {
+            if after.starts_with('/') {
+                (false, trimmed)
+            } else {
+                (true, after)
+            }
+        } else {
+            (false, trimmed)
+        };
+
+        if is_unc {
+            let unified = rest.replace('\\', "/");
+            let segments: Vec<&str> = unified.split('/').filter(|s| !s.is_empty()).collect();
+            return if segments.is_empty() {
+                "//".to_string()
+            } else {
+                format!("//{}", segments.join("/"))
+            };
+        }
+
+        let bytes = rest.as_bytes();
+        let is_drive_path = bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes.len() == 2 || matches!(bytes[2], b'\\' | b'/'));
+
+        if is_drive_path {
+            let drive = (bytes[0] as char).to_ascii_lowercase();
+            let tail = rest[2..].replace('\\', "/");
+            let segments: Vec<&str> = tail.split('/').filter(|s| !s.is_empty()).collect();
+            return if segments.is_empty() {
+                if tail.starts_with('/') {
+                    format!("{drive}:/")
+                } else {
+                    format!("{drive}:")
+                }
+            } else {
+                format!("{drive}:/{}", segments.join("/"))
+            };
+        }
+
+        let is_abs = rest.starts_with('/');
+        let segments: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+        if is_abs {
+            if segments.is_empty() {
+                "/".to_string()
+            } else {
+                format!("/{}", segments.join("/"))
+            }
+        } else {
+            segments.join("/")
+        }
+    }
+
+    #[test]
+    fn normalize_path_for_comparison_handles_posix_windows_and_unc_variants() {
+        // POSIX normalization preserves case sensitivity and collapses trailing/duplicate slashes.
+        assert_eq!(normalize_path_for_comparison("/tmp/alpha"), "/tmp/alpha");
+        assert_eq!(normalize_path_for_comparison("/tmp/alpha/"), "/tmp/alpha");
+        assert_eq!(
+            normalize_path_for_comparison("/tmp//alpha///beta/"),
+            "/tmp/alpha/beta"
+        );
+        assert_eq!(normalize_path_for_comparison("/"), "/");
+        assert_eq!(normalize_path_for_comparison("///"), "/");
+        assert_ne!(
+            normalize_path_for_comparison("/tmp/Alpha"),
+            normalize_path_for_comparison("/tmp/alpha")
+        );
+
+        // Windows drive paths: verbatim prefix, slash direction, drive letter case, trailing slash.
+        let expected_win = normalize_path_for_comparison(r"C:\work\repo");
+        assert_eq!(expected_win, "c:/work/repo");
+        assert_eq!(
+            normalize_path_for_comparison(r"\\?\C:\work\repo"),
+            expected_win
+        );
+        assert_eq!(normalize_path_for_comparison("C:/work/repo"), expected_win);
+        assert_eq!(
+            normalize_path_for_comparison(r"\\?\c:\work\repo\"),
+            expected_win
+        );
+        assert_eq!(
+            normalize_path_for_comparison("c:/work//repo/"),
+            expected_win
+        );
+        assert_eq!(
+            normalize_path_for_comparison("//?/C:/work/repo/"),
+            expected_win
+        );
+        assert_eq!(normalize_path_for_comparison(r"C:\"), "c:/");
+        assert_eq!(normalize_path_for_comparison(r"\\?\c:\"), "c:/");
+        assert_eq!(normalize_path_for_comparison("C:/"), "c:/");
+        assert_ne!(
+            normalize_path_for_comparison(r"C:\work\alpha"),
+            normalize_path_for_comparison(r"C:\work\beta")
+        );
+
+        // Windows UNC paths: standard UNC vs verbatim \\?\UNC\ prefix and forward-slash UNC.
+        let expected_unc = normalize_path_for_comparison(r"\\server\share\repo");
+        assert_eq!(expected_unc, "//server/share/repo");
+        assert_eq!(
+            normalize_path_for_comparison(r"\\?\UNC\server\share\repo"),
+            expected_unc
+        );
+        assert_eq!(
+            normalize_path_for_comparison(r"\\?\unc\server\share\repo\"),
+            expected_unc
+        );
+        assert_eq!(
+            normalize_path_for_comparison("//server/share/repo/"),
+            expected_unc
+        );
+        assert_eq!(
+            normalize_path_for_comparison("//?/UNC/server/share/repo"),
+            expected_unc
+        );
+        assert_eq!(
+            normalize_path_for_comparison(r"\\server\share\"),
+            normalize_path_for_comparison(r"\\?\UNC\server\share")
+        );
+        assert_ne!(
+            normalize_path_for_comparison(r"\\server\share\alpha"),
+            normalize_path_for_comparison(r"\\server\share\beta")
+        );
+    }
+
     #[tokio::test]
     async fn command_hook_binds_session_cwd_concurrently_across_projects() {
         let dir_a = tempfile::tempdir().expect("tempdir a");
@@ -1273,7 +1423,7 @@ mod tests {
         let ctx = crate::runtime_process::test_runtime_process_context();
         let input_a = input_with_cwd(&dir_a.path().to_string_lossy());
         let input_b = input_with_cwd(&dir_b.path().to_string_lossy());
-        let cmd = r#"cat >/dev/null; printf '{"additionalContext":"%s|%s"}\n' "$(cat ./marker.txt)" "$(pwd -P)""#;
+        let cmd = r#"cat >/dev/null; marker="$(cat ./marker.txt)"; printf '%s' "$marker" > ./observed.txt; cwd_out="$(pwd -W 2>/dev/null || pwd -P)"; printf '{"additionalContext":"%s|%s"}\n' "$marker" "$cwd_out""#;
 
         let (out_a, out_b) = tokio::join!(
             run_command_hook(&ctx, cmd, &input_a, None),
@@ -1284,14 +1434,44 @@ mod tests {
         assert_eq!(out_b.result, Some(HookResult::Success));
         let canon_a = std::fs::canonicalize(dir_a.path()).unwrap();
         let canon_b = std::fs::canonicalize(dir_b.path()).unwrap();
+
+        let ctx_a = out_a.additional_context.unwrap().try_to_utf8().unwrap();
+        let ctx_b = out_b.additional_context.unwrap().try_to_utf8().unwrap();
+        let (marker_a, cwd_a) = ctx_a
+            .split_once('|')
+            .expect("alpha hook output must contain marker|cwd");
+        let (marker_b, cwd_b) = ctx_b
+            .split_once('|')
+            .expect("beta hook output must contain marker|cwd");
+
+        assert_eq!(marker_a, "project-alpha");
+        assert_eq!(marker_b, "project-beta");
         assert_eq!(
-            out_a.additional_context.unwrap().try_to_utf8().unwrap(),
-            format!("project-alpha|{}", canon_a.display())
+            std::fs::read_to_string(dir_a.path().join("observed.txt")).unwrap(),
+            "project-alpha"
         );
         assert_eq!(
-            out_b.additional_context.unwrap().try_to_utf8().unwrap(),
-            format!("project-beta|{}", canon_b.display())
+            std::fs::read_to_string(dir_b.path().join("observed.txt")).unwrap(),
+            "project-beta"
         );
+
+        let reported_canon_a = std::fs::canonicalize(cwd_a)
+            .unwrap_or_else(|err| panic!("alpha hook reported invalid cwd `{cwd_a}`: {err}"));
+        let reported_canon_b = std::fs::canonicalize(cwd_b)
+            .unwrap_or_else(|err| panic!("beta hook reported invalid cwd `{cwd_b}`: {err}"));
+        let norm_a = normalize_path_for_comparison(&reported_canon_a.to_string_lossy());
+        let norm_b = normalize_path_for_comparison(&reported_canon_b.to_string_lossy());
+        assert_eq!(
+            norm_a,
+            normalize_path_for_comparison(&canon_a.to_string_lossy()),
+            "alpha hook cwd mismatch: raw={cwd_a}"
+        );
+        assert_eq!(
+            norm_b,
+            normalize_path_for_comparison(&canon_b.to_string_lossy()),
+            "beta hook cwd mismatch: raw={cwd_b}"
+        );
+        assert_ne!(norm_a, norm_b, "concurrent hooks must not share one cwd");
     }
 
     #[tokio::test]
