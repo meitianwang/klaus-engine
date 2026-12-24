@@ -215,63 +215,87 @@ impl Session {
             effective_num_turns,
             remaining_turns,
             prefix_len,
-            new_visible,
+            crosses_compaction,
+            inline_new_visible,
             first_removed,
             removed_turns,
         ) = {
             let hist = self.conversation.history.lock_recover();
-            let prefix_len = if self.conversation.hidden_message_ids.is_empty() {
-                0
-            } else {
-                hist.iter()
-                    .rposition(|message| {
-                        self.conversation
-                            .hidden_message_ids
-                            .contains(super::message_uuid(message))
-                    })
-                    .map_or(0, |index| index + 1)
-            };
+            let prefix_len = self.conversation.visible_prefix_len(&hist);
             let index = self.turn_index.lock_recover();
-            let before_turns = crate::store::history_rewind::count_user_turns_with_turns(
-                &hist[prefix_len..],
-                &index.message_turn,
-            );
+            let full_boundaries = self
+                .conversation
+                .full_user_turn_boundaries_for(&hist, &index.message_turn);
+            let before_turns = full_boundaries.len();
             let effective_num_turns = (num_turns as usize).min(before_turns) as u32;
-            let new_visible = crate::store::history_rewind::drop_last_n_user_turns_with_turns(
-                &hist[prefix_len..],
-                effective_num_turns as f64,
-                &index.message_turn,
-            );
-            let new_len = prefix_len + new_visible.len();
-            let removed = &hist[new_len..];
-            let first_removed = crate::store::history_rewind::user_turn_boundaries_with_turns(
-                removed,
-                &index.message_turn,
-            )
-            .into_iter()
-            .next()
-            .map(|boundary| boundary.user_uuid)
-            .or_else(|| {
-                removed.iter().find_map(|message| match message {
-                    Message::User(user) if user.is_meta != Some(true) => Some(user.uuid.clone()),
-                    _ => None,
-                })
-            });
-            let removed_turns = removed
+            let remaining_turns = before_turns.saturating_sub(effective_num_turns as usize);
+            let visible = &hist[prefix_len..];
+            let last_boundary_idx = visible
                 .iter()
-                .filter_map(|message| match message {
-                    Message::User(user) => Some(&user.uuid),
-                    Message::Assistant(assistant) => Some(&assistant.uuid),
-                    Message::ToolResult(result) => Some(&result.uuid),
-                    _ => None,
-                })
-                .filter_map(|id| index.message_turn.get(id))
-                .cloned()
-                .collect::<std::collections::HashSet<_>>();
-            let remaining_turns = crate::store::history_rewind::count_user_turns_with_turns(
-                &new_visible,
-                &index.message_turn,
-            );
+                .rposition(|message| matches!(message, Message::CompactBoundary(_)));
+            let post_boundary_turns = match last_boundary_idx {
+                Some(b_idx) => crate::store::history_rewind::count_user_turns_with_turns(
+                    &visible[b_idx + 1..],
+                    &index.message_turn,
+                ),
+                None => before_turns,
+            };
+            let crosses_compaction =
+                last_boundary_idx.is_some() && (effective_num_turns as usize) > post_boundary_turns;
+
+            let dropped_boundaries = &full_boundaries[remaining_turns..];
+            let mut removed_turns: std::collections::HashSet<RuntimeString> = dropped_boundaries
+                .iter()
+                .filter_map(|b| b.turn_id.clone())
+                .collect();
+
+            let (inline_new_visible, first_removed) = if crosses_compaction {
+                for message in visible {
+                    let msg_id = match message {
+                        Message::User(user) => Some(&user.uuid),
+                        Message::Assistant(assistant) => Some(&assistant.uuid),
+                        Message::ToolResult(result) => Some(&result.uuid),
+                        _ => None,
+                    };
+                    if let Some(tid) = msg_id.and_then(|id| index.message_turn.get(id)) {
+                        removed_turns.insert(tid.clone());
+                    }
+                }
+                let first_removed = dropped_boundaries.first().map(|b| b.user_uuid.clone());
+                (Vec::new(), first_removed)
+            } else {
+                let new_visible = crate::store::history_rewind::drop_last_n_user_turns_with_turns(
+                    visible,
+                    effective_num_turns as f64,
+                    &index.message_turn,
+                );
+                let new_len = prefix_len + new_visible.len();
+                let removed = &hist[new_len..];
+                for message in removed {
+                    let msg_id = match message {
+                        Message::User(user) => Some(&user.uuid),
+                        Message::Assistant(assistant) => Some(&assistant.uuid),
+                        Message::ToolResult(result) => Some(&result.uuid),
+                        _ => None,
+                    };
+                    if let Some(tid) = msg_id.and_then(|id| index.message_turn.get(id)) {
+                        removed_turns.insert(tid.clone());
+                    }
+                }
+                let first_removed = dropped_boundaries
+                    .first()
+                    .map(|b| b.user_uuid.clone())
+                    .or_else(|| {
+                        removed.iter().find_map(|message| match message {
+                            Message::User(user) if user.is_meta != Some(true) => {
+                                Some(user.uuid.clone())
+                            }
+                            _ => None,
+                        })
+                    });
+                (new_visible, first_removed)
+            };
+
             (
                 hist.iter()
                     .map(super::message_uuid)
@@ -281,7 +305,8 @@ impl Session {
                 effective_num_turns,
                 remaining_turns,
                 prefix_len,
-                new_visible,
+                crosses_compaction,
+                inline_new_visible,
                 first_removed,
                 removed_turns,
             )
@@ -295,6 +320,97 @@ impl Session {
             }
         }
         let context_update = self.turn.context_window_update_gate.lock().await;
+        struct CrossCompactionRebuild {
+            rebuilt_full_history: Vec<Message>,
+            pre_boundaries: Vec<crate::store::history_rewind::UserTurnBoundary>,
+            budget_records: Vec<(RuntimeString, RuntimeString)>,
+            approval_history: crate::engine::approval_capture::ReviewParentHistory,
+            approval_reviews: Vec<crate::types::approval_review::ApprovalReviewEvent>,
+            restored_turn_index: Option<super::TurnIndex>,
+        }
+        let cross_rebuild = if crosses_compaction {
+            if let Some(store) = self.persistence.store() {
+                self.flush_rollout().await?;
+                let thread_id = self
+                    .id
+                    .try_to_utf8()
+                    .map_err(|_| "Invalid UTF-8 session identifier".to_owned())?;
+                let snapshot = store.read_thread(&thread_id).await.map_err(|err| {
+                    format!("cannot read rollout for cross-compaction rewind: {err}")
+                })?;
+                let mut virtual_items = snapshot.raw_items;
+                if effective_num_turns > 0 {
+                    virtual_items.push(crate::schemas::rollout::RolloutItem::Rollback(
+                        crate::schemas::rollout::RollbackItem {
+                            num_turns: effective_num_turns,
+                        },
+                    ));
+                }
+                let projected = crate::store::projection::project_for_prompt(&virtual_items);
+                let mut rebuilt_full_history =
+                    crate::engine::resume_repair::recover_tool_history(projected);
+                if let Some(notice) =
+                    crate::engine::agent::code_mode_recovery_notice(&virtual_items)
+                {
+                    rebuilt_full_history.push(notice);
+                }
+                let all_boundaries =
+                    crate::store::projection::project_user_turn_boundaries(&virtual_items);
+                let is_side_task =
+                    snapshot.meta.role == Some(crate::schemas::rollout::SessionRole::SideTask);
+                let folded_items: Vec<crate::schemas::rollout::RolloutItem> =
+                    crate::engine::agent::fold_retained_rollout_items(&virtual_items, is_side_task)
+                        .into_iter()
+                        .map(|(_, item)| item.clone())
+                        .collect();
+                let restored_turn_index =
+                    crate::store::jsonl_store::rollout_metadata(&folded_items).2;
+                let rebuilt_prefix_len =
+                    self.conversation.visible_prefix_len(&rebuilt_full_history);
+                let rebuilt_visible = &rebuilt_full_history[rebuilt_prefix_len..];
+                let pre_boundaries = if let Some(b_idx) = rebuilt_visible
+                    .iter()
+                    .rposition(|m| matches!(m, Message::CompactBoundary(_)))
+                {
+                    let post_ids: std::collections::HashSet<RuntimeString> =
+                        crate::store::history_rewind::user_turn_boundaries_with_turns(
+                            &rebuilt_visible[b_idx + 1..],
+                            &restored_turn_index.message_turn,
+                        )
+                        .into_iter()
+                        .map(|b| b.user_uuid)
+                        .collect();
+                    all_boundaries
+                        .into_iter()
+                        .filter(|b| !post_ids.contains(&b.user_uuid))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let budget_records =
+                    crate::store::projection::project_tool_result_budget_records(&virtual_items);
+                let approval_history =
+                    crate::engine::approval_capture::ReviewParentHistory::from_rollout(
+                        &virtual_items,
+                    )
+                    .map_err(|err| runtime_error_message_to_public_host(&err))?;
+                let approval_reviews =
+                    crate::engine::approval_capture::approval_reviews_from_rollout(&virtual_items)
+                        .map_err(|err| runtime_error_message_to_public_host(&err))?;
+                Some(CrossCompactionRebuild {
+                    rebuilt_full_history,
+                    pre_boundaries,
+                    budget_records,
+                    approval_history,
+                    approval_reviews,
+                    restored_turn_index: Some(restored_turn_index),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let rollout = self.persistence.rollout();
         let prepared = match rollout {
             Some(rollout) => Some(
@@ -314,32 +430,112 @@ impl Session {
             if !hist.iter().map(super::message_uuid).eq(original_ids.iter()) {
                 return Err("Cannot rewind: conversation changed during cancellation".to_owned());
             }
-            let new_len = prefix_len + new_visible.len();
-            let removed = &hist[new_len..];
-            if let Some(boundary) = first_removed {
-                let removed_names = removed_turns
-                    .iter()
-                    .map(|id| String::from_utf8(id.to_node_utf8()).expect("Node text is UTF-8"))
-                    .collect::<Vec<_>>();
-                self.approval_review.history.lock_recover().rewind(
-                    &String::from_utf8(boundary.to_node_utf8()).expect("Node text is UTF-8"),
-                    &removed_names.iter().map(String::as_str).collect::<Vec<_>>(),
-                );
-                self.approval_review
-                    .events
-                    .lock_recover()
-                    .retain(|review| !removed_turns.contains(&review.turn_id));
-                self.approval_async.reset();
-            }
-            let removed_messages = removed.to_vec();
-            let mut next_hist = Vec::with_capacity(new_len);
-            next_hist.extend_from_slice(&hist[..prefix_len]);
-            next_hist.extend(new_visible);
-            let surviving_messages = next_hist.clone();
-            *hist = next_hist;
+            let (removed_messages, surviving_messages, messages) = if crosses_compaction {
+                let removed_messages = hist[prefix_len..].to_vec();
+                if let Some(rebuild) = cross_rebuild {
+                    let next_hist = rebuild.rebuilt_full_history;
+                    let rebuilt_prefix = self.conversation.visible_prefix_len(&next_hist);
+                    let messages = next_hist.len().saturating_sub(rebuilt_prefix);
+                    self.conversation
+                        .set_pre_compaction_turn_boundaries(rebuild.pre_boundaries);
+                    *self.tool_result_budget_state.lock_recover() =
+                        crate::context::tool_result_budget::ReplacementState::reconstruct(
+                            &next_hist,
+                            rebuild.budget_records,
+                        );
+                    *self.approval_review.history.lock_recover() = rebuild.approval_history;
+                    *self.approval_review.events.lock_recover() = rebuild.approval_reviews;
+                    self.approval_async.reset();
+                    if let Some(restored_idx) = rebuild.restored_turn_index {
+                        let mut live_idx = self.turn_index.lock_recover();
+                        for (k, v) in restored_idx.message_turn {
+                            live_idx.message_turn.entry(k).or_insert(v);
+                        }
+                        for (k, v) in restored_idx.turn_final_message {
+                            live_idx.turn_final_message.entry(k).or_insert(v);
+                        }
+                        for (k, v) in restored_idx.turn_status {
+                            live_idx.turn_status.entry(k).or_insert(v);
+                        }
+                        for (k, v) in restored_idx.turn_started_at_ms {
+                            live_idx.turn_started_at_ms.entry(k).or_insert(v);
+                        }
+                        for (k, v) in restored_idx.turn_finished_at_ms {
+                            live_idx.turn_finished_at_ms.entry(k).or_insert(v);
+                        }
+                        for (k, v) in restored_idx.turn_duration_ms {
+                            live_idx.turn_duration_ms.entry(k).or_insert(v);
+                        }
+                        live_idx
+                            .message_turn
+                            .retain(|_, tid| !removed_turns.contains(tid));
+                    }
+                    let surviving = next_hist.clone();
+                    *hist = next_hist;
+                    (removed_messages, surviving, messages)
+                } else {
+                    let message_turn = self.turn_index.lock_recover().message_turn.clone();
+                    let (restored_visible, new_pre) = self
+                        .conversation
+                        .restore_in_memory_compacted_history(remaining_turns, &message_turn)
+                        .unwrap_or_else(|| (Vec::new(), Vec::new()));
+                    self.conversation
+                        .set_pre_compaction_turn_boundaries(new_pre);
+                    if let Some(boundary) = first_removed {
+                        let removed_names = removed_turns
+                            .iter()
+                            .map(|id| {
+                                String::from_utf8(id.to_node_utf8()).expect("Node text is UTF-8")
+                            })
+                            .collect::<Vec<_>>();
+                        self.approval_review.history.lock_recover().rewind(
+                            &String::from_utf8(boundary.to_node_utf8())
+                                .expect("Node text is UTF-8"),
+                            &removed_names.iter().map(String::as_str).collect::<Vec<_>>(),
+                        );
+                        self.approval_review
+                            .events
+                            .lock_recover()
+                            .retain(|review| !removed_turns.contains(&review.turn_id));
+                        self.approval_async.reset();
+                    }
+                    let mut next_hist = Vec::with_capacity(prefix_len + restored_visible.len());
+                    next_hist.extend_from_slice(&hist[..prefix_len]);
+                    next_hist.extend(restored_visible);
+                    let messages = next_hist.len().saturating_sub(prefix_len);
+                    let surviving = next_hist.clone();
+                    *hist = next_hist;
+                    (removed_messages, surviving, messages)
+                }
+            } else {
+                let new_len = prefix_len + inline_new_visible.len();
+                let removed = &hist[new_len..];
+                if let Some(boundary) = first_removed {
+                    let removed_names = removed_turns
+                        .iter()
+                        .map(|id| String::from_utf8(id.to_node_utf8()).expect("Node text is UTF-8"))
+                        .collect::<Vec<_>>();
+                    self.approval_review.history.lock_recover().rewind(
+                        &String::from_utf8(boundary.to_node_utf8()).expect("Node text is UTF-8"),
+                        &removed_names.iter().map(String::as_str).collect::<Vec<_>>(),
+                    );
+                    self.approval_review
+                        .events
+                        .lock_recover()
+                        .retain(|review| !removed_turns.contains(&review.turn_id));
+                    self.approval_async.reset();
+                }
+                let removed_messages = removed.to_vec();
+                let mut next_hist = Vec::with_capacity(new_len);
+                next_hist.extend_from_slice(&hist[..prefix_len]);
+                next_hist.extend(inline_new_visible);
+                let surviving_messages = next_hist.clone();
+                *hist = next_hist;
+                let messages = hist.len().saturating_sub(prefix_len);
+                (removed_messages, surviving_messages, messages)
+            };
             self.turn.last_completed_wire_request.lock_recover().take();
             self.update_prediction_source_checkpoint(generation, None);
-            let messages = hist.len().saturating_sub(prefix_len);
             drop(hist);
             let bundle = self.inference.read().unwrap().clone();
             let profile = crate::provider::behavior::resolve_provider_behavior_profile(
@@ -866,7 +1062,13 @@ impl Session {
             .iter()
             .map(|message| super::message_uuid(message).clone())
             .collect::<Vec<_>>();
-        replacement = self.conversation.apply_compaction(replacement, &source_ids);
+        let message_turn = self.turn_index.lock_recover().message_turn.clone();
+        replacement = self.conversation.apply_compaction(
+            replacement,
+            &source_ids,
+            &message_turn,
+            self.persistence.store().is_none(),
+        );
         self.turn.last_completed_wire_request.lock_recover().take();
         let after_tokens = estimate_context_tokens(&replacement);
         let after_messages = replacement.len();

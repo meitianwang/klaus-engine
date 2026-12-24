@@ -202,6 +202,7 @@ pub struct RuntimeResumeResult {
     pub messages: Vec<Message>,
     pub recovery_items: Vec<RolloutItem>,
     pub checkpoint_entries: Vec<crate::store::history_rewind::CheckpointEntry>,
+    pub user_turn_boundaries: Vec<crate::store::history_rewind::UserTurnBoundary>,
     pub last_turn_context: Option<TurnContextSnapshot>,
     pub turn_index: crate::engine::session::TurnIndex,
     pub file_changes: crate::engine::session::SessionFileChanges,
@@ -221,12 +222,15 @@ impl From<ResumeResult> for RuntimeResumeResult {
         let repl_used =
             crate::tools::builtins::repl::rollout_used_repl(&resume.raw_items, is_side_task)
                 || crate::tools::builtins::repl::messages_used_repl(&resume.messages);
+        let checkpoint_entries =
+            crate::store::projection::project_checkpoint_entries(&resume.raw_items);
+        let user_turn_boundaries =
+            crate::store::projection::project_user_turn_boundaries(&resume.raw_items);
         Self {
             meta: resume.meta,
             messages: resume.messages,
-            checkpoint_entries: crate::store::projection::project_checkpoint_entries(
-                &resume.raw_items,
-            ),
+            checkpoint_entries,
+            user_turn_boundaries,
             recovery_items: resume.raw_items,
             last_turn_context: resume.last_turn_context,
             turn_index: resume.turn_index,

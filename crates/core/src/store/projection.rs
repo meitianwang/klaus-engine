@@ -49,8 +49,42 @@ pub fn project_for_prompt(items: &[RolloutItem]) -> Vec<Message> {
 /// retired across a restart.
 pub(crate) fn project_for_prompt_with_initial_history(
     items: &[RolloutItem],
-    mut history: Vec<Message>,
+    history: Vec<Message>,
 ) -> Vec<Message> {
+    let has_rollback = items
+        .iter()
+        .any(|item| matches!(item, RolloutItem::Rollback(_)));
+    if has_rollback {
+        let mut combined: Vec<RolloutItem> = Vec::with_capacity(history.len() + items.len());
+        combined.extend(
+            history
+                .into_iter()
+                .map(|message| RolloutItem::Message { message }),
+        );
+        combined.extend_from_slice(items);
+        let visible_start = crate::store::thread_history::side_task_visible_start_index(&combined);
+        let mut retained: Vec<RolloutItem> = Vec::with_capacity(combined.len());
+        let mut tracker = crate::store::history_rewind::RolloutTurnBoundaryTracker::new();
+        for (raw_index, item) in combined.into_iter().enumerate() {
+            if raw_index < visible_start {
+                retained.push(item);
+                continue;
+            }
+            if matches!(item, RolloutItem::Rollback(_)) {
+                if let Some(cut) = tracker.observe(&item, retained.len()) {
+                    retained.truncate(cut);
+                }
+                continue;
+            }
+            tracker.observe(&item, retained.len());
+            retained.push(item);
+        }
+        return project_retained_for_prompt(&retained, Vec::new());
+    }
+    project_retained_for_prompt(items, history)
+}
+
+fn project_retained_for_prompt(items: &[RolloutItem], mut history: Vec<Message>) -> Vec<Message> {
     let mut current_turn_id: Option<RuntimeString> = None;
     let mut message_turns: HashMap<RuntimeString, RuntimeString> = HashMap::new();
     for item in items {
@@ -207,22 +241,12 @@ pub(super) fn replay_checkpoint_entries<'a>(
                 }
                 history.push(message.clone());
             }
-            RolloutItem::Compacted(compacted) => {
+            RolloutItem::Compacted(_) => {
                 saw_any_message_or_context = true;
-                for boundary in user_turn_boundaries_with_turns(&history, &message_turns) {
-                    if let Some(tid) = boundary
-                        .turn_id
-                        .and_then(|id| id.try_to_utf8().ok())
-                        .filter(|id| !id.is_empty())
-                    {
-                        real_turn_ids.insert(tid);
-                    }
-                }
                 pending_unanchored_idx = None;
                 current_turn_id = None;
                 current_turn_has_checkpoint = false;
                 current_turn_has_output = false;
-                history = apply_compaction(history, compacted);
             }
             RolloutItem::Rollback(rollback) => {
                 pending_unanchored_idx = None;
@@ -309,6 +333,40 @@ pub fn project_checkpoints(items: &[RolloutItem]) -> Vec<Option<String>> {
         .into_iter()
         .map(|entry| entry.hash)
         .collect()
+}
+
+/// Reconstruct the complete surviving real user-turn boundaries from a rollout
+/// sequence, keeping turns across prompt compactions and folding rollbacks.
+pub fn project_user_turn_boundaries(
+    items: &[RolloutItem],
+) -> Vec<crate::store::history_rewind::UserTurnBoundary> {
+    replay_user_turn_boundaries(
+        items,
+        crate::store::thread_history::side_task_visible_start_index(items),
+    )
+}
+
+pub(super) fn replay_user_turn_boundaries<'a>(
+    items: impl IntoIterator<Item = &'a RolloutItem>,
+    visible_start: usize,
+) -> Vec<crate::store::history_rewind::UserTurnBoundary> {
+    let mut tracker = crate::store::history_rewind::RolloutTurnBoundaryTracker::new();
+    let mut retained_len = 0usize;
+    for (raw_index, item) in items.into_iter().enumerate() {
+        if raw_index < visible_start {
+            retained_len += 1;
+            continue;
+        }
+        if matches!(item, RolloutItem::Rollback(_)) {
+            if let Some(cut) = tracker.observe(item, retained_len) {
+                retained_len = cut;
+            }
+            continue;
+        }
+        tracker.observe(item, retained_len);
+        retained_len += 1;
+    }
+    tracker.into_user_turn_boundaries()
 }
 
 /// Rebuild the per-message tool-result budget replacement records from a

@@ -286,6 +286,8 @@ pub struct StartSessionOptions {
     pub initial_checkpoints: Option<Vec<Option<String>>>,
     /// Resume-reconstructed turn-anchored rewind checkpoint ledger.
     pub initial_checkpoint_entries: Option<Vec<crate::store::history_rewind::CheckpointEntry>>,
+    /// Resume-reconstructed full surviving user-turn boundary ledger across compactions.
+    pub initial_turn_boundaries: Option<Vec<crate::store::history_rewind::UserTurnBoundary>>,
     pub rollout: Option<RolloutSink>,
     /// Persistence backend (set automatically by `open_session`/`resume_session`).
     pub store: Option<Arc<dyn SessionStore>>,
@@ -3273,6 +3275,7 @@ impl Agent {
                 forked_from_id: sopts.forked_from_id,
                 initial_checkpoints: sopts.initial_checkpoints,
                 initial_checkpoint_entries: sopts.initial_checkpoint_entries,
+                initial_turn_boundaries: sopts.initial_turn_boundaries,
                 system_prompt_provider,
                 base_instructions: sopts.base_instructions,
                 developer_instructions: sopts.developer_instructions,
@@ -3919,6 +3922,7 @@ impl Agent {
                     messages,
                     recovery_items: raw_items,
                     checkpoint_entries,
+                    user_turn_boundaries,
                     last_turn_context,
                     persisted_user_uuids,
                     hidden_context_message_ids,
@@ -4110,6 +4114,9 @@ impl Agent {
         sopts.forked_from_id = meta.forked_from_id.clone();
         sopts.initial_checkpoints = Some(initial_checkpoints);
         sopts.initial_checkpoint_entries = Some(initial_checkpoint_entries);
+        if sopts.initial_turn_boundaries.is_none() {
+            sopts.initial_turn_boundaries = Some(user_turn_boundaries);
+        }
         sopts.rollout = Some(rollout);
         sopts.store = Some(store);
         sopts.current_worktree = current_worktree;
@@ -5130,7 +5137,7 @@ fn agent_memory_snapshot_decisions_from_rollout(
 /// Recover code-mode cells that were yielded but never completed/terminated in
 /// the persisted trace. The JS runtime itself is process-local, so resume cannot
 /// restore the cell; it can only prevent the model from waiting on a lost cell id.
-fn code_mode_recovery_notice(raw_items: &[RolloutItem]) -> Option<Message> {
+pub(crate) fn code_mode_recovery_notice(raw_items: &[RolloutItem]) -> Option<Message> {
     let cells = code_mode_in_flight_cells(raw_items);
     if cells.is_empty() {
         return None;

@@ -236,6 +236,54 @@ use std::sync::Weak;
 // ---------------------------------------------------------------------------
 
 impl SessionConversationState {
+    pub(crate) fn visible_prefix_len(&self, hist: &[Message]) -> usize {
+        if self.hidden_message_ids.is_empty() {
+            0
+        } else {
+            hist.iter()
+                .rposition(|message| {
+                    self.hidden_message_ids
+                        .contains(super::message_uuid(message))
+                })
+                .map_or(0, |index| index + 1)
+        }
+    }
+
+    pub(crate) fn full_user_turn_boundaries_for(
+        &self,
+        hist: &[Message],
+        message_turn: &HashMap<RuntimeString, RuntimeString>,
+    ) -> Vec<crate::store::history_rewind::UserTurnBoundary> {
+        let prefix_len = self.visible_prefix_len(hist);
+        let visible = &hist[prefix_len..];
+        let last_boundary_idx = visible
+            .iter()
+            .rposition(|message| matches!(message, Message::CompactBoundary(_)));
+        let Some(boundary_idx) = last_boundary_idx else {
+            return crate::store::history_rewind::user_turn_boundaries_with_turns(
+                visible,
+                message_turn,
+            );
+        };
+        let post_boundaries = crate::store::history_rewind::user_turn_boundaries_with_turns(
+            &visible[boundary_idx + 1..],
+            message_turn,
+        );
+        let post_ids: HashSet<&RuntimeString> =
+            post_boundaries.iter().map(|b| &b.user_uuid).collect();
+        let pre = self.pre_compaction_turn_boundaries.lock_recover();
+        let mut combined: Vec<crate::store::history_rewind::UserTurnBoundary> = pre
+            .iter()
+            .filter(|b| !post_ids.contains(&b.user_uuid))
+            .cloned()
+            .collect();
+        for mut b in post_boundaries {
+            b.message_index += boundary_idx + 1;
+            combined.push(b);
+        }
+        combined
+    }
+
     /// A clone of the live message transcript.
     pub(crate) fn history_snapshot(&self) -> Vec<Message> {
         self.history.lock_recover().clone()
@@ -250,9 +298,17 @@ impl SessionConversationState {
         &self,
         messages: Vec<Message>,
         source_message_ids: &[RuntimeString],
+        message_turn: &HashMap<RuntimeString, RuntimeString>,
+        retain_in_memory_history: bool,
     ) -> Vec<Message> {
         let retained = self.retained_goal_instructions.lock_recover();
         let mut history = self.history.lock_recover();
+        let prior_boundaries = self.full_user_turn_boundaries_for(&history, message_turn);
+        if retain_in_memory_history {
+            self.in_memory_compacted_histories
+                .lock_recover()
+                .push(history.clone());
+        }
         *history = crate::store::projection::preserve_uncompacted_question_answers(
             messages,
             &history,
@@ -262,6 +318,25 @@ impl SessionConversationState {
             std::mem::take(&mut *history),
             &retained,
         );
+        let prefix_len = self.visible_prefix_len(&history);
+        let visible = &history[prefix_len..];
+        if let Some(boundary_idx) = visible
+            .iter()
+            .rposition(|message| matches!(message, Message::CompactBoundary(_)))
+        {
+            let post_ids: HashSet<RuntimeString> =
+                crate::store::history_rewind::user_turn_boundaries_with_turns(
+                    &visible[boundary_idx + 1..],
+                    message_turn,
+                )
+                .into_iter()
+                .map(|b| b.user_uuid)
+                .collect();
+            *self.pre_compaction_turn_boundaries.lock_recover() = prior_boundaries
+                .into_iter()
+                .filter(|b| !post_ids.contains(&b.user_uuid))
+                .collect();
+        }
         history.clone()
     }
     /// The steering message queue handle.
@@ -277,6 +352,88 @@ impl SessionConversationState {
         &self,
     ) -> &[crate::store::history_rewind::CheckpointEntry] {
         &self.resumed_checkpoint_entries
+    }
+
+    pub(crate) fn set_pre_compaction_turn_boundaries(
+        &self,
+        boundaries: Vec<crate::store::history_rewind::UserTurnBoundary>,
+    ) {
+        *self.pre_compaction_turn_boundaries.lock_recover() = boundaries;
+    }
+
+    pub(crate) fn restore_in_memory_compacted_history(
+        &self,
+        remaining_turns: usize,
+        message_turn: &HashMap<RuntimeString, RuntimeString>,
+    ) -> Option<(
+        Vec<Message>,
+        Vec<crate::store::history_rewind::UserTurnBoundary>,
+    )> {
+        let mut stack = self.in_memory_compacted_histories.lock_recover();
+        let mut candidate: Option<Vec<Message>> = None;
+        while let Some(prev) = stack.pop() {
+            let prefix_len = self.visible_prefix_len(&prev);
+            let visible = &prev[prefix_len..];
+            let has_boundary = visible
+                .iter()
+                .any(|m| matches!(m, Message::CompactBoundary(_)));
+            if !has_boundary || stack.is_empty() {
+                candidate = Some(prev);
+                break;
+            }
+            let post_idx = visible
+                .iter()
+                .rposition(|m| matches!(m, Message::CompactBoundary(_)))
+                .map_or(0, |idx| idx + 1);
+            let post_turns = crate::store::history_rewind::count_user_turns_with_turns(
+                &visible[post_idx..],
+                message_turn,
+            );
+            let total_in_prev = self
+                .full_user_turn_boundaries_for(&prev, message_turn)
+                .len();
+            let pre_turns = total_in_prev.saturating_sub(post_turns);
+            if remaining_turns >= pre_turns {
+                candidate = Some(prev);
+                break;
+            }
+        }
+        let restored = candidate?;
+        let prefix_len = self.visible_prefix_len(&restored);
+        let visible = &restored[prefix_len..];
+        let boundaries =
+            crate::store::history_rewind::user_turn_boundaries_with_turns(visible, message_turn);
+        if remaining_turns == 0 {
+            return Some((Vec::new(), Vec::new()));
+        }
+        let cut = boundaries
+            .get(remaining_turns)
+            .map(|b| b.message_index)
+            .unwrap_or(visible.len());
+        let sliced = visible[..cut].to_vec();
+        let new_pre = if let Some(b_idx) = sliced
+            .iter()
+            .rposition(|m| matches!(m, Message::CompactBoundary(_)))
+        {
+            let post_ids: HashSet<RuntimeString> =
+                crate::store::history_rewind::user_turn_boundaries_with_turns(
+                    &sliced[b_idx + 1..],
+                    message_turn,
+                )
+                .into_iter()
+                .map(|b| b.user_uuid)
+                .collect();
+            self.pre_compaction_turn_boundaries
+                .lock_recover()
+                .iter()
+                .take(remaining_turns)
+                .filter(|b| !post_ids.contains(&b.user_uuid))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Some((sliced, new_pre))
     }
 }
 
@@ -1683,6 +1840,10 @@ impl Session {
                         .collect()
                 }),
                 resumed_checkpoints: init.initial_checkpoints.unwrap_or_default(),
+                pre_compaction_turn_boundaries: Mutex::new(
+                    init.initial_turn_boundaries.unwrap_or_default(),
+                ),
+                in_memory_compacted_histories: Mutex::new(Vec::new()),
                 queue: mq,
             },
             turn_index: Mutex::new(TurnIndex::default()),

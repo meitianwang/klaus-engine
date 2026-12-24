@@ -1992,9 +1992,13 @@ impl Session {
                             .clear();
                         this.memory_roots.nested_triggers().lock_recover().clear();
                     }
-                    rec.replacement_history = this
-                        .conversation
-                        .apply_compaction(rec.replacement_history, &rec.source_message_ids);
+                    let message_turn = this.turn_index.lock_recover().message_turn.clone();
+                    rec.replacement_history = this.conversation.apply_compaction(
+                        rec.replacement_history,
+                        &rec.source_message_ids,
+                        &message_turn,
+                        this.persistence.store().is_none(),
+                    );
                     this.turn.last_completed_wire_request.lock_recover().take();
                     let mut compacted = to_store_compaction(&rec);
                     compacted.approval_parent_history = this.review_parent_checkpoint_payload();

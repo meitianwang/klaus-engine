@@ -387,6 +387,18 @@ impl RolloutTurnBoundaryTracker {
         Self::default()
     }
 
+    pub fn into_user_turn_boundaries(self) -> Vec<UserTurnBoundary> {
+        self.boundaries
+            .into_iter()
+            .enumerate()
+            .map(|(idx, boundary)| UserTurnBoundary {
+                message_index: idx,
+                user_uuid: boundary.user_uuid,
+                turn_id: boundary.turn_id,
+            })
+            .collect()
+    }
+
     /// Observe an item ABOUT TO BE PUSHED at `next_retained_index`.
     /// For `RolloutItem::Rollback`, returns the retained length to truncate to
     /// (if any turns were dropped) and updates internal state.

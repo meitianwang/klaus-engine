@@ -856,6 +856,8 @@ pub(crate) struct SessionConversationState {
     hidden_message_ids: HashSet<RuntimeString>,
     resumed_checkpoints: Vec<Option<String>>,
     resumed_checkpoint_entries: Vec<crate::store::history_rewind::CheckpointEntry>,
+    pre_compaction_turn_boundaries: Mutex<Vec<crate::store::history_rewind::UserTurnBoundary>>,
+    in_memory_compacted_histories: Mutex<Vec<Vec<Message>>>,
     queue: Arc<MessageQueue>,
 }
 
@@ -1722,6 +1724,15 @@ impl Session {
     pub fn restore_turn_index(&self, mut index: TurnIndex) {
         index.turn_error_details = index.error_details_snapshot().into_iter().collect();
         *self.turn_index.lock_recover() = index;
+    }
+
+    /// Complete surviving real user-turn boundaries across both compacted prefixes
+    /// and the active post-compaction message window.
+    pub fn full_user_turn_boundaries(&self) -> Vec<crate::store::history_rewind::UserTurnBoundary> {
+        let hist = self.conversation.history.lock_recover();
+        let index = self.turn_index.lock_recover();
+        self.conversation
+            .full_user_turn_boundaries_for(&hist, &index.message_turn)
     }
 
     /// The in-memory mirror of a child whose sidechain never opened.

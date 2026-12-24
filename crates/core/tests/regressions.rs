@@ -10,6 +10,9 @@
 //! - The file header records what broke, the one-line root cause, and the
 //!   fixing commit / work item for traceability.
 
+#[path = "regressions/r20261224_rewind_across_compaction.rs"]
+mod r20261224_rewind_across_compaction;
+
 #[path = "regressions/r20261224_compact_retry_circuit_breaker.rs"]
 mod r20261224_compact_retry_circuit_breaker;
 

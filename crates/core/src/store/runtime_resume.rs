@@ -1030,7 +1030,7 @@ pub(crate) fn load(
     let model_start = model_start.unwrap_or(0);
     let mut state = RolloutMetadataAccumulator::default();
     let mut prefix = CheckpointPrefix::default();
-    let collect_prefix = evidence_start > 0 && rows.iter().any(|row| row.kind == "checkpoint");
+    let collect_prefix = evidence_start > 0;
     let mut recovery_items = Vec::new();
     let mut model_items = Vec::new();
     let mut users = HashSet::new();
@@ -1215,8 +1215,25 @@ pub(crate) fn load(
             .iter()
             .chain(&recovery_items[prefix.suffix..]),
     );
+    let hidden_set: HashSet<&RuntimeString> = hidden_context_message_ids.iter().collect();
+    let user_turn_boundaries = crate::store::projection::replay_user_turn_boundaries(
+        prefix
+            .records
+            .iter()
+            .chain(&recovery_items[prefix.suffix..]),
+        0,
+    )
+    .into_iter()
+    .filter(|boundary| !hidden_set.contains(&boundary.user_uuid))
+    .enumerate()
+    .map(|(idx, mut boundary)| {
+        boundary.message_index = idx;
+        boundary
+    })
+    .collect();
     Ok(RuntimeResumeResult {
         checkpoint_entries,
+        user_turn_boundaries,
         meta,
         messages,
         recovery_items,

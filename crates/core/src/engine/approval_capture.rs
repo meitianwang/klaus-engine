@@ -719,9 +719,7 @@ impl ReviewParentHistory {
     /// Checkpoints preserve trusted developer records and original source revisions;
     /// the raw suffix uses the same admission path as live messages.
     pub fn from_rollout(items: &[RolloutItem]) -> Result<Self, RuntimeString> {
-        // A complete checkpoint supersedes earlier admissions, but references in
-        // its suffix may still point to originals persisted before the checkpoint.
-        let start = items
+        let mut start = items
             .iter()
             .rposition(|item| match item {
                 RolloutItem::Event(event) => event.event == APPROVAL_PARENT_HISTORY_EVENT,
@@ -729,6 +727,42 @@ impl ReviewParentHistory {
                 _ => false,
             })
             .unwrap_or(0);
+        if start > 0
+            && items[start..]
+                .iter()
+                .any(|item| matches!(item, RolloutItem::Rollback(_)))
+        {
+            let is_side_task = items.iter().any(|item| {
+                matches!(
+                    item,
+                    RolloutItem::SessionMeta { meta, .. }
+                        if meta.role == Some(crate::schemas::rollout::SessionRole::SideTask)
+                )
+            });
+            let surviving_indices: HashSet<usize> =
+                super::agent::fold_retained_rollout_items(items, is_side_task)
+                    .into_iter()
+                    .map(|(idx, _)| idx)
+                    .collect();
+            if !surviving_indices.contains(&start) {
+                start = items[..start]
+                    .iter()
+                    .enumerate()
+                    .rposition(|(idx, item)| {
+                        surviving_indices.contains(&idx)
+                            && match item {
+                                RolloutItem::Event(event) => {
+                                    event.event == APPROVAL_PARENT_HISTORY_EVENT
+                                }
+                                RolloutItem::Compacted(compacted) => {
+                                    compacted.approval_parent_history.is_some()
+                                }
+                                _ => false,
+                            }
+                    })
+                    .unwrap_or(0);
+            }
+        }
         let mut admissions = HashMap::new();
         let mut admission_keys = HashSet::new();
         for (index, item) in items.iter().enumerate().skip(start) {
@@ -1662,25 +1696,32 @@ fn rollback_boundary(
     prefix: &[RolloutItem],
     num_turns: u32,
 ) -> Result<Option<(String, HashSet<RuntimeString>)>, RuntimeString> {
-    // Share the model projection's existing user-turn boundary rules. This also
-    // covers typed answers admitted outside a compactor's source watermark.
+    let boundaries = crate::store::projection::project_user_turn_boundaries(prefix);
+    if boundaries.is_empty() || num_turns == 0 {
+        return Ok(None);
+    }
+    let drop_count = (num_turns as usize).min(boundaries.len());
+    let cut_idx = boundaries.len() - drop_count;
+    let boundary_uuid = review_identity(&boundaries[cut_idx].user_uuid);
+
+    let mut removed_turns: HashSet<RuntimeString> = boundaries[cut_idx..]
+        .iter()
+        .filter_map(|b| b.turn_id.clone())
+        .collect();
+
     let before = crate::store::projection::project_for_prompt(prefix);
     let after = crate::store::history_rewind::drop_last_n_user_turns(&before, f64::from(num_turns));
-    let Some(Message::User(boundary)) = before.get(after.len()) else {
-        return Ok(None);
-    };
     let removed_ids: HashSet<_> = before[after.len()..]
         .iter()
         .filter_map(message_id)
         .collect();
     let (_, _, turn_index, _) = crate::store::jsonl_store::rollout_metadata(prefix);
-    let removed_turns = turn_index
-        .message_turn
-        .iter()
-        .filter(|(message_id, _)| removed_ids.contains(&review_identity(message_id)))
-        .map(|(_, turn_id)| turn_id.clone())
-        .collect();
-    Ok(Some((review_identity(&boundary.uuid), removed_turns)))
+    for (msg_id, turn_id) in &turn_index.message_turn {
+        if removed_ids.contains(&review_identity(msg_id)) {
+            removed_turns.insert(turn_id.clone());
+        }
+    }
+    Ok(Some((boundary_uuid, removed_turns)))
 }
 
 fn utf8(value: &RuntimeString) -> Result<String, RuntimeString> {

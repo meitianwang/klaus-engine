@@ -15,8 +15,8 @@ use crate::runtime_values::{
     RuntimeEncoder, RuntimeJson, RuntimeObjectEncoder, RuntimeString,
 };
 use crate::schemas::message::Message;
+use crate::store::history_rewind::user_turn_boundaries_with_turns;
 pub use crate::store::history_rewind::CheckpointEntry;
-use crate::store::history_rewind::{count_user_turns_with_turns, user_turn_boundaries_with_turns};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -73,6 +73,13 @@ pub trait RewindSession: Send + Sync {
     /// Defaults to empty for lightweight test doubles without turn tracking.
     fn message_turns(&self) -> BTreeMap<RuntimeString, RuntimeString> {
         BTreeMap::new()
+    }
+    /// Surviving real user-turn boundaries across both compacted prefixes and the
+    /// active prompt window. Defaults to deriving boundaries from [`Self::history`].
+    fn turn_boundaries(&self) -> Vec<crate::store::history_rewind::UserTurnBoundary> {
+        let history = self.history();
+        let message_turns = self.message_turns();
+        user_turn_boundaries_with_turns(&history, &message_turns)
     }
     /// The resume-reconstructed per-user-turn checkpoint ledger (one entry per
     /// prior turn that recorded one).
@@ -264,9 +271,7 @@ impl std::fmt::Debug for RewindController {
 
 impl RewindController {
     pub fn new(session: Arc<dyn RewindSession>) -> Self {
-        let history = session.history();
-        let message_turns = session.message_turns();
-        let boundaries = user_turn_boundaries_with_turns(&history, &message_turns);
+        let boundaries = session.turn_boundaries();
         let persisted = session.resumed_checkpoint_entries();
 
         let mut anchored_snapshots: HashMap<String, Option<String>> = HashMap::new();
@@ -345,9 +350,7 @@ impl RewindController {
     /// [`Self::preview`] and [`Self::rewind`] call this single resolver so
     /// previewed files, dropped-turn counts, and restored snapshots always match.
     fn resolve_target(&self, n: usize) -> ResolvedRewindTarget {
-        let history = self.session.history();
-        let message_turns = self.session.message_turns();
-        let boundaries = user_turn_boundaries_with_turns(&history, &message_turns);
+        let boundaries = self.session.turn_boundaries();
 
         let all_unanchored_mode = self.anchored_snapshots.is_empty()
             && boundaries.iter().all(|boundary| boundary.turn_id.is_none());
@@ -488,12 +491,10 @@ impl RewindController {
     /// session's own turn-active guard is a backstop on the conversation half.
     pub async fn rewind(&mut self, num_turns: f64, scope: RewindScope) -> RewindOutcome {
         if !num_turns.is_finite() || num_turns.fract() != 0.0 || num_turns < 1.0 {
-            let history = self.session.history();
-            let message_turns = self.session.message_turns();
             return RewindOutcome {
                 scope,
                 dropped_turns: 0,
-                remaining_turns: count_user_turns_with_turns(&history, &message_turns),
+                remaining_turns: self.session.turn_boundaries().len(),
                 files_restored: false,
                 error: Some(RuntimeString::from("numTurns must be an integer >= 1")),
             };
@@ -565,6 +566,7 @@ mod tests {
     use super::*;
     use crate::schemas::content::{ContentBlock, TextBlock};
     use crate::schemas::message::UserMessage;
+    use crate::store::history_rewind::count_user_turns_with_turns;
     use std::collections::VecDeque;
     use std::sync::Mutex;
 

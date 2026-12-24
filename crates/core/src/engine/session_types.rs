@@ -346,6 +346,7 @@ pub struct SessionInit {
     pub forked_from_id: Option<RuntimeString>,
     pub initial_checkpoints: Option<Vec<Option<String>>>,
     pub initial_checkpoint_entries: Option<Vec<crate::store::history_rewind::CheckpointEntry>>,
+    pub initial_turn_boundaries: Option<Vec<crate::store::history_rewind::UserTurnBoundary>>,
     pub system_prompt_provider: Option<SystemPromptProvider>,
     pub base_instructions: Option<RuntimeString>,
     pub developer_instructions: Option<RuntimeString>,

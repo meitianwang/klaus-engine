@@ -12219,6 +12219,9 @@ impl RewindSession for SessionRewindAdapter {
             .into_iter()
             .collect()
     }
+    fn turn_boundaries(&self) -> Vec<klaus_agent_core::store::history_rewind::UserTurnBoundary> {
+        self.0.full_user_turn_boundaries()
+    }
     fn resumed_checkpoints(&self) -> Vec<Option<String>> {
         self.0.resumed_checkpoints().to_vec()
     }
