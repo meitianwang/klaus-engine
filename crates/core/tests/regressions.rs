@@ -962,3 +962,6 @@ mod r20261129_windows_skill_dependencies_and_wsl_stub_shell;
 
 #[path = "regressions/r20261219_gemini_chunked_migration_tool_turn.rs"]
 mod r20261219_gemini_chunked_migration_tool_turn;
+
+#[path = "regressions/r20261224_compact_output_cap.rs"]
+mod r20261224_compact_output_cap;

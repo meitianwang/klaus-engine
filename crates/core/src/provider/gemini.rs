@@ -578,6 +578,7 @@ impl ModelProvider for GeminiProvider {
             .scope_signatures_to_model
             .then(|| req.model.clone());
         let capabilities = self.capabilities_for(&req.model);
+        req.max_output_tokens = capabilities.clamp_output_tokens(req.max_output_tokens);
         let thinking_dialect = req
             .model
             .try_to_utf8()
@@ -1784,7 +1785,7 @@ fn build_gemini_request_with_policy(
 
     let has_output_schema = req.output_schema.is_some();
     let config = GenerateContentConfig {
-        max_output_tokens: req.max_output_tokens,
+        max_output_tokens: caps.clamp_output_tokens(req.max_output_tokens),
         system_instruction: if system_text.is_empty() {
             None
         } else {
@@ -6595,5 +6596,55 @@ mod tests {
                 .and_then(|tc| tc.thinking_level),
             Some(RuntimeString::from("HIGH"))
         );
+    }
+
+    #[tokio::test]
+    async fn gemini_outbound_requests_clamp_max_output_tokens_to_declared_capabilities() {
+        let caps = ModelCapabilities {
+            max_output_tokens: Some(8_192),
+            ..Default::default()
+        };
+        let mut oversized = base_req();
+        oversized.max_output_tokens = 128_000;
+        let built = build_gemini_request(&oversized, &caps, GeminiThinkingDialect::Level);
+        assert_eq!(built.config.max_output_tokens, 8_192);
+
+        let fake = fake_chunks(vec![chunk(
+            exact_json!({ "candidates": [{ "finishReason": "STOP" }] }),
+        )]);
+        let provider = GeminiProvider::new(GeminiProviderOptions {
+            client: Some(fake.clone()),
+            capabilities: Some(ModelCapabilities {
+                max_output_tokens: Some(65_536),
+                ..Default::default()
+            }),
+            capabilities_by_model: Some(HashMap::from([(
+                "gemini-narrow".into(),
+                ModelCapabilities {
+                    max_output_tokens: Some(8_192),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        });
+
+        let mut narrow_req = base_req();
+        narrow_req.model = "gemini-narrow".into();
+        narrow_req.max_output_tokens = 128_000;
+        collect(&provider, narrow_req).await;
+
+        let mut default_req = base_req();
+        default_req.max_output_tokens = 128_000;
+        collect(&provider, default_req).await;
+
+        let mut small_req = base_req();
+        small_req.max_output_tokens = 2_048;
+        collect(&provider, small_req).await;
+
+        let calls = fake.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[0].config.max_output_tokens, 8_192);
+        assert_eq!(calls[1].config.max_output_tokens, 65_536);
+        assert_eq!(calls[2].config.max_output_tokens, 2_048);
     }
 }

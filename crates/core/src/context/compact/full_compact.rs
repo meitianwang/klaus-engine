@@ -123,6 +123,10 @@ pub const AUTO_COMPACT_CIRCUIT_BREAKER_THRESHOLD: u32 = 3;
 /// single compaction attempt so an oversized prompt never loops unboundedly.
 pub const MAX_PROMPT_TOO_LONG_TRIM_ROUNDS: usize = 4;
 
+/// Default output ceiling for uncached and lean-fallback summary requests when
+/// the provider does not declare an explicit summary token budget.
+pub const DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS: u64 = 20_000;
+
 /// One immutable model binding owns each summary request and its cancellation.
 pub struct FullCompactor {
     call_model: Arc<CallModel>,
@@ -613,7 +617,7 @@ impl FullCompactor {
                     || (!has_tried_pruned_lean_fallback && rate_limited))
             {
                 using_cache_safe_fork = false;
-                if rate_limited {
+                if overflow || rate_limited {
                     has_tried_pruned_lean_fallback = true;
                 }
                 request = self.lean_fallback_summary_request(
@@ -621,7 +625,7 @@ impl FullCompactor {
                     config,
                     instructions,
                     overflow || rate_limited,
-                    rate_limited,
+                    overflow || rate_limited,
                 );
                 continue;
             }
@@ -949,7 +953,7 @@ impl FullCompactor {
             frozen_instructions: None,
             tool_inventory_events: Vec::new(),
             tool_choice: None,
-            max_output_tokens: self.max_output_tokens.unwrap_or(20_000),
+            max_output_tokens: DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS,
             task_budget: None,
             output_schema: None,
             web_search: None,
@@ -964,11 +968,21 @@ impl FullCompactor {
             thinking_context: None,
         });
         request.model = self.model.clone();
-        request.max_output_tokens = self
-            .summary_output_token_default()
-            .or(self.max_output_tokens)
-            .unwrap_or(request.max_output_tokens)
-            .min(config.model_max_output_tokens.unwrap_or(u64::MAX));
+        let model_ceiling = config.model_max_output_tokens.unwrap_or(u64::MAX);
+        request.max_output_tokens = match self.summary_output_token_default() {
+            Some(summary_default) => summary_default.min(model_ceiling),
+            None => {
+                let configured = match (self.max_output_tokens, config.max_output_tokens) {
+                    (Some(compactor_cap), Some(config_cap)) => compactor_cap.min(config_cap),
+                    (Some(compactor_cap), None) => compactor_cap,
+                    (None, Some(config_cap)) => config_cap,
+                    (None, None) => request.max_output_tokens,
+                };
+                configured
+                    .min(DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS)
+                    .min(model_ceiling)
+            }
+        };
         request
             .messages
             .retain(crate::context::instruction_policy::is_workspace_instruction_projection);
@@ -1822,9 +1836,10 @@ fn is_cache_safe_fork_rate_limited(result: &CompactionResult) -> bool {
 }
 
 /// Shrink an oversized summary-request copy after the full cache-preserving
-/// fork hit a rate limit: keep the most recent turns verbatim, cap older tool
-/// outputs to a compact head+tail slice, and drop replay-only thinking blocks
-/// when visible content or tool calls remain. Durable history is never mutated.
+/// fork overflowed the context window or hit a rate limit: keep the most
+/// recent turns verbatim, cap older tool outputs to a compact head+tail slice,
+/// and drop replay-only thinking blocks when visible content or tool calls
+/// remain. Durable history is never mutated.
 fn prune_aged_tool_outputs_for_lean_summary(messages: &mut [Message]) {
     const PRESERVED_RECENT_MESSAGES: usize = 6;
     const AGED_TOOL_OUTPUT_MAX_TOKENS: u64 = 500;
@@ -3147,5 +3162,254 @@ mod tests {
                     .as_ref()
                     .is_some_and(|msg| msg.contains("oldest-history trim rounds"))
         }));
+    }
+
+    #[tokio::test]
+    async fn uncached_and_lean_fallback_cap_default_summary_output_while_cache_safe_fork_keeps_turn_ceiling(
+    ) {
+        use crate::schemas::content::{OutputBlock, ToolUseBlock};
+        use crate::schemas::message::ToolResultMessage;
+        use crate::types::provider::{ProviderCapabilities, ProviderInfo, ToolSpec, ToolSpecKind};
+
+        struct LargeOutputProvider(ProviderInfo);
+        impl ModelProvider for LargeOutputProvider {
+            fn info(&self) -> &ProviderInfo {
+                &self.0
+            }
+            fn capabilities(&self, _model: &RuntimeString) -> ProviderCapabilities {
+                ProviderCapabilities {
+                    supports_image_detail_original: false,
+                    streaming: true,
+                    tools: true,
+                    thinking: true,
+                    structured_output: false,
+                    web_search: false,
+                    prompt_cache_control: true,
+                    context_window: 200_000,
+                    max_output_tokens: 128_000,
+                    native_pdf: false,
+                    vision: false,
+                    image_limits: None,
+                    max_media_blocks: None,
+                }
+            }
+            fn stream(
+                &self,
+                _req: ModelRequest,
+                _signal: AbortSignal,
+            ) -> crate::types::provider::ModelStream {
+                Box::pin(futures::stream::empty())
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::<ModelRequest>::new()));
+        let seen = captured.clone();
+        let compactor = create_full_compactor(FullCompactorOptions {
+            call_model: Box::new(move |request, _| {
+                let mut calls = seen.lock().unwrap();
+                calls.push(request);
+                if calls.len() == 1 {
+                    Box::pin(futures::stream::iter(vec![ModelStreamEvent::Error {
+                        error: ProviderError {
+                            kind: ProviderErrorKind::PromptTooLong,
+                            message: "prompt is too long".into(),
+                            status: Some(400),
+                            code: None,
+                            error_type: None,
+                            media_origins: None,
+                            media_repair_complete: false,
+                            credential_recovery: None,
+                            retry_after_ms: None,
+                            request_id: None,
+                        },
+                    }]))
+                } else {
+                    Box::pin(futures::stream::iter(vec![
+                        ModelStreamEvent::TextMessageCompleted {
+                            id: "ok".into(),
+                            phase: Some("final_answer".into()),
+                            text: "<summary>Recovered summary</summary>".into(),
+                        },
+                        stop(),
+                    ]))
+                }
+            }),
+            model: "large-output-model".into(),
+            max_output_tokens: Some(128_000),
+            uuid: Box::new(|| "summary-id".to_owned()),
+        });
+        compactor.bind_capabilities_provider(Arc::new(LargeOutputProvider(ProviderInfo {
+            name: "Large Output".into(),
+            base_url: None,
+            env_key: None,
+            default_model: "large-output-model".into(),
+        })));
+
+        let mut config = crate::schemas::config::default_config();
+        config.max_output_tokens = Some(128_000);
+        config.model_max_output_tokens = Some(128_000);
+
+        // Uncached summary requests cap at DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS (20_000)
+        // when the provider declares no summary-specific output default.
+        assert_eq!(
+            compactor
+                .summary_request(&[], &config, None)
+                .max_output_tokens,
+            DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS
+        );
+
+        // Model ceilings below 20_000 and smaller explicit caps are still honored.
+        let mut narrow_model_config = config.clone();
+        narrow_model_config.model_max_output_tokens = Some(8_192);
+        assert_eq!(
+            compactor
+                .summary_request(&[], &narrow_model_config, None)
+                .max_output_tokens,
+            8_192
+        );
+        let mut explicit_small_config = config.clone();
+        explicit_small_config.max_output_tokens = Some(4_096);
+        assert_eq!(
+            compactor
+                .summary_request(&[], &explicit_small_config, None)
+                .max_output_tokens,
+            4_096
+        );
+
+        // Build a history with an aged oversized tool result plus 6 recent turns so
+        // the overflow fallback exercises aged tool-output pruning on the request copy.
+        let oversized_tool_output: RuntimeString = "x".repeat(24_000).into();
+        let mut history = vec![
+            Message::User(UserMessage {
+                uuid: "u-0".into(),
+                content: vec![ContentBlock::Text(text_block("Inspect large log".into()))],
+                is_meta: None,
+                question_answer: None,
+            }),
+            Message::Assistant(AssistantMessage {
+                uuid: "a-0".into(),
+                content: vec![ContentBlock::ToolUse(ToolUseBlock {
+                    id: "call-0".into(),
+                    name: "read".into(),
+                    input: RuntimeJson::Object(Default::default()),
+                    tool_kind: None,
+                    thought_signature: None,
+                })],
+                usage: None,
+                model: "large-output-model".into(),
+            }),
+            Message::ToolResult(ToolResultMessage {
+                uuid: "tr-0".into(),
+                tool_use_id: "call-0".into(),
+                content: vec![OutputBlock::Text(text_block(oversized_tool_output.clone()))],
+                is_error: false,
+                skipped: false,
+                tool_kind: None,
+                native_tool_output: None,
+                output: None,
+                extra_user_blocks: None,
+            }),
+        ];
+        for idx in 1..=6 {
+            history.push(Message::User(UserMessage {
+                uuid: format!("u-{idx}").into(),
+                content: vec![ContentBlock::Text(text_block(
+                    format!("Recent note {idx}").into(),
+                ))],
+                is_meta: None,
+                question_answer: None,
+            }));
+        }
+        let original_history = history.clone();
+
+        let live_request = ModelRequest {
+            supports_image_detail_original: false,
+            model_verbosity: None,
+            reasoning_summary: crate::types::provider::ReasoningSummary::Auto,
+            model: "large-output-model".into(),
+            image_limits: None,
+            max_media_blocks: None,
+            system: vec![SystemPromptPart {
+                name: "base".into(),
+                text: "System instructions".into(),
+                cacheable: Some(true),
+                cache_scope: None,
+            }],
+            messages: history.clone(),
+            tools: vec![ToolSpec {
+                name: "read".into(),
+                description: "Read a file".into(),
+                input_schema: RuntimeJson::Object(Default::default()),
+                kind: ToolSpecKind::Function,
+                format: None,
+                namespace: None,
+            }],
+            native_deferred_tools: None,
+            deferred_tools: Vec::new(),
+            surfaced_deferred_names: Vec::new(),
+            wire_caps: None,
+            frozen_tools: None,
+            frozen_instructions: None,
+            tool_inventory_events: Vec::new(),
+            tool_choice: None,
+            max_output_tokens: 128_000,
+            task_budget: None,
+            output_schema: None,
+            web_search: None,
+            thinking: Some(ThinkingConfig::Enabled {
+                budget_tokens: Some(32_000),
+            }),
+            effort: None,
+            skip_cache_write: None,
+            cache_ttl: None,
+            cache_domain: None,
+            cache_key: Some("session-cache-1".into()),
+            context_management: None,
+            context_hints: None,
+            thinking_context: None,
+        };
+        let signal = AbortSignal::new();
+        compactor.prepare_request(&live_request, &signal);
+
+        let result = compactor
+            .threshold_compact(history.clone(), &config, None)
+            .await;
+        assert!(result.compacted);
+
+        // Durable caller history remains untouched.
+        assert_eq!(history, original_history);
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        // Stage 1 (cache-safe fork) keeps the turn's 128_000 ceiling and enabled thinking.
+        assert_eq!(requests[0].max_output_tokens, 128_000);
+        assert_eq!(
+            requests[0].thinking,
+            Some(ThinkingConfig::Enabled {
+                budget_tokens: Some(32_000),
+            })
+        );
+        // Stage 2 (overflow lean fallback) caps output at 20_000, disables thinking,
+        // and prunes the aged 24_000-char tool result in the summary copy.
+        assert_eq!(
+            requests[1].max_output_tokens,
+            DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS
+        );
+        assert_eq!(requests[1].thinking, Some(ThinkingConfig::Disabled));
+        let pruned_len = requests[1]
+            .messages
+            .iter()
+            .find_map(|msg| match msg {
+                Message::ToolResult(tr) if tr.uuid == "tr-0" => match tr.content.first() {
+                    Some(OutputBlock::Text(text)) => Some(text.text.try_to_utf8().unwrap().len()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("aged tool result retained in lean summary request");
+        assert!(
+            pruned_len < 4_000,
+            "aged tool result should be pruned on overflow fallback, got len={pruned_len}"
+        );
     }
 }
