@@ -1935,15 +1935,30 @@ impl Session {
                         None => None,
                     };
                     let mut records = Vec::with_capacity(3);
+                    let durable_history = this.history_snapshot();
+                    let durable_source_ids: std::collections::HashSet<RuntimeString> =
+                        durable_history
+                            .iter()
+                            .filter(|message| {
+                                !crate::engine::catalog_notification::is_catalog_notification(message)
+                                    && !crate::context::instruction_policy::is_workspace_instruction_projection(message)
+                                    && !crate::store::portable_history::is_known_ephemeral_source_id(
+                                        super::message_uuid(message),
+                                    )
+                            })
+                            .map(super::message_uuid)
+                            .cloned()
+                            .collect();
                     if !rec.retires_context {
                         // The query sees model history without host rendering
                         // records. Repair the complete transcript so those records
                         // and their ordering survive the durable checkpoint.
-                        rec.replacement_history = this.history_snapshot();
+                        rec.replacement_history = durable_history.clone();
                         rec.source_message_ids = rec
                             .replacement_history
                             .iter()
                             .map(super::message_uuid)
+                            .filter(|id| durable_source_ids.contains(*id))
                             .cloned()
                             .collect();
                         rec.replaced_range = (0, rec.source_message_ids.len());
@@ -1955,6 +1970,13 @@ impl Session {
                         crate::context::tokens::invalidate_context_usage(
                             &mut rec.replacement_history,
                         );
+                    } else if !durable_source_ids.is_empty() {
+                        // Exclude ephemeral request-only messages (setup context,
+                        // ordinary-turn goal reminders, wrap-up notices, catalog
+                        // notifications, planning context, synthetic tool receipts)
+                        // that are never persisted as rollout rows.
+                        rec.source_message_ids
+                            .retain(|id| durable_source_ids.contains(id));
                     }
                     // Whatever this compaction retires is spent for good: fold it into
                     // the padded countdown's base BEFORE the history is replaced, or the
@@ -1963,8 +1985,7 @@ impl Session {
                     if rec.retires_context {
                         let source: std::collections::HashSet<_> =
                             rec.source_message_ids.iter().collect();
-                        let retired_history: Vec<_> = this
-                            .history_snapshot()
+                        let retired_history: Vec<_> = durable_history
                             .into_iter()
                             .filter(|message| match message {
                                 Message::User(user) if user.question_answer.is_some() => {

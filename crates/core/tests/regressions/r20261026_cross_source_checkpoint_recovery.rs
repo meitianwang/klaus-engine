@@ -835,3 +835,131 @@ async fn a_fork_recovers_ancestor_raw_input_without_inheriting_later_parent_mess
     }
     fixture.shutdown().await;
 }
+
+#[tokio::test]
+async fn legacy_ephemeral_source_ids_in_rollout_recover_on_target_switch() {
+    let mut fixture = Fixture::new(false, TargetBehavior::Complete, ProviderErrorKind::Auth).await;
+    let id = fixture.session.id.try_to_utf8().unwrap();
+    fixture.session.shutdown_and_wait().await.unwrap();
+
+    // Simulate a legacy rollout whose Compacted watermark captured ephemeral
+    // non-rollout message IDs (synthetic tool receipt, deferred catalog notice,
+    // and an unprefixed in-memory meta reminder UUID).
+    let sessions = fixture._dir.path().join("sessions");
+    let rollout = std::fs::read_dir(&sessions)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .unwrap();
+    let original = std::fs::read_to_string(&rollout).unwrap();
+    let mut updated_lines = Vec::new();
+    let mut patched = false;
+    for line in original.lines() {
+        let mut parsed: serde_json::Value = serde_json::from_str(line).unwrap();
+        if parsed.get("kind").and_then(serde_json::Value::as_str) == Some("compacted") {
+            if let Some(ids) = parsed
+                .get_mut("sourceMessageIds")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                ids.push(json!(
+                    "assistant-call::missing-tool-receipt:call_legacy_aborted"
+                ));
+                ids.push(json!("deferred-catalog-09eb0d7b5d408d7a"));
+                ids.push(json!("f47fd581-f8a2-4f3d-908e-a94eba307a95"));
+                patched = true;
+            }
+            updated_lines.push(serde_json::to_string(&parsed).unwrap());
+        } else {
+            updated_lines.push(line.to_owned());
+        }
+    }
+    assert!(patched, "Fixture must have a compacted record to patch");
+    std::fs::write(&rollout, format!("{}\n", updated_lines.join("\n"))).unwrap();
+
+    let agent = Fixture::agent(
+        &fixture.process,
+        fixture._dir.path(),
+        false,
+        LARGE_WINDOW,
+        &fixture.calls,
+    );
+    fixture.session = agent
+        .resume_session(
+            fixture.store.clone(),
+            &id,
+            StartSessionOptions {
+                user_config_dir: Some(fixture._dir.path().to_string_lossy().into_owned().into()),
+                base_instructions: Some("Continue the durable evidence task.".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_success(&fixture.run().await);
+    fixture.assert_no_old_calls();
+    {
+        let requests = fixture.calls.target.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_original_order(&requests[0]);
+    }
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn compaction_excludes_non_rollout_ephemeral_ids_from_source_watermark() {
+    let dir = tempfile::tempdir().unwrap();
+    let process = RuntimeProcessContext::initialize(process_supervisor()).unwrap();
+    let calls = Calls::new(ProviderErrorKind::Auth, TargetBehavior::Complete);
+    let store = Arc::new(JsonlSessionStore::new(JsonlSessionStoreOptions {
+        dir: Some(dir.path().join("sessions").to_string_lossy().into_owned()),
+        archive_dir: None,
+    }));
+    let mut initial = raw_history_sized(false, false);
+    initial.push(message(json!({
+        "type": "user",
+        "uuid": "deferred-catalog-09eb0d7b5d408d7a",
+        "isMeta": true,
+        "content": [{
+            "type": "text",
+            "phase": "deferred-tool-catalog",
+            "text": "<system-reminder>Deferred tool catalog</system-reminder>"
+        }]
+    })));
+    let agent = Fixture::agent(&process, dir.path(), true, LARGE_WINDOW, &calls);
+    let session = agent
+        .open_session(
+            store.clone(),
+            StartSessionOptions {
+                initial_history: Some(initial),
+                user_config_dir: Some(dir.path().to_string_lossy().into_owned().into()),
+                base_instructions: Some("Continue the durable evidence task.".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let outcome = session.compact(None).await.unwrap();
+    assert!(outcome.compacted);
+    session.flush_rollout().await.unwrap();
+    let persisted = store
+        .read_thread(&session.id.try_to_utf8().unwrap())
+        .await
+        .unwrap();
+    let checkpoint = persisted
+        .raw_items
+        .iter()
+        .find_map(|item| match item {
+            RolloutItem::Compacted(item) => Some(item),
+            _ => None,
+        })
+        .expect("Session.compact must persist a source-aware replacement");
+    let ids = checkpoint.source_message_ids.as_ref().unwrap();
+    assert!(
+        !ids.iter()
+            .any(|id| id == "deferred-catalog-09eb0d7b5d408d7a"),
+        "Ephemeral catalog notifications must not be recorded in sourceMessageIds: {ids:?}"
+    );
+    assert!(ids.contains(&"tool-result-message".into()));
+    session.shutdown_and_wait().await.unwrap();
+    process.shutdown().await.unwrap();
+}

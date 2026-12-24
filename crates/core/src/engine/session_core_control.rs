@@ -1060,6 +1060,15 @@ impl Session {
         let accepted_summary = compaction_summary_of(&replacement);
         let source_ids = full_snapshot
             .iter()
+            .filter(|message| {
+                !crate::engine::catalog_notification::is_catalog_notification(message)
+                    && !crate::context::instruction_policy::is_workspace_instruction_projection(
+                        message,
+                    )
+                    && !crate::store::portable_history::is_known_ephemeral_source_id(
+                        super::message_uuid(message),
+                    )
+            })
             .map(|message| super::message_uuid(message).clone())
             .collect::<Vec<_>>();
         let message_turn = self.turn_index.lock_recover().message_turn.clone();

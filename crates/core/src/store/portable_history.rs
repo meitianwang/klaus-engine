@@ -118,6 +118,7 @@ impl Recovery<'_> {
         &self,
         boundary: &CompactBoundaryMessage,
     ) -> Result<Vec<Message>, RuntimeString> {
+        let mut best_legacy_fallback: Option<(usize, Vec<Message>)> = None;
         for snapshot in self.snapshots {
             for (index, item) in snapshot.iter().enumerate() {
                 let RolloutItem::Compacted(compacted) = item else {
@@ -149,16 +150,144 @@ impl Recovery<'_> {
                     .filter(|message| source.contains(message_uuid(message)))
                     .collect();
                 let found: HashSet<_> = selected.iter().map(message_uuid).cloned().collect();
-                if source.iter().all(|id| found.contains(id)) {
+                let missing_non_ephemeral: Vec<&RuntimeString> = source_ids
+                    .iter()
+                    .filter(|id| !found.contains(*id) && !is_known_ephemeral_source_id(id))
+                    .collect();
+                if missing_non_ephemeral.is_empty() && !selected.is_empty() {
                     return Ok(selected);
+                }
+                // Historical rollouts may contain a small number of unprefixed
+                // ephemeral request-only messages (such as setup context,
+                // ordinary-turn goal reminders, or wrap-up steering notices)
+                // that were never written as rollout rows. Keep the best
+                // structurally intact fallback in case no ancestor snapshot
+                // supplies an exact match.
+                if is_legacy_ephemeral_only_gap(
+                    &snapshot[..index],
+                    source_ids,
+                    &selected,
+                    &found,
+                    &missing_non_ephemeral,
+                ) {
+                    let missing_count = missing_non_ephemeral.len();
+                    let replace = match &best_legacy_fallback {
+                        None => true,
+                        Some((best_missing, best_selected)) => {
+                            missing_count < *best_missing
+                                || (missing_count == *best_missing
+                                    && selected.len() > best_selected.len())
+                        }
+                    };
+                    if replace {
+                        best_legacy_fallback = Some((missing_count, selected));
+                    }
                 }
                 // An inherited checkpoint may appear in a child's snapshot
                 // without its original prefix. Only a complete originating
                 // record in an ancestor can supply that missing evidence.
             }
         }
+        if let Some((_, selected)) = best_legacy_fallback {
+            return Ok(selected);
+        }
         Err("The native checkpoint's complete source messages are unavailable in the stored rollout history; its display summary cannot be used as portable context.".into())
     }
+}
+
+const MAX_LEGACY_EPHEMERAL_MISSING: usize = 4;
+
+/// Synthetic or request-only message IDs that are never written as standalone
+/// `RolloutItem::Message` records and therefore must not fail portable
+/// checkpoint recovery when absent from a rollout prefix.
+pub(crate) fn is_known_ephemeral_source_id(id: &RuntimeString) -> bool {
+    let Ok(text) = id.try_to_utf8() else {
+        return false;
+    };
+    text.contains("::aborted-tool-result:")
+        || text.contains("::missing-tool-receipt:")
+        || text.starts_with("deferred-catalog-")
+        || text.starts_with("planning-context-")
+        || text.starts_with("request-workspace-instructions-")
+}
+
+/// Checks whether a small set of missing source IDs in a historical rollout
+/// matches legacy unprefixed ephemeral request-only messages rather than a
+/// damaged or truncated rollout prefix.
+fn is_legacy_ephemeral_only_gap(
+    prefix: &[RolloutItem],
+    source_ids: &[RuntimeString],
+    selected: &[Message],
+    found: &HashSet<RuntimeString>,
+    missing: &[&RuntimeString],
+) -> bool {
+    if selected.is_empty() || missing.is_empty() || missing.len() > MAX_LEGACY_EPHEMERAL_MISSING {
+        return false;
+    }
+    if !missing.iter().all(|id| {
+        id.try_to_utf8()
+            .is_ok_and(|text| uuid::Uuid::parse_str(&text).is_ok())
+    }) {
+        return false;
+    }
+    let missing_set: HashSet<&RuntimeString> = missing.iter().copied().collect();
+    // A rolled-back or overwritten persisted message appeared in the rollout
+    // prefix; an ephemeral request-only message was never persisted.
+    for item in prefix {
+        match item {
+            RolloutItem::Message { message }
+                if missing_set.contains(message_uuid(message)) =>
+            {
+                return false;
+            }
+            RolloutItem::Compacted(compacted) => {
+                if let Some(history) = &compacted.replacement_history {
+                    if history
+                        .iter()
+                        .any(|message| missing_set.contains(message_uuid(message)))
+                    {
+                        return false;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // If a missing ID immediately precedes a ToolResult whose tool_use_id is
+    // absent from `selected`, that missing ID was a lost assistant tool-call
+    // turn rather than an ephemeral user meta notice.
+    let tool_use_ids: HashSet<&RuntimeString> = selected
+        .iter()
+        .filter_map(|message| match message {
+            Message::Assistant(assistant) => Some(assistant.content.iter()),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse(tool_use) => Some(&tool_use.id),
+            _ => None,
+        })
+        .collect();
+    let by_id: std::collections::HashMap<&RuntimeString, &Message> = selected
+        .iter()
+        .map(|message| (message_uuid(message), message))
+        .collect();
+    for (idx, id) in source_ids.iter().enumerate() {
+        if !missing_set.contains(id) {
+            continue;
+        }
+        if let Some(next_id) = source_ids[idx + 1..]
+            .iter()
+            .find(|candidate| found.contains(*candidate))
+        {
+            if let Some(Message::ToolResult(result)) = by_id.get(next_id) {
+                if !tool_use_ids.contains(&result.tool_use_id) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn message_uuid(message: &Message) -> &RuntimeString {
@@ -735,5 +864,139 @@ mod tests {
         });
         assert!(recover_portable_history(&[message], &[]).is_err());
         assert!(recover_portable_history(&[], &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn known_ephemeral_source_ids_do_not_block_checkpoint_recovery() {
+        let persisted = vec![user("u1"), assistant("a1"), user("u2")];
+        let boundary = native("native");
+        let source_ids = vec![
+            "request-workspace-instructions-0".into(),
+            "u1".into(),
+            "a1".into(),
+            "a1::missing-tool-receipt:call_1".into(),
+            "a1::aborted-tool-result:call_2".into(),
+            "deferred-catalog-09eb0d7b5d408d7a".into(),
+            "planning-context-plan1-1".into(),
+            "u2".into(),
+        ];
+        let snapshot = vec![
+            row(persisted[0].clone()),
+            row(persisted[1].clone()),
+            row(persisted[2].clone()),
+            RolloutItem::Compacted(CompactedItem {
+                summary: "Display label".into(),
+                replaced_range: (0, source_ids.len() as u64),
+                replacement_history: Some(vec![boundary]),
+                source_message_ids: Some(source_ids),
+                approval_parent_history: None,
+            }),
+        ];
+        assert_eq!(
+            recover_portable_history(&project_for_prompt(&snapshot), &[snapshot]).unwrap(),
+            persisted
+        );
+    }
+
+    #[test]
+    fn legacy_unprefixed_ephemeral_uuid_recovers_without_weakening_damage_guards() {
+        let u1 = user("6dfea50b-aba6-4c26-ab58-d84d0f545321");
+        let a1 = assistant("08ef1535-5134-4304-b863-672064228223");
+        let boundary = native("d7c9ce85-2b4f-4091-b4e9-1fe8374541fe");
+        let legacy_goal_reminder: RuntimeString = "f47fd581-f8a2-4f3d-908e-a94eba307a95".into();
+        let source_ids = vec![
+            "6dfea50b-aba6-4c26-ab58-d84d0f545321".into(),
+            legacy_goal_reminder.clone(),
+            "08ef1535-5134-4304-b863-672064228223".into(),
+        ];
+        let snapshot = vec![
+            row(u1.clone()),
+            row(a1.clone()),
+            RolloutItem::Compacted(CompactedItem {
+                summary: "Display label".into(),
+                replaced_range: (0, source_ids.len() as u64),
+                replacement_history: Some(vec![boundary.clone()]),
+                source_message_ids: Some(source_ids),
+                approval_parent_history: None,
+            }),
+        ];
+        assert_eq!(
+            recover_portable_history(&project_for_prompt(&snapshot), &[snapshot]).unwrap(),
+            vec![u1.clone(), a1.clone()]
+        );
+
+        // A missing assistant turn that orphans a following ToolResult must still fail.
+        let orphaned_result = Message::ToolResult(ToolResultMessage {
+            uuid: "11111111-1111-4111-8111-111111111111".into(),
+            tool_use_id: "call_lost".into(),
+            content: vec![OutputBlock::Text(text("result"))],
+            is_error: false,
+            skipped: false,
+            tool_kind: None,
+            native_tool_output: None,
+            output: None,
+            extra_user_blocks: None,
+        });
+        let damaged_tool_snapshot = vec![
+            row(u1.clone()),
+            row(orphaned_result),
+            RolloutItem::Compacted(CompactedItem {
+                summary: "Display label".into(),
+                replaced_range: (0, 3),
+                replacement_history: Some(vec![boundary.clone()]),
+                source_message_ids: Some(vec![
+                    "6dfea50b-aba6-4c26-ab58-d84d0f545321".into(),
+                    "22222222-2222-4222-8222-222222222222".into(),
+                    "11111111-1111-4111-8111-111111111111".into(),
+                ]),
+                approval_parent_history: None,
+            }),
+        ];
+        assert!(recover_portable_history(
+            &project_for_prompt(&damaged_tool_snapshot),
+            &[damaged_tool_snapshot]
+        )
+        .is_err());
+
+        // Bulk missing UUIDs beyond the ephemeral bound must still fail.
+        let bulk_missing_snapshot = vec![
+            row(u1),
+            RolloutItem::Compacted(CompactedItem {
+                summary: "Display label".into(),
+                replaced_range: (0, 6),
+                replacement_history: Some(vec![boundary.clone()]),
+                source_message_ids: Some(vec![
+                    "6dfea50b-aba6-4c26-ab58-d84d0f545321".into(),
+                    "33333333-3333-4333-8333-333333333331".into(),
+                    "33333333-3333-4333-8333-333333333332".into(),
+                    "33333333-3333-4333-8333-333333333333".into(),
+                    "33333333-3333-4333-8333-333333333334".into(),
+                    "33333333-3333-4333-8333-333333333335".into(),
+                ]),
+                approval_parent_history: None,
+            }),
+        ];
+        assert!(recover_portable_history(
+            &project_for_prompt(&bulk_missing_snapshot),
+            &[bulk_missing_snapshot]
+        )
+        .is_err());
+
+        // An ancestor snapshot with an exact match always beats a partial child.
+        let missing_real = user("44444444-4444-4444-8444-444444444444");
+        let parent_source = vec![a1.clone(), missing_real.clone()];
+        let parent = vec![
+            row(a1.clone()),
+            row(missing_real),
+            compact(&parent_source, vec![boundary.clone()]),
+        ];
+        let child = vec![
+            row(a1),
+            compact(&parent_source, vec![boundary]),
+        ];
+        assert_eq!(
+            recover_portable_history(&project_for_prompt(&child), &[child, parent]).unwrap(),
+            parent_source
+        );
     }
 }

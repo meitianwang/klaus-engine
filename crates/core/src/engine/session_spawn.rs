@@ -2431,7 +2431,7 @@ impl Session {
                 let file_state_c = child_file_state.clone();
                 let nested_loaded_c = child_nested_memory_loaded_paths.clone();
                 let nested_triggers_c = child_nested_memory_triggers.clone();
-                Box::new(move |rec: QueryCompactionRecord| {
+                Box::new(move |mut rec: QueryCompactionRecord| {
                     let transcript_c = transcript_c.clone();
                     let sub_rollout_c = sub_rollout_c.clone();
                     let file_state_c = file_state_c.clone();
@@ -2453,6 +2453,21 @@ impl Session {
                             nested_triggers_c.lock_recover().clear();
                         }
                         let mut transcript = transcript_c.lock_recover();
+                        let durable_ids: std::collections::HashSet<RuntimeString> = transcript
+                            .iter()
+                            .filter(|message| {
+                                !crate::engine::catalog_notification::is_catalog_notification(message)
+                                    && !crate::context::instruction_policy::is_workspace_instruction_projection(message)
+                                    && !crate::store::portable_history::is_known_ephemeral_source_id(
+                                        super::message_uuid(message),
+                                    )
+                            })
+                            .map(super::message_uuid)
+                            .cloned()
+                            .collect();
+                        if !durable_ids.is_empty() {
+                            rec.source_message_ids.retain(|id| durable_ids.contains(id));
+                        }
                         *transcript = rec.replacement_history.clone();
                         if let Some(admission) = admission {
                             let record = to_store_compaction(&rec);
