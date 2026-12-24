@@ -3971,6 +3971,13 @@ async fn run_turn_compact(
     if config.compaction_disabled || !config.auto_compaction {
         return Err("Automatic context compaction is disabled.".into());
     }
+    if matches!(
+        phase,
+        CompactionPhase::BeforeRequest | CompactionPhase::AfterTurn
+    ) && shared.deps().compactor.is_auto_circuit_breaker_open()
+    {
+        return Ok(());
+    }
     let mut instructions = None;
     if let Some(bus) = &shared.params.hook_bus {
         if bus.has(HookEvent::PreCompact) {
@@ -4100,6 +4107,14 @@ async fn finish_turn_compact(
     }
     let config = shared.config();
     if !result.compacted {
+        if matches!(
+            phase,
+            CompactionPhase::BeforeRequest | CompactionPhase::AfterTurn
+        ) && result.reason
+            == Some(crate::context::compact::CompactionNoopReason::CircuitBreakerOpen)
+        {
+            return Ok(());
+        }
         if result.diagnostics.iter().any(|item| {
             item.kind == crate::context::compact::outcome::CompactionDiagnosticKind::PromptTooLong
         }) {
@@ -4145,6 +4160,7 @@ async fn finish_turn_compact(
     if !result.has_new_checkpoint(&compactable) {
         return Err("reactive-compaction-no-progress".into());
     }
+    shared.deps().compactor.reset_auto_circuit_breaker();
     let replacement = match replacement_mode {
         CompactedReplacement::RefreshUserHistory => {
             let authoritative = shared
@@ -4461,7 +4477,7 @@ fn maybe_arm_compaction_precompute(
     cwd: &RuntimePath,
     thread_id: &RuntimeString,
 ) {
-    if !config.precompute_compaction {
+    if !config.precompute_compaction || shared.deps().compactor.is_auto_circuit_breaker_open() {
         return;
     }
     let Some(registry) = shared.params.precompute.as_ref() else {

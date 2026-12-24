@@ -6,7 +6,7 @@ use super::outcome::{
 };
 use crate::schemas::message::Message;
 use crate::types::abort::AbortSignal;
-use crate::types::errors::{ProviderError, ProviderErrorKind};
+use crate::types::errors::ProviderError;
 use rand::Rng;
 use std::future::Future;
 use std::time::Duration;
@@ -35,21 +35,7 @@ where
         if result.compacted || retry == max_retries.min(MAX_STREAM_MAX_RETRIES) {
             return result;
         }
-        let Some(delay) = result.diagnostics.iter().find_map(|diagnostic| {
-            if diagnostic.stage != CompactionDiagnosticStage::Summary
-                || matches!(
-                    diagnostic.kind,
-                    CompactionDiagnosticKind::PromptTooLong
-                        | CompactionDiagnosticKind::OutputTruncated
-                )
-            {
-                return None;
-            }
-            diagnostic.provider_error.as_ref().map_or_else(
-                || Some(backoff(retry + 1)),
-                |error| stream_retry_delay(error, retry + 1),
-            )
-        }) else {
+        let Some(delay) = retry_delay_for_result(&result, retry + 1) else {
             return result;
         };
         tokio::select! {
@@ -61,14 +47,42 @@ where
     unreachable!("The finite retry loop always returns")
 }
 
+/// Decide whether a failed compaction summary attempt should be retried.
+///
+/// Only genuine retryable transport or server errors (which carry a classified
+/// `provider_error`) qualify for stream-reconnect backoff. Semantic failures
+/// after a completed response (empty summary, refusal, zero-text tool stop,
+/// schema enforcement failure, or interruption) have no `provider_error` and
+/// must degrade or fail immediately after a single attempt.
+pub(crate) fn retry_delay_for_result(
+    result: &CompactionResult,
+    next_retry: u64,
+) -> Option<Duration> {
+    result.diagnostics.iter().find_map(|diagnostic| {
+        if diagnostic.stage != CompactionDiagnosticStage::Summary
+            || matches!(
+                diagnostic.kind,
+                CompactionDiagnosticKind::PromptTooLong
+                    | CompactionDiagnosticKind::OutputTruncated
+                    | CompactionDiagnosticKind::EmptyOutput
+            )
+        {
+            return None;
+        }
+        let error = diagnostic.provider_error.as_ref()?;
+        stream_retry_delay(error, next_retry)
+    })
+}
+
 /// Server retry advice replaces the local exponential delay, including an
-/// explicit zero. Context and usage failures require another recovery path.
+/// explicit zero. Only retryable transport and transient server errors retry;
+/// deterministic client, budget, quota, auth, or context-limit errors fail fast.
 pub(crate) fn stream_retry_delay(error: &ProviderError, retry: u64) -> Option<Duration> {
-    if error.kind == ProviderErrorKind::PromptTooLong
-        || error
-            .code
-            .as_ref()
-            .is_some_and(|code| code == "session_budget_exceeded" || code == "budget_exceeded")
+    if error
+        .code
+        .as_ref()
+        .is_some_and(|code| code == "session_budget_exceeded" || code == "budget_exceeded")
+        || !crate::provider::retry::is_retryable(error)
     {
         return None;
     }
@@ -104,6 +118,7 @@ fn failed(messages: &[Message], message: &str) -> CompactionResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::errors::ProviderErrorKind;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn error(kind: ProviderErrorKind, retry_after_ms: Option<u64>) -> ProviderError {
@@ -153,16 +168,37 @@ mod tests {
         );
         let immediate = error(ProviderErrorKind::Network, Some(0));
         assert_eq!(stream_retry_delay(&immediate, 5), Some(Duration::ZERO));
-        let full = error(ProviderErrorKind::PromptTooLong, Some(1));
-        assert_eq!(stream_retry_delay(&full, 1), None);
         for kind in [
-            ProviderErrorKind::Auth,
-            ProviderErrorKind::InvalidRequest,
-            ProviderErrorKind::Unknown,
+            ProviderErrorKind::Overloaded,
+            ProviderErrorKind::Timeout,
+            ProviderErrorKind::RateLimit,
+            ProviderErrorKind::Network,
         ] {
             assert_eq!(
                 stream_retry_delay(&error(kind, Some(1)), 1),
                 Some(Duration::from_millis(1))
+            );
+        }
+        let mut server_502 = error(ProviderErrorKind::Unknown, Some(1));
+        server_502.status = Some(502);
+        assert_eq!(
+            stream_retry_delay(&server_502, 1),
+            Some(Duration::from_millis(1))
+        );
+        for kind in [
+            ProviderErrorKind::PromptTooLong,
+            ProviderErrorKind::RequestTooLarge,
+            ProviderErrorKind::Auth,
+            ProviderErrorKind::InvalidRequest,
+            ProviderErrorKind::Quota,
+            ProviderErrorKind::Withheld,
+            ProviderErrorKind::MaxOutput,
+            ProviderErrorKind::Unknown,
+        ] {
+            assert_eq!(
+                stream_retry_delay(&error(kind, Some(1)), 1),
+                None,
+                "non-retryable provider error {kind:?} must fail fast"
             );
         }
     }
@@ -186,14 +222,79 @@ mod tests {
         let signal = AbortSignal::new();
         let result = run(&[], &signal, 2, || async {
             calls.fetch_add(1, Ordering::SeqCst);
-            failed(
-                &[],
-                "Summary stream ended without a complete text response.",
-            )
+            rejected(ProviderError {
+                kind: ProviderErrorKind::Network,
+                message: "The summary stream ended before completion.".into(),
+                status: None,
+                code: None,
+                error_type: None,
+                media_origins: None,
+                media_repair_complete: false,
+                credential_recovery: None,
+                retry_after_ms: Some(0),
+                request_id: None,
+            })
         })
         .await;
         assert!(!result.compacted);
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn semantic_failures_without_provider_error_never_retry() {
+        for (label, result_factory) in [
+            (
+                "empty-summary",
+                Box::new(|| CompactionResult {
+                    messages: Vec::new(),
+                    freed_tokens: 0,
+                    compacted: false,
+                    reason: Some(CompactionNoopReason::NoProgress),
+                    diagnostics: vec![CompactionDiagnostic::new(
+                        CompactionDiagnosticStage::Summary,
+                        CompactionDiagnosticKind::EmptyOutput,
+                        Some("The completed summary was empty.".into()),
+                    )],
+                }) as Box<dyn Fn() -> CompactionResult + Send + Sync>,
+            ),
+            (
+                "refusal",
+                Box::new(|| failed(&[], "The model refused the summary request.")),
+            ),
+            (
+                "zero-text-tool-use",
+                Box::new(|| {
+                    failed(
+                        &[],
+                        "The summary response stopped with a tool call and produced no usable text.",
+                    )
+                }),
+            ),
+            (
+                "schema-enforcement-failed",
+                Box::new(|| {
+                    failed(
+                        &[],
+                        "The summary response failed structured output schema enforcement.",
+                    )
+                }),
+            ),
+        ] {
+            let calls = AtomicU64::new(0);
+            let signal = AbortSignal::new();
+            let result = run(&[], &signal, DEFAULT_STREAM_MAX_RETRIES, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let out = result_factory();
+                async move { out }
+            })
+            .await;
+            assert!(!result.compacted, "{label}");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "{label} must fail after a single attempt without burning retries"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

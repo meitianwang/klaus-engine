@@ -935,6 +935,9 @@ impl Session {
         // The change is not host-published, so it clears any prior changeId.
         next.change_id = None;
         next.context_downshift = previous.downshift_to(&selected.config);
+        // Switching models clears any prior automatic-compaction circuit breaker
+        // tripped under the previous model.
+        next.deps.compactor.reset_auto_circuit_breaker();
         self.mode.set_pending_model(Some(model.clone()));
         if active {
             if let Some(turn) = turns.last() {

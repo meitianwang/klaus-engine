@@ -93,6 +93,14 @@ pub trait Compactor: Send + Sync {
         }
     }
 
+    /// Whether the session-scoped automatic-compaction circuit breaker is open.
+    fn is_auto_circuit_breaker_open(&self) -> bool {
+        false
+    }
+
+    /// Clear consecutive automatic-compaction failures and close the breaker.
+    fn reset_auto_circuit_breaker(&self) {}
+
     /// Bind an independent summary transport for the selected model.
     fn rebind_model(
         &self,

@@ -703,8 +703,12 @@ impl Compactor for RealCompactorBridge {
         provider: Arc<dyn ModelProvider>,
         config: &ResolvedConfig,
     ) -> Result<Arc<dyn Compactor>, String> {
-        self.rebind_summary(provider, config)?
-            .ok_or_else(|| "Cannot bind summary model".to_owned())
+        let transport = provider.clone();
+        let call_model: CallModel =
+            Box::new(move |request, signal| transport.stream(request, signal));
+        let compactor = self.0.rebind_model(call_model, config)?;
+        compactor.bind_native_provider(provider);
+        Ok(Arc::new(Self(compactor)))
     }
     fn bind_output_observer(
         &self,
@@ -728,6 +732,12 @@ impl Compactor for RealCompactorBridge {
     }
     fn bind_capabilities_provider(&self, provider: Arc<dyn ModelProvider>) {
         self.0.bind_capabilities_provider(provider);
+    }
+    fn is_auto_circuit_breaker_open(&self) -> bool {
+        self.0.is_auto_circuit_breaker_open()
+    }
+    fn reset_auto_circuit_breaker(&self) {
+        self.0.reset_auto_circuit_breaker();
     }
     fn reactive_enabled(&self) -> bool {
         self.0.reactive_enabled()

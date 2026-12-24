@@ -358,7 +358,7 @@ async fn repeated_context_rejections_trim_only_request_copies_and_reset_reconnec
         let phase = index / 6;
         if index % 6 < 5 {
             vec![error(ProviderErrorKind::Network, Some(0))]
-        } else if phase < 5 {
+        } else if phase < 4 {
             vec![error(ProviderErrorKind::PromptTooLong, None)]
         } else {
             success()
@@ -369,7 +369,7 @@ async fn repeated_context_rejections_trim_only_request_copies_and_reset_reconnec
         .await;
     assert!(
         result.compacted,
-        "five context rejections must not exhaust a three-attempt cap"
+        "four context rejections within the trim cap must not exhaust the reconnect budget"
     );
     summary_is_last(&result.messages);
     assert!(result
@@ -379,7 +379,7 @@ async fn repeated_context_rejections_trim_only_request_copies_and_reset_reconnec
     let seen = requests.lock().unwrap();
     assert_eq!(
         seen.len(),
-        36,
+        30,
         "each reduced request gets five reconnects of its own"
     );
     let expected = [
@@ -424,7 +424,6 @@ async fn repeated_context_rejections_trim_only_request_copies_and_reset_reconnec
             "latest-answer",
         ],
         vec!["third", "call-b", "result-b", "latest", "latest-answer"],
-        vec!["call-b", "result-b", "latest", "latest-answer"],
     ];
     for (phase, expected) in expected.iter().enumerate() {
         let request = &seen[phase * 6].1;
@@ -455,11 +454,11 @@ async fn five_configured_retries_follow_server_waits_before_a_complete_summary()
     let compactor = full(recording(&requests, |index, _| {
         if index < 5 {
             let kinds = [
-                ProviderErrorKind::Auth,
-                ProviderErrorKind::InvalidRequest,
-                ProviderErrorKind::RequestTooLarge,
-                ProviderErrorKind::Quota,
-                ProviderErrorKind::Unknown,
+                ProviderErrorKind::Network,
+                ProviderErrorKind::Overloaded,
+                ProviderErrorKind::Timeout,
+                ProviderErrorKind::Overloaded,
+                ProviderErrorKind::Network,
             ];
             vec![error(kinds[index], Some(1_250))]
         } else {

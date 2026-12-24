@@ -132,6 +132,14 @@ pub trait Compactor: Send + Sync {
         }
     }
 
+    /// Whether the session-scoped automatic-compaction circuit breaker is open.
+    fn is_auto_circuit_breaker_open(&self) -> bool {
+        false
+    }
+
+    /// Clear consecutive automatic-compaction failures and close the breaker.
+    fn reset_auto_circuit_breaker(&self) {}
+
     fn bind_output_observer(
         &self,
         _observer: Option<crate::context::compact::full_compact::CompactionOutputSink>,
@@ -271,6 +279,7 @@ impl Compactor for RealCompactor {
         let mut full = self.full.rebind_model(call_model, config);
         full.pin_summary_target(config);
         full.retain_session_memory_from(&self.full);
+        full.retain_auto_circuit_breaker_if_same_model(&self.full);
         Ok(Arc::new(Self {
             full: Arc::new(full),
         }))
@@ -281,7 +290,20 @@ impl Compactor for RealCompactor {
         call_model: CallModel,
         config: &ResolvedConfig,
     ) -> Result<Arc<dyn Compactor>, String> {
-        self.rebind_summary(call_model, config)
+        let mut full = self.full.rebind_model(call_model, config);
+        full.pin_summary_target(config);
+        full.retain_session_memory_from(&self.full);
+        Ok(Arc::new(Self {
+            full: Arc::new(full),
+        }))
+    }
+
+    fn is_auto_circuit_breaker_open(&self) -> bool {
+        self.full.auto_circuit_breaker_open()
+    }
+
+    fn reset_auto_circuit_breaker(&self) {
+        self.full.reset_auto_circuit_breaker();
     }
 
     fn bind_output_observer(&self, observer: Option<super::full_compact::CompactionOutputSink>) {
@@ -420,5 +442,149 @@ impl Compactor for RealCompactor {
         self.full
             .reactive_compact(messages, config, instructions)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schemas::content::{ContentBlock, TextBlock};
+    use crate::schemas::message::{Usage, UserMessage};
+    use crate::types::provider::{ModelStopReason, ModelStreamEvent};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    fn sample_messages() -> Vec<Message> {
+        vec![Message::User(UserMessage {
+            uuid: "u-1".into(),
+            content: vec![ContentBlock::Text(TextBlock {
+                text: "Continue work".into(),
+                citations: None,
+                harness_envelope: None,
+                message_id: None,
+                phase: None,
+            })],
+            is_meta: None,
+            question_answer: None,
+        })]
+    }
+
+    fn end_turn() -> ModelStreamEvent {
+        ModelStreamEvent::MessageStop {
+            stop_reason: ModelStopReason::EndTurn,
+            usage: Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+                total_tokens: None,
+            },
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn real_compactor_maybe_compact_and_post_turn_share_circuit_breaker_and_reset_on_manual_or_rebind(
+    ) {
+        let calls = Arc::new(AtomicU64::new(0));
+        let succeed = Arc::new(AtomicBool::new(false));
+        let seen = calls.clone();
+        let allow_success = succeed.clone();
+        let ids = AtomicU64::new(0);
+        let compactor = create_compactor(CompactorOptions {
+            call_model: Box::new(move |_, _| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                if allow_success.load(Ordering::SeqCst) {
+                    Box::pin(futures::stream::iter(vec![
+                        ModelStreamEvent::TextDelta {
+                            text: "Compacted summary".into(),
+                        },
+                        end_turn(),
+                    ]))
+                } else {
+                    Box::pin(futures::stream::iter(vec![ModelStreamEvent::MessageStop {
+                        stop_reason: ModelStopReason::Refusal,
+                        usage: Usage {
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            cache_read_input_tokens: 0,
+                            cache_creation_input_tokens: 0,
+                            total_tokens: None,
+                        },
+                    }]))
+                }
+            }),
+            model: "model-a".into(),
+            max_output_tokens: Some(2000),
+            uuid: Box::new(move || format!("id-{}", ids.fetch_add(1, Ordering::Relaxed))),
+        });
+
+        let mut config = crate::schemas::config::default_config();
+        config.auto_compaction = true;
+        let threshold_tokens = super::super::policy::preflight_threshold(&config) as u64 + 1_000;
+
+        // Mix maybe_compact and post_turn_compact across 3 consecutive failures.
+        let r1 = compactor
+            .maybe_compact(sample_messages(), threshold_tokens, &config, None)
+            .await;
+        assert!(!r1.compacted);
+        let r2 = compactor
+            .post_turn_compact(sample_messages(), &config, None)
+            .await;
+        assert!(!r2.compacted);
+        let r3 = compactor
+            .maybe_compact(sample_messages(), threshold_tokens, &config, None)
+            .await;
+        assert!(!r3.compacted);
+        assert!(compactor.is_auto_circuit_breaker_open());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // 4th automatic call short-circuits with zero provider calls.
+        let r4 = compactor
+            .maybe_compact(sample_messages(), threshold_tokens, &config, None)
+            .await;
+        assert!(!r4.compacted);
+        assert_eq!(r4.reason, Some(CompactionNoopReason::CircuitBreakerOpen));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Manual compact bypasses and resets the breaker.
+        succeed.store(true, Ordering::SeqCst);
+        let manual = compactor
+            .manual_compact(sample_messages(), &config, None)
+            .await;
+        assert!(manual.compacted);
+        assert!(!compactor.is_auto_circuit_breaker_open());
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+        // Trip again, then switch models via rebind_model -> breaker resets.
+        succeed.store(false, Ordering::SeqCst);
+        for _ in 0..3 {
+            let _ = compactor
+                .maybe_compact(sample_messages(), threshold_tokens, &config, None)
+                .await;
+        }
+        assert!(compactor.is_auto_circuit_breaker_open());
+        let mut next_config = config.clone();
+        next_config.model = "model-b".into();
+        let rebound_calls = Arc::new(AtomicU64::new(0));
+        let rebound_seen = rebound_calls.clone();
+        let rebound = compactor
+            .rebind_model(
+                Box::new(move |_, _| {
+                    rebound_seen.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(futures::stream::iter(vec![
+                        ModelStreamEvent::TextDelta {
+                            text: "New model summary".into(),
+                        },
+                        end_turn(),
+                    ]))
+                }),
+                &next_config,
+            )
+            .expect("rebind_model should succeed");
+        assert!(!rebound.is_auto_circuit_breaker_open());
+        let after_switch = rebound
+            .maybe_compact(sample_messages(), threshold_tokens, &next_config, None)
+            .await;
+        assert!(after_switch.compacted);
+        assert_eq!(rebound_calls.load(Ordering::SeqCst), 1);
     }
 }

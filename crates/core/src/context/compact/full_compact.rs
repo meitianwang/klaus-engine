@@ -114,6 +114,15 @@ impl std::fmt::Debug for FullCompactorOptions {
     }
 }
 
+/// Consecutive automatic compaction failures required before short-circuiting
+/// further automatic attempts until a compaction succeeds, manual `/compact`
+/// runs, or the session switches models.
+pub const AUTO_COMPACT_CIRCUIT_BREAKER_THRESHOLD: u32 = 3;
+
+/// Hard upper bound on `PromptTooLong` oldest-history trim rounds inside a
+/// single compaction attempt so an oversized prompt never loops unboundedly.
+pub const MAX_PROMPT_TOO_LONG_TRIM_ROUNDS: usize = 4;
+
 /// One immutable model binding owns each summary request and its cancellation.
 pub struct FullCompactor {
     call_model: Arc<CallModel>,
@@ -128,6 +137,7 @@ pub struct FullCompactor {
     output: Mutex<Option<CompactionOutputSink>>,
     session_memory: Mutex<Option<Arc<dyn SessionMemoryCompactProvider>>>,
     prefer_pruned_lean_summary: std::sync::atomic::AtomicBool,
+    consecutive_auto_failures: Arc<std::sync::atomic::AtomicU32>,
 }
 
 impl std::fmt::Debug for FullCompactor {
@@ -152,6 +162,7 @@ pub fn create_full_compactor(options: FullCompactorOptions) -> FullCompactor {
         output: Mutex::new(None),
         session_memory: Mutex::new(None),
         prefer_pruned_lean_summary: std::sync::atomic::AtomicBool::new(false),
+        consecutive_auto_failures: Arc::new(std::sync::atomic::AtomicU32::new(0)),
     }
 }
 
@@ -175,7 +186,45 @@ impl FullCompactor {
             output: Mutex::new(None),
             session_memory: Mutex::new(None),
             prefer_pruned_lean_summary: std::sync::atomic::AtomicBool::new(false),
+            consecutive_auto_failures: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         }
+    }
+
+    pub(super) fn retain_auto_circuit_breaker_if_same_model(&mut self, other: &Self) {
+        if self.model == other.model {
+            self.consecutive_auto_failures = other.consecutive_auto_failures.clone();
+        }
+    }
+
+    pub fn auto_circuit_breaker_open(&self) -> bool {
+        self.consecutive_auto_failures
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= AUTO_COMPACT_CIRCUIT_BREAKER_THRESHOLD
+    }
+
+    pub fn consecutive_auto_failures(&self) -> u32 {
+        self.consecutive_auto_failures
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn reset_auto_circuit_breaker(&self) {
+        self.consecutive_auto_failures
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn record_auto_compaction_outcome(&self, result: &CompactionResult, cancelled: bool) {
+        if result.compacted {
+            self.reset_auto_circuit_breaker();
+            return;
+        }
+        if cancelled || result.reason == Some(CompactionNoopReason::CompactorDisabled) {
+            return;
+        }
+        let _ = self.consecutive_auto_failures.fetch_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |count| Some(count.saturating_add(1)),
+        );
     }
 
     pub(super) fn retain_session_memory_from(&self, other: &Self) {
@@ -298,8 +347,18 @@ impl FullCompactor {
         config: &ResolvedConfig,
         instructions: Option<&RuntimeString>,
     ) -> CompactionResult {
-        self.compact(messages, config, instructions, true, true)
-            .await
+        if config.compaction_disabled {
+            return compactor_disabled(messages);
+        }
+        if self.auto_circuit_breaker_open() {
+            return circuit_breaker_open(messages);
+        }
+        let result = self
+            .compact(messages, config, instructions, true, true)
+            .await;
+        let cancelled = self.signal.lock().unwrap().is_cancelled();
+        self.record_auto_compaction_outcome(&result, cancelled);
+        result
     }
 
     pub async fn manual_compact(
@@ -308,6 +367,9 @@ impl FullCompactor {
         config: &ResolvedConfig,
         instructions: Option<&RuntimeString>,
     ) -> CompactionResult {
+        // Explicit user-triggered `/compact` always bypasses and resets the
+        // automatic-compaction circuit breaker.
+        self.reset_auto_circuit_breaker();
         self.compact(messages, config, instructions, true, false)
             .await
     }
@@ -328,8 +390,18 @@ impl FullCompactor {
         config: &ResolvedConfig,
         instructions: Option<&RuntimeString>,
     ) -> CompactionResult {
-        self.compact(messages, config, instructions, true, false)
-            .await
+        if config.compaction_disabled {
+            return compactor_disabled(messages);
+        }
+        if self.auto_circuit_breaker_open() {
+            return circuit_breaker_open(messages);
+        }
+        let result = self
+            .compact(messages, config, instructions, true, false)
+            .await;
+        let cancelled = self.signal.lock().unwrap().is_cancelled();
+        self.record_auto_compaction_outcome(&result, cancelled);
+        result
     }
 
     pub async fn partial_compact(
@@ -340,6 +412,7 @@ impl FullCompactor {
         config: &ResolvedConfig,
         instructions: Option<&RuntimeString>,
     ) -> CompactionResult {
+        self.reset_auto_circuit_breaker();
         if index >= messages.len() || selection_splits_tool_exchange(&messages, index) {
             return failed(
                 messages,
@@ -386,14 +459,31 @@ impl FullCompactor {
         allow_native: bool,
         require_summary: bool,
     ) -> CompactionResult {
-        if config.compaction_disabled {
-            return CompactionResult {
+        let result = self
+            .compact_inner(
                 messages,
-                compacted: false,
-                freed_tokens: 0,
-                reason: Some(CompactionNoopReason::CompactorDisabled),
-                diagnostics: Vec::new(),
-            };
+                config,
+                instructions,
+                allow_native,
+                require_summary,
+            )
+            .await;
+        if result.compacted {
+            self.reset_auto_circuit_breaker();
+        }
+        result
+    }
+
+    async fn compact_inner(
+        &self,
+        messages: Vec<Message>,
+        config: &ResolvedConfig,
+        instructions: Option<&RuntimeString>,
+        allow_native: bool,
+        require_summary: bool,
+    ) -> CompactionResult {
+        if config.compaction_disabled {
+            return compactor_disabled(messages);
         }
         let signal = self.signal.lock().unwrap().clone();
         let provider = self.provider.lock().unwrap().clone();
@@ -488,6 +578,7 @@ impl FullCompactor {
             self.initial_summary_request(&messages, config, instructions)
         };
         let mut has_tried_pruned_lean_fallback = prefer_pruned_lean;
+        let mut overflow_trim_rounds = 0usize;
         loop {
             if signal.is_cancelled() {
                 return failed(messages, "Context compaction was interrupted.", None);
@@ -537,7 +628,31 @@ impl FullCompactor {
             if (!allow_native && require_summary) || !overflow || request.messages.len() <= 1 {
                 return result;
             }
+            if overflow_trim_rounds >= MAX_PROMPT_TOO_LONG_TRIM_ROUNDS {
+                let mut result = result;
+                let provider_error = result
+                    .diagnostics
+                    .iter()
+                    .find_map(|diagnostic| diagnostic.provider_error.clone());
+                result.diagnostics.push(CompactionDiagnostic {
+                    stage: CompactionDiagnosticStage::Summary,
+                    kind: CompactionDiagnosticKind::PromptTooLong,
+                    message: Some(
+                        format!(
+                            "Context compaction still exceeded the prompt limit after {MAX_PROMPT_TOO_LONG_TRIM_ROUNDS} oldest-history trim rounds."
+                        )
+                        .into(),
+                    ),
+                    provider_error,
+                });
+                return result;
+            }
+            overflow_trim_rounds += 1;
+            let before_len = request.messages.len();
             trim_oldest_request_chunk(&mut request.messages);
+            if request.messages.len() >= before_len {
+                return result;
+            }
         }
     }
 
@@ -739,21 +854,7 @@ impl FullCompactor {
             {
                 return result;
             }
-            let Some(delay) = result.diagnostics.iter().find_map(|diagnostic| {
-                if diagnostic.stage != CompactionDiagnosticStage::Summary
-                    || matches!(
-                        diagnostic.kind,
-                        CompactionDiagnosticKind::PromptTooLong
-                            | CompactionDiagnosticKind::OutputTruncated
-                    )
-                {
-                    return None;
-                }
-                diagnostic.provider_error.as_ref().map_or_else(
-                    || Some(super::retry::backoff(retry + 1)),
-                    |error| super::retry::stream_retry_delay(error, retry + 1),
-                )
-            }) else {
+            let Some(delay) = super::retry::retry_delay_for_result(&result, retry + 1) else {
                 return result;
             };
             tokio::select! {
@@ -1137,7 +1238,12 @@ impl FullCompactor {
             );
         }
         if require_summary && !summary.has_text() {
-            return failed(original.to_vec(), "The completed summary was empty.", None);
+            return failed_with_kind(
+                original.to_vec(),
+                "The completed summary was empty.",
+                None,
+                CompactionDiagnosticKind::EmptyOutput,
+            );
         }
         let output = self.output.lock().unwrap().clone();
         if summary.completed_text_ids.is_empty() && !summary.text.is_empty() {
@@ -1496,6 +1602,26 @@ fn provider_error(kind: ProviderErrorKind, message: &str) -> ProviderError {
     }
 }
 
+fn compactor_disabled(messages: Vec<Message>) -> CompactionResult {
+    CompactionResult {
+        messages,
+        compacted: false,
+        freed_tokens: 0,
+        reason: Some(CompactionNoopReason::CompactorDisabled),
+        diagnostics: Vec::new(),
+    }
+}
+
+fn circuit_breaker_open(messages: Vec<Message>) -> CompactionResult {
+    CompactionResult {
+        messages,
+        compacted: false,
+        freed_tokens: 0,
+        reason: Some(CompactionNoopReason::CircuitBreakerOpen),
+        diagnostics: Vec::new(),
+    }
+}
+
 fn failed(messages: Vec<Message>, message: &str, error: Option<ProviderError>) -> CompactionResult {
     failed_with_kind(
         messages,
@@ -1677,10 +1803,12 @@ fn is_cache_safe_fork_structural_failure(result: &CompactionResult, overflow: bo
     }
     result.diagnostics.iter().any(|diagnostic| {
         diagnostic.provider_error.is_none()
-            && diagnostic.message.as_ref().is_some_and(|message| {
-                message.contains("stopped with a tool call")
-                    || message.contains("refused the summary request")
-            })
+            && (diagnostic.kind == CompactionDiagnosticKind::EmptyOutput
+                || diagnostic.message.as_ref().is_some_and(|message| {
+                    message.contains("stopped with a tool call")
+                        || message.contains("refused the summary request")
+                        || message.contains("failed structured output schema enforcement")
+                }))
     })
 }
 
@@ -2654,5 +2782,370 @@ mod tests {
             .iter()
             .any(|diag| diag.kind == CompactionDiagnosticKind::OutputTruncated));
         assert_eq!(captured.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn semantic_failures_never_burn_stream_retry_budget() {
+        for (label, events) in [
+            (
+                "empty-summary",
+                vec![
+                    ModelStreamEvent::TextMessageCompleted {
+                        id: "blank".into(),
+                        phase: None,
+                        text: "   \n\t ".into(),
+                    },
+                    stop_with_reason(ModelStopReason::EndTurn),
+                ],
+            ),
+            ("refusal", vec![stop_with_reason(ModelStopReason::Refusal)]),
+            (
+                "zero-text-tool-use",
+                vec![stop_with_reason(ModelStopReason::ToolUse)],
+            ),
+            (
+                "schema-enforcement-failed",
+                vec![stop_with_reason(ModelStopReason::SchemaEnforcementFailed)],
+            ),
+        ] {
+            let calls = Arc::new(AtomicU64::new(0));
+            let seen = calls.clone();
+            let reply = events.clone();
+            let ids = AtomicU64::new(0);
+            let compactor = create_full_compactor(FullCompactorOptions {
+                call_model: Box::new(move |_, _| {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(futures::stream::iter(reply.clone()))
+                }),
+                model: "model".into(),
+                max_output_tokens: Some(2000),
+                uuid: Box::new(move || format!("summary-{}", ids.fetch_add(1, Ordering::Relaxed))),
+            });
+            let mut config = crate::schemas::config::default_config();
+            config.compaction_stream_max_retries = super::super::retry::DEFAULT_STREAM_MAX_RETRIES;
+            let result = compactor.post_turn_compact(input(), &config, None).await;
+            assert!(!result.compacted, "{label}: {result:?}");
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "{label} must fail after 1 attempt even with default stream retry budget"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn semantic_failure_on_cache_safe_fork_degrades_once_without_retry_multiplication() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let seen = calls.clone();
+        let ids = AtomicU64::new(0);
+        let compactor = create_full_compactor(FullCompactorOptions {
+            call_model: Box::new(move |_, _| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Box::pin(futures::stream::iter(vec![stop_with_reason(
+                    ModelStopReason::Refusal,
+                )]))
+            }),
+            model: "model".into(),
+            max_output_tokens: Some(2000),
+            uuid: Box::new(move || format!("summary-{}", ids.fetch_add(1, Ordering::Relaxed))),
+        });
+
+        struct CacheCapProvider {
+            info: crate::types::provider::ProviderInfo,
+        }
+        impl ModelProvider for CacheCapProvider {
+            fn info(&self) -> &crate::types::provider::ProviderInfo {
+                &self.info
+            }
+            fn capabilities(
+                &self,
+                _: &RuntimeString,
+            ) -> crate::types::provider::ProviderCapabilities {
+                crate::types::provider::ProviderCapabilities {
+                    supports_image_detail_original: false,
+                    streaming: true,
+                    tools: true,
+                    thinking: true,
+                    structured_output: false,
+                    web_search: false,
+                    prompt_cache_control: true,
+                    context_window: 200_000,
+                    max_output_tokens: 32_000,
+                    native_pdf: false,
+                    vision: false,
+                    image_limits: None,
+                    max_media_blocks: None,
+                }
+            }
+            fn stream(
+                &self,
+                _: ModelRequest,
+                _: AbortSignal,
+            ) -> crate::types::provider::ModelStream {
+                Box::pin(futures::stream::empty())
+            }
+        }
+        compactor.bind_capabilities_provider(Arc::new(CacheCapProvider {
+            info: crate::types::provider::ProviderInfo {
+                name: "Cache Test".into(),
+                base_url: None,
+                env_key: None,
+                default_model: "model".into(),
+            },
+        }));
+        let live_request = ModelRequest {
+            supports_image_detail_original: false,
+            model_verbosity: None,
+            reasoning_summary: crate::types::provider::ReasoningSummary::Auto,
+            model: "model".into(),
+            image_limits: None,
+            max_media_blocks: None,
+            system: vec![crate::types::provider::SystemPromptPart {
+                name: "base".into(),
+                text: "Base prompt.".into(),
+                cacheable: Some(true),
+                cache_scope: None,
+            }],
+            messages: input(),
+            tools: vec![crate::types::provider::ToolSpec {
+                name: "read".into(),
+                description: "read".into(),
+                input_schema: crate::runtime_values::RuntimeJson::Object(Default::default()),
+                kind: crate::types::provider::ToolSpecKind::Function,
+                format: None,
+                namespace: None,
+            }],
+            native_deferred_tools: None,
+            deferred_tools: Vec::new(),
+            surfaced_deferred_names: Vec::new(),
+            wire_caps: None,
+            frozen_tools: None,
+            frozen_instructions: None,
+            tool_inventory_events: Vec::new(),
+            tool_choice: None,
+            max_output_tokens: 2000,
+            task_budget: None,
+            output_schema: None,
+            web_search: None,
+            thinking: Some(ThinkingConfig::Adaptive),
+            effort: None,
+            skip_cache_write: None,
+            cache_ttl: None,
+            cache_domain: None,
+            cache_key: Some("session-1".into()),
+            context_management: None,
+            context_hints: None,
+            thinking_context: None,
+        };
+        compactor.prepare_request(&live_request, &AbortSignal::new());
+
+        let mut config = crate::schemas::config::default_config();
+        config.compaction_stream_max_retries = super::super::retry::DEFAULT_STREAM_MAX_RETRIES;
+        let result = compactor.threshold_compact(input(), &config, None).await;
+        assert!(!result.compacted);
+        // 1 cache-safe fork attempt + 1 lean fallback attempt = 2 total (never 12).
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retryable_transport_errors_keep_configured_stream_retry_budget() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let seen = calls.clone();
+        let ids = AtomicU64::new(0);
+        let compactor = create_full_compactor(FullCompactorOptions {
+            call_model: Box::new(move |_, _| {
+                let attempt = seen.fetch_add(1, Ordering::SeqCst) + 1;
+                if attempt < 3 {
+                    Box::pin(futures::stream::iter(vec![ModelStreamEvent::Error {
+                        error: ProviderError {
+                            kind: ProviderErrorKind::Overloaded,
+                            message: "503 backend unavailable".into(),
+                            status: Some(503),
+                            code: None,
+                            error_type: None,
+                            media_origins: None,
+                            media_repair_complete: false,
+                            credential_recovery: None,
+                            retry_after_ms: Some(0),
+                            request_id: None,
+                        },
+                    }]))
+                } else {
+                    Box::pin(futures::stream::iter(vec![
+                        ModelStreamEvent::TextDelta {
+                            text: "Recovered summary".into(),
+                        },
+                        stop(),
+                    ]))
+                }
+            }),
+            model: "model".into(),
+            max_output_tokens: Some(2000),
+            uuid: Box::new(move || format!("summary-{}", ids.fetch_add(1, Ordering::Relaxed))),
+        });
+        let mut config = crate::schemas::config::default_config();
+        config.compaction_stream_max_retries = 3;
+        let result = compactor.post_turn_compact(input(), &config, None).await;
+        assert!(result.compacted, "{result:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn auto_compaction_circuit_breaker_opens_after_three_failures_and_resets() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let succeed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = calls.clone();
+        let allow_success = succeed.clone();
+        let ids = AtomicU64::new(0);
+        let compactor = create_full_compactor(FullCompactorOptions {
+            call_model: Box::new(move |_, _| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                if allow_success.load(Ordering::SeqCst) {
+                    Box::pin(futures::stream::iter(vec![
+                        ModelStreamEvent::TextDelta {
+                            text: "Checkpoint summary".into(),
+                        },
+                        stop(),
+                    ]))
+                } else {
+                    Box::pin(futures::stream::iter(vec![stop_with_reason(
+                        ModelStopReason::Refusal,
+                    )]))
+                }
+            }),
+            model: "model-a".into(),
+            max_output_tokens: Some(2000),
+            uuid: Box::new(move || format!("summary-{}", ids.fetch_add(1, Ordering::Relaxed))),
+        });
+        let mut config = crate::schemas::config::default_config();
+        config.compaction_stream_max_retries = 5;
+
+        // Three consecutive automatic failures trip the breaker.
+        for attempt in 1..=AUTO_COMPACT_CIRCUIT_BREAKER_THRESHOLD {
+            let result = compactor.post_turn_compact(input(), &config, None).await;
+            assert!(!result.compacted);
+            assert_eq!(result.reason, Some(CompactionNoopReason::NoProgress));
+            assert_eq!(compactor.consecutive_auto_failures(), attempt);
+        }
+        assert!(compactor.auto_circuit_breaker_open());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Fourth automatic attempt short-circuits with zero model calls.
+        let blocked_post = compactor.post_turn_compact(input(), &config, None).await;
+        assert!(!blocked_post.compacted);
+        assert_eq!(
+            blocked_post.reason,
+            Some(CompactionNoopReason::CircuitBreakerOpen)
+        );
+        let blocked_threshold = compactor.threshold_compact(input(), &config, None).await;
+        assert!(!blocked_threshold.compacted);
+        assert_eq!(
+            blocked_threshold.reason,
+            Some(CompactionNoopReason::CircuitBreakerOpen)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Manual `/compact` bypasses and resets the breaker even if it fails.
+        let manual_fail = compactor.manual_compact(input(), &config, None).await;
+        assert!(!manual_fail.compacted);
+        assert!(!compactor.auto_circuit_breaker_open());
+        assert_eq!(compactor.consecutive_auto_failures(), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+
+        // Two failures followed by a success resets the counter back to 0.
+        let _ = compactor.threshold_compact(input(), &config, None).await;
+        let _ = compactor.threshold_compact(input(), &config, None).await;
+        assert_eq!(compactor.consecutive_auto_failures(), 2);
+        succeed.store(true, Ordering::SeqCst);
+        let ok = compactor.post_turn_compact(input(), &config, None).await;
+        assert!(ok.compacted);
+        assert_eq!(compactor.consecutive_auto_failures(), 0);
+        assert!(!compactor.auto_circuit_breaker_open());
+
+        // Switching models via `rebind_model` starts with a closed breaker.
+        succeed.store(false, Ordering::SeqCst);
+        for _ in 0..AUTO_COMPACT_CIRCUIT_BREAKER_THRESHOLD {
+            let _ = compactor.threshold_compact(input(), &config, None).await;
+        }
+        assert!(compactor.auto_circuit_breaker_open());
+        let mut next_config = config.clone();
+        next_config.model = "model-b".into();
+        let rebound_calls = Arc::new(AtomicU64::new(0));
+        let rebound_seen = rebound_calls.clone();
+        let rebound = compactor.rebind_model(
+            Box::new(move |_, _| {
+                rebound_seen.fetch_add(1, Ordering::SeqCst);
+                Box::pin(futures::stream::iter(vec![
+                    ModelStreamEvent::TextDelta {
+                        text: "Rebound summary".into(),
+                    },
+                    stop(),
+                ]))
+            }),
+            &next_config,
+        );
+        assert!(!rebound.auto_circuit_breaker_open());
+        assert_eq!(rebound.consecutive_auto_failures(), 0);
+        let rebound_ok = rebound.post_turn_compact(input(), &next_config, None).await;
+        assert!(rebound_ok.compacted);
+        assert_eq!(rebound_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prompt_too_long_oldest_history_trim_stops_at_hard_round_cap() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let seen = calls.clone();
+        let ids = AtomicU64::new(0);
+        let compactor = create_full_compactor(FullCompactorOptions {
+            call_model: Box::new(move |_, _| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Box::pin(futures::stream::iter(vec![ModelStreamEvent::Error {
+                    error: ProviderError {
+                        kind: ProviderErrorKind::PromptTooLong,
+                        message: "prompt is too long".into(),
+                        status: Some(400),
+                        code: None,
+                        error_type: None,
+                        media_origins: None,
+                        media_repair_complete: false,
+                        credential_recovery: None,
+                        retry_after_ms: None,
+                        request_id: None,
+                    },
+                }]))
+            }),
+            model: "model".into(),
+            max_output_tokens: Some(2000),
+            uuid: Box::new(move || format!("summary-{}", ids.fetch_add(1, Ordering::Relaxed))),
+        });
+
+        // 20 user messages would previously trigger ~20 unbounded trim rounds.
+        let history: Vec<Message> = (0..20)
+            .map(|i| {
+                Message::User(UserMessage {
+                    uuid: format!("u-{i}").into(),
+                    content: vec![ContentBlock::Text(text_block(
+                        format!("Turn {i} payload").into(),
+                    ))],
+                    is_meta: None,
+                    question_answer: None,
+                })
+            })
+            .collect();
+        let config = crate::schemas::config::default_config();
+        let result = compactor.full_compact(history, &config, None, false).await;
+        assert!(!result.compacted);
+        // 1 initial attempt + MAX_PROMPT_TOO_LONG_TRIM_ROUNDS trimmed retries.
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            (MAX_PROMPT_TOO_LONG_TRIM_ROUNDS + 1) as u64
+        );
+        assert!(result.diagnostics.iter().any(|diag| {
+            diag.kind == CompactionDiagnosticKind::PromptTooLong
+                && diag
+                    .message
+                    .as_ref()
+                    .is_some_and(|msg| msg.contains("oldest-history trim rounds"))
+        }));
     }
 }
