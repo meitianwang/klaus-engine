@@ -840,14 +840,10 @@ impl Store {
         let locks = self.0.path.with_extension("locks");
         let name = format!("{:x}", Sha256::digest(t.as_bytes()));
         tokio::task::spawn_blocking(move || {
-            std::fs::create_dir_all(&locks).map_err(storage)?;
-            let mut o = std::fs::OpenOptions::new();
+            klaus_agent_core::fs::private_permissions::create_private_dir_all(&locks)
+                .map_err(storage)?;
+            let mut o = klaus_agent_core::fs::private_permissions::private_std_open_options();
             o.create(true).read(true).write(true).truncate(false);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                o.mode(0o600);
-            }
             let file = o.open(locks.join(name)).map_err(storage)?;
             fs2::FileExt::lock_exclusive(&file).map_err(storage)?;
             Ok(file)
@@ -858,13 +854,18 @@ impl Store {
     fn open_writer(&self) -> Result<Connection> {
         self.check_active()?;
         if let Some(p) = self.0.path.parent() {
-            std::fs::create_dir_all(p).map_err(storage)?;
+            klaus_agent_core::fs::private_permissions::create_private_dir_all(p)
+                .map_err(storage)?;
         }
         let previous_identity = if self.0.path.try_exists().map_err(storage)? {
             Some(self.file_identity()?)
         } else {
             None
         };
+        if previous_identity.is_none() {
+            klaus_agent_core::fs::private_permissions::prepare_private_sqlite_file(&self.0.path)
+                .map_err(storage)?;
+        }
         // SQLite must own every database descriptor. Closing an unmanaged
         // descriptor releases the process's locks held by other connections.
         let c = Connection::open(&self.0.path).map_err(storage)?;
@@ -883,6 +884,8 @@ impl Store {
         c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
             .map_err(storage)?;
         c.execute_batch(SCHEMA).map_err(storage)?;
+        klaus_agent_core::fs::private_permissions::tighten_sqlite_files(&self.0.path, true)
+            .map_err(storage)?;
         if self.file_identity()? != identity {
             return Err(storage("queue database changed while opening"));
         }

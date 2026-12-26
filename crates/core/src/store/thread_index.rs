@@ -153,7 +153,7 @@ impl TurnIndexDb {
         let db_path = std::path::PathBuf::from(path);
         if let Some(parent) = db_path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
+                crate::fs::private_permissions::create_private_dir_all(parent)?;
             }
         }
         let lock = Self::open_lock_file(&db_path)?;
@@ -176,7 +176,7 @@ impl TurnIndexDb {
     fn open_lock_file(db_path: &Path) -> io::Result<std::fs::File> {
         let mut lock_path = db_path.as_os_str().to_os_string();
         lock_path.push(".lock");
-        std::fs::OpenOptions::new()
+        crate::fs::private_permissions::private_std_open_options()
             .read(true)
             .write(true)
             .create(true)
@@ -205,6 +205,7 @@ impl TurnIndexDb {
                 }
             }
         }
+        let created = crate::fs::private_permissions::prepare_private_sqlite_file(db_path)?;
         let conn = Connection::open(db_path).map_err(sql_error)?;
         conn.busy_timeout(std::time::Duration::from_millis(3000))
             .map_err(sql_error)?;
@@ -261,6 +262,7 @@ impl TurnIndexDb {
                 "thread index header claims current schema without required tables",
             ));
         }
+        crate::fs::private_permissions::tighten_sqlite_files(db_path, created)?;
         let file_id = index_file_identity(db_path)?;
         Ok((conn, file_id))
     }

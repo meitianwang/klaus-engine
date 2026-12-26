@@ -2419,9 +2419,9 @@ fn output_path(dir: Option<&RuntimePath>, id: &RuntimeString) -> Option<std::pat
 
 fn create_output_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::fs::private_permissions::create_private_dir_all(parent)?;
     }
-    std::fs::OpenOptions::new()
+    crate::fs::private_permissions::private_std_open_options()
         .create(true)
         .truncate(true)
         .write(true)
@@ -3129,6 +3129,41 @@ mod tests {
         assert!(
             dead,
             "stubborn background process {stubborn_pid} ignoring SIGTERM must be reaped via SIGKILL"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_output_file_uses_private_unix_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("background-processes").join("sess-1");
+        let log_path = nested.join("shell-1.log");
+        let _file = create_output_file(&log_path).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(dir.path().join("background-processes"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&nested)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&log_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
         );
     }
 }

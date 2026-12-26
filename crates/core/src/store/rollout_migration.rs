@@ -10,7 +10,7 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1032,7 +1032,7 @@ fn sync_directory(path: &Path) -> io::Result<()> {
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         };
-        OpenOptions::new()
+        std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
@@ -1169,7 +1169,7 @@ fn apply_with_commit_guard(
     let directory = parent(path)?;
     let temporary_name = format!(".rollout-migration-{}.tmp", uuid::Uuid::new_v4());
     let temporary = Scratch(directory.join(&temporary_name));
-    let mut output = OpenOptions::new()
+    let mut output = crate::fs::private_permissions::private_std_open_options()
         .write(true)
         .create_new(true)
         .open(&temporary.0)?;
@@ -1240,7 +1240,7 @@ fn apply_with_commit_guard(
         ".rollout-migration-{}.journal",
         uuid::Uuid::new_v4()
     )));
-    let mut pending_file = OpenOptions::new()
+    let mut pending_file = crate::fs::private_permissions::private_std_open_options()
         .write(true)
         .create_new(true)
         .open(&journal_candidate.0)?;
@@ -1290,7 +1290,7 @@ pub fn apply(
         path,
         &format!(".migration-lock-{}", uuid::Uuid::new_v4()),
     ));
-    let mut stamped = OpenOptions::new()
+    let mut stamped = crate::fs::private_permissions::private_std_open_options()
         .write(true)
         .create_new(true)
         .open(&candidate.0)?;

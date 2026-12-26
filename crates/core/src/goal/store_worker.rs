@@ -78,7 +78,7 @@ impl Worker {
         self.sequence
     }
     fn connection(&mut self, root: &Path) -> io::Result<PathBuf> {
-        std::fs::create_dir_all(root)?;
+        crate::fs::private_permissions::create_private_dir_all(root)?;
         let canonical = std::fs::canonicalize(root)?;
         let mut reopen = false;
         let mut failure = None;

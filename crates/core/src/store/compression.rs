@@ -7,7 +7,7 @@ use crate::runtime_values::{
 use fs2::FileExt;
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
-use std::fs::{File, Metadata, OpenOptions};
+use std::fs::{File, Metadata};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -222,7 +222,11 @@ impl Drop for Lease {
     }
 }
 pub(crate) fn lease(path: PathBuf) -> io::Result<Option<Lease>> {
-    let file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+    let file = match crate::fs::private_permissions::private_std_open_options()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(None),
         Err(error) => return Err(error),
@@ -408,7 +412,7 @@ pub(crate) fn run(
     cancelled: &AtomicBool,
 ) -> io::Result<CompressionReport> {
     check(cancelled)?;
-    std::fs::create_dir_all(root)?;
+    crate::fs::private_permissions::create_private_dir_all(root)?;
     let Some(_singleflight) = maintenance_lock(root)? else {
         return Ok(CompressionReport {
             busy: true,
@@ -429,7 +433,7 @@ pub(crate) fn run(
         }
         std::fs::remove_file(&marker_path)?;
     }
-    let mut marker = OpenOptions::new()
+    let mut marker = crate::fs::private_permissions::private_std_open_options()
         .write(true)
         .create_new(true)
         .open(&marker_path)?;
@@ -470,8 +474,8 @@ pub(crate) fn run(
             }
             let (parent_id, parent_main) = parent_identity(root, &path);
             let locks = root.join(".lifecycle-locks");
-            std::fs::create_dir_all(&locks)?;
-            let lifecycle = OpenOptions::new()
+            crate::fs::private_permissions::create_private_dir_all(&locks)?;
+            let lifecycle = crate::fs::private_permissions::private_std_open_options()
                 .read(true)
                 .write(true)
                 .create(true)
@@ -574,8 +578,8 @@ pub(crate) struct MaintenanceLease {
     _file: File,
 }
 pub(crate) fn maintenance_lock(root: &Path) -> io::Result<Option<MaintenanceLease>> {
-    std::fs::create_dir_all(root)?;
-    let file = OpenOptions::new()
+    crate::fs::private_permissions::create_private_dir_all(root)?;
+    let file = crate::fs::private_permissions::private_std_open_options()
         .read(true)
         .write(true)
         .create(true)
@@ -615,4 +619,43 @@ pub(crate) async fn read_prefix(path: impl AsRef<Path>, limit: usize) -> io::Res
     })
     .await
     .map_err(io::Error::other)?
+}
+
+#[cfg(all(test, unix))]
+mod permission_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn compression_locks_and_root_use_private_unix_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sessions");
+        let _maintenance = maintenance_lock(&root).unwrap().unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&root)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(root.join(".rollout-maintenance.lock"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let lock_path = root.join("sample.jsonl.lock");
+        let _writer = lease(lock_path.clone()).unwrap().unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&lock_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
 }

@@ -35,8 +35,9 @@ impl ThreadMetadataDb {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
         {
-            std::fs::create_dir_all(parent)?;
+            crate::fs::private_permissions::create_private_dir_all(parent)?;
         }
+        let created = crate::fs::private_permissions::prepare_private_sqlite_file(path)?;
         let connection = Connection::open(path).map_err(sql_error)?;
         connection
             .busy_timeout(Duration::from_secs(5))
@@ -48,6 +49,7 @@ impl ThreadMetadataDb {
             .pragma_update(None, "synchronous", "FULL")
             .map_err(sql_error)?;
         connection.execute_batch(SCHEMA).map_err(sql_error)?;
+        crate::fs::private_permissions::tighten_sqlite_files(path, created)?;
         Ok(Self { connection })
     }
 

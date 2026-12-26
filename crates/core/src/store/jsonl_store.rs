@@ -301,12 +301,12 @@ impl JsonlSessionStore {
         thread_id: &str,
     ) -> io::Result<Option<LifecycleFileLock>> {
         let lock_root = join_path(&self.dir, ".lifecycle-locks");
-        tokio::fs::create_dir_all(&lock_root).await?;
+        crate::fs::private_permissions::create_private_dir_all_async(&lock_root).await?;
         let lock_path = join_path(
             &lock_root,
             &format!("{}.lock", sha256_hex(thread_id.as_bytes())),
         );
-        let file = tokio::fs::OpenOptions::new()
+        let file = crate::fs::private_permissions::private_tokio_open_options()
             .read(true)
             .write(true)
             .create(true)
@@ -525,13 +525,13 @@ impl JsonlSessionStore {
 
     async fn write_unarchive_intent(&self, intent: &UnarchiveIntent) -> io::Result<String> {
         let journal_root = self.unarchive_journal_root();
-        tokio::fs::create_dir_all(&journal_root).await?;
+        crate::fs::private_permissions::create_private_dir_all_async(&journal_root).await?;
         // Persist creation of the journal namespace before publishing a child
         // transaction directory into it.
         sync_directory(&self.dir).await?;
 
         let journal_dir = self.unarchive_journal_dir(&intent.thread_id);
-        tokio::fs::create_dir_all(&journal_dir).await?;
+        crate::fs::private_permissions::create_private_dir_all_async(&journal_dir).await?;
         sync_directory(&journal_root).await?;
 
         let intent_path = join_path(&journal_dir, UNARCHIVE_INTENT_FILE);
@@ -547,7 +547,7 @@ impl JsonlSessionStore {
                 format!("failed to encode unarchive intent: {error}"),
             )
         })?;
-        let mut file = tokio::fs::OpenOptions::new()
+        let mut file = crate::fs::private_permissions::private_tokio_open_options()
             .write(true)
             .create_new(true)
             .open(&temp_path)
@@ -563,7 +563,7 @@ impl JsonlSessionStore {
 
     async fn mark_unarchive_phase(&self, journal_dir: &str, marker: &str) -> io::Result<()> {
         let marker_path = join_path(journal_dir, marker);
-        match tokio::fs::OpenOptions::new()
+        match crate::fs::private_permissions::private_tokio_open_options()
             .write(true)
             .create_new(true)
             .open(&marker_path)
@@ -1013,7 +1013,7 @@ impl JsonlSessionStore {
         if self.dir_ensured.load(Ordering::SeqCst) {
             return Ok(());
         }
-        tokio::fs::create_dir_all(&self.dir).await?;
+        crate::fs::private_permissions::create_private_dir_all_async(&self.dir).await?;
         self.dir_ensured.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -2285,7 +2285,7 @@ impl SessionStore for JsonlSessionStore {
         ensure_inactive_children(&current).await?;
         current_entry.path = current.clone();
 
-        tokio::fs::create_dir_all(&self.archive_root).await?;
+        crate::fs::private_permissions::create_private_dir_all_async(&self.archive_root).await?;
         let file_name = base_name(&current).to_string();
         if already_archived {
             // Repair archives created by older builds that moved only the JSONL.
@@ -2504,7 +2504,9 @@ impl SessionStore for JsonlSessionStore {
             };
         }
 
-        if let Err(error) = tokio::fs::create_dir_all(&self.dir).await {
+        if let Err(error) =
+            crate::fs::private_permissions::create_private_dir_all_async(&self.dir).await
+        {
             self.index.lock().await.set(archived_entry);
             return persistence_failure(
                 thread_id,
@@ -2889,13 +2891,19 @@ impl SessionStore for JsonlSessionStore {
         rewritten.extend_from_slice(header.as_bytes());
         rewritten.push(b'\n');
         rewritten.extend_from_slice(rest_bytes);
-        tokio::fs::write(&temp, &rewritten).await?;
+        match tokio::fs::remove_file(&temp).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
         {
-            let flushed = tokio::fs::OpenOptions::new()
+            let mut temp_file = crate::fs::private_permissions::private_tokio_open_options()
                 .write(true)
+                .create_new(true)
                 .open(&temp)
                 .await?;
-            flushed.sync_all().await?;
+            temp_file.write_all(&rewritten).await?;
+            temp_file.sync_all().await?;
         }
         let source_data = session_data_dir(&current);
         let dest_data = session_data_dir(&dest);
@@ -2919,7 +2927,7 @@ impl SessionStore for JsonlSessionStore {
         }
         let moved_processes = if path_exists(&source_processes).await? {
             if let Some(parent) = Path::new(&dest_processes).parent() {
-                tokio::fs::create_dir_all(parent).await?;
+                crate::fs::private_permissions::create_private_dir_all_async(parent).await?;
             }
             tokio::fs::rename(&source_processes, &dest_processes).await?;
             true
@@ -3098,7 +3106,7 @@ impl SessionStore for JsonlSessionStore {
         let dir = sub_agent_dir(&parent);
         self.recover_pending_path(&agent_file_path(&dir, agent_id))
             .await?;
-        tokio::fs::create_dir_all(&dir).await?;
+        crate::fs::private_permissions::create_private_dir_all_async(&dir).await?;
         // Write the meta sidecar ONCE, at agent creation (create-exclusive): a
         // resume re-opens the same agentId and must NOT clobber the original
         // createdAt/agentType.
@@ -3106,7 +3114,7 @@ impl SessionStore for JsonlSessionStore {
             .expect("SubAgentMeta has an exact runtime encoding")
             .to_node_utf8();
         meta_line.push(b'\n');
-        match tokio::fs::OpenOptions::new()
+        match crate::fs::private_permissions::private_tokio_open_options()
             .write(true)
             .create_new(true)
             .open(agent_meta_path(&dir, agent_id))
@@ -3386,7 +3394,7 @@ async fn append_to_file(
 ) -> io::Result<()> {
     if handle.is_none() {
         *handle = Some(
-            tokio::fs::OpenOptions::new()
+            crate::fs::private_permissions::private_tokio_open_options()
                 .append(true)
                 .create(true)
                 .open(file)
@@ -4987,7 +4995,7 @@ fn publish_session_lock(lock_path: &str) -> io::Result<tokio::fs::File> {
     let candidate = SessionLockCandidate {
         path: candidate_path.clone(),
     };
-    let mut handle = std::fs::OpenOptions::new()
+    let mut handle = crate::fs::private_permissions::private_std_open_options()
         .write(true)
         .create_new(true)
         .open(&candidate_path)?;
@@ -5362,8 +5370,8 @@ fn migrate_store_rollouts(
         let result = (|| -> io::Result<RuntimeJson> {
             let (parent_id, parent_main) = compression::parent_identity(root, &original);
             let lock_root = root.join(".lifecycle-locks");
-            std::fs::create_dir_all(&lock_root)?;
-            let lifecycle = std::fs::OpenOptions::new()
+            crate::fs::private_permissions::create_private_dir_all(&lock_root)?;
+            let lifecycle = crate::fs::private_permissions::private_std_open_options()
                 .read(true)
                 .write(true)
                 .create(true)

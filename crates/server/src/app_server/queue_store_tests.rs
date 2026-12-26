@@ -1114,3 +1114,69 @@ fn poisoned_writer_retires_uncommitted_work_before_an_explicit_retry() {
         "a later explicit request opens a healthy writer"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn queue_store_creates_private_directories_locks_and_sqlite_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let nested = root.path().join("queue-data");
+    let db_path = nested.join("queue.sqlite3");
+    let store = Store::new(db_path.clone());
+
+    let _lock = store.lock("thread").await.unwrap();
+    let locks_dir = db_path.with_extension("locks");
+    assert_eq!(
+        std::fs::symlink_metadata(&locks_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    for entry in std::fs::read_dir(&locks_dir).unwrap() {
+        assert_eq!(
+            std::fs::symlink_metadata(entry.unwrap().path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    store.add(add_params("first")).unwrap();
+    let _open = store.open().unwrap();
+    assert_eq!(
+        std::fs::symlink_metadata(&nested)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&db_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = db_path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar = std::path::PathBuf::from(sidecar);
+        if sidecar.exists() {
+            assert_eq!(
+                std::fs::symlink_metadata(&sidecar)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+    }
+}

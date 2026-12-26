@@ -418,7 +418,7 @@ impl HeaderIndex {
             uuid::Uuid::new_v4()
         ));
         let result = async {
-            let mut file = tokio::fs::OpenOptions::new()
+            let mut file = crate::fs::private_permissions::private_tokio_open_options()
                 .write(true)
                 .create_new(true)
                 .open(&temporary)

@@ -354,8 +354,10 @@ fn validate_database(connection: &Connection, version: i64) -> io::Result<()> {
 }
 
 fn open_database(root: &Path) -> io::Result<Connection> {
-    std::fs::create_dir_all(root)?;
-    let mut connection = Connection::open(root.join("goals.sqlite3")).map_err(sql_error)?;
+    crate::fs::private_permissions::create_private_dir_all(root)?;
+    let db_path = root.join("goals.sqlite3");
+    let created = crate::fs::private_permissions::prepare_private_sqlite_file(&db_path)?;
+    let mut connection = Connection::open(&db_path).map_err(sql_error)?;
     connection
         .busy_timeout(Duration::from_secs(5))
         .map_err(sql_error)?;
@@ -373,6 +375,7 @@ fn open_database(root: &Path) -> io::Result<Connection> {
         .pragma_update(None, "synchronous", "FULL")
         .map_err(sql_error)?;
     if version == SCHEMA_VERSION {
+        crate::fs::private_permissions::tighten_sqlite_files(&db_path, created)?;
         return Ok(connection);
     }
     let transaction = connection
@@ -385,6 +388,7 @@ fn open_database(root: &Path) -> io::Result<Connection> {
     validate_database(&transaction, version)?;
     if version == SCHEMA_VERSION {
         transaction.commit().map_err(sql_error)?;
+        crate::fs::private_permissions::tighten_sqlite_files(&db_path, created)?;
         return Ok(connection);
     }
     transaction.execute_batch(SCHEMA).map_err(sql_error)?;
@@ -441,6 +445,7 @@ fn open_database(root: &Path) -> io::Result<Connection> {
         .pragma_update(None, "user_version", SCHEMA_VERSION)
         .map_err(sql_error)?;
     transaction.commit().map_err(sql_error)?;
+    crate::fs::private_permissions::tighten_sqlite_files(&db_path, created)?;
     Ok(connection)
 }
 

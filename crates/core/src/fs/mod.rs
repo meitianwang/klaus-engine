@@ -12,6 +12,7 @@ pub mod path_safety;
 pub mod paths;
 pub mod pdf;
 pub mod plan_files;
+pub mod private_permissions;
 pub mod quote_match;
 pub mod ripgrep;
 pub mod sensitive_paths;
