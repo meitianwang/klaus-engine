@@ -235,9 +235,7 @@ fn is_legacy_ephemeral_only_gap(
     // prefix; an ephemeral request-only message was never persisted.
     for item in prefix {
         match item {
-            RolloutItem::Message { message }
-                if missing_set.contains(message_uuid(message)) =>
-            {
+            RolloutItem::Message { message } if missing_set.contains(message_uuid(message)) => {
                 return false;
             }
             RolloutItem::Compacted(compacted) => {
@@ -990,10 +988,7 @@ mod tests {
             row(missing_real),
             compact(&parent_source, vec![boundary.clone()]),
         ];
-        let child = vec![
-            row(a1),
-            compact(&parent_source, vec![boundary]),
-        ];
+        let child = vec![row(a1), compact(&parent_source, vec![boundary])];
         assert_eq!(
             recover_portable_history(&project_for_prompt(&child), &[child, parent]).unwrap(),
             parent_source
