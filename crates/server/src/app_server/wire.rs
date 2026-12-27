@@ -1347,6 +1347,37 @@ pub struct EngineCompleteTextResult {
     pub model_id: String,
 }
 
+/// One inline image sent to standalone multimodal inference.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EngineCompleteMultimodalImage {
+    pub mime_type: String,
+    pub base64: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// A standalone multimodal request identifies a configured source, never credentials.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EngineCompleteMultimodalParams {
+    pub operation_id: String,
+    pub source: String,
+    pub model_id: String,
+    pub system: String,
+    pub prompt: String,
+    pub images: Vec<EngineCompleteMultimodalImage>,
+    pub max_output_tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EngineCompleteMultimodalResult {
+    pub text: String,
+    pub source: String,
+    pub model_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SubscriptionCancelTranscriptionParams {

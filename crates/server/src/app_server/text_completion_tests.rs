@@ -191,3 +191,63 @@ fn token_rotation_preserves_the_account_identity_but_account_replacement_does_no
     assert_eq!(account_identity(&old), account_identity(&rotated));
     assert_ne!(account_identity(&old), account_identity(&replaced));
 }
+
+fn multimodal_params() -> wire::EngineCompleteMultimodalParams {
+    serde_json::from_value(serde_json::json!({
+        "operationId": "vision-one",
+        "source": "custom",
+        "modelId": "fixture",
+        "system": "Locate the requested button.",
+        "prompt": "Find the Save button.",
+        "images": [
+            {
+                "mimeType": "image/jpeg",
+                "base64": "/9j/4AAQSkZJRgABAQAAAQABAAD/",
+                "detail": "low"
+            }
+        ],
+        "maxOutputTokens": 512
+    }))
+    .unwrap()
+}
+
+#[test]
+fn multimodal_validation_accepts_bounded_images_and_rejects_invalid_payloads() {
+    let blocks = validate_multimodal(&multimodal_params()).unwrap();
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].detail, Some(ImageDetail::Low));
+    assert_eq!(blocks[0].mime_type.try_to_utf8().unwrap(), "image/jpeg");
+
+    let mut two = multimodal_params();
+    two.images.push(wire::EngineCompleteMultimodalImage {
+        mime_type: "image/png".into(),
+        base64: "iVBORw0KGgo=".into(),
+        detail: Some("high".into()),
+    });
+    assert_eq!(validate_multimodal(&two).unwrap().len(), 2);
+
+    for mutate in 0..8 {
+        let mut p = multimodal_params();
+        match mutate {
+            0 => p.images.clear(),
+            1 => {
+                p.images.push(p.images[0].clone());
+                p.images.push(p.images[0].clone());
+            }
+            2 => p.images[0].mime_type = "image/svg+xml".into(),
+            3 => p.images[0].base64 = "not valid base64!".into(),
+            4 => p.images[0].base64 = String::new(),
+            5 => p.images[0].base64 = "A".repeat(MAX_IMAGE_BASE64_BYTES + 1),
+            6 => p.images[0].detail = Some("ultra".into()),
+            _ => p.max_output_tokens = 0,
+        }
+        assert_eq!(
+            validate_multimodal(&p).unwrap_err(),
+            "multimodal_completion_invalid_request"
+        );
+    }
+
+    let mut wire = serde_json::to_value(multimodal_params()).unwrap();
+    wire["auth"] = serde_json::json!({"apiKey":"forbidden"});
+    assert!(serde_json::from_value::<wire::EngineCompleteMultimodalParams>(wire).is_err());
+}

@@ -64,10 +64,20 @@ async fn client(base: &str) -> (TestClient, std::path::PathBuf) {
     let dir = std::env::temp_dir().join(format!("klaus-text-facade-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("config.toml");
-    std::fs::write(&path,format!("[modelProviders.fixture]\nname=\"Low\"\nprovider=\"openai\"\nmodel=\"fixture-low\"\nbaseUrl=\"{base}\"\nopenaiApi=\"chat\"\nmaxContextTokens=32768\n")).unwrap();
+    std::fs::write(
+        &path,
+        format!(
+            "[modelProviders.fixture]\nname=\"Low\"\nprovider=\"openai\"\nmodel=\"fixture-low\"\nbaseUrl=\"{base}\"\nopenaiApi=\"chat\"\nmaxContextTokens=32768\n[modelProviders.fixtureVision]\nname=\"Vision\"\nprovider=\"openai\"\nmodel=\"fixture-low\"\nbaseUrl=\"{base}\"\nopenaiApi=\"chat\"\nmaxContextTokens=32768\n[modelProviders.fixtureVision.capabilities]\nvision=true\n"
+        ),
+    )
+    .unwrap();
     let store: Arc<dyn CredentialStore> = Arc::new(InMemoryCredentialStore::new());
     store
         .set(&model_credential_key("fixture"), "sk-fixture")
+        .await
+        .unwrap();
+    store
+        .set(&model_credential_key("fixtureVision"), "sk-fixture")
         .await
         .unwrap();
     let create: CreateSession =
@@ -78,6 +88,27 @@ async fn client(base: &str) -> (TestClient, std::path::PathBuf) {
 }
 fn request(id: u64) -> Value {
     json!({"id":id,"method":"engine/completeText","params":{"operationId":"text-one","source":"custom","modelId":"fixture","system":"Return only text.","prompt":"First sentence. Final sentence.","maxOutputTokens":2048}})
+}
+
+fn multimodal_request(id: u64) -> Value {
+    // Valid 1x1 PNG image payload.
+    const ONE_BY_ONE_PNG: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    json!({
+        "id": id,
+        "method": "engine/completeMultimodal",
+        "params": {
+            "operationId": "vision-one",
+            "source": "custom",
+            "modelId": "fixtureVision",
+            "system": "Return JSON coordinates.",
+            "prompt": "Find the submit button.",
+            "images": [
+                {"mimeType": "image/png", "base64": ONE_BY_ONE_PNG, "detail": "low"}
+            ],
+            "maxOutputTokens": 512
+        }
+    })
 }
 
 #[tokio::test]
@@ -150,5 +181,87 @@ async fn named_text_facade_rejects_unknown_auth_fields_and_unavailable_models() 
         .unwrap()
         .contains("unavailable"));
     client.close().await;
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn named_multimodal_facade_delivers_image_blocks_without_creating_a_session() {
+    let (base, body, server) = endpoint(false).await;
+    let (mut client, dir) = client(&base).await;
+    client.send(multimodal_request(10)).await;
+    let (reply, _) = client.response_for(10).await;
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_eq!(
+        reply["result"],
+        json!({"text":"First sentence. Final sentence.","source":"custom","modelId":"fixtureVision"})
+    );
+    let body = body.await.unwrap();
+    assert_eq!(body["model"], "fixture-low");
+    assert_eq!(body["messages"][0]["role"], "system");
+    let user_parts = body["messages"][1]["content"]
+        .as_array()
+        .unwrap_or_else(|| panic!("user message must be multimodal array, got: {body}"));
+    assert!(user_parts.iter().any(|part| part["type"] == "image_url"
+        && part["image_url"]["url"]
+            .as_str()
+            .is_some_and(|url| url.starts_with("data:image/png;base64,"))));
+    assert!(body
+        .get("tools")
+        .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty)));
+    client.close().await;
+    server.await.unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn named_multimodal_cancellation_rejects_partial_text_and_validates_bounds() {
+    let (base, body, server) = endpoint(true).await;
+    let (mut client, dir) = client(&base).await;
+    let mut empty_images = multimodal_request(11);
+    empty_images["params"]["images"] = json!([]);
+    client.send(empty_images).await;
+    let (invalid_reply, _) = client.response_for(11).await;
+    assert_eq!(invalid_reply["error"]["code"], -32602);
+
+    let mut non_vision = multimodal_request(14);
+    non_vision["params"]["operationId"] = json!("vision-unsupported");
+    non_vision["params"]["modelId"] = json!("fixture");
+    client.send(non_vision).await;
+    let (non_vision_reply, _) = client.response_for(14).await;
+    assert_eq!(
+        non_vision_reply["error"]["message"],
+        "multimodal_completion_vision_unsupported"
+    );
+
+    client.send(multimodal_request(12)).await;
+    tokio::select! {
+        body = body => { body.unwrap(); }
+        reply = client.response_for(12) => panic!("provider was not reached: {:?}", reply.0),
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("provider was not reached in time"),
+    }
+    client
+        .send(json!({
+            "id": 13,
+            "method": "engine/cancelMultimodalCompletion",
+            "params": {"operationId": "vision-one"}
+        }))
+        .await;
+    let (cancel_reply, others) = client.response_for(13).await;
+    assert_eq!(cancel_reply["result"]["cancelled"], true);
+    let terminal = if let Some(found) = others.into_iter().find(|entry| entry["id"] == 12) {
+        found
+    } else {
+        client.response_for(12).await.0
+    };
+    assert!(terminal.get("result").is_none(), "{terminal}");
+    assert!(terminal["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("cancelled"));
+    client.close().await;
+    tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .unwrap()
+        .unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }

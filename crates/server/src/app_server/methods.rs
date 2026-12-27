@@ -141,6 +141,7 @@ typed_results! {
     wire::SessionPredictionResult,
     wire::SubscriptionTranscriptResult,
     wire::EngineCompleteTextResult,
+    wire::EngineCompleteMultimodalResult,
     wire::SubscriptionCancelTranscriptionResult,
     wire::RealtimeCapabilitiesResult,
     wire::RealtimeStartResult,
@@ -208,6 +209,9 @@ facade_methods! {
     /// Bounded plain-text inference through the same source resolver as sessions.
     EngineCompleteText => "engine/completeText" (wire::EngineCompleteTextParams) -> wire::EngineCompleteTextResult;
     EngineCancelTextCompletion => "engine/cancelTextCompletion" (wire::SubscriptionCancelTranscriptionParams) -> wire::SubscriptionCancelTranscriptionResult;
+    /// Bounded multimodal inference (prompt + inline images) through the same source resolver as sessions.
+    EngineCompleteMultimodal => "engine/completeMultimodal" (wire::EngineCompleteMultimodalParams) -> wire::EngineCompleteMultimodalResult;
+    EngineCancelMultimodalCompletion => "engine/cancelMultimodalCompletion" (wire::SubscriptionCancelTranscriptionParams) -> wire::SubscriptionCancelTranscriptionResult;
 
     /// Session lifecycle.
     SessionStart => "session/start" (wire::SessionStartParams) -> wire::SessionStartResult;

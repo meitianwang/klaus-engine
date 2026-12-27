@@ -4665,7 +4665,10 @@ async fn handle_request(state: Arc<AppServerState>, id: Value, method: String, p
                 .send(wire::response(&id, serde_json::to_value(result).unwrap()))
                 .await;
         }
-        "engine/completeText" | "engine/cancelTextCompletion" => {
+        "engine/completeText"
+        | "engine/cancelTextCompletion"
+        | "engine/completeMultimodal"
+        | "engine/cancelMultimodalCompletion" => {
             let params = scalar_params!();
             text_completion::dispatch(state.clone(), id, &method, params).await
         }

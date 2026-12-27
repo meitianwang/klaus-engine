@@ -109,6 +109,8 @@ const COVERAGE: &[(&str, Reach)] = &[
     ("Initialize", Reach::Called),
     ("EngineCompleteText", Reach::Withheld("Interactive hosts use bounded standalone text inference for dictation refinement and correction learning.")),
     ("EngineCancelTextCompletion", Reach::Withheld("Interactive hosts own cancellation of their standalone text inference.")),
+    ("EngineCompleteMultimodal", Reach::Withheld("Interactive hosts use bounded standalone multimodal inference for fast visual target screening.")),
+    ("EngineCancelMultimodalCompletion", Reach::Withheld("Interactive hosts own cancellation of their standalone multimodal inference.")),
     ("EngineMigrateRollouts", Reach::Called),
     ("EngineCompressRollouts", Reach::Called),
     ("SessionStart", Reach::Called),
