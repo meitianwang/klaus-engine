@@ -303,6 +303,18 @@ pub(crate) fn project_request_media(
             .get_or_insert_with(Default::default)
             .media_trimmed = true;
     }
+    let chunked = crate::context::images::project_chunked_tail_image_budget(
+        &request.messages,
+        crate::context::images::DEFAULT_TAIL_IMAGE_KEEP_TOKENS,
+        crate::context::images::DEFAULT_TAIL_IMAGE_CHUNK_EVICT_TOKENS,
+    );
+    if let std::borrow::Cow::Owned(projected) = chunked {
+        request.messages = projected;
+        request
+            .wire_caps
+            .get_or_insert_with(Default::default)
+            .media_trimmed = true;
+    }
     Ok(())
 }
 
@@ -2824,5 +2836,107 @@ pub(super) async fn error_result(
         native_tool_output: None,
         output: None,
         extra_user_blocks: None,
+    }
+}
+
+#[cfg(test)]
+mod project_request_media_tests {
+    use super::project_request_media;
+    use crate::context::images::total_image_tokens;
+    use crate::schemas::content::{ImageBlock, OutputBlock};
+    use crate::schemas::message::{Message, ToolResultMessage};
+    use crate::types::provider::{ModelRequest, ReasoningSummary};
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use base64::Engine as _;
+
+    fn stub_png_block(width: u32, height: u32) -> ImageBlock {
+        use image::ImageEncoder as _;
+        let pixels = vec![0u8; (width * height * 3) as usize];
+        let mut bytes = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bytes)
+            .write_image(&pixels, width, height, image::ExtendedColorType::Rgb8)
+            .expect("encode test png");
+        ImageBlock {
+            mime_type: "image/png".into(),
+            base64: BASE64_STANDARD.encode(&bytes).into(),
+            detail: None,
+            source_path: None,
+        }
+    }
+
+    fn tool_image_message(id: &str, width: u32, height: u32) -> Message {
+        Message::ToolResult(ToolResultMessage {
+            uuid: id.into(),
+            tool_use_id: format!("call-{id}").into(),
+            content: vec![OutputBlock::Image(stub_png_block(width, height))],
+            is_error: false,
+            skipped: false,
+            tool_kind: None,
+            native_tool_output: None,
+            output: None,
+            extra_user_blocks: None,
+        })
+    }
+
+    fn bare_request(messages: Vec<Message>) -> ModelRequest {
+        ModelRequest {
+            supports_image_detail_original: false,
+            model: "test-model".into(),
+            image_limits: None,
+            max_media_blocks: None,
+            system: Vec::new(),
+            messages,
+            tools: Vec::new(),
+            native_deferred_tools: None,
+            wire_caps: None,
+            frozen_tools: None,
+            tool_inventory_events: Vec::new(),
+            frozen_instructions: None,
+            deferred_tools: Vec::new(),
+            surfaced_deferred_names: Vec::new(),
+            tool_choice: None,
+            max_output_tokens: 4096,
+            task_budget: None,
+            output_schema: None,
+            web_search: None,
+            thinking: None,
+            effort: None,
+            model_verbosity: None,
+            reasoning_summary: ReasoningSummary::Auto,
+            skip_cache_write: None,
+            cache_ttl: None,
+            cache_key: None,
+            cache_domain: None,
+            context_management: None,
+            context_hints: None,
+            thinking_context: None,
+        }
+    }
+
+    #[test]
+    fn project_request_media_hot_path_applies_chunked_tail_image_budget() {
+        // 17 images of 1500x1500 (3000 tokens each = 51000 > 48000 default high watermark).
+        let messages: Vec<Message> = (1..=17)
+            .map(|i| tool_image_message(&format!("hot-{i}"), 1500, 1500))
+            .collect();
+        let mut req17 = bare_request(messages.clone());
+        project_request_media(&mut req17).unwrap();
+        assert!(req17.wire_caps.as_ref().is_some_and(|c| c.media_trimmed));
+        assert_eq!(
+            total_image_tokens(&req17.messages),
+            27_000,
+            "one 24000-token chunk (8 images) should be evicted from 51000 down to 27000"
+        );
+
+        // Turn 18 (54000 tokens) keeps byte-identical prefix across messages 0..17!
+        let mut messages18 = messages;
+        messages18.push(tool_image_message("hot-18", 1500, 1500));
+        let mut req18 = bare_request(messages18);
+        project_request_media(&mut req18).unwrap();
+        assert_eq!(
+            req18.messages[..17],
+            req17.messages[..17],
+            "hot path must preserve byte-identical prefix between chunk boundaries"
+        );
     }
 }
