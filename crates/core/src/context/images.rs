@@ -9,11 +9,19 @@
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
 use image::GenericImageView as _;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::runtime_values::RuntimeString;
 use crate::schemas::content::{ContentBlock, ImageBlock, OutputBlock, TextBlock};
 use crate::schemas::message::{Message, ToolResultMessage, UserMessage};
+
+/// Default low-watermark image token budget retained after a chunked eviction.
+pub const DEFAULT_TAIL_IMAGE_KEEP_TOKENS: u64 = 24_000;
+/// Default chunk hysteresis added above the low watermark before triggering a
+/// batch eviction of the oldest images so intermediate turns keep a byte-stable
+/// prompt prefix for provider prefix caching.
+pub const DEFAULT_TAIL_IMAGE_CHUNK_EVICT_TOKENS: u64 = 24_000;
 
 /// Default maximum for each encoded pixel axis.
 pub const IMAGE_MAX_DIMENSION: u32 = 2000;
@@ -877,6 +885,322 @@ fn charge_image(image: ImageBlock, budget_tokens: u64, spent: &mut u64) -> Conte
     ))))
 }
 
+/// Deterministic, cache-stable placeholder for an image evicted by the chunked
+/// tail image budget. Depends only on the evicted image's own estimated token
+/// cost (no timestamps or remaining-budget numbers) so subsequent turns keep
+/// an identical prefix.
+fn chunked_eviction_marker(cost: u64) -> TextBlock {
+    plain_marker(RuntimeString::from_utf8(&format!(
+        "[image omitted from retained history: ~{cost} tokens]"
+    )))
+}
+
+fn content_block_image_tokens(block: &ContentBlock) -> u64 {
+    match block {
+        ContentBlock::Image(image) => estimate_image_tokens(image),
+        ContentBlock::ToolResult(result) => result
+            .content
+            .iter()
+            .filter_map(|item| match item {
+                OutputBlock::Image(image) => Some(estimate_image_tokens(image)),
+                _ => None,
+            })
+            .fold(0u64, u64::saturating_add),
+        _ => 0,
+    }
+}
+
+/// Estimate the aggregate image token cost carried by a message slice.
+pub fn total_image_tokens(messages: &[Message]) -> u64 {
+    let mut total = 0u64;
+    for message in messages {
+        match message {
+            Message::User(user) => {
+                for block in &user.content {
+                    total = total.saturating_add(content_block_image_tokens(block));
+                }
+            }
+            Message::ToolResult(result) => {
+                for block in &result.content {
+                    if let OutputBlock::Image(image) = block {
+                        total = total.saturating_add(estimate_image_tokens(image));
+                    }
+                }
+                if let Some(extra) = &result.extra_user_blocks {
+                    for block in extra {
+                        total = total.saturating_add(content_block_image_tokens(block));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
+/// Summary statistics returned alongside [`apply_chunked_tail_image_budget_with_outcome`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChunkedImageBudgetOutcome {
+    pub messages: Vec<Message>,
+    pub evicted_images: usize,
+    pub freed_tokens: u64,
+    pub remaining_tokens: u64,
+}
+
+fn charge_chunked_newest_first(
+    image: ImageBlock,
+    keep_recent_tokens: u64,
+    spent: &mut u64,
+    evicted_images: &mut usize,
+    freed_tokens: &mut u64,
+) -> ContentBlock {
+    let cost = estimate_image_tokens(&image);
+    if spent.saturating_add(cost) <= keep_recent_tokens {
+        *spent = spent.saturating_add(cost);
+        return ContentBlock::Image(image);
+    }
+    *evicted_images += 1;
+    *freed_tokens = freed_tokens.saturating_add(cost);
+    ContentBlock::Text(chunked_eviction_marker(cost))
+}
+
+fn replace_output_blocks_newest_first(
+    blocks: Vec<OutputBlock>,
+    keep_recent_tokens: u64,
+    spent: &mut u64,
+    evicted_images: &mut usize,
+    freed_tokens: &mut u64,
+) -> Vec<OutputBlock> {
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks.into_iter().rev() {
+        out.push(match block {
+            OutputBlock::Image(image) => match charge_chunked_newest_first(
+                image,
+                keep_recent_tokens,
+                spent,
+                evicted_images,
+                freed_tokens,
+            ) {
+                ContentBlock::Image(kept) => OutputBlock::Image(kept),
+                ContentBlock::Text(marker) => OutputBlock::Text(marker),
+                _ => unreachable!("charge_chunked_newest_first only yields image or text"),
+            },
+            other => other,
+        });
+    }
+    out.reverse();
+    out
+}
+
+fn replace_content_blocks_newest_first(
+    blocks: Vec<ContentBlock>,
+    keep_recent_tokens: u64,
+    spent: &mut u64,
+    evicted_images: &mut usize,
+    freed_tokens: &mut u64,
+) -> Vec<ContentBlock> {
+    let mut out = Vec::with_capacity(blocks.len());
+    for block in blocks.into_iter().rev() {
+        out.push(match block {
+            ContentBlock::Image(image) => charge_chunked_newest_first(
+                image,
+                keep_recent_tokens,
+                spent,
+                evicted_images,
+                freed_tokens,
+            ),
+            ContentBlock::ToolResult(mut result) => {
+                result.content = replace_output_blocks_newest_first(
+                    result.content,
+                    keep_recent_tokens,
+                    spent,
+                    evicted_images,
+                    freed_tokens,
+                );
+                ContentBlock::ToolResult(result)
+            }
+            other => other,
+        });
+    }
+    out.reverse();
+    out
+}
+
+/// Apply a high/low watermark chunked tail image budget to a retained message
+/// history.
+///
+/// While total estimated image tokens remain at or below
+/// `keep_recent_tokens + chunk_evict_tokens` (high watermark), messages are
+/// returned completely unchanged so consecutive turns keep a byte-identical
+/// prefix. Once the high watermark is exceeded, the oldest images are evicted
+/// in one batch down to `keep_recent_tokens` (low watermark) using stable text
+/// placeholders, restoring prefix stability for the next batch of turns.
+pub fn apply_chunked_tail_image_budget_with_outcome(
+    messages: Vec<Message>,
+    keep_recent_tokens: u64,
+    chunk_evict_tokens: u64,
+) -> ChunkedImageBudgetOutcome {
+    let total = total_image_tokens(&messages);
+    let high_watermark = keep_recent_tokens.saturating_add(chunk_evict_tokens);
+    if total <= high_watermark {
+        return ChunkedImageBudgetOutcome {
+            messages,
+            evicted_images: 0,
+            freed_tokens: 0,
+            remaining_tokens: total,
+        };
+    }
+
+    let mut spent = 0u64;
+    let mut evicted_images = 0usize;
+    let mut freed_tokens = 0u64;
+    let mut gated = Vec::with_capacity(messages.len());
+    for message in messages.into_iter().rev() {
+        gated.push(match message {
+            Message::User(user) => {
+                let content = replace_content_blocks_newest_first(
+                    user.content,
+                    keep_recent_tokens,
+                    &mut spent,
+                    &mut evicted_images,
+                    &mut freed_tokens,
+                );
+                Message::User(UserMessage { content, ..user })
+            }
+            Message::ToolResult(result) => {
+                let extra_user_blocks = result.extra_user_blocks.map(|blocks| {
+                    replace_content_blocks_newest_first(
+                        blocks,
+                        keep_recent_tokens,
+                        &mut spent,
+                        &mut evicted_images,
+                        &mut freed_tokens,
+                    )
+                });
+                let content = replace_output_blocks_newest_first(
+                    result.content,
+                    keep_recent_tokens,
+                    &mut spent,
+                    &mut evicted_images,
+                    &mut freed_tokens,
+                );
+                Message::ToolResult(ToolResultMessage {
+                    content,
+                    extra_user_blocks,
+                    ..result
+                })
+            }
+            other => other,
+        });
+    }
+    gated.reverse();
+    ChunkedImageBudgetOutcome {
+        messages: gated,
+        evicted_images,
+        freed_tokens,
+        remaining_tokens: spent,
+    }
+}
+
+/// Convenience wrapper returning only the gated message vector.
+pub fn apply_chunked_tail_image_budget(
+    messages: Vec<Message>,
+    keep_recent_tokens: u64,
+    chunk_evict_tokens: u64,
+) -> Vec<Message> {
+    apply_chunked_tail_image_budget_with_outcome(messages, keep_recent_tokens, chunk_evict_tokens)
+        .messages
+}
+
+fn evict_oldest_outputs(blocks: &mut [OutputBlock], evicted: &mut u64, target: u64) {
+    for block in blocks.iter_mut() {
+        if *evicted >= target {
+            break;
+        }
+        if let OutputBlock::Image(image) = block {
+            let cost = estimate_image_tokens(image);
+            *evicted = evicted.saturating_add(cost);
+            *block = OutputBlock::Text(chunked_eviction_marker(cost));
+        }
+    }
+}
+
+fn evict_oldest_content(blocks: &mut [ContentBlock], evicted: &mut u64, target: u64) {
+    for block in blocks.iter_mut() {
+        if *evicted >= target {
+            break;
+        }
+        match block {
+            ContentBlock::Image(image) => {
+                let cost = estimate_image_tokens(image);
+                *evicted = evicted.saturating_add(cost);
+                *block = ContentBlock::Text(chunked_eviction_marker(cost));
+            }
+            ContentBlock::ToolResult(result) => {
+                evict_oldest_outputs(&mut result.content, evicted, target);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Stateless, prefix-stable chunked image projection for outgoing model
+/// requests.
+///
+/// While total image tokens remain at or below the high watermark
+/// (`keep_recent_tokens + chunk_evict_tokens`), borrows `messages` unchanged
+/// without allocation. Once above the high watermark, evicts a quantized
+/// multiple of `chunk_evict_tokens` from the oldest prefix so consecutive turns
+/// between chunk boundaries produce byte-identical evicted prefixes even when
+/// persisted session history is not mutated in place.
+pub fn project_chunked_tail_image_budget(
+    messages: &[Message],
+    keep_recent_tokens: u64,
+    chunk_evict_tokens: u64,
+) -> Cow<'_, [Message]> {
+    let total = total_image_tokens(messages);
+    let high_watermark = keep_recent_tokens.saturating_add(chunk_evict_tokens);
+    if total <= high_watermark {
+        return Cow::Borrowed(messages);
+    }
+    if chunk_evict_tokens == 0 {
+        return Cow::Owned(apply_chunked_tail_image_budget(
+            messages.to_vec(),
+            keep_recent_tokens,
+            0,
+        ));
+    }
+
+    let chunks = total.saturating_sub(keep_recent_tokens) / chunk_evict_tokens;
+    let evict_target = chunks.saturating_mul(chunk_evict_tokens);
+    if evict_target == 0 {
+        return Cow::Borrowed(messages);
+    }
+
+    let mut projected = messages.to_vec();
+    let mut evicted = 0u64;
+    for message in &mut projected {
+        if evicted >= evict_target {
+            break;
+        }
+        match message {
+            Message::User(user) => {
+                evict_oldest_content(&mut user.content, &mut evicted, evict_target);
+            }
+            Message::ToolResult(result) => {
+                evict_oldest_outputs(&mut result.content, &mut evicted, evict_target);
+                if evicted < evict_target {
+                    if let Some(extra) = &mut result.extra_user_blocks {
+                        evict_oldest_content(extra, &mut evicted, evict_target);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Cow::Owned(projected)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1229,5 +1553,128 @@ mod tests {
         assert!(
             matches!(kept, Message::User(u) if matches!(&u.content[0], ContentBlock::Image(_)))
         );
+    }
+
+    fn tool_result_image_message(id: &str, width: u32, height: u32) -> Message {
+        Message::ToolResult(ToolResultMessage {
+            uuid: id.into(),
+            tool_use_id: format!("call-{id}").into(),
+            content: vec![OutputBlock::Image(png_block(width, height))],
+            is_error: false,
+            skipped: false,
+            tool_kind: None,
+            native_tool_output: None,
+            output: None,
+            extra_user_blocks: None,
+        })
+    }
+
+    #[test]
+    fn chunked_tail_budget_preserves_prefix_until_high_watermark_then_evicts_batch() {
+        // Each 1500x1500 image costs 3000 tokens.
+        // Low watermark = 6000 (2 images), chunk = 6000 -> high watermark = 12000 (4 images).
+        let keep_recent = 6_000;
+        let chunk = 6_000;
+
+        let mut history = vec![
+            tool_result_image_message("m1", 1500, 1500),
+            tool_result_image_message("m2", 1500, 1500),
+            tool_result_image_message("m3", 1500, 1500),
+            tool_result_image_message("m4", 1500, 1500),
+        ];
+        // At 12000 == high_watermark: zero evictions, byte-identical history.
+        let before = history.clone();
+        let outcome =
+            apply_chunked_tail_image_budget_with_outcome(history.clone(), keep_recent, chunk);
+        assert_eq!(outcome.evicted_images, 0);
+        assert_eq!(outcome.freed_tokens, 0);
+        assert_eq!(outcome.remaining_tokens, 12_000);
+        assert_eq!(outcome.messages, before);
+
+        // Adding m5 crosses high_watermark (15000 > 12000): evicts oldest 3 in one batch,
+        // bringing retained tokens back down to <= keep_recent (6000: m4 + m5).
+        history.push(tool_result_image_message("m5", 1500, 1500));
+        let outcome = apply_chunked_tail_image_budget_with_outcome(history, keep_recent, chunk);
+        assert_eq!(outcome.evicted_images, 3);
+        assert_eq!(outcome.freed_tokens, 9_000);
+        assert_eq!(outcome.remaining_tokens, 6_000);
+        for msg in &outcome.messages[..3] {
+            assert!(matches!(
+                msg,
+                Message::ToolResult(r) if matches!(&r.content[0], OutputBlock::Text(t) if t.text == "[image omitted from retained history: ~3000 tokens]")
+            ));
+        }
+        for msg in &outcome.messages[3..5] {
+            assert!(matches!(
+                msg,
+                Message::ToolResult(r) if matches!(&r.content[0], OutputBlock::Image(_))
+            ));
+        }
+
+        // Next two turns (m6, m7) stay <= high_watermark with ZERO prefix mutations!
+        let mut next = outcome.messages.clone();
+        let evicted_prefix_turn5 = next[..5].to_vec();
+        next.push(tool_result_image_message("m6", 1500, 1500));
+        let turn6 = apply_chunked_tail_image_budget_with_outcome(next, keep_recent, chunk);
+        assert_eq!(turn6.evicted_images, 0);
+        assert_eq!(turn6.messages[..5], evicted_prefix_turn5);
+
+        let mut next7 = turn6.messages;
+        next7.push(tool_result_image_message("m7", 1500, 1500));
+        let turn7 = apply_chunked_tail_image_budget_with_outcome(next7, keep_recent, chunk);
+        assert_eq!(turn7.evicted_images, 0);
+        assert_eq!(turn7.messages[..5], evicted_prefix_turn5);
+    }
+
+    #[test]
+    fn stateless_chunked_projection_keeps_byte_identical_prefix_between_chunk_boundaries() {
+        // Each 1500x1500 image costs 3000 tokens.
+        // Low = 6000, chunk = 9000 -> high = 15000 (5 images).
+        let keep_recent = 6_000;
+        let chunk = 9_000;
+
+        let mut raw_history: Vec<Message> = (1..=5)
+            .map(|i| tool_result_image_message(&format!("s{i}"), 1500, 1500))
+            .collect();
+        // <= 15000: borrowed unchanged.
+        assert!(matches!(
+            project_chunked_tail_image_budget(&raw_history, keep_recent, chunk),
+            Cow::Borrowed(_)
+        ));
+
+        // 6 images (18000 > 15000): chunks = (18000 - 6000) / 9000 = 1 -> evict 9000 (s1..s3).
+        raw_history.push(tool_result_image_message("s6", 1500, 1500));
+        let p6 = project_chunked_tail_image_budget(&raw_history, keep_recent, chunk);
+        assert!(matches!(p6, Cow::Owned(_)));
+        let p6_vec = p6.into_owned();
+        assert_eq!(total_image_tokens(&p6_vec), 9_000);
+
+        // 7 images (21000): chunks = (21000 - 6000) / 9000 = 1 -> evicts EXACT SAME s1..s3!
+        raw_history.push(tool_result_image_message("s7", 1500, 1500));
+        let p7_vec =
+            project_chunked_tail_image_budget(&raw_history, keep_recent, chunk).into_owned();
+        assert_eq!(
+            p7_vec[..6],
+            p6_vec[..6],
+            "prefix up through turn 6 must stay byte-identical on turn 7"
+        );
+
+        // 8 images (24000): chunks = (24000 - 6000) / 9000 = 2 -> evicts s1..s6 (18000) in one batch!
+        raw_history.push(tool_result_image_message("s8", 1500, 1500));
+        let p8_vec =
+            project_chunked_tail_image_budget(&raw_history, keep_recent, chunk).into_owned();
+        assert_eq!(total_image_tokens(&p8_vec), 6_000);
+        for msg in &p8_vec[..6] {
+            assert!(matches!(
+                msg,
+                Message::ToolResult(r) if matches!(&r.content[0], OutputBlock::Text(_))
+            ));
+        }
+        for msg in &p8_vec[6..8] {
+            assert!(matches!(
+                msg,
+                Message::ToolResult(r) if matches!(&r.content[0], OutputBlock::Image(_))
+            ));
+        }
     }
 }

@@ -447,7 +447,12 @@ impl FullCompactor {
                 retained.into_iter().chain(reduced.messages).collect()
             }
             PartialCompactionDirection::UpTo => {
-                reduced.messages.into_iter().chain(retained).collect()
+                let bounded_tail = crate::context::images::apply_chunked_tail_image_budget(
+                    retained,
+                    crate::context::images::DEFAULT_TAIL_IMAGE_KEEP_TOKENS,
+                    crate::context::images::DEFAULT_TAIL_IMAGE_CHUNK_EVICT_TOKENS,
+                );
+                reduced.messages.into_iter().chain(bounded_tail).collect()
             }
         };
         reduced.freed_tokens = estimate_messages_tokens(&messages)
