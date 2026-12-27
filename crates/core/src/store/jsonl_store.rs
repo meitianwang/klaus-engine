@@ -6104,6 +6104,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[tokio::test]
+    async fn search_excludes_companion_and_side_task_sessions() {
+        let dir = temp_dir();
+        let store = store_at(&dir);
+
+        let mut companion_meta = meta_with("sess-companion", 1_700_000_200, "/x");
+        companion_meta.role = Some(crate::schemas::rollout::SessionRole::Companion);
+        let companion = store.create(companion_meta).await.unwrap();
+        companion
+            .append_message(msg("u1", "unique-companion-keyword open app"))
+            .await;
+        companion.shutdown().await.unwrap();
+
+        let mut side_meta = meta_with("sess-side", 1_700_000_250, "/x");
+        side_meta.role = Some(crate::schemas::rollout::SessionRole::SideTask);
+        let side = store.create(side_meta).await.unwrap();
+        side.append_message(msg("u1", "unique-companion-keyword side note"))
+            .await;
+        side.shutdown().await.unwrap();
+
+        // Main search returns zero hits when only companion and side-task sessions match.
+        let page = store
+            .search(
+                &search_options("unique-companion-keyword"),
+                None,
+                &search_signal(),
+            )
+            .await
+            .unwrap();
+        assert!(page.items.is_empty());
+
+        // Companion sessions remain discoverable via explicit role listing (e.g. for cleanup).
+        let companion_list = store
+            .list(ListOptions {
+                role: Some(crate::schemas::rollout::SessionRole::Companion),
+                include_archived: Some(true),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(companion_list.items.len(), 1);
+        assert_eq!(companion_list.items[0].id, "sess-companion");
+
+        // A main session with the same keyword is still returned by search.
+        let main = store
+            .create(meta_with("sess-main", 1_700_000_300, "/x"))
+            .await
+            .unwrap();
+        main.append_message(msg("u1", "unique-companion-keyword main hit"))
+            .await;
+        main.shutdown().await.unwrap();
+        let page = store
+            .search(
+                &search_options("unique-companion-keyword"),
+                None,
+                &search_signal(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].thread.id, "sess-main");
+    }
+
     fn exact_json(source: &str) -> RuntimeJson {
         runtime_json::parse(&RuntimeString::from(source)).expect("valid exact JSON fixture")
     }
