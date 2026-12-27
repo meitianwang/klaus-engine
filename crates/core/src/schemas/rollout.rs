@@ -27,6 +27,7 @@ pub const ROLLOUT_SCHEMA_VERSION: u32 = 3;
 pub enum SessionRole {
     Main,
     SideTask,
+    Companion,
 }
 
 impl RuntimeEncode for SessionRole {
@@ -36,6 +37,7 @@ impl RuntimeEncode for SessionRole {
             match self {
                 Self::Main => "main",
                 Self::SideTask => "side_task",
+                Self::Companion => "companion",
             },
         )
     }
@@ -46,10 +48,12 @@ impl RuntimeDecode for SessionRole {
         let variants = [
             RuntimeEnumVariant::new("main", &[]),
             RuntimeEnumVariant::new("side_task", &[]),
+            RuntimeEnumVariant::new("companion", &[]),
         ];
         runtime_codec::decode_external(value, &variants, |variant| match variant {
             RuntimeExternalVariant::Unit { variant: 0 } => Ok(Self::Main),
             RuntimeExternalVariant::Unit { variant: 1 } => Ok(Self::SideTask),
+            RuntimeExternalVariant::Unit { variant: 2 } => Ok(Self::Companion),
             RuntimeExternalVariant::Unit { .. } => Err(RuntimeCodecError::new(
                 RuntimeCodecErrorKind::UnknownEnumVariant,
             )),

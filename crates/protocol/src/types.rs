@@ -16,6 +16,7 @@ use klaus_agent_core::runtime_values::{
     RuntimeEncoder, RuntimeJson, RuntimeMap, RuntimeObject, RuntimeObjectEncoder, RuntimeString,
 };
 use klaus_agent_core::schemas::content::ContentBlock;
+pub use klaus_agent_core::schemas::rollout::SessionRole;
 
 pub use klaus_agent_core::capabilities::{
     ResolvedRuntimeCapabilityRoot, RuntimeCapabilityDescriptor, RuntimeCapabilityName,
@@ -1257,6 +1258,9 @@ pub struct ProtocolSessionInit {
     /// the persistent thread identity instead of minting one, so a host can
     /// keep a single id across its own routing layer and the rollout store.
     pub thread_id: Option<RuntimeString>,
+    /// Persistent role for the session (`main`, `side_task`, or `companion`).
+    /// Omission defaults to `main`.
+    pub session_role: Option<SessionRole>,
     pub cwd: Option<RuntimeString>,
     pub config: Option<RuntimeJson>,
     pub permission_mode: Option<ExternalPermissionMode>,
@@ -3958,6 +3962,27 @@ mod tests {
                 "message": "provider stream failed"
             }])
         );
+    }
+
+    #[test]
+    fn session_init_roundtrips_companion_session_role() {
+        let op = parse_test_op(json!({
+            "id": "init-companion",
+            "op": {
+                "type": "init_session",
+                "init": {
+                    "sessionRole": "companion",
+                    "baseInstructions": "companion base"
+                }
+            }
+        }))
+        .expect("companion init should parse");
+        let OpKind::InitSession { init } = op.op else {
+            panic!("expected InitSession");
+        };
+        assert_eq!(init.session_role, Some(SessionRole::Companion));
+        let encoded = runtime_encoded_value(&OpKind::InitSession { init }).unwrap();
+        assert_eq!(encoded["init"]["sessionRole"], json!("companion"));
     }
 
     #[test]

@@ -194,6 +194,7 @@ fn engine_sessions_with_config_root(
                         // A host-supplied thread id becomes the persistent thread
                         // identity; absent, the engine mints one.
                         id: optional_runtime_string(init.thread_id.as_ref()),
+                        session_role: init.session_role,
                         approval_handler: Some(approval_handler.clone()),
                         elicit_handler: Some(elicit_handler.clone()),
                         mcp_elicitation_presenter: Some(mcp_elicitation_presenter.clone()),
@@ -779,6 +780,7 @@ fn session_options_from_handlers(
     let output_styles = handlers.output_styles.clone();
     Ok(StartSessionOptions {
         durable_permissions: Some(handlers.durable_permissions),
+        session_role: handlers.init.session_role,
         approval_handler: Some(handlers.approval_handler),
         elicit_handler: Some(handlers.elicit_handler),
         mcp_elicitation_presenter: Some(handlers.mcp_elicitation_presenter),

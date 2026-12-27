@@ -2655,13 +2655,15 @@ impl Agent {
         let (mut config, restored_policy_fields, effective_network_allowed) =
             self.resolve_session_config_and_policy_origin(&sopts);
         let task_scoped = config.task_resource_scope.is_some();
+        let is_companion = sopts.session_role == Some(SessionRole::Companion);
+        let isolate_extensions = task_scoped || is_companion;
         let isolated_sources = AgentExtensionSources::default();
-        let sources = if task_scoped {
+        let sources = if isolate_extensions {
             &isolated_sources
         } else {
             sources
         };
-        if task_scoped {
+        if isolate_extensions {
             config.output_style = None;
             config.memory.enabled = false;
             config.memory.user = false;
@@ -2702,8 +2704,9 @@ impl Agent {
                 source: ExtensionSource::session(),
             })
             .collect::<Vec<_>>();
-        let include_builtins = !task_scoped && self.opts.include_default_agents != Some(false);
-        let (registry_agents, effective_agents) = if task_scoped {
+        let include_builtins =
+            !isolate_extensions && self.opts.include_default_agents != Some(false);
+        let (registry_agents, effective_agents) = if isolate_extensions {
             (Vec::new(), Vec::new())
         } else {
             self.agent_definitions_for_session(&sopts, sources)
@@ -2970,6 +2973,9 @@ impl Agent {
                     crate::permission::task_scope::task_scope_builtin_allowed(tool.as_ref())
                 });
             }
+            if is_companion {
+                builtins.clear();
+            }
             // Host-supplied extra tools (MCP wrappers and protocol dynamic tools)
             // OWN their names: a same-named builtin is dropped before the extend,
             // so the model never sees two tools answering to one name. In practice
@@ -2998,7 +3004,11 @@ impl Agent {
                     )
                 });
             }
-            ensure_tool_search(builtins)
+            if is_companion {
+                builtins
+            } else {
+                ensure_tool_search(builtins)
+            }
         };
         if task_scoped {
             tools.retain(|tool| {
@@ -3091,7 +3101,7 @@ impl Agent {
                 .map(|state| state.mcp_servers.clone())
                 .unwrap_or_else(|| self.plugin_mcp_servers.clone()),
         );
-        if task_scoped {
+        if isolate_extensions {
             plugin_mcp_servers = manual_mcp_servers.clone();
         }
 
@@ -3318,7 +3328,7 @@ impl Agent {
         session.set_manual_mcp_servers(manual_mcp_servers);
         plugin_binding.session = Arc::downgrade(&session);
         plugin_sessions.retain(|binding| binding.session.strong_count() > 0);
-        if !task_scoped {
+        if !isolate_extensions {
             plugin_sessions.push(plugin_binding);
         }
         Ok(session)
@@ -8398,6 +8408,100 @@ mod tests {
         assert_eq!(
             agent_memory_snapshot_decisions_from_rollout(&items),
             vec![applied]
+        );
+    }
+
+    #[tokio::test]
+    async fn companion_session_role_isolates_tools_skills_and_main_catalog_listing() {
+        use crate::store::jsonl_store::{JsonlSessionStore, JsonlSessionStoreOptions};
+        use crate::store::session_store::ListOptions;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(JsonlSessionStore::new(JsonlSessionStoreOptions {
+            dir: Some(dir.path().to_str().unwrap().into()),
+            ..Default::default()
+        }));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut options = test_agent_options(Some(json!({"model": "companion-model"})), vec![]);
+        options.deps.call_model = Some(recording_call_model(requests.clone()));
+        let agent = Agent::new(options);
+
+        let main_session = agent
+            .open_session(
+                store.clone(),
+                StartSessionOptions {
+                    user_config_dir: Some(dir.path().to_str().unwrap().into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let companion_session = agent
+            .open_session(
+                store.clone(),
+                StartSessionOptions {
+                    session_role: Some(SessionRole::Companion),
+                    base_instructions: Some("companion base prompt".into()),
+                    user_config_dir: Some(dir.path().to_str().unwrap().into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let result = companion_session
+            .run(Input::Text("open chat app".into()), TurnOptions::default())
+            .await;
+        assert_eq!(
+            result.stop_reason,
+            crate::types::errors::TerminalReason::Completed
+        );
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            let companion_tools = request_tool_names(&requests[0]);
+            assert!(
+                companion_tools.is_empty(),
+                "companion session must strip coding builtins and tool_search, got: {companion_tools:?}"
+            );
+            assert!(
+                requests[0]
+                    .system
+                    .iter()
+                    .any(|part| part.text == "companion base prompt"),
+                "companion session must use its custom base instructions"
+            );
+        }
+
+        let default_list = store.list(ListOptions::default()).await.unwrap();
+        assert!(
+            default_list
+                .items
+                .iter()
+                .any(|item| item.id == main_session.id),
+            "default catalog listing must still include main sessions"
+        );
+        assert!(
+            !default_list
+                .items
+                .iter()
+                .any(|item| item.id == companion_session.id),
+            "default catalog listing must exclude companion sessions"
+        );
+
+        let companion_list = store
+            .list(ListOptions {
+                role: Some(SessionRole::Companion),
+                ..ListOptions::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            companion_list
+                .items
+                .iter()
+                .any(|item| item.id == companion_session.id),
+            "explicit role=companion listing must return the companion session"
         );
     }
 

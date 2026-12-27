@@ -928,6 +928,7 @@ impl_runtime_struct!(ProtocolEvent, deny_unknown: false, {
 impl_runtime_struct!(ProtocolSessionInit, deny_unknown: true, {
     collaboration_mode => "collaborationMode": optional,
     thread_id => "threadId": optional,
+    session_role => "sessionRole": optional,
     cwd => "cwd": optional,
     config => "config": optional,
     permission_mode => "permissionMode": optional,
