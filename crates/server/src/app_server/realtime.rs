@@ -1280,17 +1280,37 @@ fn qoder_connect_message(
             .unwrap_or_default()
     ))
 }
+fn realtime_instructions_for_role(
+    role: Option<klaus_agent_core::schemas::rollout::SessionRole>,
+    protocol: Protocol,
+    caller_instructions: Option<&str>,
+) -> String {
+    let delegation = if protocol == Protocol::Public {
+        "Use delegate_task"
+    } else {
+        "Use task delegation"
+    };
+    let prefix = caller_instructions.unwrap_or("");
+    if role == Some(klaus_agent_core::schemas::rollout::SessionRole::Companion) {
+        return format!(
+            "{prefix}\nYou are Klaus Screen Companion, a live, continuous full-duplex voice assistant for on-screen tasks. {delegation} immediately whenever the user asks to launch or switch apps, inspect the screen, click, type, scroll, or show screen guides. Keep spoken acknowledgments and confirmations ultra-brief (one short sentence). Report action outcomes only after the delegated task confirms them. Stay in continuous multi-turn context without asking the user to click again, and pivot immediately when the user interrupts mid-speech or mid-action."
+        );
+    }
+    format!(
+        "{prefix}\nYou are speaking with the user in their current task. {delegation} whenever a request requires work by the task agent, access to files, tools, apps, or verification. Report task progress and results only from confirmed task results and context. Do not claim an action has happened before the task agent confirms it."
+    )
+}
+
 fn session_configuration(
     source: &Provider,
     params: &wire::RealtimeStartParams,
     core: &Session,
 ) -> Value {
-    let delegation = if source.protocol == Protocol::Public {
-        "Use delegate_task"
-    } else {
-        "Use task delegation"
-    };
-    let mut instructions = format!("{}\nYou are speaking with the user in their current task. {delegation} whenever a request requires work by the task agent, access to files, tools, apps, or verification. Report task progress and results only from confirmed task results and context. Do not claim an action has happened before the task agent confirms it.", params.instructions.as_deref().unwrap_or(""));
+    let mut instructions = realtime_instructions_for_role(
+        core.session_role(),
+        source.protocol,
+        params.instructions.as_deref(),
+    );
     let context = core.realtime_context_text(MAX_CONTEXT_BYTES - CONTEXT_PREFIX.len());
     if !context.is_empty() {
         instructions.push_str("\n\n");
@@ -2493,5 +2513,31 @@ mod wire_contract_tests {
             json!({ "settings": {} }),
         );
         assert!(unknown_rejected.is_err());
+    }
+
+    #[test]
+    fn companion_session_role_uses_dedicated_full_duplex_screen_companion_instructions() {
+        use klaus_agent_core::schemas::rollout::SessionRole;
+
+        let frameless = realtime_instructions_for_role(
+            Some(SessionRole::Companion),
+            Protocol::Frameless,
+            Some("Foreground app: Finder."),
+        );
+        assert!(frameless.contains("Foreground app: Finder."));
+        assert!(frameless.contains("Klaus Screen Companion"));
+        assert!(frameless.contains("Use task delegation immediately"));
+        assert!(frameless.contains("pivot immediately when the user interrupts"));
+        assert!(!frameless.contains("Use delegate_task"));
+
+        let public =
+            realtime_instructions_for_role(Some(SessionRole::Companion), Protocol::Public, None);
+        assert!(public.contains("Klaus Screen Companion"));
+        assert!(public.contains("Use delegate_task immediately"));
+
+        let main =
+            realtime_instructions_for_role(Some(SessionRole::Main), Protocol::Frameless, None);
+        assert!(!main.contains("Klaus Screen Companion"));
+        assert!(main.contains("speaking with the user in their current task"));
     }
 }

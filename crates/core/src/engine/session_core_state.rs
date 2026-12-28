@@ -5603,6 +5603,11 @@ impl Session {
         self.history_snapshot()
     }
 
+    /// The session's declared role (main, side task, or screen companion).
+    pub fn session_role(&self) -> Option<crate::schemas::rollout::SessionRole> {
+        self.meta.role
+    }
+
     /// Read only the selected conversation's recent visible text under a strict byte limit.
     pub fn realtime_context_text(&self, max_bytes: usize) -> String {
         let limit = max_bytes.min(16 * 1024);
