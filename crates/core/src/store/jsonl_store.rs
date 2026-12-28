@@ -178,6 +178,8 @@ pub struct JsonlSessionStore {
     lifecycle_ops: StdMutex<HashSet<String>>,
     /// Process-local profile activity cache for this store's roots.
     profile_memory: Mutex<crate::store::profile_activity::MemoryCache>,
+    /// Independent, rebuildable FTS5 full-text search index coordinator.
+    search_index: Arc<crate::store::search_index::SearchIndexCoordinator>,
     /// Deterministic cancellation at the asynchronous creation boundary. The
     /// production path owns the same writer/identity-lock pair without a gate.
     #[cfg(test)]
@@ -237,7 +239,14 @@ impl JsonlSessionStore {
         WriterProjection {
             root: self.dir.clone(),
             thread: runtime_path_component_to_store_host(id),
+            search_index: Some(Arc::clone(&self.search_index)),
         }
+    }
+
+    pub fn search_index_coordinator(
+        &self,
+    ) -> Arc<crate::store::search_index::SearchIndexCoordinator> {
+        Arc::clone(&self.search_index)
     }
 
     async fn delete_saved_authority(&self, thread: &str) -> io::Result<()> {
@@ -266,6 +275,10 @@ impl JsonlSessionStore {
                 .as_deref()
                 .unwrap_or(DEFAULT_ARCHIVE_SUBDIR),
         );
+        let search_index = crate::store::search_index::SearchIndexCoordinator::new(
+            PathBuf::from(&dir),
+            PathBuf::from(&archive_root),
+        );
         JsonlSessionStore {
             dir,
             archive_root,
@@ -274,6 +287,7 @@ impl JsonlSessionStore {
             catalog_snapshots: StdMutex::new(VecDeque::new()),
             lifecycle_ops: StdMutex::new(HashSet::new()),
             profile_memory: Mutex::new(crate::store::profile_activity::MemoryCache::default()),
+            search_index,
             #[cfg(test)]
             create_before_publish: StdMutex::new(None),
             #[cfg(test)]
@@ -2260,6 +2274,16 @@ impl SessionStore for JsonlSessionStore {
         let archived_only = options.archived_only == Some(true);
         let include_archived = archived_only || options.include_archived == Some(true);
         let include_active = !archived_only;
+
+        // Try the independent FTS5 search index first; if ready, return immediately.
+        // If building, merge indexed hits with scan fallback for unindexed sessions.
+        let mut partial_index_page: Option<(SessionSearchPage, HashSet<String>)> = None;
+        if let Some((page, indexed_ids)) = self.search_index.try_query(options, signal).await? {
+            if page.index_state.try_to_utf8().ok().as_deref() == Some("ready") {
+                return Ok(page);
+            }
+            partial_index_page = Some((page, indexed_ids));
+        }
         let requested_role = options
             .role
             .unwrap_or(crate::schemas::rollout::SessionRole::Main);
@@ -2402,7 +2426,6 @@ impl SessionStore for JsonlSessionStore {
         let mut items = Vec::new();
         let mut has_more = false;
         let mut complete = true;
-        let mut last_returned_key: Option<(i64, String)> = None;
         for (thread, path, is_archived) in entries {
             if signal.is_cancelled() {
                 return Err(io::Error::new(
@@ -2411,6 +2434,11 @@ impl SessionStore for JsonlSessionStore {
                 ));
             }
             let thread_id_str = thread.id.try_to_utf8().unwrap_or_default();
+            if let Some((_, ref indexed_ids)) = partial_index_page {
+                if indexed_ids.contains(&thread_id_str) {
+                    continue;
+                }
+            }
             let sort_ts = thread.updated_at;
             if let Some((cursor_ts, ref cursor_id)) = cursor_anchor {
                 let before_or_at_cursor =
@@ -2540,27 +2568,60 @@ impl SessionStore for JsonlSessionStore {
                 }
                 let remaining = limit - items.len();
                 items.extend(session_hits.into_iter().take(remaining));
-                last_returned_key = Some((sort_ts, thread_id_str));
             }
         }
-        let next_cursor = if has_more {
-            last_returned_key.map(|(ts, id)| RuntimeString::from(encode_search_cursor(ts, &id)))
+        let mut final_items = items;
+        let mut final_has_more = has_more;
+        let mut final_complete = complete;
+        let mut final_backend = "scan";
+        if let Some((idx_page, _)) = partial_index_page {
+            final_backend = "hybrid";
+            final_complete = final_complete && idx_page.complete;
+            final_has_more = final_has_more || idx_page.has_more;
+            let mut seen_ids: HashSet<String> = idx_page
+                .items
+                .iter()
+                .filter_map(|h| h.thread.id.try_to_utf8().ok())
+                .collect();
+            let mut merged = idx_page.items;
+            for hit in final_items {
+                let tid = hit.thread.id.try_to_utf8().unwrap_or_default();
+                if seen_ids.insert(tid) {
+                    merged.push(hit);
+                }
+            }
+            merged.sort_by(|a, b| b.thread.updated_at.cmp(&a.thread.updated_at));
+            if merged.len() > limit {
+                merged.truncate(limit);
+                final_has_more = true;
+            }
+            final_items = merged;
+        }
+        let next_cursor = if final_has_more {
+            final_items.last().and_then(|hit| {
+                let tid = hit.thread.id.try_to_utf8().ok()?;
+                Some(RuntimeString::from(encode_search_cursor(
+                    hit.thread.updated_at,
+                    &tid,
+                )))
+            })
         } else {
             None
         };
+        let index_state = self.search_index.state_str();
         Ok(SessionSearchPage {
-            items,
+            items: final_items,
             next_cursor,
-            has_more,
-            complete,
-            backend: RuntimeString::from("scan"),
-            index_state: RuntimeString::from("none"),
+            has_more: final_has_more,
+            complete: final_complete,
+            backend: RuntimeString::from(final_backend),
+            index_state: RuntimeString::from(index_state),
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
     }
 
     async fn search_index_status(&self) -> SessionSearchIndexStatus {
-        SessionSearchIndexStatus::scan_default()
+        self.search_index.status()
     }
 
     async fn archive(&self, thread_id: &str) -> io::Result<String> {
@@ -2677,6 +2738,8 @@ impl SessionStore for JsonlSessionStore {
             updated_at: current_entry.updated_at,
             archived: true,
         });
+        self.search_index
+            .notify_archived_changed(thread_id, true, Some(dest.clone()));
         writer_lock.release().await?;
         Ok(dest)
     }
@@ -3017,12 +3080,14 @@ impl SessionStore for JsonlSessionStore {
 
         let active_entry = HeaderEntry {
             meta: archived_entry.meta,
-            path: dest,
+            path: dest.clone(),
             updated_at: archived_entry.updated_at,
             archived: false,
         };
         let active_summary = entry_to_summary(&active_entry);
         self.index.lock().await.set(active_entry);
+        self.search_index
+            .notify_archived_changed(thread_id, false, Some(dest));
 
         if let Err(error) = writer_lock.release().await {
             return persistence_failure(
@@ -3091,6 +3156,7 @@ impl SessionStore for JsonlSessionStore {
         }
         self.index.lock().await.delete(thread_id);
         self.delete_saved_authority(thread_id).await?;
+        self.search_index.notify_deleted(thread_id);
         writer_lock.release().await
     }
 
@@ -3305,10 +3371,11 @@ impl SessionStore for JsonlSessionStore {
             .unwrap_or(meta.created_at);
         index.set(HeaderEntry {
             meta,
-            path: dest,
+            path: dest.clone(),
             updated_at,
             archived: entry.archived,
         });
+        self.search_index.notify_renamed(thread_id, new_id, &dest);
         writer_lock.release().await
     }
 
@@ -3654,6 +3721,16 @@ fn spawn_writer(
                         failure = Some(err.to_string());
                     } else {
                         project_durable(&file, &projection).await;
+                        if let Some(proj) = projection.as_ref() {
+                            if let Some(idx) = proj.search_index.as_ref() {
+                                let mode = if line.contains("\"kind\":\"rollback\"") {
+                                    crate::store::search_index::DirtyMode::FullReindex
+                                } else {
+                                    crate::store::search_index::DirtyMode::Incremental
+                                };
+                                idx.mark_dirty(&proj.thread, mode);
+                            }
+                        }
                     }
                 }
                 WriteCmd::UpdateTitle { title, ack } => {
@@ -3749,10 +3826,20 @@ async fn read_file_meta(file: &str) -> io::Result<SessionMeta> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct WriterProjection {
     root: String,
     thread: String,
+    search_index: Option<Arc<crate::store::search_index::SearchIndexCoordinator>>,
+}
+
+impl std::fmt::Debug for WriterProjection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriterProjection")
+            .field("root", &self.root)
+            .field("thread", &self.thread)
+            .finish()
+    }
 }
 
 async fn update_metadata(
@@ -3766,7 +3853,8 @@ async fn update_metadata(
         return Err(io::Error::other("thread metadata identity mismatch"));
     }
     let path = join_path(&projection.root, "thread-metadata.sqlite3");
-    tokio::task::spawn_blocking(move || {
+    let title_for_index = title.clone();
+    let updated = tokio::task::spawn_blocking(move || {
         let mut db = crate::store::thread_metadata::ThreadMetadataDb::open(Path::new(&path))?;
         let meta = db.seed_if_absent(&meta)?;
         if let Some(title) = title {
@@ -3786,7 +3874,14 @@ async fn update_metadata(
             .ok_or_else(|| io::Error::other("thread metadata disappeared"))
     })
     .await
-    .map_err(io::Error::other)?
+    .map_err(io::Error::other)??;
+    if let (Some(title), Some(idx)) = (title_for_index, projection.search_index.as_ref()) {
+        let trimmed = title.trim();
+        if !trimmed.is_empty() {
+            idx.notify_title_updated(&projection.thread, trimmed);
+        }
+    }
+    Ok(updated)
 }
 
 async fn project_durable(file: &str, projection: &Option<WriterProjection>) {

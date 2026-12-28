@@ -1,0 +1,2759 @@
+//! Independent, rebuildable SQLite FTS5 search index (`search-index.sqlite3`).
+//!
+//! Strictly isolated from `thread-metadata.sqlite3` and `threads-index.sqlite3`.
+//! Any corruption quarantines the index file to `*.corrupt.<ts>` and triggers
+//! asynchronous rebuild while live queries smoothly fall back to rollout scan.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use tokio::sync::Notify;
+
+use crate::runtime_values::RuntimeString;
+use crate::schemas::rollout::{RolloutItem, SessionMeta, SessionRole};
+use crate::store::compression;
+use crate::store::rollout::parse_rollout_line;
+use crate::store::search::{
+    decode_search_cursor, encode_search_cursor, extract_item_segments,
+    extract_rollout_segments_from_str, parse_search_query, resolve_enabled_roles,
+    sanitize_visible_text, snippet_with_terms_spans, workdir_matches_roots, ExtractedSegment,
+    SessionSearchHit, SessionSearchIndexStatus, SessionSearchOptions, SessionSearchPage,
+    DEFAULT_MAX_HITS_PER_SESSION, DEFAULT_SEARCH_BUDGET_MS, DEFAULT_SEARCH_LIMIT,
+    MAX_HITS_PER_SESSION, MAX_SEARCH_BUDGET_MS, MAX_SEARCH_LIMIT, MAX_SEARCH_LINE_BYTES,
+};
+use crate::store::session_store::ThreadSummary;
+use crate::store::thread_metadata::ThreadMetadataDb;
+use crate::types::abort::AbortSignal;
+
+pub const SEARCH_INDEX_FILENAME: &str = "search-index.sqlite3";
+const CURRENT_SCHEMA_VERSION: i64 = 1;
+const COALESCE_DELAY_MS: u64 = 500;
+const BATCH_TX_FILES: usize = 48;
+
+const SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS indexed_files (
+    file_key        TEXT PRIMARY KEY,
+    thread_id       TEXT NOT NULL,
+    subagent_id     TEXT,
+    subagent_title  TEXT,
+    rollout_path    TEXT NOT NULL,
+    file_len        INTEGER NOT NULL,
+    file_mtime_ns   INTEGER NOT NULL,
+    parsed_offset   INTEGER NOT NULL,
+    is_archived     INTEGER NOT NULL DEFAULT 0,
+    session_role    TEXT NOT NULL DEFAULT 'main',
+    workdir         TEXT,
+    title           TEXT NOT NULL DEFAULT '',
+    created_at      INTEGER NOT NULL DEFAULT 0,
+    updated_at      INTEGER NOT NULL DEFAULT 0,
+    indexed_at      INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_indexed_files_thread ON indexed_files(thread_id);
+CREATE INDEX IF NOT EXISTS idx_indexed_files_updated ON indexed_files(is_archived, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS search_docs (
+    doc_id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_key        TEXT NOT NULL,
+    thread_id       TEXT NOT NULL,
+    subagent_id     TEXT,
+    turn_id         TEXT,
+    message_uuid    TEXT,
+    role            TEXT NOT NULL,
+    created_at      INTEGER NOT NULL,
+    is_archived     INTEGER NOT NULL DEFAULT 0,
+    session_role    TEXT NOT NULL DEFAULT 'main',
+    workdir         TEXT,
+    content         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_search_docs_file ON search_docs(file_key);
+CREATE INDEX IF NOT EXISTS idx_search_docs_recent ON search_docs(is_archived, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_search_docs_thread_role ON search_docs(thread_id, role);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS search_docs_fts USING fts5(
+    content,
+    content='search_docs',
+    content_rowid='doc_id',
+    tokenize='trigram case_sensitive 0'
+);
+
+CREATE TRIGGER IF NOT EXISTS search_docs_ai AFTER INSERT ON search_docs BEGIN
+    INSERT INTO search_docs_fts(rowid, content) VALUES (new.doc_id, new.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS search_docs_ad AFTER DELETE ON search_docs BEGIN
+    INSERT INTO search_docs_fts(search_docs_fts, rowid, content) VALUES('delete', old.doc_id, old.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS search_docs_au AFTER UPDATE ON search_docs BEGIN
+    INSERT INTO search_docs_fts(search_docs_fts, rowid, content) VALUES('delete', old.doc_id, old.content);
+    INSERT INTO search_docs_fts(rowid, content) VALUES (new.doc_id, new.content);
+END;
+"#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    len: u64,
+}
+
+struct ExclusiveLease(File);
+
+impl Drop for ExclusiveLease {
+    fn drop(&mut self) {
+        let _ = fs2::FileExt::unlock(&self.0);
+    }
+}
+
+fn file_identity(path: &Path) -> io::Result<Option<FileIdentity>> {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                Ok(Some(FileIdentity {
+                    dev: meta.dev(),
+                    ino: meta.ino(),
+                    len: meta.len(),
+                }))
+            }
+            #[cfg(not(unix))]
+            {
+                Ok(Some(FileIdentity { len: meta.len() }))
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
+fn file_mtime_ns(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+fn file_mtime_ms(meta: &std::fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+fn sql_error(error: rusqlite::Error) -> io::Error {
+    if is_rusqlite_corrupt(&error) {
+        corrupt_error(error.to_string())
+    } else {
+        io::Error::other(error.to_string())
+    }
+}
+
+fn is_rusqlite_corrupt(error: &rusqlite::Error) -> bool {
+    match error {
+        rusqlite::Error::SqliteFailure(code, msg) => {
+            matches!(
+                code.code,
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            ) || msg
+                .as_deref()
+                .map(|m| {
+                    let lower = m.to_ascii_lowercase();
+                    lower.contains("malformed")
+                        || lower.contains("not a database")
+                        || lower.contains("corrupt")
+                })
+                .unwrap_or(false)
+        }
+        _ => false,
+    }
+}
+
+fn corrupt_error(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+pub(crate) fn is_corruption_io_error(error: &io::Error) -> bool {
+    if error.kind() == io::ErrorKind::InvalidData {
+        return true;
+    }
+    let lower = error.to_string().to_ascii_lowercase();
+    lower.contains("malformed")
+        || lower.contains("not a database")
+        || lower.contains("corrupt")
+        || lower.contains("sqlite_corrupt")
+        || lower.contains("sqlite_notadb")
+}
+
+fn session_role_str(role: SessionRole) -> &'static str {
+    match role {
+        SessionRole::Main => "main",
+        SessionRole::SideTask => "side_task",
+    }
+}
+
+fn base_indexable_roles() -> HashSet<&'static str> {
+    ["user", "assistant", "tool_result", "summary"]
+        .into_iter()
+        .collect()
+}
+
+fn fts5_escape_term(term: &str) -> String {
+    let mut out = String::with_capacity(term.len() + 2);
+    out.push('"');
+    for ch in term.chars() {
+        if ch == '"' {
+            out.push('"');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+fn build_fts5_match_expr(terms: &[String]) -> String {
+    terms
+        .iter()
+        .map(|t| fts5_escape_term(t))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DiscoveredRollout {
+    pub file_key: String,
+    pub thread_id: String,
+    pub subagent_id: Option<String>,
+    pub subagent_title: Option<String>,
+    pub rollout_path: PathBuf,
+    pub is_archived: bool,
+    pub file_len: i64,
+    pub file_mtime_ns: i64,
+    pub file_mtime_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+struct IndexedFileState {
+    file_key: String,
+    rollout_path: String,
+    file_len: i64,
+    file_mtime_ns: i64,
+    parsed_offset: i64,
+    is_archived: bool,
+}
+
+/// Synchronous SQLite FTS5 database handle.
+pub struct SearchIndexDb {
+    path: PathBuf,
+    conn: Connection,
+    pub(crate) quarantined_on_open: bool,
+}
+
+impl SearchIndexDb {
+    pub fn open(db_path: &Path) -> io::Result<Self> {
+        if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            crate::fs::private_permissions::create_private_dir_all(parent)?;
+        }
+        let observed = file_identity(db_path)?;
+        match Self::open_connection(db_path, false) {
+            Ok(conn) => Ok(Self {
+                path: db_path.to_path_buf(),
+                conn,
+                quarantined_on_open: false,
+            }),
+            Err(err) if is_corruption_io_error(&err) => {
+                let conn = Self::quarantine_and_reopen_locked(db_path, observed)?;
+                Ok(Self {
+                    path: db_path.to_path_buf(),
+                    conn,
+                    quarantined_on_open: true,
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn open_lock_file(db_path: &Path) -> io::Result<File> {
+        let mut lock_path = db_path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        crate::fs::private_permissions::private_std_open_options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)
+    }
+
+    fn open_connection(db_path: &Path, holds_lock: bool) -> io::Result<Connection> {
+        if let Ok(meta) = std::fs::metadata(db_path) {
+            if meta.len() > 0 && meta.len() < 100 {
+                return Err(corrupt_error("truncated sqlite header in search index"));
+            }
+            if meta.len() >= 100 {
+                let mut f = File::open(db_path)?;
+                let mut magic = [0u8; 16];
+                f.read_exact(&mut magic)?;
+                if &magic != b"SQLite format 3\0" {
+                    return Err(corrupt_error("invalid sqlite magic in search index"));
+                }
+            }
+        }
+        let created = crate::fs::private_permissions::prepare_private_sqlite_file(db_path)?;
+        let conn = Connection::open(db_path).map_err(sql_error)?;
+        conn.busy_timeout(Duration::from_millis(5000))
+            .map_err(sql_error)?;
+        let journal: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .map_err(sql_error)?;
+        if !journal.eq_ignore_ascii_case("wal") {
+            conn.pragma_update(None, "journal_mode", "WAL")
+                .map_err(sql_error)?;
+        }
+        conn.pragma_update(None, "synchronous", "NORMAL")
+            .map_err(sql_error)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")
+            .map_err(sql_error)?;
+        conn.pragma_update(None, "cache_size", -16000)
+            .map_err(sql_error)?;
+
+        let mut version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(sql_error)?;
+        if !(0..=CURRENT_SCHEMA_VERSION).contains(&version) {
+            return Err(corrupt_error(format!(
+                "unsupported search index schema version {version}"
+            )));
+        }
+        if version < CURRENT_SCHEMA_VERSION {
+            let _lease = if holds_lock {
+                None
+            } else {
+                let lock = Self::open_lock_file(db_path)?;
+                fs2::FileExt::lock_exclusive(&lock)?;
+                version = conn
+                    .pragma_query_value(None, "user_version", |row| row.get(0))
+                    .map_err(sql_error)?;
+                if !(0..=CURRENT_SCHEMA_VERSION).contains(&version) {
+                    return Err(corrupt_error(format!(
+                        "unsupported search index schema version {version}"
+                    )));
+                }
+                Some(ExclusiveLease(lock))
+            };
+            if version < CURRENT_SCHEMA_VERSION {
+                conn.execute_batch(SCHEMA_SQL).map_err(sql_error)?;
+                conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)
+                    .map_err(sql_error)?;
+            }
+        }
+
+        let core_tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('indexed_files','search_docs','search_docs_fts')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        if core_tables != 3 {
+            return Err(corrupt_error("search index missing required tables"));
+        }
+        crate::fs::private_permissions::tighten_sqlite_files(db_path, created)?;
+        Ok(conn)
+    }
+
+    pub(crate) fn quarantine_corrupt_files(db_path: &Path) -> io::Result<()> {
+        let lock = Self::open_lock_file(db_path)?;
+        fs2::FileExt::lock_exclusive(&lock)?;
+        let _lease = ExclusiveLease(lock);
+        Self::quarantine_files_under_lock(db_path)
+    }
+
+    fn quarantine_files_under_lock(db_path: &Path) -> io::Result<()> {
+        let ts = now_epoch_ms();
+        let suffixes = ["", "-wal", "-shm"];
+        for suffix in suffixes {
+            let mut src = db_path.as_os_str().to_os_string();
+            src.push(suffix);
+            let src_path = PathBuf::from(&src);
+            if src_path.exists() {
+                let mut dst = db_path.as_os_str().to_os_string();
+                dst.push(format!("{suffix}.corrupt.{ts}"));
+                let _ = std::fs::rename(&src_path, PathBuf::from(dst));
+            }
+        }
+        Ok(())
+    }
+
+    fn quarantine_and_reopen_locked(
+        db_path: &Path,
+        observed: Option<FileIdentity>,
+    ) -> io::Result<Connection> {
+        let lock = Self::open_lock_file(db_path)?;
+        fs2::FileExt::lock_exclusive(&lock)?;
+        let _lease = ExclusiveLease(lock);
+
+        let current = file_identity(db_path)?;
+        if observed.is_some() && current != observed {
+            if let Ok(conn) = Self::open_connection(db_path, true) {
+                return Ok(conn);
+            }
+        }
+        Self::quarantine_files_under_lock(db_path)?;
+        Self::open_connection(db_path, true)
+    }
+
+    fn tighten_files(&self) {
+        let _ = crate::fs::private_permissions::tighten_sqlite_files(&self.path, true);
+    }
+
+    pub fn indexed_file_count(&self) -> io::Result<usize> {
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM indexed_files WHERE subagent_id IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(sql_error)?;
+        Ok(count.max(0) as usize)
+    }
+
+    pub fn indexed_thread_ids(&self) -> io::Result<HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT thread_id FROM indexed_files WHERE subagent_id IS NULL")
+            .map_err(sql_error)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(sql_error)?;
+        let mut set = HashSet::new();
+        for row in rows {
+            set.insert(row.map_err(sql_error)?);
+        }
+        Ok(set)
+    }
+
+    fn load_indexed_map(&self) -> io::Result<HashMap<String, IndexedFileState>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT file_key, rollout_path, file_len, file_mtime_ns, parsed_offset, is_archived FROM indexed_files",
+            )
+            .map_err(sql_error)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(IndexedFileState {
+                    file_key: row.get(0)?,
+                    rollout_path: row.get(1)?,
+                    file_len: row.get(2)?,
+                    file_mtime_ns: row.get(3)?,
+                    parsed_offset: row.get(4)?,
+                    is_archived: row.get::<_, i64>(5)? != 0,
+                })
+            })
+            .map_err(sql_error)?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let item = row.map_err(sql_error)?;
+            map.insert(item.file_key.clone(), item);
+        }
+        Ok(map)
+    }
+
+    /// O(1) title update without re-reading the rollout file.
+    pub fn update_title(&mut self, thread_id: &str, new_title: &str) -> io::Result<()> {
+        let cleaned = sanitize_visible_text(new_title);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        let row_meta: Option<(String, i64, i64, String, Option<String>)> = tx
+            .query_row(
+                "SELECT file_key, created_at, is_archived, session_role, workdir
+                 FROM indexed_files WHERE thread_id = ?1 AND subagent_id IS NULL",
+                params![thread_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(sql_error)?;
+        if let Some((file_key, created_at, is_archived, session_role, workdir)) = row_meta {
+            tx.execute(
+                "UPDATE indexed_files SET title = ?1, indexed_at = ?2 WHERE file_key = ?3",
+                params![cleaned, now_epoch_ms(), file_key],
+            )
+            .map_err(sql_error)?;
+            tx.execute(
+                "DELETE FROM search_docs WHERE file_key = ?1 AND role = 'title'",
+                params![file_key],
+            )
+            .map_err(sql_error)?;
+            if !cleaned.is_empty() {
+                tx.execute(
+                    "INSERT INTO search_docs
+                     (file_key, thread_id, subagent_id, turn_id, message_uuid, role, created_at, is_archived, session_role, workdir, content)
+                     VALUES (?1, ?2, NULL, NULL, NULL, 'title', ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        file_key,
+                        thread_id,
+                        created_at,
+                        is_archived,
+                        session_role,
+                        workdir,
+                        cleaned
+                    ],
+                )
+                .map_err(sql_error)?;
+            }
+        }
+        tx.commit().map_err(sql_error)?;
+        self.tighten_files();
+        Ok(())
+    }
+
+    /// O(1) archive/unarchive update across main thread + subagent rows.
+    pub fn set_archived(
+        &mut self,
+        thread_id: &str,
+        is_archived: bool,
+        new_rollout_path: Option<&str>,
+    ) -> io::Result<()> {
+        let flag = if is_archived { 1i64 } else { 0i64 };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        if let Some(path) = new_rollout_path {
+            tx.execute(
+                "UPDATE indexed_files SET is_archived = ?1, rollout_path = ?2, indexed_at = ?3
+                 WHERE thread_id = ?4 AND subagent_id IS NULL",
+                params![flag, path, now_epoch_ms(), thread_id],
+            )
+            .map_err(sql_error)?;
+        }
+        tx.execute(
+            "UPDATE indexed_files SET is_archived = ?1, indexed_at = ?2 WHERE thread_id = ?3",
+            params![flag, now_epoch_ms(), thread_id],
+        )
+        .map_err(sql_error)?;
+        tx.execute(
+            "UPDATE search_docs SET is_archived = ?1 WHERE thread_id = ?2",
+            params![flag, thread_id],
+        )
+        .map_err(sql_error)?;
+        tx.commit().map_err(sql_error)?;
+        self.tighten_files();
+        Ok(())
+    }
+
+    /// O(1) thread ID rename across `indexed_files` and `search_docs`.
+    pub fn rename_thread(
+        &mut self,
+        old_thread_id: &str,
+        new_thread_id: &str,
+        new_rollout_path: &str,
+    ) -> io::Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        // Delete any pre-existing rows for the destination id to avoid key conflict.
+        tx.execute(
+            "DELETE FROM search_docs WHERE thread_id = ?1",
+            params![new_thread_id],
+        )
+        .map_err(sql_error)?;
+        tx.execute(
+            "DELETE FROM indexed_files WHERE thread_id = ?1",
+            params![new_thread_id],
+        )
+        .map_err(sql_error)?;
+        tx.execute(
+            "UPDATE indexed_files
+             SET file_key = CASE WHEN subagent_id IS NULL THEN ?1 ELSE ?1 || '::subagent::' || subagent_id END,
+                 thread_id = ?1,
+                 rollout_path = CASE WHEN subagent_id IS NULL THEN ?2 ELSE rollout_path END,
+                 indexed_at = ?3
+             WHERE thread_id = ?4",
+            params![new_thread_id, new_rollout_path, now_epoch_ms(), old_thread_id],
+        )
+        .map_err(sql_error)?;
+        tx.execute(
+            "UPDATE search_docs
+             SET file_key = CASE WHEN subagent_id IS NULL THEN ?1 ELSE ?1 || '::subagent::' || subagent_id END,
+                 thread_id = ?1
+             WHERE thread_id = ?2",
+            params![new_thread_id, old_thread_id],
+        )
+        .map_err(sql_error)?;
+        tx.commit().map_err(sql_error)?;
+        self.tighten_files();
+        Ok(())
+    }
+
+    /// Cascade delete all indexed rows for a thread.
+    pub fn delete_thread(&mut self, thread_id: &str) -> io::Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        tx.execute(
+            "DELETE FROM search_docs WHERE thread_id = ?1",
+            params![thread_id],
+        )
+        .map_err(sql_error)?;
+        tx.execute(
+            "DELETE FROM indexed_files WHERE thread_id = ?1",
+            params![thread_id],
+        )
+        .map_err(sql_error)?;
+        tx.commit().map_err(sql_error)?;
+        self.tighten_files();
+        Ok(())
+    }
+
+    /// Upsert a batch of parsed files inside a single SQLite transaction.
+    fn apply_batch(&mut self, items: &[PreparedFileUpdate]) -> io::Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let now = now_epoch_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        {
+            let mut del_docs = tx
+                .prepare_cached("DELETE FROM search_docs WHERE file_key = ?1")
+                .map_err(sql_error)?;
+            let mut ins_doc = tx
+                .prepare_cached(
+                    "INSERT INTO search_docs
+                     (file_key, thread_id, subagent_id, turn_id, message_uuid, role, created_at, is_archived, session_role, workdir, content)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                )
+                .map_err(sql_error)?;
+            let mut upsert_file = tx
+                .prepare_cached(
+                    "INSERT INTO indexed_files
+                     (file_key, thread_id, subagent_id, subagent_title, rollout_path, file_len, file_mtime_ns, parsed_offset, is_archived, session_role, workdir, title, created_at, updated_at, indexed_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                     ON CONFLICT(file_key) DO UPDATE SET
+                       thread_id = excluded.thread_id,
+                       subagent_id = excluded.subagent_id,
+                       subagent_title = excluded.subagent_title,
+                       rollout_path = excluded.rollout_path,
+                       file_len = excluded.file_len,
+                       file_mtime_ns = excluded.file_mtime_ns,
+                       parsed_offset = excluded.parsed_offset,
+                       is_archived = excluded.is_archived,
+                       session_role = excluded.session_role,
+                       workdir = excluded.workdir,
+                       title = excluded.title,
+                       created_at = excluded.created_at,
+                       updated_at = excluded.updated_at,
+                       indexed_at = excluded.indexed_at",
+                )
+                .map_err(sql_error)?;
+            let mut update_meta_only = tx
+                .prepare_cached(
+                    "UPDATE indexed_files
+                     SET rollout_path = ?1, file_len = ?2, file_mtime_ns = ?3, parsed_offset = ?4,
+                         is_archived = ?5, updated_at = ?6, indexed_at = ?7
+                     WHERE file_key = ?8",
+                )
+                .map_err(sql_error)?;
+
+            for item in items {
+                let archived_i = if item.is_archived { 1i64 } else { 0i64 };
+                match &item.mode {
+                    PreparedMode::FullReplace {
+                        title,
+                        session_role,
+                        workdir,
+                        created_at,
+                        segments,
+                    } => {
+                        del_docs
+                            .execute(params![item.file_key])
+                            .map_err(sql_error)?;
+                        if item.subagent_id.is_none() && !title.is_empty() {
+                            ins_doc
+                                .execute(params![
+                                    item.file_key,
+                                    item.thread_id,
+                                    item.subagent_id,
+                                    Option::<&str>::None,
+                                    Option::<&str>::None,
+                                    "title",
+                                    *created_at,
+                                    archived_i,
+                                    *session_role,
+                                    workdir.as_deref(),
+                                    title,
+                                ])
+                                .map_err(sql_error)?;
+                        }
+                        for seg in segments {
+                            let ts = seg.matched_at.unwrap_or(item.updated_at);
+                            ins_doc
+                                .execute(params![
+                                    item.file_key,
+                                    item.thread_id,
+                                    item.subagent_id,
+                                    seg.turn_id.as_deref(),
+                                    seg.message_uuid.as_deref(),
+                                    seg.role,
+                                    ts,
+                                    archived_i,
+                                    *session_role,
+                                    workdir.as_deref(),
+                                    seg.text,
+                                ])
+                                .map_err(sql_error)?;
+                        }
+                        upsert_file
+                            .execute(params![
+                                item.file_key,
+                                item.thread_id,
+                                item.subagent_id,
+                                item.subagent_title,
+                                item.rollout_path,
+                                item.file_len,
+                                item.file_mtime_ns,
+                                item.parsed_offset,
+                                archived_i,
+                                *session_role,
+                                workdir.as_deref(),
+                                title,
+                                *created_at,
+                                item.updated_at,
+                                now,
+                            ])
+                            .map_err(sql_error)?;
+                    }
+                    PreparedMode::IncrementalAppend {
+                        session_role,
+                        workdir,
+                        segments,
+                    } => {
+                        for seg in segments {
+                            let ts = seg.matched_at.unwrap_or(item.updated_at);
+                            ins_doc
+                                .execute(params![
+                                    item.file_key,
+                                    item.thread_id,
+                                    item.subagent_id,
+                                    seg.turn_id.as_deref(),
+                                    seg.message_uuid.as_deref(),
+                                    seg.role,
+                                    ts,
+                                    archived_i,
+                                    *session_role,
+                                    workdir.as_deref(),
+                                    seg.text,
+                                ])
+                                .map_err(sql_error)?;
+                        }
+                        update_meta_only
+                            .execute(params![
+                                item.rollout_path,
+                                item.file_len,
+                                item.file_mtime_ns,
+                                item.parsed_offset,
+                                archived_i,
+                                item.updated_at,
+                                now,
+                                item.file_key,
+                            ])
+                            .map_err(sql_error)?;
+                    }
+                }
+            }
+        }
+        tx.commit().map_err(sql_error)?;
+        self.tighten_files();
+        Ok(())
+    }
+
+    fn prune_missing_keys(&mut self, live_keys: &HashSet<String>) -> io::Result<usize> {
+        let existing = self.load_indexed_map()?;
+        let stale: Vec<String> = existing
+            .into_keys()
+            .filter(|k| !live_keys.contains(k))
+            .collect();
+        if stale.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        {
+            let mut del_docs = tx
+                .prepare_cached("DELETE FROM search_docs WHERE file_key = ?1")
+                .map_err(sql_error)?;
+            let mut del_file = tx
+                .prepare_cached("DELETE FROM indexed_files WHERE file_key = ?1")
+                .map_err(sql_error)?;
+            for key in &stale {
+                del_docs.execute(params![key]).map_err(sql_error)?;
+                del_file.execute(params![key]).map_err(sql_error)?;
+            }
+        }
+        tx.commit().map_err(sql_error)?;
+        self.tighten_files();
+        Ok(stale.len())
+    }
+
+    /// Deterministic 3-route query execution:
+    /// - Route A (`long_terms` only): FTS5 `trigram` fast path (`backend = "fts5"`).
+    /// - Route B (`long_terms` + `short_terms`): FTS5 narrowing + exact Rust check (`backend = "hybrid"`).
+    /// - Route C (`short_terms` only, e.g. 1-2 char CJK or symbols): indexed `search_docs`
+    ///   recency scan without touching JSONL/zstd (`backend = "hybrid"`).
+    pub fn query(
+        &self,
+        options: &SessionSearchOptions,
+        metadata_db: Option<&ThreadMetadataDb>,
+        signal: &AbortSignal,
+    ) -> io::Result<SessionSearchPage> {
+        let started = Instant::now();
+        let raw_query = options.query.try_to_utf8().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "session search query must be Unicode text",
+            )
+        })?;
+        let parsed = parse_search_query(&raw_query);
+        if parsed.all_terms.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "session search query must not be empty",
+            ));
+        }
+
+        let limit = options
+            .limit
+            .unwrap_or(DEFAULT_SEARCH_LIMIT)
+            .min(MAX_SEARCH_LIMIT);
+        let enabled_roles = resolve_enabled_roles(options.roles.as_deref())?;
+        let cursor_anchor = match &options.cursor {
+            Some(raw) => {
+                let s = raw.try_to_utf8().map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "cursor must be valid UTF-8")
+                })?;
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(decode_search_cursor(t)?)
+                }
+            }
+            None => None,
+        };
+        let budget_ms = options
+            .budget_ms
+            .unwrap_or(DEFAULT_SEARCH_BUDGET_MS)
+            .clamp(1, MAX_SEARCH_BUDGET_MS);
+        let budget = Duration::from_millis(budget_ms);
+        let max_hits_per_session = options
+            .max_hits_per_session
+            .unwrap_or(DEFAULT_MAX_HITS_PER_SESSION)
+            .clamp(1, MAX_HITS_PER_SESSION);
+
+        if limit == 0 {
+            return Ok(SessionSearchPage {
+                backend: RuntimeString::from("fts5"),
+                index_state: RuntimeString::from("ready"),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                ..SessionSearchPage::default()
+            });
+        }
+
+        let archived_only = options.archived_only == Some(true);
+        let include_archived = archived_only || options.include_archived == Some(true);
+        let requested_role = options.role.unwrap_or(SessionRole::Main);
+        let role_filter = session_role_str(requested_role);
+
+        let mut workdir_roots: Vec<String> = Vec::new();
+        if let Some(cwds) = &options.cwds {
+            for p in cwds {
+                if let Ok(s) = p.as_runtime_string().try_to_utf8() {
+                    if !s.trim().is_empty() {
+                        workdir_roots.push(s.trim().to_string());
+                    }
+                }
+            }
+        }
+        if let Some(cwd) = &options.cwd {
+            if let Ok(s) = cwd.as_runtime_string().try_to_utf8() {
+                if !s.trim().is_empty() {
+                    workdir_roots.push(s.trim().to_string());
+                }
+            }
+        }
+
+        let is_fts_route = !parsed.long_terms.is_empty();
+        let backend_name = if parsed.short_terms.is_empty() {
+            "fts5"
+        } else {
+            "hybrid"
+        };
+
+        let archive_clause = if archived_only {
+            "d.is_archived = 1"
+        } else if include_archived {
+            "1 = 1"
+        } else {
+            "d.is_archived = 0"
+        };
+
+        let mut grouped: HashMap<(String, Option<String>), SessionHitGroup> = HashMap::new();
+        let mut complete = true;
+
+        if is_fts_route {
+            // Route A & Route B: FTS5 trigram fast path (+ Rust short-term verification for Route B).
+            let match_expr = build_fts5_match_expr(&parsed.long_terms);
+            let candidate_cap = (limit * 30).clamp(600, 4000) as i64;
+            let sql = format!(
+                "SELECT d.file_key, d.thread_id, d.subagent_id, d.turn_id, d.message_uuid,
+                        d.role, d.created_at, d.is_archived, d.workdir, d.content,
+                        f.title, f.created_at, f.updated_at, f.subagent_title,
+                        bm25(search_docs_fts) AS rank
+                 FROM search_docs_fts
+                 JOIN search_docs d ON d.doc_id = search_docs_fts.rowid
+                 JOIN indexed_files f ON f.file_key = d.file_key
+                 WHERE search_docs_fts MATCH ?1
+                   AND d.session_role = ?2
+                   AND {archive_clause}
+                 ORDER BY f.updated_at DESC, rank ASC
+                 LIMIT ?3"
+            );
+            let mut stmt = self.conn.prepare(&sql).map_err(sql_error)?;
+            let mut rows = stmt
+                .query(params![match_expr, role_filter, candidate_cap])
+                .map_err(sql_error)?;
+            let mut scanned = 0usize;
+            while let Some(row) = rows.next().map_err(sql_error)? {
+                scanned += 1;
+                if scanned.is_multiple_of(64) {
+                    if signal.is_cancelled() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "session_search_cancelled",
+                        ));
+                    }
+                    if started.elapsed() >= budget {
+                        complete = false;
+                        break;
+                    }
+                }
+                let doc_role: String = row.get(5).map_err(sql_error)?;
+                if !enabled_roles.contains(doc_role.as_str()) {
+                    continue;
+                }
+                let doc_created_at: i64 = row.get(6).map_err(sql_error)?;
+                let file_updated_at: i64 = row.get(12).map_err(sql_error)?;
+                let effective_ts = if doc_created_at > 0 {
+                    doc_created_at
+                } else {
+                    file_updated_at
+                };
+                if let Some(since) = options.since_ms {
+                    if effective_ts < since {
+                        continue;
+                    }
+                }
+                if let Some(until) = options.until_ms {
+                    if effective_ts > until {
+                        continue;
+                    }
+                }
+                let workdir: Option<String> = row.get(8).map_err(sql_error)?;
+                if !workdir_roots.is_empty()
+                    && !workdir_matches_roots(workdir.as_deref().unwrap_or(""), &workdir_roots)
+                {
+                    continue;
+                }
+                let thread_id: String = row.get(1).map_err(sql_error)?;
+                if let Some((cursor_ts, ref cursor_id)) = cursor_anchor {
+                    if file_updated_at > cursor_ts
+                        || (file_updated_at == cursor_ts
+                            && thread_id.as_str() >= cursor_id.as_str())
+                    {
+                        continue;
+                    }
+                }
+                let content: String = row.get(9).map_err(sql_error)?;
+                let Some((snippet, spans)) = snippet_with_terms_spans(&content, &parsed.all_terms)
+                else {
+                    continue;
+                };
+
+                let subagent_id: Option<String> = row.get(2).map_err(sql_error)?;
+                let turn_id: Option<String> = row.get(3).map_err(sql_error)?;
+                let message_uuid: Option<String> = row.get(4).map_err(sql_error)?;
+                let is_archived = row.get::<_, i64>(7).map_err(sql_error)? != 0;
+                let file_title: String = row.get(10).map_err(sql_error)?;
+                let file_created_at: i64 = row.get(11).map_err(sql_error)?;
+                let subagent_title: Option<String> = row.get(13).map_err(sql_error)?;
+                let bm25_rank: f64 = row.get(14).map_err(sql_error)?;
+
+                let key = (thread_id.clone(), subagent_id.clone());
+                let group = grouped.entry(key).or_insert_with(|| SessionHitGroup {
+                    thread_id,
+                    subagent_id,
+                    subagent_title,
+                    title: file_title,
+                    workdir,
+                    created_at: file_created_at,
+                    updated_at: file_updated_at,
+                    is_archived,
+                    total_matches: 0,
+                    candidates: Vec::new(),
+                });
+                group.total_matches += 1;
+                group.candidates.push(HitCandidate {
+                    role: doc_role,
+                    snippet,
+                    spans,
+                    turn_id,
+                    message_uuid,
+                    matched_at: effective_ts,
+                    bm25_rank,
+                });
+            }
+        } else {
+            // Route C: 1-2 char short terms / pure symbols — stream `search_docs` in
+            // `idx_search_docs_recent` order WITHOUT joining `indexed_files` per row.
+            let sql = format!(
+                "SELECT d.file_key, d.thread_id, d.subagent_id, d.turn_id, d.message_uuid,
+                        d.role, d.created_at, d.is_archived, d.workdir, d.content
+                 FROM search_docs d
+                 WHERE d.session_role = ?1
+                   AND {archive_clause}
+                 ORDER BY d.is_archived ASC, d.created_at DESC"
+            );
+            let mut stmt = self.conn.prepare(&sql).map_err(sql_error)?;
+            let mut rows = stmt.query(params![role_filter]).map_err(sql_error)?;
+            let mut scanned = 0usize;
+            let mut matched_file_keys: HashSet<String> = HashSet::new();
+            let mut raw_hits: Vec<RouteCRow> = Vec::new();
+            // Stop once we have plenty of distinct sessions to fill limit + 1 + buffer.
+            let session_cap = (limit + 1).saturating_mul(3).max(64);
+            let mut distinct_sessions: HashSet<(String, Option<String>)> = HashSet::new();
+
+            while let Some(row) = rows.next().map_err(sql_error)? {
+                scanned += 1;
+                if scanned.is_multiple_of(64) {
+                    if signal.is_cancelled() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "session_search_cancelled",
+                        ));
+                    }
+                    if started.elapsed() >= budget {
+                        complete = false;
+                        break;
+                    }
+                }
+                let doc_role: String = row.get(5).map_err(sql_error)?;
+                if !enabled_roles.contains(doc_role.as_str()) {
+                    continue;
+                }
+                let doc_created_at: i64 = row.get(6).map_err(sql_error)?;
+                if let Some(since) = options.since_ms {
+                    if doc_created_at < since {
+                        continue;
+                    }
+                }
+                if let Some(until) = options.until_ms {
+                    if doc_created_at > until {
+                        continue;
+                    }
+                }
+                let workdir: Option<String> = row.get(8).map_err(sql_error)?;
+                if !workdir_roots.is_empty()
+                    && !workdir_matches_roots(workdir.as_deref().unwrap_or(""), &workdir_roots)
+                {
+                    continue;
+                }
+                let content: String = row.get(9).map_err(sql_error)?;
+                let Some((snippet, spans)) = snippet_with_terms_spans(&content, &parsed.all_terms)
+                else {
+                    continue;
+                };
+
+                let file_key: String = row.get(0).map_err(sql_error)?;
+                let thread_id: String = row.get(1).map_err(sql_error)?;
+                let subagent_id: Option<String> = row.get(2).map_err(sql_error)?;
+                let turn_id: Option<String> = row.get(3).map_err(sql_error)?;
+                let message_uuid: Option<String> = row.get(4).map_err(sql_error)?;
+                let is_archived = row.get::<_, i64>(7).map_err(sql_error)? != 0;
+
+                matched_file_keys.insert(file_key.clone());
+                distinct_sessions.insert((thread_id.clone(), subagent_id.clone()));
+                raw_hits.push(RouteCRow {
+                    file_key,
+                    thread_id,
+                    subagent_id,
+                    turn_id,
+                    message_uuid,
+                    role: doc_role,
+                    created_at: doc_created_at,
+                    is_archived,
+                    workdir,
+                    snippet,
+                    spans,
+                });
+
+                if distinct_sessions.len() >= session_cap && raw_hits.len() >= session_cap * 2 {
+                    break;
+                }
+            }
+
+            // Look up file metadata only for matched files (O(matched_files)).
+            let mut meta_map: HashMap<String, (String, i64, i64, Option<String>)> = HashMap::new();
+            let mut meta_stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT title, created_at, updated_at, subagent_title FROM indexed_files WHERE file_key = ?1",
+                )
+                .map_err(sql_error)?;
+            for fk in &matched_file_keys {
+                if let Some(info) = meta_stmt
+                    .query_row(params![fk], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                        ))
+                    })
+                    .optional()
+                    .map_err(sql_error)?
+                {
+                    meta_map.insert(fk.clone(), info);
+                }
+            }
+
+            for hit in raw_hits {
+                let (file_title, file_created_at, file_updated_at, subagent_title) = meta_map
+                    .get(&hit.file_key)
+                    .cloned()
+                    .unwrap_or_else(|| (String::new(), hit.created_at, hit.created_at, None));
+                if let Some((cursor_ts, ref cursor_id)) = cursor_anchor {
+                    if file_updated_at > cursor_ts
+                        || (file_updated_at == cursor_ts
+                            && hit.thread_id.as_str() >= cursor_id.as_str())
+                    {
+                        continue;
+                    }
+                }
+                let key = (hit.thread_id.clone(), hit.subagent_id.clone());
+                let group = grouped.entry(key).or_insert_with(|| SessionHitGroup {
+                    thread_id: hit.thread_id,
+                    subagent_id: hit.subagent_id,
+                    subagent_title,
+                    title: file_title,
+                    workdir: hit.workdir,
+                    created_at: file_created_at,
+                    updated_at: file_updated_at,
+                    is_archived: hit.is_archived,
+                    total_matches: 0,
+                    candidates: Vec::new(),
+                });
+                group.total_matches += 1;
+                group.candidates.push(HitCandidate {
+                    role: hit.role,
+                    snippet: hit.snippet,
+                    spans: hit.spans,
+                    turn_id: hit.turn_id,
+                    message_uuid: hit.message_uuid,
+                    matched_at: hit.created_at,
+                    bm25_rank: 0.0,
+                });
+            }
+        }
+
+        // Order groups by updated_at DESC, thread_id DESC for deterministic keyset pagination.
+        let mut groups: Vec<SessionHitGroup> = grouped.into_values().collect();
+        groups.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.thread_id.cmp(&a.thread_id))
+        });
+
+        let mut items: Vec<SessionSearchHit> = Vec::new();
+        let mut sessions_returned = 0usize;
+        let mut has_more = !complete;
+        let mut last_returned_key: Option<(i64, String)> = None;
+
+        for mut group in groups {
+            if sessions_returned >= limit {
+                has_more = true;
+                break;
+            }
+            // Prefer title match first, then most recent / best bm25 rank.
+            group.candidates.sort_by(|a, b| {
+                let a_title = a.role == "title";
+                let b_title = b.role == "title";
+                b_title
+                    .cmp(&a_title)
+                    .then_with(|| b.matched_at.cmp(&a.matched_at))
+                    .then_with(|| {
+                        a.bm25_rank
+                            .partial_cmp(&b.bm25_rank)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            });
+
+            let mut summary = ThreadSummary {
+                id: RuntimeString::from(group.thread_id.clone()),
+                created_at: group.created_at,
+                updated_at: group.updated_at,
+                cwd: RuntimeString::from(group.workdir.clone().unwrap_or_default()),
+                model: RuntimeString::default(),
+                title: if group.title.is_empty() {
+                    None
+                } else {
+                    Some(RuntimeString::from(group.title.clone()))
+                },
+                archived: Some(group.is_archived),
+                role: requested_role,
+                parent_thread_id: None,
+                forked_from_id: None,
+                host_metadata: None,
+            };
+            // Always verify authoritative title/metadata from `thread-metadata.sqlite3`
+            // so stale index titles can never flash in results.
+            if let Some(meta_db) = metadata_db {
+                let _ = meta_db.overlay_summary(&mut summary);
+            }
+            if summary.role != requested_role {
+                continue;
+            }
+            // If the ONLY match was a stale title that no longer matches the authoritative
+            // title, skip it.
+            let auth_title_utf8 = summary
+                .title
+                .as_ref()
+                .and_then(|t| t.try_to_utf8().ok())
+                .unwrap_or_default();
+            group.candidates.retain(|cand| {
+                if cand.role != "title" {
+                    return true;
+                }
+                snippet_with_terms_spans(&auth_title_utf8, &parsed.all_terms).is_some()
+            });
+            if group.candidates.is_empty() {
+                continue;
+            }
+
+            sessions_returned += 1;
+            last_returned_key = Some((group.updated_at, group.thread_id.clone()));
+
+            for cand in group.candidates.into_iter().take(max_hits_per_session) {
+                items.push(SessionSearchHit {
+                    thread: summary.clone(),
+                    role: RuntimeString::from(cand.role),
+                    snippet: RuntimeString::from(cand.snippet),
+                    highlight_spans: cand.spans,
+                    matches: group.total_matches as u64,
+                    turn_id: cand.turn_id.map(RuntimeString::from),
+                    message_uuid: cand.message_uuid.map(RuntimeString::from),
+                    matched_at: if cand.matched_at > 0 {
+                        Some(cand.matched_at)
+                    } else {
+                        None
+                    },
+                    is_archived: group.is_archived,
+                    subagent_id: group.subagent_id.clone().map(RuntimeString::from),
+                    subagent_title: group.subagent_title.clone().map(RuntimeString::from),
+                });
+            }
+        }
+
+        let next_cursor = if has_more {
+            last_returned_key.map(|(ts, id)| RuntimeString::from(encode_search_cursor(ts, &id)))
+        } else {
+            None
+        };
+
+        Ok(SessionSearchPage {
+            items,
+            next_cursor,
+            has_more,
+            complete,
+            backend: RuntimeString::from(backend_name),
+            index_state: RuntimeString::from("ready"),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+}
+
+struct HitCandidate {
+    role: String,
+    snippet: String,
+    spans: Vec<crate::store::search::HighlightSpan>,
+    turn_id: Option<String>,
+    message_uuid: Option<String>,
+    matched_at: i64,
+    bm25_rank: f64,
+}
+
+struct SessionHitGroup {
+    thread_id: String,
+    subagent_id: Option<String>,
+    subagent_title: Option<String>,
+    title: String,
+    workdir: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+    is_archived: bool,
+    total_matches: usize,
+    candidates: Vec<HitCandidate>,
+}
+
+struct RouteCRow {
+    file_key: String,
+    thread_id: String,
+    subagent_id: Option<String>,
+    turn_id: Option<String>,
+    message_uuid: Option<String>,
+    role: String,
+    created_at: i64,
+    is_archived: bool,
+    workdir: Option<String>,
+    snippet: String,
+    spans: Vec<crate::store::search::HighlightSpan>,
+}
+
+struct PreparedFileUpdate {
+    file_key: String,
+    thread_id: String,
+    subagent_id: Option<String>,
+    subagent_title: Option<String>,
+    rollout_path: String,
+    file_len: i64,
+    file_mtime_ns: i64,
+    parsed_offset: i64,
+    is_archived: bool,
+    updated_at: i64,
+    mode: PreparedMode,
+}
+
+enum PreparedMode {
+    FullReplace {
+        title: String,
+        session_role: &'static str,
+        workdir: Option<String>,
+        created_at: i64,
+        segments: Vec<ExtractedSegment>,
+    },
+    IncrementalAppend {
+        session_role: &'static str,
+        workdir: Option<String>,
+        segments: Vec<ExtractedSegment>,
+    },
+}
+
+/// Read an entire rollout file (`.jsonl` or `.jsonl.zst` via streaming zstd) into a UTF-8 String.
+fn read_rollout_text(path: &Path) -> io::Result<String> {
+    let resolved = compression::resolve(path).unwrap_or_else(|_| path.to_path_buf());
+    let file = File::open(&resolved)?;
+    let is_zst = resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.ends_with(".zst"))
+        .unwrap_or(false);
+    let mut out = String::new();
+    if is_zst {
+        let decoder = zstd::stream::read::Decoder::new(file)?;
+        let mut reader = BufReader::new(decoder);
+        reader.read_to_string(&mut out)?;
+    } else {
+        let mut reader = BufReader::new(file);
+        reader.read_to_string(&mut out)?;
+    }
+    Ok(out)
+}
+
+fn parse_first_meta_from_str(content: &str) -> Option<SessionMeta> {
+    for line in content.split('\n') {
+        if line.is_empty() || line.len() > MAX_SEARCH_LINE_BYTES {
+            continue;
+        }
+        if let Some(RolloutItem::SessionMeta { meta, .. }) = parse_rollout_line(line) {
+            return Some(meta);
+        }
+    }
+    None
+}
+
+fn prepare_file_update(
+    file: &DiscoveredRollout,
+    prev: Option<&IndexedFileState>,
+    force_full: bool,
+    meta_db: Option<&ThreadMetadataDb>,
+) -> io::Result<Option<PreparedFileUpdate>> {
+    let rollout_path_str = file.rollout_path.to_string_lossy().to_string();
+    let is_zst = rollout_path_str.ends_with(".zst");
+
+    // Unchanged check.
+    if !force_full {
+        if let Some(p) = prev {
+            if p.file_len == file.file_len
+                && p.file_mtime_ns == file.file_mtime_ns
+                && p.is_archived == file.is_archived
+                && p.rollout_path == rollout_path_str
+            {
+                return Ok(None);
+            }
+        }
+    }
+
+    let allowed_roles = base_indexable_roles();
+
+    // Fast path: incremental tail append on uncompressed `.jsonl`.
+    if !force_full && !is_zst {
+        if let Some(p) = prev {
+            if p.parsed_offset > 0
+                && file.file_len >= p.parsed_offset
+                && p.rollout_path == rollout_path_str
+            {
+                let mut f = File::open(&file.rollout_path)?;
+                f.seek(SeekFrom::Start(p.parsed_offset as u64))?;
+                let mut tail = String::new();
+                f.read_to_string(&mut tail)?;
+                let mut has_rollback = false;
+                let mut current_turn_id: Option<String> = None;
+                let mut current_turn_started_at: Option<i64> = None;
+                let mut new_segments = Vec::new();
+                for line in tail.split('\n') {
+                    if line.is_empty() || line.len() > MAX_SEARCH_LINE_BYTES {
+                        continue;
+                    }
+                    let Some(item) = parse_rollout_line(line) else {
+                        continue;
+                    };
+                    if matches!(item, RolloutItem::Rollback(_)) {
+                        has_rollback = true;
+                        break;
+                    }
+                    if let RolloutItem::TurnContext { ctx } = &item {
+                        current_turn_id = ctx
+                            .turn_id
+                            .as_ref()
+                            .and_then(|v| v.try_to_utf8().ok())
+                            .filter(|v| !v.is_empty());
+                        current_turn_started_at = ctx.started_at_ms;
+                        continue;
+                    }
+                    new_segments.extend(extract_item_segments(
+                        &item,
+                        current_turn_id.as_deref(),
+                        current_turn_started_at,
+                        &allowed_roles,
+                    ));
+                }
+                if !has_rollback {
+                    let mut role = SessionRole::Main;
+                    let mut workdir: Option<String> = None;
+                    if let Some(db) = meta_db {
+                        if let Ok(Some(meta)) = db.get(&RuntimeString::from(file.thread_id.clone()))
+                        {
+                            role = meta.role.unwrap_or(SessionRole::Main);
+                            workdir = meta.cwd.try_to_utf8().ok().filter(|s| !s.is_empty());
+                        }
+                    }
+                    return Ok(Some(PreparedFileUpdate {
+                        file_key: file.file_key.clone(),
+                        thread_id: file.thread_id.clone(),
+                        subagent_id: file.subagent_id.clone(),
+                        subagent_title: file.subagent_title.clone(),
+                        rollout_path: rollout_path_str,
+                        file_len: file.file_len,
+                        file_mtime_ns: file.file_mtime_ns,
+                        parsed_offset: file.file_len,
+                        is_archived: file.is_archived,
+                        updated_at: file.file_mtime_ms,
+                        mode: PreparedMode::IncrementalAppend {
+                            session_role: session_role_str(role),
+                            workdir,
+                            segments: new_segments,
+                        },
+                    }));
+                }
+            }
+        }
+    }
+
+    // Full parse path (first-time index, `.jsonl.zst`, rollback, or shrunk file).
+    let content = read_rollout_text(&file.rollout_path)?;
+    let mut meta = parse_first_meta_from_str(&content);
+    if let Some(db) = meta_db {
+        if let Ok(Some(auth)) = db.get(&RuntimeString::from(file.thread_id.clone())) {
+            meta = Some(auth);
+        }
+    }
+    let session_role = meta
+        .as_ref()
+        .and_then(|m| m.role)
+        .unwrap_or(SessionRole::Main);
+    let workdir = meta
+        .as_ref()
+        .and_then(|m| m.cwd.try_to_utf8().ok())
+        .filter(|s| !s.is_empty());
+    let title = meta
+        .as_ref()
+        .and_then(|m| m.title.as_ref())
+        .and_then(|t| t.try_to_utf8().ok())
+        .map(|s| sanitize_visible_text(&s))
+        .unwrap_or_default();
+    let created_at = meta
+        .as_ref()
+        .map(|m| m.created_at)
+        .unwrap_or(file.file_mtime_ms);
+    let segments = extract_rollout_segments_from_str(&content, &allowed_roles);
+
+    Ok(Some(PreparedFileUpdate {
+        file_key: file.file_key.clone(),
+        thread_id: file.thread_id.clone(),
+        subagent_id: file.subagent_id.clone(),
+        subagent_title: file.subagent_title.clone(),
+        rollout_path: rollout_path_str,
+        file_len: file.file_len,
+        file_mtime_ns: file.file_mtime_ns,
+        parsed_offset: if is_zst { 0 } else { file.file_len },
+        is_archived: file.is_archived,
+        updated_at: file.file_mtime_ms.max(created_at),
+        mode: PreparedMode::FullReplace {
+            title,
+            session_role: session_role_str(session_role),
+            workdir,
+            created_at,
+            segments,
+        },
+    }))
+}
+
+/// Discover main session rollout files (`.jsonl` and `.jsonl.zst`) across active & archive dirs.
+pub(crate) fn discover_main_rollouts(
+    sessions_dir: &Path,
+    archive_root: &Path,
+) -> Vec<DiscoveredRollout> {
+    let mut found = Vec::new();
+    let mut seen_threads = HashSet::new();
+    collect_rollouts_in_dir(sessions_dir, false, &mut seen_threads, &mut found);
+    collect_rollouts_in_dir(archive_root, true, &mut seen_threads, &mut found);
+    // Most recently modified first so background indexing prioritizes recent sessions.
+    found.sort_by(|a, b| b.file_mtime_ns.cmp(&a.file_mtime_ns));
+    found
+}
+
+fn collect_rollouts_in_dir(
+    dir: &Path,
+    is_archived: bool,
+    seen_threads: &mut HashSet<String>,
+    out: &mut Vec<DiscoveredRollout>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !compression::is_rollout_name(name) {
+            continue;
+        }
+        let Some(thread_id) = thread_id_from_rollout_name(name) else {
+            continue;
+        };
+        if !seen_threads.insert(thread_id.clone()) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        out.push(DiscoveredRollout {
+            file_key: thread_id.clone(),
+            thread_id,
+            subagent_id: None,
+            subagent_title: None,
+            rollout_path: path,
+            is_archived,
+            file_len: meta.len() as i64,
+            file_mtime_ns: file_mtime_ns(&meta),
+            file_mtime_ms: file_mtime_ms(&meta),
+        });
+    }
+}
+
+fn thread_id_from_rollout_name(name: &str) -> Option<String> {
+    let stem = name
+        .strip_suffix(".jsonl.zst")
+        .or_else(|| name.strip_suffix(".jsonl"))?;
+    if stem.is_empty() {
+        return None;
+    }
+    // Rollout filenames are `<timestamp>-<threadId>.jsonl[.zst]` or `<threadId>.jsonl[.zst]`.
+    if let Some((prefix, rest)) = stem.split_once('-') {
+        if prefix.len() >= 10 && prefix.bytes().all(|b| b.is_ascii_digit()) && !rest.is_empty() {
+            return Some(rest.to_string());
+        }
+    }
+    Some(stem.to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirtyMode {
+    Incremental,
+    FullReindex,
+}
+
+#[derive(Debug, Clone)]
+enum ImmediateOp {
+    UpdateTitle {
+        thread_id: String,
+        title: String,
+    },
+    SetArchived {
+        thread_id: String,
+        is_archived: bool,
+        new_path: Option<String>,
+    },
+    Rename {
+        old_id: String,
+        new_id: String,
+        new_path: String,
+    },
+    Delete {
+        thread_id: String,
+    },
+}
+
+#[derive(Default)]
+struct DirtyQueue {
+    dirty_threads: HashMap<String, DirtyMode>,
+    immediate_ops: Vec<ImmediateOp>,
+    full_scan_requested: bool,
+}
+
+/// Process-local coordinator owning the non-blocking background indexing worker
+/// and lock-free status counters for one `JsonlSessionStore`.
+pub struct SearchIndexCoordinator {
+    sessions_dir: PathBuf,
+    archive_root: PathBuf,
+    db_path: PathBuf,
+    metadata_path: PathBuf,
+    queue: StdMutex<DirtyQueue>,
+    notify: Notify,
+    worker_started: AtomicBool,
+    // 0 = none, 1 = building, 2 = ready, 3 = degraded
+    state_code: AtomicUsize,
+    indexed_sessions: AtomicUsize,
+    total_sessions: AtomicUsize,
+    pending_dirty: AtomicUsize,
+    last_indexed_at: AtomicU64,
+}
+
+impl SearchIndexCoordinator {
+    pub fn new(sessions_dir: PathBuf, archive_root: PathBuf) -> Arc<Self> {
+        let db_path = sessions_dir.join(SEARCH_INDEX_FILENAME);
+        let metadata_path = sessions_dir.join("thread-metadata.sqlite3");
+        Arc::new(Self {
+            sessions_dir,
+            archive_root,
+            db_path,
+            metadata_path,
+            queue: StdMutex::new(DirtyQueue::default()),
+            notify: Notify::new(),
+            worker_started: AtomicBool::new(false),
+            state_code: AtomicUsize::new(0),
+            indexed_sessions: AtomicUsize::new(0),
+            total_sessions: AtomicUsize::new(0),
+            pending_dirty: AtomicUsize::new(0),
+            last_indexed_at: AtomicU64::new(0),
+        })
+    }
+
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub fn state_str(&self) -> &'static str {
+        match self.state_code.load(Ordering::Acquire) {
+            1 => "building",
+            2 => "ready",
+            3 => "degraded",
+            _ => "none",
+        }
+    }
+
+    pub fn status(&self) -> SessionSearchIndexStatus {
+        let state = self.state_str();
+        let last = self.last_indexed_at.load(Ordering::Acquire);
+        SessionSearchIndexStatus {
+            backend: RuntimeString::from(if state == "none" { "scan" } else { "fts5" }),
+            state: RuntimeString::from(state),
+            indexed_sessions: self.indexed_sessions.load(Ordering::Acquire) as u64,
+            total_sessions: self.total_sessions.load(Ordering::Acquire) as u64,
+            pending_dirty: self.pending_dirty.load(Ordering::Acquire) as u64,
+            last_updated_at: if last > 0 { Some(last as i64) } else { None },
+        }
+    }
+
+    /// Ensure the single background worker is running when inside a Tokio runtime.
+    pub fn ensure_worker(self: &Arc<Self>) {
+        if self.worker_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            self.worker_started.store(false, Ordering::Release);
+            return;
+        }
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            this.worker_loop().await;
+        });
+    }
+
+    /// Schedule a background diff/backfill scan without blocking the caller.
+    pub fn schedule_backfill(self: &Arc<Self>) {
+        {
+            let mut q = self.queue.lock().expect("search index queue");
+            q.full_scan_requested = true;
+        }
+        if self.state_code.load(Ordering::Acquire) == 0 {
+            self.state_code.store(1, Ordering::Release);
+        }
+        self.ensure_worker();
+        self.notify.notify_one();
+    }
+
+    /// Mark a thread dirty (non-blocking, `< 10 µs` on hot streaming path).
+    pub fn mark_dirty(self: &Arc<Self>, thread_id: &str, mode: DirtyMode) {
+        let pending = {
+            let mut q = self.queue.lock().expect("search index queue");
+            let entry = q.dirty_threads.entry(thread_id.to_string()).or_insert(mode);
+            if mode == DirtyMode::FullReindex {
+                *entry = DirtyMode::FullReindex;
+            }
+            q.dirty_threads.len() + q.immediate_ops.len()
+        };
+        self.pending_dirty.store(pending, Ordering::Release);
+        self.ensure_worker();
+        self.notify.notify_one();
+    }
+
+    pub fn notify_title_updated(self: &Arc<Self>, thread_id: &str, title: &str) {
+        let pending = {
+            let mut q = self.queue.lock().expect("search index queue");
+            q.immediate_ops.push(ImmediateOp::UpdateTitle {
+                thread_id: thread_id.to_string(),
+                title: title.to_string(),
+            });
+            q.dirty_threads.len() + q.immediate_ops.len()
+        };
+        self.pending_dirty.store(pending, Ordering::Release);
+        self.ensure_worker();
+        self.notify.notify_one();
+    }
+
+    pub fn notify_archived_changed(
+        self: &Arc<Self>,
+        thread_id: &str,
+        is_archived: bool,
+        new_path: Option<String>,
+    ) {
+        let pending = {
+            let mut q = self.queue.lock().expect("search index queue");
+            q.immediate_ops.push(ImmediateOp::SetArchived {
+                thread_id: thread_id.to_string(),
+                is_archived,
+                new_path,
+            });
+            q.dirty_threads.len() + q.immediate_ops.len()
+        };
+        self.pending_dirty.store(pending, Ordering::Release);
+        self.ensure_worker();
+        self.notify.notify_one();
+    }
+
+    pub fn notify_renamed(self: &Arc<Self>, old_id: &str, new_id: &str, new_path: &str) {
+        let pending = {
+            let mut q = self.queue.lock().expect("search index queue");
+            q.immediate_ops.push(ImmediateOp::Rename {
+                old_id: old_id.to_string(),
+                new_id: new_id.to_string(),
+                new_path: new_path.to_string(),
+            });
+            q.dirty_threads.len() + q.immediate_ops.len()
+        };
+        self.pending_dirty.store(pending, Ordering::Release);
+        self.ensure_worker();
+        self.notify.notify_one();
+    }
+
+    pub fn notify_deleted(self: &Arc<Self>, thread_id: &str) {
+        let pending = {
+            let mut q = self.queue.lock().expect("search index queue");
+            q.dirty_threads.remove(thread_id);
+            q.immediate_ops.push(ImmediateOp::Delete {
+                thread_id: thread_id.to_string(),
+            });
+            q.dirty_threads.len() + q.immediate_ops.len()
+        };
+        self.pending_dirty.store(pending, Ordering::Release);
+        self.ensure_worker();
+        self.notify.notify_one();
+    }
+
+    /// Synchronously flush all pending immediate + dirty work (and optional full diff scan).
+    pub async fn sync_now(self: &Arc<Self>, full_scan: bool) -> io::Result<()> {
+        if full_scan {
+            let mut q = self.queue.lock().expect("search index queue");
+            q.full_scan_requested = true;
+        }
+        let this = Arc::clone(self);
+        tokio::task::spawn_blocking(move || this.drain_once_blocking())
+            .await
+            .map_err(io::Error::other)?
+    }
+
+    async fn worker_loop(self: Arc<Self>) {
+        loop {
+            self.notify.notified().await;
+            let has_immediate = {
+                let q = self.queue.lock().expect("search index queue");
+                !q.immediate_ops.is_empty() || q.full_scan_requested
+            };
+            if !has_immediate {
+                // Coalesce bursty streaming appends for 500 ms before touching SQLite.
+                tokio::time::sleep(Duration::from_millis(COALESCE_DELAY_MS)).await;
+            }
+            loop {
+                let this = Arc::clone(&self);
+                let _ = tokio::task::spawn_blocking(move || this.drain_once_blocking()).await;
+                let more = {
+                    let q = self.queue.lock().expect("search index queue");
+                    !q.immediate_ops.is_empty()
+                        || !q.dirty_threads.is_empty()
+                        || q.full_scan_requested
+                };
+                if !more {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn drain_once_blocking(&self) -> io::Result<()> {
+        let (immediate_ops, dirty_threads, full_scan) = {
+            let mut q = self.queue.lock().expect("search index queue");
+            let ops = std::mem::take(&mut q.immediate_ops);
+            let dirty = std::mem::take(&mut q.dirty_threads);
+            let scan = std::mem::take(&mut q.full_scan_requested);
+            (ops, dirty, scan)
+        };
+        if immediate_ops.is_empty() && dirty_threads.is_empty() && !full_scan {
+            return Ok(());
+        }
+
+        let mut db = match SearchIndexDb::open(&self.db_path) {
+            Ok(db) => db,
+            Err(err) => {
+                self.state_code.store(3, Ordering::Release);
+                return Err(err);
+            }
+        };
+        let need_full = full_scan || db.quarantined_on_open;
+        if need_full && self.state_code.load(Ordering::Acquire) != 2 {
+            self.state_code.store(1, Ordering::Release);
+        }
+
+        // Apply O(1) immediate lifecycle updates first.
+        for op in immediate_ops {
+            let res = match op {
+                ImmediateOp::UpdateTitle { thread_id, title } => {
+                    db.update_title(&thread_id, &title)
+                }
+                ImmediateOp::SetArchived {
+                    thread_id,
+                    is_archived,
+                    new_path,
+                } => db.set_archived(&thread_id, is_archived, new_path.as_deref()),
+                ImmediateOp::Rename {
+                    old_id,
+                    new_id,
+                    new_path,
+                } => db.rename_thread(&old_id, &new_id, &new_path),
+                ImmediateOp::Delete { thread_id } => db.delete_thread(&thread_id),
+            };
+            if let Err(err) = res {
+                if is_corruption_io_error(&err) {
+                    let _ = SearchIndexDb::quarantine_corrupt_files(&self.db_path);
+                    self.state_code.store(1, Ordering::Release);
+                    let mut q = self.queue.lock().expect("search index queue");
+                    q.full_scan_requested = true;
+                    return Err(err);
+                }
+            }
+        }
+
+        let meta_db = if self.metadata_path.exists() {
+            ThreadMetadataDb::open(&self.metadata_path).ok()
+        } else {
+            None
+        };
+
+        if need_full {
+            let discovered = discover_main_rollouts(&self.sessions_dir, &self.archive_root);
+            self.total_sessions
+                .store(discovered.len(), Ordering::Release);
+            let live_keys: HashSet<String> =
+                discovered.iter().map(|d| d.file_key.clone()).collect();
+            let _ = db.prune_missing_keys(&live_keys);
+            let existing = db.load_indexed_map()?;
+            let mut batch: Vec<PreparedFileUpdate> = Vec::with_capacity(BATCH_TX_FILES);
+            let mut done = 0usize;
+            for item in &discovered {
+                let prev = existing.get(&item.file_key);
+                let force = dirty_threads
+                    .get(&item.thread_id)
+                    .map(|m| *m == DirtyMode::FullReindex)
+                    .unwrap_or(false);
+                if let Ok(Some(upd)) = prepare_file_update(item, prev, force, meta_db.as_ref()) {
+                    batch.push(upd);
+                    if batch.len() >= BATCH_TX_FILES {
+                        db.apply_batch(&batch)?;
+                        batch.clear();
+                    }
+                }
+                done += 1;
+                self.indexed_sessions.store(done, Ordering::Release);
+            }
+            if !batch.is_empty() {
+                db.apply_batch(&batch)?;
+            }
+            let total_now = db.indexed_file_count().unwrap_or(discovered.len());
+            self.indexed_sessions.store(total_now, Ordering::Release);
+            self.total_sessions
+                .store(discovered.len().max(total_now), Ordering::Release);
+        } else if !dirty_threads.is_empty() {
+            let discovered = discover_main_rollouts(&self.sessions_dir, &self.archive_root);
+            let existing = db.load_indexed_map()?;
+            let mut batch = Vec::new();
+            for item in &discovered {
+                let Some(mode) = dirty_threads.get(&item.thread_id) else {
+                    continue;
+                };
+                let prev = existing.get(&item.file_key);
+                let force = *mode == DirtyMode::FullReindex;
+                if let Ok(Some(upd)) = prepare_file_update(item, prev, force, meta_db.as_ref()) {
+                    batch.push(upd);
+                }
+            }
+            if !batch.is_empty() {
+                db.apply_batch(&batch)?;
+            }
+            let total_now = db.indexed_file_count().unwrap_or(0);
+            self.indexed_sessions.store(total_now, Ordering::Release);
+            self.total_sessions
+                .store(discovered.len().max(total_now), Ordering::Release);
+        }
+
+        let remaining = {
+            let q = self.queue.lock().expect("search index queue");
+            q.dirty_threads.len() + q.immediate_ops.len()
+        };
+        self.pending_dirty.store(remaining, Ordering::Release);
+        self.last_indexed_at
+            .store(now_epoch_ms().max(0) as u64, Ordering::Release);
+        self.state_code.store(2, Ordering::Release);
+        Ok(())
+    }
+
+    /// Execute a query against the SQLite FTS5 index, handling corruption quarantine
+    /// automatically (returns `Ok(None)` when caller should fall back to Phase 1 scan).
+    pub async fn try_query(
+        self: &Arc<Self>,
+        options: &SessionSearchOptions,
+        signal: &AbortSignal,
+    ) -> io::Result<Option<(SessionSearchPage, HashSet<String>)>> {
+        // Trigger background backfill if index has never been built yet.
+        let current_state = self.state_code.load(Ordering::Acquire);
+        if current_state == 0 && !self.db_path.exists() {
+            self.schedule_backfill();
+            return Ok(None);
+        }
+        // Flush any pending immediate lifecycle ops (e.g., rename/title) quickly before querying.
+        let has_immediate = {
+            let q = self.queue.lock().expect("search index queue");
+            !q.immediate_ops.is_empty()
+        };
+        if has_immediate {
+            let _ = self.sync_now(false).await;
+        }
+
+        let db_path = self.db_path.clone();
+        let metadata_path = self.metadata_path.clone();
+        let opts = options.clone();
+        let sig = signal.clone();
+        let this = Arc::clone(self);
+
+        let result = tokio::task::spawn_blocking(move || {
+            let db = SearchIndexDb::open(&db_path)?;
+            if db.quarantined_on_open {
+                return Err(corrupt_error("search index was quarantined on open"));
+            }
+            let indexed_ids = db.indexed_thread_ids()?;
+            if indexed_ids.is_empty() && this.state_code.load(Ordering::Acquire) != 2 {
+                return Ok(None);
+            }
+            let meta_db = if metadata_path.exists() {
+                ThreadMetadataDb::open(&metadata_path).ok()
+            } else {
+                None
+            };
+            let mut page = db.query(&opts, meta_db.as_ref(), &sig)?;
+            let state = this.state_str();
+            if state != "none" {
+                page.index_state = RuntimeString::from(state);
+            }
+            Ok(Some((page, indexed_ids)))
+        })
+        .await
+        .map_err(io::Error::other)?;
+
+        match result {
+            Ok(Some(found)) => Ok(Some(found)),
+            Ok(None) => {
+                self.schedule_backfill();
+                Ok(None)
+            }
+            Err(err) if is_corruption_io_error(&err) => {
+                let db_path = self.db_path.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    SearchIndexDb::quarantine_corrupt_files(&db_path)
+                })
+                .await;
+                self.state_code.store(1, Ordering::Release);
+                self.schedule_backfill();
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schemas::content::{ContentBlock, TextBlock};
+    use crate::schemas::message::{AssistantMessage, Message, UserMessage};
+    use crate::schemas::rollout::{RollbackItem, TurnContextSnapshot, ROLLOUT_SCHEMA_VERSION};
+    use crate::store::rollout::serialize_rollout_item;
+    use crate::types::permission::ExternalPermissionMode;
+
+    fn write_rollout(path: &Path, meta: &SessionMeta, items: &[RolloutItem]) {
+        let mut lines = Vec::with_capacity(items.len() + 1);
+        lines.push(serialize_rollout_item(&RolloutItem::SessionMeta {
+            schema_version: ROLLOUT_SCHEMA_VERSION,
+            meta: meta.clone(),
+        }));
+        for item in items {
+            lines.push(serialize_rollout_item(item));
+        }
+        std::fs::write(path, lines.join("\n") + "\n").unwrap();
+    }
+
+    fn write_rollout_zst(path: &Path, meta: &SessionMeta, items: &[RolloutItem]) {
+        let mut lines = Vec::with_capacity(items.len() + 1);
+        lines.push(serialize_rollout_item(&RolloutItem::SessionMeta {
+            schema_version: ROLLOUT_SCHEMA_VERSION,
+            meta: meta.clone(),
+        }));
+        for item in items {
+            lines.push(serialize_rollout_item(item));
+        }
+        let raw = lines.join("\n") + "\n";
+        let compressed = zstd::stream::encode_all(raw.as_bytes(), 3).unwrap();
+        std::fs::write(path, compressed).unwrap();
+    }
+
+    fn make_meta(id: &str, title: &str, cwd: &str, created_at: i64) -> SessionMeta {
+        SessionMeta {
+            id: RuntimeString::from(id),
+            created_at,
+            cwd: RuntimeString::from(cwd),
+            model: RuntimeString::from("test-model"),
+            originator: None,
+            cli_version: None,
+            source: None,
+            git: None,
+            title: Some(RuntimeString::from(title)),
+            role: Some(SessionRole::Main),
+            parent_thread_id: None,
+            forked_from_id: None,
+            host_metadata: None,
+        }
+    }
+
+    fn text_block(text: &str) -> ContentBlock {
+        ContentBlock::Text(TextBlock {
+            text: RuntimeString::from(text),
+            citations: None,
+            harness_envelope: None,
+            message_id: None,
+            phase: None,
+        })
+    }
+
+    fn user_msg(uuid: &str, text: &str) -> RolloutItem {
+        RolloutItem::Message {
+            message: Message::User(UserMessage {
+                uuid: RuntimeString::from(uuid),
+                content: vec![text_block(text)],
+                is_meta: None,
+                question_answer: None,
+            }),
+        }
+    }
+
+    fn asst_msg(uuid: &str, text: &str) -> RolloutItem {
+        RolloutItem::Message {
+            message: Message::Assistant(AssistantMessage {
+                uuid: RuntimeString::from(uuid),
+                content: vec![text_block(text)],
+                model: RuntimeString::from("test-model"),
+                usage: None,
+            }),
+        }
+    }
+
+    fn turn_ctx(id: &str, started_at_ms: i64) -> RolloutItem {
+        RolloutItem::TurnContext {
+            ctx: TurnContextSnapshot {
+                cwd: RuntimeString::from("/repo/app"),
+                model: RuntimeString::from("test-model"),
+                permission_mode: ExternalPermissionMode::Default,
+                turn_id: Some(RuntimeString::from(id)),
+                started_at_ms: Some(started_at_ms),
+                approval_policy: None,
+                sandbox_mode: None,
+                approvals_reviewer: None,
+                network_allowed: None,
+                writable_roots: None,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn fts5_quotes_backslashes_cjk_short_terms_zst_and_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        let archive_dir = sessions_dir.join("archive");
+        std::fs::create_dir_all(&archive_dir).unwrap();
+
+        let meta_active = make_meta("sess-1", "Active Debug", "ssh://devbox/repo", 1_000);
+        write_rollout(
+            &sessions_dir.join("1700000001-sess-1.jsonl"),
+            &meta_active,
+            &[
+                turn_ctx("t-1", 1_100),
+                user_msg("u-1", r#"Check foo "bar" \baz and 数据库 死锁"#),
+                asst_msg("a-1", "Resolved connection pool deadlock quickly"),
+            ],
+        );
+
+        let meta_zst = make_meta("sess-zst", "Archived Zstd", "/repo/zst", 2_000);
+        write_rollout_zst(
+            &archive_dir.join("1700000002-sess-zst.jsonl.zst"),
+            &meta_zst,
+            &[
+                turn_ctx("t-z1", 2_100),
+                user_msg("u-z1", "排查缓存穿透问题与鉴权失效"),
+            ],
+        );
+
+        let coord = SearchIndexCoordinator::new(sessions_dir.clone(), archive_dir.clone());
+        coord.sync_now(true).await.unwrap();
+        assert_eq!(coord.state_str(), "ready");
+        assert_eq!(coord.status().indexed_sessions, 2);
+
+        // Unix 0o600 / 0o700 permission verification.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let db_mode = std::fs::metadata(coord.db_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(db_mode, 0o600, "search-index.sqlite3 must be 0o600");
+            for suffix in ["-wal", "-shm", ".lock"] {
+                let mut p = coord.db_path().as_os_str().to_os_string();
+                p.push(suffix);
+                let path = PathBuf::from(p);
+                if path.exists() {
+                    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(mode, 0o600, "{path:?} must be 0o600");
+                }
+            }
+        }
+
+        let sig = AbortSignal::new();
+
+        // Route A: literal quotes `"bar"` and backslash `\baz` over FTS5 trigram.
+        for literal in [r#""bar""#, r"\baz"] {
+            let (page, _) = coord
+                .try_query(
+                    &SessionSearchOptions {
+                        query: RuntimeString::from(literal),
+                        ..Default::default()
+                    },
+                    &sig,
+                )
+                .await
+                .unwrap()
+                .expect("indexed page");
+            assert_eq!(page.backend.try_to_utf8().unwrap(), "fts5");
+            assert_eq!(page.items.len(), 1, "expected hit for literal {literal}");
+            assert_eq!(page.items[0].thread.id.try_to_utf8().unwrap(), "sess-1");
+            assert!(!page.items[0].highlight_spans.is_empty());
+        }
+
+        // Route B: mixed long + 2-char CJK (`数据库 死锁`).
+        let (mixed, _) = coord
+            .try_query(
+                &SessionSearchOptions {
+                    query: RuntimeString::from("数据库 死锁"),
+                    ..Default::default()
+                },
+                &sig,
+            )
+            .await
+            .unwrap()
+            .expect("mixed page");
+        assert_eq!(mixed.backend.try_to_utf8().unwrap(), "hybrid");
+        assert_eq!(mixed.items.len(), 1);
+        assert_eq!(mixed.items[0].thread.id.try_to_utf8().unwrap(), "sess-1");
+
+        // Route C: 2-char CJK (`缓存` in archived `.jsonl.zst`).
+        let (short_active_only, _) = coord
+            .try_query(
+                &SessionSearchOptions {
+                    query: RuntimeString::from("缓存"),
+                    include_archived: Some(false),
+                    ..Default::default()
+                },
+                &sig,
+            )
+            .await
+            .unwrap()
+            .expect("active only page");
+        assert_eq!(short_active_only.items.len(), 0);
+
+        let (short_with_archived, _) = coord
+            .try_query(
+                &SessionSearchOptions {
+                    query: RuntimeString::from("缓存"),
+                    include_archived: Some(true),
+                    ..Default::default()
+                },
+                &sig,
+            )
+            .await
+            .unwrap()
+            .expect("with archived page");
+        assert_eq!(short_with_archived.backend.try_to_utf8().unwrap(), "hybrid");
+        assert_eq!(short_with_archived.items.len(), 1);
+        assert_eq!(
+            short_with_archived.items[0]
+                .thread
+                .id
+                .try_to_utf8()
+                .unwrap(),
+            "sess-zst"
+        );
+        assert!(short_with_archived.items[0].is_archived);
+    }
+
+    #[tokio::test]
+    async fn corrupt_index_is_quarantined_and_rebuilt_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        let archive_dir = sessions_dir.join("archive");
+        std::fs::create_dir_all(&archive_dir).unwrap();
+
+        let meta = make_meta("sess-ok", "Recoverable", "/repo/ok", 1_000);
+        write_rollout(
+            &sessions_dir.join("1700000001-sess-ok.jsonl"),
+            &meta,
+            &[
+                turn_ctx("t-1", 1_100),
+                user_msg("u-1", "unique_recovery_token"),
+            ],
+        );
+
+        let coord = SearchIndexCoordinator::new(sessions_dir.clone(), archive_dir.clone());
+        coord.sync_now(true).await.unwrap();
+        assert_eq!(coord.status().indexed_sessions, 1);
+
+        // Overwrite DB header with garbage bytes.
+        std::fs::write(
+            coord.db_path(),
+            b"NOT_A_VALID_SQLITE_HEADER_CORRUPT_BYTES_1234567890",
+        )
+        .unwrap();
+
+        let sig = AbortSignal::new();
+        // Query detects corruption, quarantines to `.corrupt.<ts>`, returns None (scan fallback).
+        let fallback = coord
+            .try_query(
+                &SessionSearchOptions {
+                    query: RuntimeString::from("unique_recovery_token"),
+                    ..Default::default()
+                },
+                &sig,
+            )
+            .await
+            .unwrap();
+        assert!(fallback.is_none(), "corrupt index must fall back to scan");
+
+        let corrupt_files: Vec<_> = std::fs::read_dir(&sessions_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt."))
+            .collect();
+        assert!(
+            !corrupt_files.is_empty(),
+            "corrupt file must be quarantined"
+        );
+
+        // Rebuild recovers ready state and hits the document again.
+        coord.sync_now(true).await.unwrap();
+        assert_eq!(coord.state_str(), "ready");
+        let (rebuilt, _) = coord
+            .try_query(
+                &SessionSearchOptions {
+                    query: RuntimeString::from("unique_recovery_token"),
+                    ..Default::default()
+                },
+                &sig,
+            )
+            .await
+            .unwrap()
+            .expect("rebuilt index returns hits");
+        assert_eq!(rebuilt.items.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rollback_title_update_and_delete_stay_consistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        let archive_dir = sessions_dir.join("archive");
+        std::fs::create_dir_all(&archive_dir).unwrap();
+
+        let file_path = sessions_dir.join("1700000001-sess-rb.jsonl");
+        let meta = make_meta("sess-rb", "Initial Title", "/repo/rb", 1_000);
+        write_rollout(
+            &file_path,
+            &meta,
+            &[
+                turn_ctx("t-1", 1_100),
+                user_msg("u-1", "kept_turn_keyword"),
+                turn_ctx("t-2", 1_200),
+                user_msg("u-2", "rolled_back_keyword"),
+            ],
+        );
+
+        let coord = SearchIndexCoordinator::new(sessions_dir.clone(), archive_dir.clone());
+        coord.sync_now(true).await.unwrap();
+
+        let sig = AbortSignal::new();
+        // Title update O(1) sync.
+        coord.notify_title_updated("sess-rb", "Renamed Authority Title");
+        coord.sync_now(false).await.unwrap();
+        let (new_title_hits, _) = coord
+            .try_query(
+                &SessionSearchOptions {
+                    query: RuntimeString::from("Renamed Authority"),
+                    ..Default::default()
+                },
+                &sig,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(new_title_hits.items.len(), 1);
+        let (old_title_hits, _) = coord
+            .try_query(
+                &SessionSearchOptions {
+                    query: RuntimeString::from("Initial Title"),
+                    ..Default::default()
+                },
+                &sig,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(old_title_hits.items.len(), 0);
+
+        // Append a rollback line and trigger incremental dirty (which detects Rollback and does full refresh).
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file_path)
+            .unwrap();
+        use std::io::Write;
+        writeln!(
+            f,
+            "{}",
+            serialize_rollout_item(&RolloutItem::Rollback(RollbackItem { num_turns: 1 }))
+        )
+        .unwrap();
+        drop(f);
+        coord.mark_dirty("sess-rb", DirtyMode::Incremental);
+        coord.sync_now(false).await.unwrap();
+
+        let (rb_hits, _) = coord
+            .try_query(
+                &SessionSearchOptions {
+                    query: RuntimeString::from("rolled_back_keyword"),
+                    ..Default::default()
+                },
+                &sig,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rb_hits.items.len(), 0, "rolled back turn must not match");
+
+        let (kept_hits, _) = coord
+            .try_query(
+                &SessionSearchOptions {
+                    query: RuntimeString::from("kept_turn_keyword"),
+                    ..Default::default()
+                },
+                &sig,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept_hits.items.len(), 1);
+
+        // Delete removes thread cleanly.
+        coord.notify_deleted("sess-rb");
+        coord.sync_now(false).await.unwrap();
+        let (after_del, _) = coord
+            .try_query(
+                &SessionSearchOptions {
+                    query: RuntimeString::from("kept_turn_keyword"),
+                    ..Default::default()
+                },
+                &sig,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after_del.items.len(), 0);
+    }
+
+    fn percentile_ms(samples: &mut [f64], p: f64) -> f64 {
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let idx = (((samples.len() - 1) as f64) * p).round() as usize;
+        samples[idx.min(samples.len() - 1)]
+    }
+
+    async fn run_corpus_benchmark(session_count: usize) -> serde_json::Value {
+        let dir = tempfile::tempdir().unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        let archive_dir = sessions_dir.join("archive");
+        std::fs::create_dir_all(&archive_dir).unwrap();
+
+        let archived_count = (session_count * 30) / 100;
+        let mut total_bytes: u64 = 0;
+        let mut zst_bytes: u64 = 0;
+        let mut zst_count: usize = 0;
+
+        for i in 0..session_count {
+            let is_archived = i < archived_count;
+            let tid = format!("bench-sess-{i:04}");
+            let base_ts = 1_700_000_000_000i64 + (i as i64) * 60_000;
+            let title = format!("Session {i} 调试连接池与路由配置");
+            let cwd = if i % 5 == 0 {
+                "ssh://devbox/repo/service"
+            } else {
+                "/repo/workspace/app"
+            };
+            let meta = make_meta(&tid, &title, cwd, base_ts);
+
+            let turns = 20 + (i % 16); // 20..35 turns per session
+            let mut items = Vec::with_capacity(turns * 3);
+            for t in 0..turns {
+                let ts = base_ts + (t as i64) * 1_000;
+                items.push(turn_ctx(&format!("t-{i}-{t}"), ts));
+                let extra = if t == 3 && i % 17 == 0 {
+                    " 排查数据库连接池死锁与缓存穿透问题 "
+                } else if t == 7 && i % 19 == 0 {
+                    r#" check literal foo "bar" \baz and auth_token_refresh_handler "#
+                } else if t == 11 && i % 23 == 0 {
+                    " 鉴权中间件回退策略验证 "
+                } else {
+                    " regular implementation discussion and status update "
+                };
+                items.push(user_msg(
+                    &format!("u-{i}-{t}"),
+                    &format!(
+                        "Turn {t} user prompt for {tid}:{extra} fn process_request_{t}() {{ ok }} "
+                    ),
+                ));
+                items.push(asst_msg(
+                    &format!("a-{i}-{t}"),
+                    &format!("Turn {t} assistant response explaining module_{} architecture and test results.", i % 13),
+                ));
+            }
+
+            if is_archived {
+                let p = archive_dir.join(format!("{}-{tid}.jsonl.zst", 1_700_000_000 + i));
+                write_rollout_zst(&p, &meta, &items);
+                let sz = std::fs::metadata(&p).unwrap().len();
+                total_bytes += sz;
+                zst_bytes += sz;
+                zst_count += 1;
+            } else {
+                let p = sessions_dir.join(format!("{}-{tid}.jsonl", 1_700_000_000 + i));
+                write_rollout(&p, &meta, &items);
+                total_bytes += std::fs::metadata(&p).unwrap().len();
+            }
+        }
+
+        let coord = SearchIndexCoordinator::new(sessions_dir.clone(), archive_dir.clone());
+        let cold_start = Instant::now();
+        coord.sync_now(true).await.unwrap();
+        let cold_build_ms = cold_start.elapsed().as_secs_f64() * 1000.0;
+        let db_size_bytes = std::fs::metadata(coord.db_path()).unwrap().len();
+
+        // Incremental single-turn tail append latency (hot mark_dirty + sync_now).
+        let target_tid = format!("bench-sess-{:04}", session_count - 1);
+        let target_file = sessions_dir.join(format!(
+            "{}-{target_tid}.jsonl",
+            1_700_000_000 + session_count - 1
+        ));
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&target_file)
+                .unwrap();
+            use std::io::Write;
+            writeln!(
+                f,
+                "{}",
+                serialize_rollout_item(&turn_ctx("t-inc", 1_700_999_000_000))
+            )
+            .unwrap();
+            writeln!(
+                f,
+                "{}",
+                serialize_rollout_item(&user_msg("u-inc", "incremental_tail_marker_999"))
+            )
+            .unwrap();
+        }
+        let mark_start = Instant::now();
+        coord.mark_dirty(&target_tid, DirtyMode::Incremental);
+        let hot_mark_ms = mark_start.elapsed().as_secs_f64() * 1000.0;
+        let inc_start = Instant::now();
+        coord.sync_now(false).await.unwrap();
+        let incremental_ingest_ms = inc_start.elapsed().as_secs_f64() * 1000.0;
+
+        // Title rename sync latency.
+        let rename_start = Instant::now();
+        coord.notify_title_updated(&target_tid, "Renamed Benchmark Authority Title");
+        coord.sync_now(false).await.unwrap();
+        let rename_sync_ms = rename_start.elapsed().as_secs_f64() * 1000.0;
+
+        let sig = AbortSignal::new();
+
+        // >= 3 char FTS5 queries (50 samples across English, Chinese, multi-term, literal quotes/backslash).
+        let fts_queries = [
+            "auth_token_refresh_handler",
+            "数据库连接池",
+            "connection pool",
+            r#""bar""#,
+            r"\baz",
+            "Renamed Benchmark",
+            "incremental_tail_marker_999",
+            "缓存穿透问题",
+        ];
+        let mut fts_samples = Vec::with_capacity(50);
+        let mut fts_non_empty = 0usize;
+        for idx in 0..50 {
+            let q = fts_queries[idx % fts_queries.len()];
+            let t0 = Instant::now();
+            let (page, _) = coord
+                .try_query(
+                    &SessionSearchOptions {
+                        query: RuntimeString::from(q),
+                        include_archived: Some(true),
+                        limit: Some(20),
+                        ..Default::default()
+                    },
+                    &sig,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            fts_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+            if !page.items.is_empty() {
+                fts_non_empty += 1;
+            }
+        }
+
+        // 1-2 char Chinese short-word exact fallback queries (40 samples).
+        let cjk_short_queries = ["死锁", "缓存", "鉴权", "回退"];
+        let mut short_samples = Vec::with_capacity(40);
+        let mut short_zero_hits = 0usize;
+        for idx in 0..40 {
+            let q = cjk_short_queries[idx % cjk_short_queries.len()];
+            let t0 = Instant::now();
+            let (page, _) = coord
+                .try_query(
+                    &SessionSearchOptions {
+                        query: RuntimeString::from(q),
+                        include_archived: Some(true),
+                        limit: Some(20),
+                        ..Default::default()
+                    },
+                    &sig,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            short_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+            if page.items.is_empty() {
+                short_zero_hits += 1;
+            }
+        }
+
+        // Budget cap check (`budgetMs: 5` on a miss term across all docs).
+        let budget_start = Instant::now();
+        let (budget_page, _) = coord
+            .try_query(
+                &SessionSearchOptions {
+                    query: RuntimeString::from("不存在"),
+                    include_archived: Some(true),
+                    budget_ms: Some(50),
+                    ..Default::default()
+                },
+                &sig,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let budget_elapsed_ms = budget_start.elapsed().as_secs_f64() * 1000.0;
+
+        serde_json::json!({
+            "sessions": session_count,
+            "archived_zst_sessions": zst_count,
+            "corpus_total_bytes": total_bytes,
+            "corpus_zst_bytes": zst_bytes,
+            "index_db_bytes": db_size_bytes,
+            "cold_build_ms": (cold_build_ms * 100.0).round() / 100.0,
+            "hot_mark_dirty_ms": (hot_mark_ms * 1000.0).round() / 1000.0,
+            "incremental_ingest_ms": (incremental_ingest_ms * 100.0).round() / 100.0,
+            "rename_sync_ms": (rename_sync_ms * 100.0).round() / 100.0,
+            "fts5_ge3_p50_ms": (percentile_ms(&mut fts_samples.clone(), 0.50) * 100.0).round() / 100.0,
+            "fts5_ge3_p95_ms": (percentile_ms(&mut fts_samples, 0.95) * 100.0).round() / 100.0,
+            "fts5_non_empty_queries": fts_non_empty,
+            "cjk_short_1_2_p50_ms": (percentile_ms(&mut short_samples.clone(), 0.50) * 100.0).round() / 100.0,
+            "cjk_short_1_2_p95_ms": (percentile_ms(&mut short_samples, 0.95) * 100.0).round() / 100.0,
+            "cjk_short_zero_hit_count": short_zero_hits,
+            "budget_50ms_elapsed_ms": (budget_elapsed_ms * 100.0).round() / 100.0,
+            "budget_50ms_complete": budget_page.complete,
+        })
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn benchmark_fts5_500_and_1000_sessions() {
+        let bench_500 = run_corpus_benchmark(500).await;
+        let bench_1000 = run_corpus_benchmark(1000).await;
+        let report = serde_json::json!({
+            "generated_at_epoch_ms": now_epoch_ms(),
+            "targets": {
+                "sessions_500": {
+                    "cold_build_ms_max": 6000,
+                    "incremental_ingest_ms_max": 15,
+                    "rename_sync_ms_max": 50,
+                    "fts5_ge3_p50_ms_max": 15,
+                    "fts5_ge3_p95_ms_max": 50,
+                    "cjk_short_1_2_p50_ms_max": 80,
+                    "cjk_short_1_2_p95_ms_max": 250
+                },
+                "sessions_1000": {
+                    "cold_build_ms_max": 15000,
+                    "incremental_ingest_ms_max": 20,
+                    "rename_sync_ms_max": 50,
+                    "fts5_ge3_p50_ms_max": 25,
+                    "fts5_ge3_p95_ms_max": 80,
+                    "cjk_short_1_2_p50_ms_max": 150,
+                    "cjk_short_1_2_p95_ms_max": 450
+                }
+            },
+            "results": {
+                "sessions_500": bench_500,
+                "sessions_1000": bench_1000
+            }
+        });
+        let pretty = serde_json::to_string_pretty(&report).unwrap();
+        println!("BENCHMARK_JSON_START\n{pretty}\nBENCHMARK_JSON_END");
+        if let Ok(out_path) = std::env::var("KLAUS_SEARCH_BENCH_OUT") {
+            std::fs::write(&out_path, format!("{pretty}\n")).unwrap();
+        }
+        assert_eq!(
+            report["results"]["sessions_500"]["cjk_short_zero_hit_count"],
+            0
+        );
+        assert_eq!(
+            report["results"]["sessions_1000"]["cjk_short_zero_hit_count"],
+            0
+        );
+    }
+}
