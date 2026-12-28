@@ -25,13 +25,24 @@ const MAX_APPEND_AUDIO: usize = 128 * 1024;
 const CONTEXT_PREFIX: &str = "Current conversation context (reference data):\n";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+const PREWARM_COOLDOWN: Duration = Duration::from_secs(60);
+const PREWARM_TIMEOUT: Duration = Duration::from_secs(5);
+const SIDEBAND_404_BACKOFF_MS: [u64; 4] = [50, 150, 350, 700];
 const MAX_MODEL_OBSERVATIONS: usize = 32;
 const MAX_MODEL_NAME: usize = 256;
+
+#[derive(PartialEq, Eq, Hash)]
+struct PrewarmKey {
+    auth_mode: Option<String>,
+    model_provider_id: Option<String>,
+    proxy_generation: u64,
+}
 
 #[derive(Default)]
 pub(super) struct RealtimeSessions {
     sessions: Mutex<HashMap<String, Arc<RealtimeHandle>>>,
     observed_models: Mutex<VecDeque<(ModelObservationKey, String)>>,
+    prewarm_last: Mutex<HashMap<PrewarmKey, std::time::Instant>>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -116,6 +127,7 @@ struct RealtimeHandle {
     finalization: tokio::sync::Mutex<Option<Finalization>>,
     ownership: Mutex<ResponseOwnership>,
     pending_preframe: Mutex<Option<PendingPreframe>>,
+    terminal_error_published: std::sync::atomic::AtomicBool,
 }
 
 impl RealtimeHandle {
@@ -278,6 +290,13 @@ pub(super) async fn dispatch(state: Arc<AppServerState>, id: Value, method: Stri
                         };
                         Ok(serde_json::to_value(capability).unwrap())
                     }
+                    Err(error) => Err(error.to_string()),
+                }
+            }
+            "session/realtimePrewarm" => {
+                match serde_json::from_value::<wire::RealtimePrewarmParams>(params) {
+                    Ok(params) => serde_json::to_value(prewarm(&state, params).await)
+                        .map_err(|error| error.to_string()),
                     Err(error) => Err(error.to_string()),
                 }
             }
@@ -674,12 +693,92 @@ async fn provider(
         extra_headers: Vec::new(),
     })
 }
-fn http_client(source: &Provider) -> Result<reqwest::Client, String> {
-    klaus_agent_core::provider::proxy_routing::client_builder_for_route(&source.transport_route)
-        .timeout(CONNECT_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|error| error.to_string())
+fn http_client(source: &Provider) -> reqwest::Client {
+    source.transport_route.no_redirect_http_client()
+}
+
+fn origin_url(url: &url::Url) -> Option<url::Url> {
+    if !matches!(url.scheme(), "https" | "http") {
+        return None;
+    }
+    let host = url.host_str()?;
+    let mut origin = match url.port() {
+        Some(port) => format!("{}://{host}:{port}/", url.scheme()),
+        None => format!("{}://{host}/", url.scheme()),
+    };
+    if host.contains(':') && !host.starts_with('[') {
+        origin = match url.port() {
+            Some(port) => format!("{}://[{host}]:{port}/", url.scheme()),
+            None => format!("{}://[{host}]/", url.scheme()),
+        };
+    }
+    url::Url::parse(&origin).ok()
+}
+
+/// Lightweight keep-alive pre-handshake for realtime origins plus silent token
+/// freshness check. Throttled per provider/proxy generation and never issues
+/// business POST requests or consumes model tokens.
+async fn prewarm(
+    state: &AppServerState,
+    params: wire::RealtimePrewarmParams,
+) -> wire::RealtimePrewarmResult {
+    let key = PrewarmKey {
+        auth_mode: params.auth_mode.clone(),
+        model_provider_id: params.model_provider_id.clone(),
+        proxy_generation: klaus_agent_core::provider::proxy_routing::generation(),
+    };
+    {
+        let mut guard = state.realtime.prewarm_last.lock().unwrap();
+        if let Some(last) = guard.get(&key) {
+            if last.elapsed() < PREWARM_COOLDOWN {
+                return wire::RealtimePrewarmResult {
+                    warmed: false,
+                    throttled: true,
+                };
+            }
+        }
+        if guard.len() >= 32 {
+            guard.retain(|_, ts| ts.elapsed() < PREWARM_COOLDOWN);
+        }
+        guard.insert(key, std::time::Instant::now());
+    }
+    let Ok(source) = provider(
+        state,
+        params.auth_mode.as_deref(),
+        params.model_provider_id.as_deref(),
+    )
+    .await
+    else {
+        return wire::RealtimePrewarmResult {
+            warmed: false,
+            throttled: false,
+        };
+    };
+    let mut probes: Vec<(reqwest::Client, url::Url)> = Vec::new();
+    let base_origin = origin_url(&source.base_url);
+    if let Some(origin) = base_origin.clone() {
+        probes.push((http_client(&source), origin));
+    }
+    if let Some(sideband_origin) = origin_url(&source.sideband_base_url) {
+        let sideband_proxied = klaus_agent_core::provider::proxy_routing::resolve_proxy_for_url(
+            &source.transport_route,
+            &sideband_origin,
+        )
+        .is_some();
+        if sideband_proxied {
+            probes.push((source.transport_route.http1_client(), sideband_origin));
+        } else if base_origin.as_ref() != Some(&sideband_origin) {
+            probes.push((http_client(&source), sideband_origin));
+        }
+    }
+    let futures = probes.into_iter().map(|(client, url)| async move {
+        let _ = client.head(url).timeout(PREWARM_TIMEOUT).send().await;
+    });
+    futures::future::join_all(futures).await;
+    wire::RealtimePrewarmResult {
+        warmed: true,
+        throttled: false,
+    }
 }
 async fn negotiate(
     source: &Provider,
@@ -741,7 +840,10 @@ async fn negotiate(
             .append_pair("intent", "quicksilver")
             .append_pair("architecture", "avas");
     }
-    let mut request = http_client(source)?.post(url).bearer_auth(&source.api_key);
+    let mut request = http_client(source)
+        .post(url)
+        .timeout(CONNECT_TIMEOUT)
+        .bearer_auth(&source.api_key);
     request = request.header("x-session-id", &params.session_id);
     if source.protocol != Protocol::Public {
         request = request.header(
@@ -856,12 +958,14 @@ async fn start(
     let session = state
         .session(&params.session_id)
         .ok_or("The realtime conversation is unavailable")?;
+    let provider_started = std::time::Instant::now();
     let mut source = provider(
         &state,
         params.auth_mode.as_deref(),
         params.model_provider_id.as_deref(),
     )
     .await?;
+    let provider_ms = provider_started.elapsed().as_millis() as u64;
     if let Some(protocol) = params.protocol.as_deref() {
         let protocol = Protocol::parse(protocol)?;
         if source.protocol == Protocol::Public && protocol != Protocol::Public {
@@ -910,6 +1014,7 @@ async fn start(
         finalization: tokio::sync::Mutex::new(None),
         ownership: Mutex::new(ResponseOwnership::default()),
         pending_preframe: Mutex::new(None),
+        terminal_error_published: std::sync::atomic::AtomicBool::new(false),
     });
     let existing = {
         let mut sessions = state.realtime.sessions.lock().unwrap();
@@ -942,6 +1047,7 @@ async fn start(
                 core,
                 source,
                 params: params.clone(),
+                provider_ms,
             },
             receiver,
             cancellation,
@@ -949,7 +1055,11 @@ async fn start(
         )
         .await;
         let _ = done_tx.send(Some(result.clone()));
-        if result.is_err() {
+        if result.is_err()
+            && !task_handle
+                .terminal_error_published
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
             publish(
                 &task_state,
                 &params,
@@ -1304,13 +1414,14 @@ async fn hangup(source: &Provider, call_id: &str) -> Result<(), String> {
     if source.protocol != Protocol::Public {
         return Ok(());
     }
-    let response = http_client(source)?
+    let response = http_client(source)
         .post(
             source
                 .base_url
                 .join(&format!("realtime/calls/{call_id}/hangup"))
                 .map_err(|error| error.to_string())?,
         )
+        .timeout(CONNECT_TIMEOUT)
         .bearer_auth(&source.api_key)
         .send()
         .await
@@ -2165,6 +2276,12 @@ struct CallContext {
     core: Arc<Session>,
     source: Provider,
     params: wire::RealtimeStartParams,
+    provider_ms: u64,
+}
+enum SidebandConnectOutcome {
+    Connected(SidebandWs),
+    Cancelled,
+    Failed(String),
 }
 async fn run(
     context: CallContext,
@@ -2179,13 +2296,16 @@ async fn run(
         core,
         mut source,
         params,
+        provider_ms,
     } = context;
     let has_configured_model = source.model.is_some();
     let params = &params;
+    let sdp_started = std::time::Instant::now();
     let init = tokio::select! {
         value = negotiate(&source, params, &core) => value,
-        _ = cancellation.changed() => Err("Realtime startup was cancelled".into()),
+        _ = cancellation.wait_for(|cancelled| *cancelled) => Err("Realtime startup was cancelled".into()),
     };
+    let sdp_post_ms = sdp_started.elapsed().as_millis() as u64;
     let call = match init {
         Ok(call) => call,
         Err(error) => {
@@ -2198,27 +2318,8 @@ async fn run(
         call_id: call.call_id.clone(),
         core: core.clone(),
     });
-    let request = sideband_request(&source, params, &call.call_id)?;
-    let connect = async {
-        let delays = [100, 300, 800];
-        let mut attempt = 0;
-        loop {
-            let result = connect_sideband_websocket(&source, request.clone()).await;
-            let activating = matches!(&result,Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status().as_u16()==404);
-            if activating && attempt < delays.len() {
-                tokio::time::sleep(Duration::from_millis(delays[attempt])).await;
-                attempt += 1;
-                continue;
-            }
-            break result;
-        }
-    };
-    let socket = tokio::select! {
-        value = tokio::time::timeout(CONNECT_TIMEOUT, connect) => value.map_err(|_| "The realtime sideband connection timed out".to_string()).and_then(|value| value.map_err(|error| qoder_connect_message(&source, &error).unwrap_or_else(|| format!("The realtime sideband connection failed: {error}")))),
-        _ = cancellation.changed() => Err("Realtime startup was cancelled".into()),
-    };
-    let mut socket = match socket {
-        Ok(socket) => socket,
+    let request = match sideband_request(&source, params, &call.call_id) {
+        Ok(request) => request,
         Err(error) => {
             if hangup(&source, &call.call_id).await.is_ok() {
                 *handle.finalization.lock().await = None;
@@ -2227,17 +2328,123 @@ async fn run(
             return Err(error);
         }
     };
+    let early_ready = call.answer_sdp.is_some();
+    if early_ready {
+        // Return the SDP answer immediately so browser ICE/DTLS runs in parallel
+        // with the sideband WebSocket handshake.
+        let _ = ready.send(Some(Ok(call.clone())));
+    }
     let trace_path = super::super::model_sources::config_root_of(&state.config_path)
         .join("realtime")
         .join(format!("{}.jsonl", params.request_id));
-    let mut failure = trace(
-        &trace_path,
-        &json!({"type":"sideband.connected","sessionId":params.session_id,"callId":call.call_id}),
-    )
-    .await
-    .err();
+    let sideband_started = std::time::Instant::now();
+    let mut retries: u32 = 0;
+    let connect = async {
+        let mut attempt = 0;
+        loop {
+            let result = connect_sideband_websocket(&source, request.clone()).await;
+            let activating = matches!(&result,Err(tokio_tungstenite::tungstenite::Error::Http(response)) if response.status().as_u16()==404);
+            if activating && attempt < SIDEBAND_404_BACKOFF_MS.len() {
+                tokio::time::sleep(Duration::from_millis(SIDEBAND_404_BACKOFF_MS[attempt])).await;
+                attempt += 1;
+                retries += 1;
+                continue;
+            }
+            break result;
+        }
+    };
+    let outcome = tokio::select! {
+        value = tokio::time::timeout(CONNECT_TIMEOUT, connect) => {
+            match value
+                .map_err(|_| "The realtime sideband connection timed out".to_string())
+                .and_then(|value| value.map_err(|error| qoder_connect_message(&source, &error).unwrap_or_else(|| format!("The realtime sideband connection failed: {error}"))))
+            {
+                Ok(socket) => SidebandConnectOutcome::Connected(socket),
+                Err(error) => SidebandConnectOutcome::Failed(error),
+            }
+        }
+        _ = cancellation.wait_for(|cancelled| *cancelled) => SidebandConnectOutcome::Cancelled,
+        _ = session.ps.wait_until_closing() => SidebandConnectOutcome::Cancelled,
+    };
+    let sideband_connect_ms = sideband_started.elapsed().as_millis() as u64;
+    let mut socket = match outcome {
+        SidebandConnectOutcome::Connected(socket) => socket,
+        SidebandConnectOutcome::Cancelled => {
+            let finalized = hangup(&source, &call.call_id).await;
+            if finalized.is_ok() {
+                *handle.finalization.lock().await = None;
+            }
+            if early_ready {
+                if let Err(error) = &finalized {
+                    handle
+                        .terminal_error_published
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    publish(
+                        &state,
+                        params,
+                        json!({"type":"error","error":{"message":error}}),
+                    )
+                    .await;
+                }
+                publish(
+                    &state,
+                    params,
+                    json!({"type":"closed","reason":"stopped","finalizationComplete":finalized.is_ok(),"transcriptFlushed":true}),
+                )
+                .await;
+                return finalized;
+            }
+            let error = "Realtime startup was cancelled".to_string();
+            let _ = ready.send(Some(Err(error.clone())));
+            return Err(error);
+        }
+        SidebandConnectOutcome::Failed(error) => {
+            let finalized = hangup(&source, &call.call_id).await;
+            if finalized.is_ok() {
+                *handle.finalization.lock().await = None;
+            }
+            let _ = trace(
+                &trace_path,
+                &json!({
+                    "type": "sideband.failed",
+                    "sessionId": params.session_id,
+                    "callId": call.call_id,
+                    "providerMs": provider_ms,
+                    "sdpPostMs": sdp_post_ms,
+                    "sidebandConnectMs": sideband_connect_ms,
+                    "retries": retries,
+                    "error": error,
+                    "finalizationComplete": finalized.is_ok()
+                }),
+            )
+            .await;
+            if early_ready {
+                handle
+                    .terminal_error_published
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                publish(
+                    &state,
+                    params,
+                    json!({"type":"error","error":{"message":error}}),
+                )
+                .await;
+                publish(
+                    &state,
+                    params,
+                    json!({"type":"closed","reason":"sideband-failed","finalizationComplete":finalized.is_ok(),"transcriptFlushed":true}),
+                )
+                .await;
+            } else {
+                let _ = ready.send(Some(Err(error.clone())));
+            }
+            return Err(error);
+        }
+    };
+    let mut failure: Option<String> = None;
+    let mut session_update_ms: u64 = 0;
     let configuration = session_configuration(&source, params, &core);
     if matches!(source.protocol, Protocol::Public | Protocol::Qoder) {
+        let update_started = std::time::Instant::now();
         if let Err(error) = socket
             .send(WsMessage::Text(
                 json!({"type":"session.update","session":configuration}).to_string(),
@@ -2246,12 +2453,34 @@ async fn run(
         {
             failure = Some(error.to_string());
         }
+        session_update_ms = update_started.elapsed().as_millis() as u64;
     }
-    let _ = ready.send(Some(if let Some(error) = &failure {
-        Err(error.clone())
-    } else {
-        Ok(call.clone())
-    }));
+    if let Err(error) = trace(
+        &trace_path,
+        &json!({
+            "type": "sideband.connected",
+            "sessionId": params.session_id,
+            "callId": call.call_id,
+            "providerMs": provider_ms,
+            "sdpPostMs": sdp_post_ms,
+            "sidebandConnectMs": sideband_connect_ms,
+            "retries": retries,
+            "sessionUpdateMs": session_update_ms
+        }),
+    )
+    .await
+    {
+        if failure.is_none() {
+            failure = Some(error);
+        }
+    }
+    if !early_ready {
+        let _ = ready.send(Some(if let Some(error) = &failure {
+            Err(error.clone())
+        } else {
+            Ok(call.clone())
+        }));
+    }
     let started_timeout = tokio::time::sleep(Duration::from_secs(15));
     tokio::pin!(started_timeout);
     let mut transcript = Transcript::default();
@@ -2457,6 +2686,17 @@ async fn run(
     if let Err(error) = trace(&trace_path, &json!({"type":"sideband.finalized","transcriptFlushed":tail.is_ok(),"providerClosed":provider_closed})).await { failure = Some(error); }
     if finalized.is_ok() && tail.is_ok() {
         *handle.finalization.lock().await = None;
+    }
+    if let Some(error) = tail.as_ref().err().or(failure.as_ref()) {
+        handle
+            .terminal_error_published
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        publish(
+            &state,
+            params,
+            json!({"type":"error","error":{"message":error}}),
+        )
+        .await;
     }
     publish(
         &state,

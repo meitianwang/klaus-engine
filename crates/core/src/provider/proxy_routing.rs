@@ -285,6 +285,10 @@ impl TransportRoute {
     pub fn http1_client(&self) -> reqwest::Client {
         http1_client_for_route(self)
     }
+
+    pub fn no_redirect_http_client(&self) -> reqwest::Client {
+        no_redirect_http_client_for_route(self)
+    }
 }
 
 /// Recommended proxy default for a built-in model source.
@@ -1322,9 +1326,15 @@ struct ClientCacheKey {
     route: TransportRoute,
 }
 
-static POOLED_CLIENTS: LazyLock<
-    Mutex<HashMap<ClientCacheKey, (reqwest::Client, reqwest::Client)>>,
-> = LazyLock::new(|| Mutex::new(HashMap::new()));
+#[derive(Clone)]
+struct PooledClientSet {
+    default: reqwest::Client,
+    http1: reqwest::Client,
+    no_redirect: reqwest::Client,
+}
+
+static POOLED_CLIENTS: LazyLock<Mutex<HashMap<ClientCacheKey, PooledClientSet>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn clear_cached_clients() {
     if let Ok(mut map) = POOLED_CLIENTS.lock() {
@@ -1332,18 +1342,26 @@ fn clear_cached_clients() {
     }
 }
 
-fn build_client_pair_for_route(route: &TransportRoute) -> (reqwest::Client, reqwest::Client) {
-    let default_client = client_builder_for_route(route)
+fn build_client_set_for_route(route: &TransportRoute) -> PooledClientSet {
+    let default = client_builder_for_route(route)
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
-    let http1_client = client_builder_for_route(route)
+    let http1 = client_builder_for_route(route)
         .http1_only()
         .build()
-        .unwrap_or_else(|_| default_client.clone());
-    (default_client, http1_client)
+        .unwrap_or_else(|_| default.clone());
+    let no_redirect = client_builder_for_route(route)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap_or_else(|_| default.clone());
+    PooledClientSet {
+        default,
+        http1,
+        no_redirect,
+    }
 }
 
-fn client_pair_for_route(route: &TransportRoute) -> (reqwest::Client, reqwest::Client) {
+fn client_set_for_route(route: &TransportRoute) -> PooledClientSet {
     let key = ClientCacheKey {
         generation: generation(),
         env: current_transport_env(),
@@ -1352,23 +1370,27 @@ fn client_pair_for_route(route: &TransportRoute) -> (reqwest::Client, reqwest::C
     let mut guard = POOLED_CLIENTS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(pair) = guard.get(&key) {
-        return pair.clone();
+    if let Some(set) = guard.get(&key) {
+        return set.clone();
     }
     if guard.len() >= 32 {
         guard.retain(|k, _| k.generation == key.generation);
     }
-    let pair = build_client_pair_for_route(route);
-    guard.insert(key, pair.clone());
-    pair
+    let set = build_client_set_for_route(route);
+    guard.insert(key, set.clone());
+    set
 }
 
 pub fn http_client_for_route(route: &TransportRoute) -> reqwest::Client {
-    client_pair_for_route(route).0
+    client_set_for_route(route).default
 }
 
 pub fn http1_client_for_route(route: &TransportRoute) -> reqwest::Client {
-    client_pair_for_route(route).1
+    client_set_for_route(route).http1
+}
+
+pub fn no_redirect_http_client_for_route(route: &TransportRoute) -> reqwest::Client {
+    client_set_for_route(route).no_redirect
 }
 
 pub fn http_client_for_source(source: &str) -> reqwest::Client {

@@ -154,6 +154,7 @@ const COVERAGE: &[(&str, Reach)] = &[
         ),
     ),
     ("SessionRealtimeCapabilities", Reach::Withheld("The desktop owns negotiated realtime media and its sideband control lifecycle.")),
+    ("SessionRealtimePrewarm", Reach::Withheld("The desktop prewarms realtime transport pools before interactive voice startup.")),
     ("SessionRealtimeStart", Reach::Withheld("The desktop owns negotiated realtime media and its sideband control lifecycle.")),
     ("SessionRealtimeStop", Reach::Withheld("The desktop owns negotiated realtime media and its sideband control lifecycle.")),
     ("SessionRealtimeInterrupt", Reach::Withheld("The desktop owns negotiated realtime media and its sideband control lifecycle.")),

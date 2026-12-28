@@ -4414,6 +4414,18 @@ pub struct RealtimeCapabilitiesResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
 }
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RealtimePrewarmParams {
+    pub auth_mode: Option<String>,
+    pub model_provider_id: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RealtimePrewarmResult {
+    pub warmed: bool,
+    pub throttled: bool,
+}
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RealtimeExistingCall {

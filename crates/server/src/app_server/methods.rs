@@ -145,6 +145,7 @@ typed_results! {
     wire::EngineCompleteMultimodalResult,
     wire::SubscriptionCancelTranscriptionResult,
     wire::RealtimeCapabilitiesResult,
+    wire::RealtimePrewarmResult,
     wire::RealtimeStartResult,
     wire::SessionPredictionContextResult,
     wire::FsReadDirectoryResult,
@@ -246,6 +247,7 @@ facade_methods! {
 
     /// Realtime media negotiation and control are owned by this facade.
     SessionRealtimeCapabilities => "session/realtimeCapabilities" (wire::RealtimeCapabilitiesParams) -> wire::RealtimeCapabilitiesResult;
+    SessionRealtimePrewarm => "session/realtimePrewarm" (wire::RealtimePrewarmParams) -> wire::RealtimePrewarmResult;
     SessionRealtimeStart => "session/realtimeStart" (wire::RealtimeStartParams) -> wire::RealtimeStartResult;
     SessionRealtimeStop => "session/realtimeStop" (wire::RealtimeSessionParams) -> Empty;
     SessionRealtimeInterrupt => "session/realtimeInterrupt" (wire::RealtimeSessionParams) -> Empty;

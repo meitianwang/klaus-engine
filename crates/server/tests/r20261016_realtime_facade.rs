@@ -1253,3 +1253,396 @@ async fn realtime_stop_accepts_confirmed_session_closure_without_a_close_frame()
     assert!(stopped.get("error").is_none(), "{stopped}");
     client.close().await;
 }
+
+async fn setup_custom_realtime_client(
+    root: &std::path::Path,
+    base_url: &str,
+    protocol: &str,
+) -> TestClient {
+    let config_path = root.join("config.toml");
+    tokio::fs::write(
+        &config_path,
+        format!(
+            "[modelProviders.voice]\nname='Voice source'\nprovider='openai'\nmodel='fixture-task-model'\nbaseUrl='{base_url}'\n[modelProviders.voice.realtime]\nmodel='fixture-voice-model'\ntranscriptionModel='fixture-asr-model'\nprotocol='{protocol}'\n"
+        ),
+    )
+    .await
+    .unwrap();
+    let credentials: Arc<dyn CredentialStore> = Arc::new(InMemoryCredentialStore::new());
+    credentials
+        .set(&model_credential_key("voice"), "fixture-realtime-secret")
+        .await
+        .unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(JsonlSessionStore::new(JsonlSessionStoreOptions {
+        dir: Some(root.join("sessions").to_string_lossy().into()),
+        archive_dir: None,
+    }));
+    let agent = make_agent_for_tests(Vec::new());
+    let create: CreateSession = Arc::new(move |ctx| {
+        let agent = agent.clone();
+        let store = store.clone();
+        Box::pin(async move {
+            let id = ctx.init.thread_id.clone().unwrap();
+            let rollout = store
+                .create(klaus_agent_core::schemas::rollout::SessionMeta {
+                    id: id.clone(),
+                    created_at: 1_700_000_000_000,
+                    cwd: ".".into(),
+                    model: "fixture-task-model".into(),
+                    title: None,
+                    originator: None,
+                    cli_version: None,
+                    source: None,
+                    role: None,
+                    parent_thread_id: None,
+                    forked_from_id: None,
+                    git: None,
+                    host_metadata: None,
+                })
+                .await?;
+            Ok(agent.start_session(StartSessionOptions {
+                id: Some(id),
+                rollout: Some(Arc::from(rollout)),
+                store: Some(store),
+                approval_handler: Some(ctx.approval_handler),
+                elicit_handler: Some(ctx.elicit_handler),
+                permission_mode: Some(ExternalPermissionMode::BypassPermissions),
+                config: Some(json!({"prewarm":false,"autoMemory":false})),
+                ..Default::default()
+            }))
+        })
+    });
+    let mut client =
+        TestClient::start_full_with_credentials(create, Some(config_path), Some(credentials));
+    client.initialize().await;
+    let reply = request(
+        &mut client,
+        2,
+        "session/start",
+        json!({"init":{"threadId":"voice-thread"}}),
+    )
+    .await;
+    assert_eq!(reply["result"]["sessionId"], "voice-thread", "{reply}");
+    client
+}
+
+#[tokio::test]
+async fn realtime_start_returns_answer_sdp_while_sideband_is_pending_and_records_timing_trace() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!(
+        "http://{}/backend-api/codex/",
+        listener.local_addr().unwrap()
+    );
+    let release_sideband = Arc::new(Notify::new());
+    let sideband_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release_for_server = release_sideband.clone();
+    let attempts_for_server = sideband_attempts.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let release = release_for_server.clone();
+            let attempts = attempts_for_server.clone();
+            tokio::spawn(async move {
+                let mut first = [0u8; 4];
+                if socket.peek(&mut first).await.is_err() {
+                    return;
+                }
+                if first == *b"GET " {
+                    // Wait until the test verifies that answerSdp was already returned.
+                    release.notified().await;
+                    let attempt = attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if attempt == 0 {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(socket).await else {
+                        return;
+                    };
+                    let _ = ws
+                        .send(WsMessage::Text(
+                            json!({"type":"session.created","session":{"id":"fixture-session"}})
+                                .to_string(),
+                        ))
+                        .await;
+                    while let Some(Ok(WsMessage::Text(text))) = ws.next().await {
+                        if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                            if value["type"] == "session.close" {
+                                let _ = ws
+                                    .send(WsMessage::Text(
+                                        json!({"type":"session.closed"}).to_string(),
+                                    ))
+                                    .await;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    let mut buf = [0u8; 8192];
+                    let _ = socket.read(&mut buf).await;
+                    let answer = "v=0\r\no=parallel-fixture\r\n";
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 201 Created\r\nLocation: /v1/realtime/calls/rtc_parallel\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                                answer.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+
+    let root = tempfile::tempdir().unwrap();
+    let mut client = setup_custom_realtime_client(root.path(), &base_url, "frameless").await;
+
+    // Must return answerSdp immediately even while sideband WS is blocked on `release_sideband`.
+    let started = tokio::time::timeout(
+        Duration::from_secs(3),
+        request(&mut client, 3, "session/realtimeStart", call_params()),
+    )
+    .await
+    .expect("session/realtimeStart must return answerSdp before sideband finishes");
+    assert!(started.get("error").is_none(), "{started}");
+    assert_eq!(
+        started["result"]["answerSdp"],
+        "v=0\r\no=parallel-fixture\r\n"
+    );
+    assert_eq!(
+        sideband_attempts.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "sideband was still gated when answerSdp returned"
+    );
+
+    // Release two arrivals: first returns 404 (triggers retry), second upgrades cleanly.
+    release_sideband.notify_one();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    release_sideband.notify_one();
+
+    let ready_event = realtime_notification(&mut client, |event| event["type"] == "started").await;
+    assert_eq!(ready_event["callId"], "rtc_parallel");
+
+    let trace_path = root.path().join("realtime").join("voice-generation.jsonl");
+    let trace_text = tokio::fs::read_to_string(&trace_path).await.unwrap();
+    let connected_entry: Value = trace_text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|entry| entry["type"] == "sideband.connected")
+        .expect("trace should include sideband.connected with timing metrics");
+    assert!(connected_entry["providerMs"].is_u64(), "{connected_entry}");
+    assert!(connected_entry["sdpPostMs"].is_u64(), "{connected_entry}");
+    assert!(
+        connected_entry["sidebandConnectMs"].is_u64(),
+        "{connected_entry}"
+    );
+    assert_eq!(connected_entry["retries"], 1, "{connected_entry}");
+    assert!(
+        connected_entry["sessionUpdateMs"].is_u64(),
+        "{connected_entry}"
+    );
+
+    let stopped = request(&mut client, 4, "session/realtimeStop", session_params()).await;
+    assert!(stopped.get("error").is_none(), "{stopped}");
+    client.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn realtime_sideband_failure_after_early_answer_triggers_hangup_and_terminal_events() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1/", listener.local_addr().unwrap());
+    let hangup_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hangup_for_server = hangup_seen.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let hangup_counter = hangup_for_server.clone();
+            tokio::spawn(async move {
+                let mut bytes = Vec::new();
+                let mut part = [0u8; 4096];
+                let Ok(size) = socket.read(&mut part).await else {
+                    return;
+                };
+                if size == 0 {
+                    return;
+                }
+                bytes.extend_from_slice(&part[..size]);
+                let text = String::from_utf8_lossy(&bytes);
+                if text.starts_with("GET ") {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                } else if text.starts_with("POST /v1/realtime/calls/rtc_fail/hangup ") {
+                    hangup_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                } else if text.starts_with("POST /v1/realtime/calls ") {
+                    let answer = "v=0\r\no=fail-fixture\r\n";
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 201 Created\r\nLocation: /v1/realtime/calls/rtc_fail\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                                answer.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+            });
+        }
+    });
+
+    let root = tempfile::tempdir().unwrap();
+    let mut client = setup_custom_realtime_client(root.path(), &base_url, "public").await;
+
+    let started = request(&mut client, 3, "session/realtimeStart", call_params()).await;
+    assert!(started.get("error").is_none(), "{started}");
+    assert_eq!(started["result"]["answerSdp"], "v=0\r\no=fail-fixture\r\n");
+
+    let mut seen_events = Vec::new();
+    loop {
+        let msg = client.next_message().await;
+        if msg["method"] == "session/realtimeEvent" {
+            let kind = msg["params"]["event"]["type"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            seen_events.push(msg["params"]["event"].clone());
+            if kind == "closed" {
+                break;
+            }
+        }
+    }
+    let error_idx = seen_events
+        .iter()
+        .position(|e| e["type"] == "error")
+        .expect("error event must be emitted on sideband failure");
+    let closed_idx = seen_events
+        .iter()
+        .position(|e| e["type"] == "closed")
+        .expect("closed event must be emitted on sideband failure");
+    assert!(
+        error_idx < closed_idx,
+        "error must precede closed: {seen_events:?}"
+    );
+    assert_eq!(seen_events[closed_idx]["reason"], "sideband-failed");
+    assert_eq!(seen_events[closed_idx]["finalizationComplete"], true);
+    assert_eq!(
+        hangup_seen.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "hangup must be sent automatically when sideband fails after early answerSdp"
+    );
+
+    // Session ownership must be released cleanly (subsequent call is not rejected as busy).
+    let mut retry_params = call_params();
+    retry_params["requestId"] = json!("voice-generation-2");
+    let second = request(&mut client, 4, "session/realtimeStart", retry_params).await;
+    assert!(
+        second.get("error").is_none(),
+        "second start after cleanup should not hit busy lock: {second}"
+    );
+
+    client.close().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn realtime_prewarm_throttles_within_cooldown_and_issues_zero_business_posts() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1/", listener.local_addr().unwrap());
+    let head_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let post_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let head_for_server = head_count.clone();
+    let post_for_server = post_count.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let heads = head_for_server.clone();
+            let posts = post_for_server.clone();
+            tokio::spawn(async move {
+                let mut part = [0u8; 4096];
+                let Ok(size) = socket.read(&mut part).await else {
+                    return;
+                };
+                if size == 0 {
+                    return;
+                }
+                let text = String::from_utf8_lossy(&part[..size]);
+                if text.starts_with("HEAD ") {
+                    heads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    assert!(
+                        !text.to_ascii_lowercase().contains("authorization:"),
+                        "prewarm HEAD must not send Authorization header"
+                    );
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                        .await;
+                } else if text.starts_with("POST ") {
+                    posts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 500 Unexpected POST\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            });
+        }
+    });
+
+    let root = tempfile::tempdir().unwrap();
+    let mut client = setup_custom_realtime_client(root.path(), &base_url, "public").await;
+
+    let first = request(
+        &mut client,
+        3,
+        "session/realtimePrewarm",
+        json!({"modelProviderId":"voice"}),
+    )
+    .await;
+    assert!(first.get("error").is_none(), "{first}");
+    assert_eq!(first["result"]["warmed"], true, "{first}");
+    assert_eq!(first["result"]["throttled"], false, "{first}");
+    assert_eq!(head_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(post_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Immediate second call within 60s cooldown must throttle without network traffic.
+    let second = request(
+        &mut client,
+        4,
+        "session/realtimePrewarm",
+        json!({"modelProviderId":"voice"}),
+    )
+    .await;
+    assert!(second.get("error").is_none(), "{second}");
+    assert_eq!(second["result"]["warmed"], false, "{second}");
+    assert_eq!(second["result"]["throttled"], true, "{second}");
+    assert_eq!(head_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(post_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Unconfigured source fails silently without JSON-RPC error.
+    let missing = request(
+        &mut client,
+        5,
+        "session/realtimePrewarm",
+        json!({"modelProviderId":"unconfigured-source"}),
+    )
+    .await;
+    assert!(missing.get("error").is_none(), "{missing}");
+    assert_eq!(missing["result"]["warmed"], false, "{missing}");
+    assert_eq!(missing["result"]["throttled"], false, "{missing}");
+
+    client.close().await;
+    server.abort();
+}
