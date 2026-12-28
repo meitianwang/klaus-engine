@@ -566,6 +566,22 @@ pub type ReadSessionSummary = Arc<
         + Send
         + Sync,
 >;
+pub type SearchSessions = Arc<
+    dyn Fn(
+            klaus_agent_core::store::search::SessionSearchOptions,
+            klaus_agent_core::types::abort::AbortSignal,
+        ) -> Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            klaus_agent_core::store::search::SessionSearchPage,
+                            BoxError,
+                        >,
+                    > + Send,
+            >,
+        > + Send
+        + Sync,
+>;
 pub type ReadProfileActivity = Arc<
     dyn Fn() -> Pin<
             Box<
@@ -790,6 +806,7 @@ pub struct ProtocolLifecycle {
     pub read_thread_history_head: Option<ReadThreadHistoryHead>,
     pub read_thread_file_changes: Option<ReadThreadFileChanges>,
     pub read_session_summary: Option<ReadSessionSummary>,
+    pub search_sessions: Option<SearchSessions>,
     pub read_profile_activity: Option<ReadProfileActivity>,
     pub read_subagent_history: Option<ReadSubagentHistory>,
     /// Direct app-server store operation; it never instantiates a protocol session.

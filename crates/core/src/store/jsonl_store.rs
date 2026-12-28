@@ -19,8 +19,9 @@ use crate::store::header_index::{
 use crate::store::projection::project_for_prompt;
 use crate::store::rollout::{parse_rollout_line, serialize_rollout_item};
 use crate::store::search::{
-    file_name_of, ripgrep_candidate_names, scan_rollout_file, SessionSearchHit,
-    SessionSearchOptions, SessionSearchPage, DEFAULT_SEARCH_LIMIT,
+    file_name_of, ripgrep_candidate_names, ripgrep_prefilter_is_sound, scan_rollout_file,
+    SessionSearchHit, SessionSearchOptions, SessionSearchPage, DEFAULT_SEARCH_LIMIT,
+    MAX_SEARCH_LIMIT, MAX_SEARCH_QUERY_CHARS,
 };
 use crate::store::session_store::{
     AppendEventOptions, CheckpointRecord, CompactionRecord, ListOptions, LiveRollout, ResumeResult,
@@ -2134,37 +2135,68 @@ impl SessionStore for JsonlSessionStore {
         accel: Option<&crate::runtime_process::RuntimeProcessContext>,
         signal: &crate::types::abort::AbortSignal,
     ) -> io::Result<SessionSearchPage> {
-        let query = options.query.try_to_utf8().map_err(|_| {
+        let raw_query = options.query.try_to_utf8().map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "session search query must be Unicode text",
             )
         })?;
+        let query = raw_query.trim();
         if query.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "session search query must not be empty",
             ));
         }
-        let limit = options.limit.unwrap_or(DEFAULT_SEARCH_LIMIT);
+        if query.chars().count() > MAX_SEARCH_QUERY_CHARS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("session search query must not exceed {MAX_SEARCH_QUERY_CHARS} characters"),
+            ));
+        }
+        let limit = options
+            .limit
+            .unwrap_or(DEFAULT_SEARCH_LIMIT)
+            .min(MAX_SEARCH_LIMIT);
         if limit == 0 {
             return Ok(SessionSearchPage::default());
         }
-        let include_archived = options.include_archived == Some(true);
+        let archived_only = options.archived_only == Some(true);
+        let include_archived = archived_only || options.include_archived == Some(true);
+        let include_active = !archived_only;
+        let requested_role = options
+            .role
+            .unwrap_or(crate::schemas::rollout::SessionRole::Main);
+
+        let mut target_roots: Vec<PathBuf> = Vec::new();
+        if let Some(cwd) = &options.cwd {
+            target_roots.push(resolve_path(&runtime_path_component_to_store_host(
+                cwd.as_runtime_string(),
+            )));
+        }
+        if let Some(cwds) = &options.cwds {
+            for cwd in cwds {
+                target_roots.push(resolve_path(&runtime_path_component_to_store_host(
+                    cwd.as_runtime_string(),
+                )));
+            }
+        }
 
         // Snapshot the header index with the same visibility refresh as `list`,
-        // then release the lock before any file scanning.
-        let mut entries: Vec<(ThreadSummary, String)> = {
+        // then release the lock before any metadata overlay or file scanning.
+        let mut raw_entries = {
             let index = &mut *self.index.lock().await;
-            index
-                .scan(
-                    Path::new(&self.dir),
-                    ScanOptions {
-                        archived: false,
-                        force: true,
-                    },
-                )
-                .await?;
+            if include_active {
+                index
+                    .scan(
+                        Path::new(&self.dir),
+                        ScanOptions {
+                            archived: false,
+                            force: true,
+                        },
+                    )
+                    .await?;
+            }
             if include_archived {
                 index
                     .scan(
@@ -2179,22 +2211,80 @@ impl SessionStore for JsonlSessionStore {
             index
                 .entries()
                 .into_iter()
-                .filter(|e| include_archived || !e.archived)
-                .map(|e| (entry_to_summary(e), e.path.clone()))
-                .collect()
+                .filter(|e| {
+                    if archived_only {
+                        e.archived
+                    } else if include_archived {
+                        true
+                    } else {
+                        !e.archived
+                    }
+                })
+                .cloned()
+                .collect::<Vec<_>>()
         };
-        entries.sort_by(|a, b| b.0.created_at.cmp(&a.0.created_at));
+
+        let metadata_path = join_path(&self.dir, "thread-metadata.sqlite3");
+        raw_entries = tokio::task::spawn_blocking(move || {
+            let db =
+                crate::store::thread_metadata::ThreadMetadataDb::open(Path::new(&metadata_path))?;
+            for entry in &mut raw_entries {
+                if let Some(authority) = db.get(&entry.meta.id)? {
+                    entry.meta = authority;
+                }
+            }
+            Ok::<_, io::Error>(raw_entries)
+        })
+        .await
+        .map_err(io::Error::other)??;
+
+        let mut entries: Vec<(ThreadSummary, String)> = raw_entries
+            .into_iter()
+            .filter_map(|e| {
+                let summary = entry_to_summary(&e);
+                if summary.role != requested_role {
+                    return None;
+                }
+                if !target_roots.is_empty() {
+                    let entry_cwd =
+                        resolve_path(&runtime_path_component_to_store_host(&summary.cwd));
+                    let matched = target_roots
+                        .iter()
+                        .any(|root| entry_cwd == *root || entry_cwd.starts_with(root));
+                    if !matched {
+                        return None;
+                    }
+                }
+                Some((summary, e.path))
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            b.0.created_at
+                .cmp(&a.0.created_at)
+                .then_with(|| b.0.updated_at.cmp(&a.0.updated_at))
+        });
 
         // Optional ripgrep candidate pass, per scanned root. A partially
         // unavailable accelerator degrades the WHOLE selection to a full scan
-        // so archived and active sessions stay consistently covered.
+        // so archived and active sessions stay consistently covered. Queries
+        // containing JSON-escaped characters bypass raw-byte prefiltering so
+        // matches in decoded JSON strings are never dropped.
         let mut candidates: Option<HashSet<String>> = None;
-        if let Some(ctx) = accel {
-            let mut names = ripgrep_candidate_names(ctx, &self.dir, &query, signal).await?;
-            if include_archived {
+        if let Some(ctx) = accel.filter(|_| ripgrep_prefilter_is_sound(query)) {
+            let mut names: Option<HashSet<String>> = Some(HashSet::new());
+            if include_active {
                 match (
                     &mut names,
-                    ripgrep_candidate_names(ctx, &self.archive_root, &query, signal).await?,
+                    ripgrep_candidate_names(ctx, &self.dir, query, signal).await?,
+                ) {
+                    (Some(all), Some(active)) => all.extend(active),
+                    _ => names = None,
+                }
+            }
+            if include_archived && names.is_some() {
+                match (
+                    &mut names,
+                    ripgrep_candidate_names(ctx, &self.archive_root, query, signal).await?,
                 ) {
                     (Some(all), Some(archived)) => all.extend(archived),
                     _ => names = None,
@@ -2204,10 +2294,8 @@ impl SessionStore for JsonlSessionStore {
         }
 
         let mut items = Vec::new();
+        let mut has_more = false;
         for (thread, path) in entries {
-            if items.len() >= limit {
-                break;
-            }
             if signal.is_cancelled() {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
@@ -2219,20 +2307,27 @@ impl SessionStore for JsonlSessionStore {
                     continue;
                 }
             }
-            match scan_rollout_file(&path, &query).await {
-                Ok(Some(found)) => items.push(SessionSearchHit {
-                    thread,
-                    role: found.role.into(),
-                    snippet: found.snippet.into(),
-                    matches: found.matches,
-                }),
+            match scan_rollout_file(&path, query).await {
+                Ok(Some(found)) => {
+                    if items.len() >= limit {
+                        has_more = true;
+                        break;
+                    }
+                    items.push(SessionSearchHit {
+                        thread,
+                        role: found.role.into(),
+                        snippet: found.snippet.into(),
+                        matches: found.matches,
+                        message_uuid: found.message_uuid.map(Into::into),
+                    });
+                }
                 Ok(None) => {}
                 // A session deleted or archived mid-search is skipped, not fatal.
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
         }
-        Ok(SessionSearchPage { items })
+        Ok(SessionSearchPage { items, has_more })
     }
 
     async fn archive(&self, thread_id: &str) -> io::Result<String> {
@@ -5885,6 +5980,128 @@ mod tests {
         assert_eq!(accelerated, fallback);
         assert_eq!(accelerated.items.len(), 1);
         assert_eq!(accelerated.items[0].thread.id, "sess-hit");
+        assert_eq!(
+            accelerated.items[0]
+                .message_uuid
+                .as_ref()
+                .and_then(|v| v.try_to_utf8().ok()),
+            Some("u1".to_string())
+        );
+        assert!(!accelerated.has_more);
+    }
+
+    #[tokio::test]
+    async fn search_isolates_side_tasks_filters_cwd_and_archived_only_and_supports_cancel() {
+        let dir = temp_dir();
+        let store = store_at(&dir);
+
+        let main_a = store
+            .create(meta_with("sess-main-a", 1_700_000_100, "/work/alpha"))
+            .await
+            .unwrap();
+        main_a
+            .append_message(msg("u-a", "shared token match"))
+            .await;
+        main_a.shutdown().await.unwrap();
+
+        let main_sub = store
+            .create(meta_with("sess-main-sub", 1_700_000_200, "/work/alpha/sub"))
+            .await
+            .unwrap();
+        main_sub
+            .append_message(msg("u-sub", "shared token match"))
+            .await;
+        main_sub.shutdown().await.unwrap();
+
+        let main_b = store
+            .create(meta_with("sess-main-b", 1_700_000_300, "/work/alpha-other"))
+            .await
+            .unwrap();
+        main_b
+            .append_message(msg("u-b", "shared token match"))
+            .await;
+        main_b.shutdown().await.unwrap();
+
+        let mut side_meta = meta_with("sess-side", 1_700_000_400, "/work/alpha");
+        side_meta.role = Some(crate::schemas::rollout::SessionRole::SideTask);
+        let side = store.create(side_meta).await.unwrap();
+        side.append_message(msg("u-side", "shared token match"))
+            .await;
+        side.shutdown().await.unwrap();
+
+        let archived = store
+            .create(meta_with("sess-archived", 1_700_000_500, "/work/alpha"))
+            .await
+            .unwrap();
+        archived
+            .append_message(msg("u-arch", "shared token match"))
+            .await;
+        archived.shutdown().await.unwrap();
+        store.archive("sess-archived").await.unwrap();
+
+        // Default search excludes side-task and archived sessions.
+        let active_page = store
+            .search(&search_options("shared token"), None, &search_signal())
+            .await
+            .unwrap();
+        let active_ids: Vec<String> = active_page
+            .items
+            .iter()
+            .map(|item| item.thread.id.try_to_utf8().unwrap())
+            .collect();
+        assert_eq!(
+            active_ids,
+            vec!["sess-main-b", "sess-main-sub", "sess-main-a"]
+        );
+        assert!(!active_page.has_more);
+
+        // `cwd` matches exact directory and descendants, never sibling prefixes like /work/alpha-other.
+        let mut cwd_opts = search_options("shared token");
+        cwd_opts.cwd = Some(crate::runtime_values::RuntimePath::from(
+            RuntimeString::from("/work/alpha"),
+        ));
+        let cwd_page = store
+            .search(&cwd_opts, None, &search_signal())
+            .await
+            .unwrap();
+        let cwd_ids: Vec<String> = cwd_page
+            .items
+            .iter()
+            .map(|item| item.thread.id.try_to_utf8().unwrap())
+            .collect();
+        assert_eq!(cwd_ids, vec!["sess-main-sub", "sess-main-a"]);
+
+        // `limit` sets `has_more` when additional hits remain.
+        let mut paged_opts = cwd_opts.clone();
+        paged_opts.limit = Some(1);
+        let paged = store
+            .search(&paged_opts, None, &search_signal())
+            .await
+            .unwrap();
+        assert_eq!(paged.items.len(), 1);
+        assert!(paged.has_more);
+
+        // `archived_only` returns only archived main sessions.
+        let mut archived_opts = search_options("shared token");
+        archived_opts.archived_only = Some(true);
+        let archived_page = store
+            .search(&archived_opts, None, &search_signal())
+            .await
+            .unwrap();
+        assert_eq!(archived_page.items.len(), 1);
+        assert_eq!(archived_page.items[0].thread.id, "sess-archived");
+        assert_eq!(archived_page.items[0].thread.archived, Some(true));
+
+        // Pre-cancelled signal aborts immediately with Interrupted.
+        let cancelled = search_signal();
+        cancelled.cancel();
+        let err = store
+            .search(&search_options("shared token"), None, &cancelled)
+            .await
+            .expect_err("cancelled signal should abort search");
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn exact_json(source: &str) -> RuntimeJson {

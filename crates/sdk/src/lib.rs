@@ -887,6 +887,11 @@ impl AgentEngine {
         Ok(store.list(options).await?)
     }
 
+    /// Process context shared by this engine (used by accelerators such as ripgrep).
+    pub fn process_context(&self) -> &RuntimeProcessContext {
+        &self.shared.process_context
+    }
+
     /// Full-text search across persisted threads (newest first). Matches only
     /// human-visible conversation text; file-backed stores accelerate the
     /// candidate pass with the bundled ripgrep. Requires a configured `store`.
@@ -894,17 +899,23 @@ impl AgentEngine {
         &self,
         options: SessionSearchOptions,
     ) -> Result<SessionSearchPage, SdkError> {
+        self.search_threads_with_signal(options, &AbortSignal::new())
+            .await
+    }
+
+    /// Full-text search across persisted threads with caller-controlled cancellation.
+    pub async fn search_threads_with_signal(
+        &self,
+        options: SessionSearchOptions,
+        signal: &AbortSignal,
+    ) -> Result<SessionSearchPage, SdkError> {
         let store = self
             .shared
             .store
             .as_ref()
             .ok_or(SdkError::ListRequiresStore)?;
         Ok(store
-            .search(
-                &options,
-                Some(&self.shared.process_context),
-                &AbortSignal::new(),
-            )
+            .search(&options, Some(&self.shared.process_context), signal)
             .await?)
     }
 

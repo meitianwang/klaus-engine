@@ -125,6 +125,8 @@ typed_results! {
     wire::ThreadReadResult,
     wire::EngineImportExternalSessionResult,
     wire::EngineReadSessionSummaryResult,
+    wire::EngineSearchSessionsResult,
+    wire::EngineCancelSessionSearchResult,
     wire::EngineProfileActivityResult,
     wire::PermissionRulesResult,
     wire::ConfigResult,
@@ -301,6 +303,10 @@ facade_methods! {
     EngineListSessions => "engine/listSessions" (wire::EngineListSessionsParams) -> RawJson;
     /// Metadata-only lookup including archived sessions, without transcript hydration.
     EngineReadSessionSummary => "engine/readSessionSummary" (wire::EngineReadSessionSummaryParams) -> wire::EngineReadSessionSummaryResult;
+    /// Ripgrep-accelerated full-text search across persisted main-session transcripts.
+    EngineSearchSessions => "engine/searchSessions" (wire::EngineSearchSessionsParams) -> wire::EngineSearchSessionsResult;
+    /// Cancel an in-flight `engine/searchSessions` request by operation id.
+    EngineCancelSessionSearch => "engine/cancelSessionSearch" (wire::EngineCancelSessionSearchParams) -> wire::EngineCancelSessionSearchResult;
     /// Read durable usage and activity totals without activating saved sessions.
     EngineProfileActivity => "engine/profileActivity" (wire::EngineProfileActivityParams) -> wire::EngineProfileActivityResult;
     EngineShutdown => "engine/shutdown" (wire::EngineShutdownParams) -> RawJson;

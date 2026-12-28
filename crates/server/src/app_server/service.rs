@@ -3063,6 +3063,175 @@ async fn handle_request(state: Arc<AppServerState>, id: Value, method: String, p
                 }
             });
         }
+        "engine/cancelSessionSearch" => {
+            let params = match params.deserialize::<wire::EngineCancelSessionSearchParams>() {
+                Ok(params) if !params.operation_id.trim().is_empty() => params,
+                Ok(_) => {
+                    return send_invalid_params_message(
+                        &state,
+                        &id,
+                        "operationId must be nonempty",
+                    )
+                    .await;
+                }
+                Err(error) => return send_invalid_params(&state, &id, &error).await,
+            };
+            match state
+                .provider_operations
+                .cancel("session_search", &params.operation_id)
+            {
+                Ok(cancelled) => {
+                    state
+                        .send(wire::response(
+                            &id,
+                            serde_json::json!({ "cancelled": cancelled }),
+                        ))
+                        .await
+                }
+                Err(error) => send_invalid_params_message(&state, &id, &error).await,
+            }
+        }
+        "engine/searchSessions" => {
+            let params = match params.deserialize::<wire::EngineSearchSessionsParams>() {
+                Ok(params) => params,
+                Err(error) => return send_invalid_params(&state, &id, &error).await,
+            };
+            let trimmed_query = params.query.trim();
+            if trimmed_query.is_empty() {
+                return send_invalid_params_message(&state, &id, "query must be nonempty").await;
+            }
+            if trimmed_query.chars().count()
+                > klaus_agent_core::store::search::MAX_SEARCH_QUERY_CHARS
+            {
+                return send_invalid_params_message(&state, &id, "query exceeds maximum length")
+                    .await;
+            }
+            if params
+                .limit
+                .is_some_and(|limit| limit > klaus_agent_core::store::search::MAX_SEARCH_LIMIT)
+            {
+                return send_invalid_params_message(&state, &id, "limit exceeds maximum").await;
+            }
+            if params.cwds.as_ref().is_some_and(|cwds| cwds.len() > 64) {
+                return send_invalid_params_message(&state, &id, "cwds exceeds maximum").await;
+            }
+            let Some(search) = state
+                .lifecycle
+                .as_ref()
+                .and_then(|lifecycle| lifecycle.search_sessions.clone())
+            else {
+                return state
+                    .send(wire::error_response(
+                        &id,
+                        wire::ENGINE_ERROR,
+                        "session search is unavailable",
+                    ))
+                    .await;
+            };
+            let operation = match state
+                .provider_operations
+                .register("session_search", params.operation_id.as_deref())
+            {
+                Ok(operation) => operation,
+                Err(error) if error == "provider_operation_id_invalid" => {
+                    return send_invalid_params_message(&state, &id, &error).await;
+                }
+                Err(error) => {
+                    return state
+                        .send(wire::error_response(&id, wire::ENGINE_ERROR, &error))
+                        .await;
+                }
+            };
+            let Some(guard) = HeavyRequestGuard::acquire(&state, &id).await else {
+                drop(operation);
+                return;
+            };
+            let cwd = params
+                .cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| {
+                    klaus_agent_core::runtime_values::RuntimePath::from(
+                        klaus_agent_core::runtime_values::RuntimeString::from(value),
+                    )
+                });
+            let cwds = params.cwds.map(|values| {
+                values
+                    .into_iter()
+                    .filter_map(|value| {
+                        let trimmed = value.trim();
+                        (!trimmed.is_empty()).then(|| {
+                            klaus_agent_core::runtime_values::RuntimePath::from(
+                                klaus_agent_core::runtime_values::RuntimeString::from(trimmed),
+                            )
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let options = klaus_agent_core::store::search::SessionSearchOptions {
+                query: klaus_agent_core::runtime_values::RuntimeString::from(trimmed_query),
+                limit: params.limit,
+                include_archived: params.include_archived,
+                archived_only: params.archived_only,
+                cwd,
+                cwds: cwds.filter(|items| !items.is_empty()),
+                role: Some(klaus_agent_core::schemas::rollout::SessionRole::Main),
+            };
+            tokio::spawn(async move {
+                let _guard = guard;
+                let _operation = operation;
+                let signal = _operation.signal();
+                let outcome = tokio::select! {
+                    biased;
+                    _ = state.out_tx.closed() => return,
+                    _ = signal.cancelled() => Err("session_search_cancelled".to_string()),
+                    result = search(options, signal.clone()) => result.map_err(|error| error.to_string()),
+                };
+                if signal.is_cancelled() {
+                    state
+                        .send(wire::error_response(
+                            &id,
+                            wire::ENGINE_ERROR,
+                            "session_search_cancelled",
+                        ))
+                        .await;
+                    return;
+                }
+                match outcome {
+                    Ok(page) => {
+                        let encoded_items = page
+                            .items
+                            .iter()
+                            .map(super::thread_read::exact_value)
+                            .collect::<Result<Vec<_>, _>>();
+                        match encoded_items {
+                            Ok(items) => {
+                                state
+                                    .send(exact_payload::response(
+                                        &id,
+                                        exact_payload::object([
+                                            ("items", RuntimeJson::Array(items)),
+                                            ("hasMore", RuntimeJson::Bool(page.has_more)),
+                                        ]),
+                                    ))
+                                    .await
+                            }
+                            Err(error) => {
+                                state
+                                    .send(wire::error_response(&id, wire::ENGINE_ERROR, &error))
+                                    .await
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        state
+                            .send(wire::error_response(&id, wire::ENGINE_ERROR, &error))
+                            .await
+                    }
+                }
+            });
+        }
         "engine/readThreadHistory" | "engine/readSubagentHistory" => {
             let (thread_id, agent_id, paging) = if method == "engine/readThreadHistory" {
                 match params.deserialize::<wire::EngineReadThreadHistoryParams>() {

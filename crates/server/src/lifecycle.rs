@@ -448,11 +448,13 @@ fn protocol_lifecycle_with_config_root(
     let page_store = read_store.clone();
     let head_store = store.clone();
     let summary_store = store.clone();
+    let search_store = store.clone();
     let profile_store = store.clone();
     let read_subagent_store = store.clone();
     let import_store = store.clone();
     let list_store = store.clone();
     let resume_agent = agent.clone();
+    let search_agent = agent.clone();
     let resume_store = store.clone();
     let fork_agent = agent.clone();
     let fork_store = store.clone();
@@ -507,6 +509,16 @@ fn protocol_lifecycle_with_config_root(
             Box::pin(async move {
                 store
                     .read_session_summary(&thread_id)
+                    .await
+                    .map_err(|error| Box::new(error) as BoxError)
+            })
+        })),
+        search_sessions: Some(Arc::new(move |options, signal| {
+            let store = search_store.clone();
+            let process_context = search_agent.process_context().clone();
+            Box::pin(async move {
+                store
+                    .search(&options, Some(&process_context), &signal)
                     .await
                     .map_err(|error| Box::new(error) as BoxError)
             })
