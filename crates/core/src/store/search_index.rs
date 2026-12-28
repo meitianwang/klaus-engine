@@ -206,6 +206,7 @@ fn session_role_str(role: SessionRole) -> &'static str {
     match role {
         SessionRole::Main => "main",
         SessionRole::SideTask => "side_task",
+        SessionRole::Companion => "companion",
     }
 }
 
@@ -1503,6 +1504,9 @@ fn prepare_file_update(
                             workdir = meta.cwd.try_to_utf8().ok().filter(|s| !s.is_empty());
                         }
                     }
+                    if role == SessionRole::Companion {
+                        return Ok(None);
+                    }
                     return Ok(Some(PreparedFileUpdate {
                         file_key: file.file_key.clone(),
                         thread_id: file.thread_id.clone(),
@@ -1552,6 +1556,9 @@ fn prepare_file_update(
         .as_ref()
         .and_then(|m| m.role)
         .unwrap_or(SessionRole::Main);
+    if session_role == SessionRole::Companion {
+        return Ok(None);
+    }
     let workdir = meta
         .as_ref()
         .and_then(|m| m.cwd.try_to_utf8().ok())
@@ -2121,6 +2128,12 @@ impl SearchIndexCoordinator {
         options: &SessionSearchOptions,
         signal: &AbortSignal,
     ) -> io::Result<Option<(SessionSearchPage, HashSet<String>)>> {
+        if signal.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "session search cancelled",
+            ));
+        }
         // Trigger background backfill if index has never been built yet.
         let current_state = self.state_code.load(Ordering::Acquire);
         if current_state == 0 && !self.db_path.exists() {
@@ -2899,6 +2912,91 @@ mod tests {
                 .and_then(|s| s.try_to_utf8().ok())
                 .as_deref(),
             Some("sub-arch")
+        );
+    }
+
+    #[tokio::test]
+    async fn search_index_skips_companion_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let archive = dir.join("archive");
+        std::fs::create_dir_all(&archive).unwrap();
+
+        let mut companion_meta = make_meta("sess-companion", "Companion Session", "/proj", 100);
+        companion_meta.role = Some(SessionRole::Companion);
+        write_rollout(
+            &dir.join("sess-companion.jsonl"),
+            &companion_meta,
+            &[
+                user_msg("u-comp", "companion_secret_phrase_xyz"),
+                asst_msg("a-comp", "companion_reply_phrase_xyz"),
+            ],
+        );
+
+        let main_meta = make_meta("sess-main", "Main Session", "/proj", 200);
+        write_rollout(
+            &dir.join("sess-main.jsonl"),
+            &main_meta,
+            &[user_msg("u-main", "main_visible_phrase_xyz")],
+        );
+
+        let coord = SearchIndexCoordinator::new(dir.clone(), archive);
+        coord.sync_now(true).await.unwrap();
+
+        let db = Connection::open(dir.join(SEARCH_INDEX_FILENAME)).unwrap();
+        let comp_docs: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM search_docs WHERE thread_id = ?1",
+                params!["sess-companion"],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            comp_docs, 0,
+            "companion session must not be written to search_docs"
+        );
+
+        let comp_files: i64 = db
+            .query_row(
+                "SELECT COUNT(*) FROM indexed_files WHERE thread_id = ?1",
+                params!["sess-companion"],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            comp_files, 0,
+            "companion session must not be written to indexed_files"
+        );
+
+        let sig = AbortSignal::new();
+        let (comp_page, _) = coord
+            .try_query(
+                &SessionSearchOptions {
+                    query: RuntimeString::from("companion_secret_phrase_xyz"),
+                    ..Default::default()
+                },
+                &sig,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(comp_page.items.len(), 0);
+
+        let (main_page, _) = coord
+            .try_query(
+                &SessionSearchOptions {
+                    query: RuntimeString::from("main_visible_phrase_xyz"),
+                    ..Default::default()
+                },
+                &sig,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(main_page.items.len(), 1);
+        assert_eq!(
+            main_page.items[0].thread.id.try_to_utf8().unwrap(),
+            "sess-main"
         );
     }
 
