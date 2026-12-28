@@ -12,16 +12,20 @@
 use std::collections::HashSet;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::LazyLock;
+
+use fancy_regex::Regex;
 
 use crate::fs::ripgrep::{run_ripgrep, RipgrepError};
 use crate::runtime_process::RuntimeProcessContext;
 use crate::runtime_values::{
-    runtime_codec, RuntimeCodecError, RuntimeDecode, RuntimeEncode, RuntimeEncoder, RuntimeJson,
-    RuntimeObjectEncoder, RuntimePath, RuntimeString,
+    runtime_codec, runtime_json, RuntimeCodecError, RuntimeDecode, RuntimeEncode, RuntimeEncoder,
+    RuntimeJson, RuntimeObjectEncoder, RuntimePath, RuntimeString,
 };
 use crate::schemas::content::{ContentBlock, HarnessEnvelope, OutputBlock};
 use crate::schemas::message::Message;
 use crate::schemas::rollout::{RolloutItem, SessionRole};
+use crate::secrets::sanitizer::sanitize_secrets;
 use crate::store::history_rewind::RolloutTurnBoundaryTracker;
 use crate::store::rollout::parse_rollout_line;
 use crate::store::session_store::ThreadSummary;
@@ -47,6 +51,76 @@ const SNIPPET_CONTEXT_CHARS: usize = 80;
 const MAX_SNIPPET_CHARS: usize = 240;
 /// Skip JSON parsing of individual rollout lines larger than 2 MiB (e.g. massive base64 payloads).
 pub(crate) const MAX_SEARCH_LINE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum byte length indexed per `tool_use` argument summary (4 KiB).
+const MAX_TOOL_USE_SEARCH_BYTES: usize = 4096;
+
+static EXTRA_SECRET_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
+    vec![
+        // PEM private key blocks (complete or truncated tail).
+        (
+            Regex::new(
+                r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
+            )
+            .unwrap(),
+            "[REDACTED]",
+        ),
+        // GitHub fine-grained personal access tokens.
+        (
+            Regex::new(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b").unwrap(),
+            "[REDACTED]",
+        ),
+        // Google / Gemini API keys.
+        (
+            Regex::new(r"\bAIza[0-9A-Za-z_-]{20,}\b").unwrap(),
+            "[REDACTED]",
+        ),
+        // Broad sk- prefix tokens (Anthropic sk-ant-..., OpenAI sk-..., etc.).
+        (
+            Regex::new(r"\bsk-[A-Za-z0-9_-]{16,}\b").unwrap(),
+            "[REDACTED]",
+        ),
+        // Inline URL userinfo credentials (userinfo before @host -> [REDACTED]@host).
+        (
+            Regex::new(r"\b([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]{1,128}):([^/\s@]{1,256})@")
+                .unwrap(),
+            "${1}[REDACTED]@",
+        ),
+    ]
+});
+
+/// Redact credentials and private keys before text enters the search index or snippets.
+pub(crate) fn redact_search_text(raw: &str) -> String {
+    let mut out = sanitize_secrets(raw);
+    for (pattern, replacement) in EXTRA_SECRET_PATTERNS.iter() {
+        out = pattern.replace_all(&out, *replacement).into_owned();
+    }
+    out
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn format_tool_use_summary(name: &str, input: &RuntimeJson) -> String {
+    let args_str = runtime_json::stringify(input)
+        .try_to_utf8()
+        .unwrap_or_default();
+    let combined = if args_str.is_empty() || args_str == "{}" || args_str == "null" {
+        name.to_string()
+    } else {
+        format!("{name}: {args_str}")
+    };
+    let redacted = redact_search_text(&combined);
+    let cleaned = sanitize_visible_text(&redacted);
+    truncate_utf8_bytes(&cleaned, MAX_TOOL_USE_SEARCH_BYTES).to_string()
+}
 
 /// Default searchable content roles when the caller does not specify `roles`.
 pub const DEFAULT_SEARCH_ROLES: &[&str] = &["title", "user", "assistant", "tool_result", "summary"];
@@ -693,12 +767,13 @@ pub(crate) fn snippet_with_spans(text: &str, query: &str) -> Option<(String, Vec
     Some((snippet, spans))
 }
 
-/// Strip harness-injected `<system-reminder>...</system-reminder>` blocks and
-/// unwrap delegation envelopes so only visible user text remains searchable and displayable.
+/// Strip harness-injected `<system-reminder>...</system-reminder>` blocks,
+/// unwrap delegation envelopes, and redact obvious credentials so only safe,
+/// human-visible conversation text enters the search index or returned snippets.
 pub(crate) fn sanitize_visible_text(raw: &str) -> String {
     let without_reminders = strip_tagged_block_ci(raw, "<system-reminder>", "</system-reminder>");
     let unwrapped = unwrap_delegation_envelopes(&without_reminders);
-    unwrapped.trim().to_string()
+    redact_search_text(unwrapped.trim())
 }
 
 fn strip_tagged_block_ci(input: &str, open_tag: &str, close_tag: &str) -> String {
@@ -813,11 +888,32 @@ pub(crate) fn extract_item_segments(
             }
             Message::Assistant(assistant) => {
                 for block in &assistant.content {
-                    if let ContentBlock::Text(text) = block {
-                        if text.harness_envelope == Some(HarnessEnvelope::SystemReminder) {
-                            continue;
+                    match block {
+                        ContentBlock::Text(text) => {
+                            if text.harness_envelope == Some(HarnessEnvelope::SystemReminder) {
+                                continue;
+                            }
+                            push("assistant", Some(&assistant.uuid), &text.text);
                         }
-                        push("assistant", Some(&assistant.uuid), &text.text);
+                        ContentBlock::Thinking(thinking) => {
+                            push("thinking", Some(&assistant.uuid), &thinking.text);
+                        }
+                        ContentBlock::RedactedThinking(_) => {
+                            // Never index opaque encrypted safety-filtered thinking payloads.
+                        }
+                        ContentBlock::ToolUse(tool_use) => {
+                            if allowed_roles.contains("tool_use") {
+                                if let Ok(tool_name) = tool_use.name.try_to_utf8() {
+                                    let summary =
+                                        format_tool_use_summary(&tool_name, &tool_use.input);
+                                    if !summary.is_empty() {
+                                        let summary_rs = RuntimeString::from(summary);
+                                        push("tool_use", Some(&assistant.uuid), &summary_rs);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }

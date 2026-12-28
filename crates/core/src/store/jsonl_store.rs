@@ -240,6 +240,16 @@ impl JsonlSessionStore {
             root: self.dir.clone(),
             thread: runtime_path_component_to_store_host(id),
             search_index: Some(Arc::clone(&self.search_index)),
+            search_index_only: false,
+        }
+    }
+
+    fn subagent_writer_projection(&self, thread_id: &str) -> WriterProjection {
+        WriterProjection {
+            root: self.dir.clone(),
+            thread: sanitize_path_component(thread_id),
+            search_index: Some(Arc::clone(&self.search_index)),
+            search_index_only: true,
         }
     }
 
@@ -864,6 +874,22 @@ impl JsonlSessionStore {
         meta: Option<&SessionMeta>,
         opts: BuildLiveOptions,
     ) -> io::Result<Box<dyn LiveRollout>> {
+        self.build_live_with_projection(
+            file,
+            meta,
+            opts,
+            meta.map(|meta| self.writer_projection(&meta.id)),
+        )
+        .await
+    }
+
+    async fn build_live_with_projection(
+        &self,
+        file: &str,
+        meta: Option<&SessionMeta>,
+        opts: BuildLiveOptions,
+        projection: Option<WriterProjection>,
+    ) -> io::Result<Box<dyn LiveRollout>> {
         let lock_path = compression::writer_lock_path(file);
         let lock_handle = if opts.lock {
             let lease = TemporarySessionLock::new(
@@ -878,21 +904,16 @@ impl JsonlSessionStore {
                 opts,
                 lock_path,
                 Some(handle),
-                meta.map(|meta| self.writer_projection(&meta.id)),
+                projection,
             )
             .await);
         } else {
             None
         };
-        Ok(Self::build_live_with_lock_handle(
-            file,
-            meta,
-            opts,
-            lock_path,
-            lock_handle,
-            meta.map(|meta| self.writer_projection(&meta.id)),
+        Ok(
+            Self::build_live_with_lock_handle(file, meta, opts, lock_path, lock_handle, projection)
+                .await,
         )
-        .await)
     }
 
     /// Construct a live rollout from an already-owned writer sidecar. The
@@ -3523,7 +3544,7 @@ impl SessionStore for JsonlSessionStore {
             Err(err) => return Err(err),
         }
         // Each sidechain writer owns its own representation-stable lease.
-        self.build_live(
+        self.build_live_with_projection(
             &agent_file_path(&dir, agent_id),
             None,
             BuildLiveOptions {
@@ -3531,6 +3552,7 @@ impl SessionStore for JsonlSessionStore {
                 resumed: false,
                 lock: true,
             },
+            Some(self.subagent_writer_projection(thread_id)),
         )
         .await
     }
@@ -3831,6 +3853,7 @@ struct WriterProjection {
     root: String,
     thread: String,
     search_index: Option<Arc<crate::store::search_index::SearchIndexCoordinator>>,
+    search_index_only: bool,
 }
 
 impl std::fmt::Debug for WriterProjection {
@@ -3888,6 +3911,9 @@ async fn project_durable(file: &str, projection: &Option<WriterProjection>) {
     let Some(projection) = projection.clone() else {
         return;
     };
+    if projection.search_index_only {
+        return;
+    }
     let file = file.to_string();
     let result = tokio::task::spawn_blocking(move || {
         let path = join_path(&projection.root, "threads-index.sqlite3");
