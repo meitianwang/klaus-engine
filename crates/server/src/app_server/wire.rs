@@ -802,13 +802,29 @@ pub struct EngineSearchSessionsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_archived: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_only: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwds: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_paths: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roles: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_hits_per_session: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
 }
@@ -818,7 +834,30 @@ pub struct EngineSearchSessionsParams {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EngineSearchSessionsResult {
     pub items: Vec<RuntimeValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
     pub has_more: bool,
+    pub complete: bool,
+    pub backend: String,
+    pub index_state: String,
+    pub elapsed_ms: u64,
+}
+
+/// Read-only status query for the local session search index.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EngineSearchIndexStatusParams {}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EngineSearchIndexStatusResult {
+    pub backend: String,
+    pub state: String,
+    pub indexed_sessions: u64,
+    pub total_sessions: u64,
+    pub pending_dirty: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_updated_at: Option<i64>,
 }
 
 /// Cancel an in-flight `engine/searchSessions` operation by caller-assigned id.
@@ -907,6 +946,10 @@ pub struct EngineReadThreadHistoryParams {
     pub thread_id: String,
     #[serde(default)]
     pub cursor: Option<String>,
+    /// Center the returned turn window around this turn identifier instead of
+    /// stepping sequentially from the newest or oldest end.
+    #[serde(default)]
+    pub around_turn_id: Option<String>,
     #[serde(default)]
     pub limit: Option<usize>,
     #[serde(default)]

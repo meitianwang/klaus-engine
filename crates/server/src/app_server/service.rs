@@ -1042,6 +1042,7 @@ impl std::error::Error for HistoryPagingError {}
 #[derive(Debug, Clone, Default)]
 struct HistoryPaging {
     cursor: Option<String>,
+    around_turn_id: Option<String>,
     limit: Option<usize>,
     items_view: Option<String>,
     sort_direction: Option<String>,
@@ -1070,6 +1071,7 @@ async fn read_thread_history(
             if let Some(hook) = lifecycle.read_thread_page.clone() {
                 let request = klaus_agent_protocol::server::ThreadPageRequest {
                     cursor: paging.cursor.clone(),
+                    around_turn_id: paging.around_turn_id.clone(),
                     limit: paging.limit,
                     items_view: paging.items_view.clone(),
                     sort_direction: paging.sort_direction.clone(),
@@ -3091,6 +3093,43 @@ async fn handle_request(state: Arc<AppServerState>, id: Value, method: String, p
                 Err(error) => send_invalid_params_message(&state, &id, &error).await,
             }
         }
+        "engine/searchIndexStatus" => {
+            if let Err(error) = params.deserialize::<wire::EngineSearchIndexStatusParams>() {
+                return send_invalid_params(&state, &id, &error).await;
+            }
+            let status = if let Some(hook) = state
+                .lifecycle
+                .as_ref()
+                .and_then(|lifecycle| lifecycle.search_index_status.clone())
+            {
+                hook().await
+            } else {
+                klaus_agent_core::store::search::SessionSearchIndexStatus::scan_default()
+            };
+            let result = wire::EngineSearchIndexStatusResult {
+                backend: status
+                    .backend
+                    .try_to_utf8()
+                    .unwrap_or_else(|_| "scan".into()),
+                state: status.state.try_to_utf8().unwrap_or_else(|_| "none".into()),
+                indexed_sessions: status.indexed_sessions,
+                total_sessions: status.total_sessions,
+                pending_dirty: status.pending_dirty,
+                last_updated_at: status.last_updated_at,
+            };
+            match serde_json::to_value(&result) {
+                Ok(value) => state.send(wire::response(&id, value)).await,
+                Err(error) => {
+                    state
+                        .send(wire::error_response(
+                            &id,
+                            wire::ENGINE_ERROR,
+                            &error.to_string(),
+                        ))
+                        .await
+                }
+            }
+        }
         "engine/searchSessions" => {
             let params = match params.deserialize::<wire::EngineSearchSessionsParams>() {
                 Ok(params) => params,
@@ -3112,8 +3151,51 @@ async fn handle_request(state: Arc<AppServerState>, id: Value, method: String, p
             {
                 return send_invalid_params_message(&state, &id, "limit exceeds maximum").await;
             }
-            if params.cwds.as_ref().is_some_and(|cwds| cwds.len() > 64) {
-                return send_invalid_params_message(&state, &id, "cwds exceeds maximum").await;
+            if params.budget_ms.is_some_and(|ms| {
+                ms == 0 || ms > klaus_agent_core::store::search::MAX_SEARCH_BUDGET_MS
+            }) {
+                return send_invalid_params_message(&state, &id, "budgetMs out of range").await;
+            }
+            if params.max_hits_per_session.is_some_and(|hits| {
+                hits == 0 || hits > klaus_agent_core::store::search::MAX_HITS_PER_SESSION
+            }) {
+                return send_invalid_params_message(&state, &id, "maxHitsPerSession out of range")
+                    .await;
+            }
+            let normalized_roles = if let Some(raw_roles) = &params.roles {
+                if raw_roles.len() > 16 {
+                    return send_invalid_params_message(&state, &id, "roles exceeds maximum").await;
+                }
+                let mut out = Vec::with_capacity(raw_roles.len());
+                for role in raw_roles {
+                    let Some(canonical) =
+                        klaus_agent_core::store::search::normalize_search_role(role)
+                    else {
+                        return send_invalid_params_message(
+                            &state,
+                            &id,
+                            &format!("unknown search role: {role}"),
+                        )
+                        .await;
+                    };
+                    out.push(klaus_agent_core::runtime_values::RuntimeString::from(
+                        canonical,
+                    ));
+                }
+                Some(out)
+            } else {
+                None
+            };
+            let mut merged_cwds: Vec<String> = Vec::new();
+            if let Some(cwds) = params.cwds {
+                merged_cwds.extend(cwds);
+            }
+            if let Some(workspace_paths) = params.workspace_paths {
+                merged_cwds.extend(workspace_paths);
+            }
+            if merged_cwds.len() > 64 {
+                return send_invalid_params_message(&state, &id, "workspacePaths exceeds maximum")
+                    .await;
             }
             let Some(search) = state
                 .lifecycle
@@ -3147,8 +3229,9 @@ async fn handle_request(state: Arc<AppServerState>, id: Value, method: String, p
                 return;
             };
             let cwd = params
-                .cwd
+                .workdir
                 .as_deref()
+                .or(params.cwd.as_deref())
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(|value| {
@@ -3156,26 +3239,36 @@ async fn handle_request(state: Arc<AppServerState>, id: Value, method: String, p
                         klaus_agent_core::runtime_values::RuntimeString::from(value),
                     )
                 });
-            let cwds = params.cwds.map(|values| {
-                values
-                    .into_iter()
-                    .filter_map(|value| {
-                        let trimmed = value.trim();
-                        (!trimmed.is_empty()).then(|| {
-                            klaus_agent_core::runtime_values::RuntimePath::from(
-                                klaus_agent_core::runtime_values::RuntimeString::from(trimmed),
-                            )
-                        })
+            let cwds = merged_cwds
+                .into_iter()
+                .filter_map(|value| {
+                    let trimmed = value.trim();
+                    (!trimmed.is_empty()).then(|| {
+                        klaus_agent_core::runtime_values::RuntimePath::from(
+                            klaus_agent_core::runtime_values::RuntimeString::from(trimmed),
+                        )
                     })
-                    .collect::<Vec<_>>()
-            });
+                })
+                .collect::<Vec<_>>();
+            let cursor = params
+                .cursor
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(klaus_agent_core::runtime_values::RuntimeString::from);
             let options = klaus_agent_core::store::search::SessionSearchOptions {
                 query: klaus_agent_core::runtime_values::RuntimeString::from(trimmed_query),
                 limit: params.limit,
+                cursor,
                 include_archived: params.include_archived,
                 archived_only: params.archived_only,
                 cwd,
-                cwds: cwds.filter(|items| !items.is_empty()),
+                cwds: (!cwds.is_empty()).then_some(cwds),
+                roles: normalized_roles.filter(|items| !items.is_empty()),
+                since_ms: params.since_ms,
+                until_ms: params.until_ms,
+                max_hits_per_session: params.max_hits_per_session,
+                budget_ms: params.budget_ms,
                 role: Some(klaus_agent_core::schemas::rollout::SessionRole::Main),
             };
             tokio::spawn(async move {
@@ -3199,31 +3292,14 @@ async fn handle_request(state: Arc<AppServerState>, id: Value, method: String, p
                     return;
                 }
                 match outcome {
-                    Ok(page) => {
-                        let encoded_items = page
-                            .items
-                            .iter()
-                            .map(super::thread_read::exact_value)
-                            .collect::<Result<Vec<_>, _>>();
-                        match encoded_items {
-                            Ok(items) => {
-                                state
-                                    .send(exact_payload::response(
-                                        &id,
-                                        exact_payload::object([
-                                            ("items", RuntimeJson::Array(items)),
-                                            ("hasMore", RuntimeJson::Bool(page.has_more)),
-                                        ]),
-                                    ))
-                                    .await
-                            }
-                            Err(error) => {
-                                state
-                                    .send(wire::error_response(&id, wire::ENGINE_ERROR, &error))
-                                    .await
-                            }
+                    Ok(page) => match super::thread_read::exact_value(&page) {
+                        Ok(encoded) => state.send(exact_payload::response(&id, encoded)).await,
+                        Err(error) => {
+                            state
+                                .send(wire::error_response(&id, wire::ENGINE_ERROR, &error))
+                                .await
                         }
-                    }
+                    },
                     Err(error) => {
                         state
                             .send(wire::error_response(&id, wire::ENGINE_ERROR, &error))
@@ -3235,17 +3311,40 @@ async fn handle_request(state: Arc<AppServerState>, id: Value, method: String, p
         "engine/readThreadHistory" | "engine/readSubagentHistory" => {
             let (thread_id, agent_id, paging) = if method == "engine/readThreadHistory" {
                 match params.deserialize::<wire::EngineReadThreadHistoryParams>() {
-                    Ok(params) => (
-                        params.thread_id,
-                        None,
-                        HistoryPaging {
-                            cursor: params.cursor,
-                            limit: params.limit,
-                            items_view: params.items_view,
-                            sort_direction: params.sort_direction,
-                            whole: false,
-                        },
-                    ),
+                    Ok(params) => {
+                        if params.cursor.is_some() && params.around_turn_id.is_some() {
+                            return send_invalid_params_message(
+                                &state,
+                                &id,
+                                "cursor and aroundTurnId cannot be combined",
+                            )
+                            .await;
+                        }
+                        if params
+                            .around_turn_id
+                            .as_deref()
+                            .is_some_and(|value| value.trim().is_empty())
+                        {
+                            return send_invalid_params_message(
+                                &state,
+                                &id,
+                                "aroundTurnId must be nonempty",
+                            )
+                            .await;
+                        }
+                        (
+                            params.thread_id,
+                            None,
+                            HistoryPaging {
+                                cursor: params.cursor,
+                                around_turn_id: params.around_turn_id,
+                                limit: params.limit,
+                                items_view: params.items_view,
+                                sort_direction: params.sort_direction,
+                                whole: false,
+                            },
+                        )
+                    }
                     Err(error) => return send_invalid_params(&state, &id, &error).await,
                 }
             } else {

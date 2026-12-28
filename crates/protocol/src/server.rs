@@ -582,6 +582,15 @@ pub type SearchSessions = Arc<
         > + Send
         + Sync,
 >;
+pub type SearchIndexStatus = Arc<
+    dyn Fn() -> Pin<
+            Box<
+                dyn Future<Output = klaus_agent_core::store::search::SessionSearchIndexStatus>
+                    + Send,
+            >,
+        > + Send
+        + Sync,
+>;
 pub type ReadProfileActivity = Arc<
     dyn Fn() -> Pin<
             Box<
@@ -692,6 +701,7 @@ pub type SetSkills = Arc<dyn Fn(Arc<Session>, Vec<Skill>) -> Result<(), String> 
 pub struct ThreadPageRequest {
     pub before_item_id: Option<String>,
     pub cursor: Option<String>,
+    pub around_turn_id: Option<String>,
     pub limit: Option<usize>,
     pub items_view: Option<String>,
     pub sort_direction: Option<String>,
@@ -807,6 +817,7 @@ pub struct ProtocolLifecycle {
     pub read_thread_file_changes: Option<ReadThreadFileChanges>,
     pub read_session_summary: Option<ReadSessionSummary>,
     pub search_sessions: Option<SearchSessions>,
+    pub search_index_status: Option<SearchIndexStatus>,
     pub read_profile_activity: Option<ReadProfileActivity>,
     pub read_subagent_history: Option<ReadSubagentHistory>,
     /// Direct app-server store operation; it never instantiates a protocol session.

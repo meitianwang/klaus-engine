@@ -159,7 +159,8 @@ pub use klaus_agent_core::runtime_values::RuntimeString;
 pub use klaus_agent_core::schemas::config::{EngineConfig, SandboxWorkspaceWrite};
 pub use klaus_agent_core::schemas::message::Message;
 pub use klaus_agent_core::store::search::{
-    SessionSearchHit, SessionSearchOptions, SessionSearchPage,
+    HighlightSpan, SessionSearchHit, SessionSearchIndexStatus, SessionSearchOptions,
+    SessionSearchPage,
 };
 pub use klaus_agent_core::store::session_store::{
     ListOptions, SessionStore, SubAgentTranscript, ThreadPage, ThreadSummary,
