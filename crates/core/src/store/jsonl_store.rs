@@ -19,9 +19,12 @@ use crate::store::header_index::{
 use crate::store::projection::project_for_prompt;
 use crate::store::rollout::{parse_rollout_line, serialize_rollout_item};
 use crate::store::search::{
-    file_name_of, ripgrep_candidate_names, ripgrep_prefilter_is_sound, scan_rollout_file,
-    SessionSearchHit, SessionSearchOptions, SessionSearchPage, DEFAULT_SEARCH_LIMIT,
-    MAX_SEARCH_LIMIT, MAX_SEARCH_QUERY_CHARS,
+    decode_search_cursor, encode_search_cursor, file_name_of, resolve_enabled_roles,
+    ripgrep_candidate_names, ripgrep_prefilter_is_sound, scan_rollout_file, snippet_with_spans,
+    workdir_matches_roots, SessionSearchHit, SessionSearchIndexStatus, SessionSearchOptions,
+    SessionSearchPage, DEFAULT_MAX_HITS_PER_SESSION, DEFAULT_SEARCH_BUDGET_MS,
+    DEFAULT_SEARCH_LIMIT, MAX_HITS_PER_SESSION, MAX_SEARCH_BUDGET_MS, MAX_SEARCH_LIMIT,
+    MAX_SEARCH_QUERY_CHARS,
 };
 use crate::store::session_store::{
     AppendEventOptions, CheckpointRecord, CompactionRecord, ListOptions, LiveRollout, ResumeResult,
@@ -361,6 +364,52 @@ impl JsonlSessionStore {
                 stamp,
                 cursor.as_deref(),
                 limit.unwrap_or(25).clamp(1, 100),
+                sort.as_deref() != Some("asc"),
+                items_view.as_deref().unwrap_or("full"),
+            )
+        })
+        .await
+        .map_err(|error| io::Error::other(error.to_string()))?;
+        Ok(Some(snapshot?))
+    }
+
+    /// One turn window centered around `around_turn_id`, served from the committed
+    /// history projection without scanning preceding pages sequentially.
+    pub async fn paged_thread_history_around(
+        &self,
+        thread_id: &str,
+        around_turn_id: &str,
+        limit: Option<usize>,
+        items_view: Option<&str>,
+        sort_direction: Option<&str>,
+    ) -> io::Result<Option<crate::store::thread_index::ThreadPageSnapshot>> {
+        let path = match self.locate(thread_id).await? {
+            Some(path) => path,
+            None => return Ok(None),
+        };
+        let metadata = tokio::fs::metadata(&path).await?;
+        let stamp = file_stamp(&metadata);
+        let len = metadata.len();
+        let db_path = join_path(&self.dir, "threads-index.sqlite3");
+        let thread = thread_id.to_string();
+        let around = around_turn_id.to_string();
+        let items_view = items_view.map(str::to_string);
+        let sort = sort_direction.map(str::to_string);
+        let snapshot = tokio::task::spawn_blocking(move || {
+            if !matches!(sort.as_deref(), None | Some("asc" | "desc")) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "unknown sortDirection",
+                ));
+            }
+            let mut db = crate::store::thread_index::TurnIndexDb::open(&db_path)?;
+            db.window_around_turn(
+                &thread,
+                &path,
+                len,
+                stamp,
+                &around,
+                limit.unwrap_or(5).clamp(1, 100),
                 sort.as_deref() != Some("asc"),
                 items_view.as_deref().unwrap_or("full"),
             )
@@ -1546,6 +1595,25 @@ impl SessionStore for JsonlSessionStore {
         .await
     }
 
+    async fn paged_thread_history_around(
+        &self,
+        thread_id: &str,
+        around_turn_id: &str,
+        limit: Option<usize>,
+        items_view: Option<&str>,
+        sort_direction: Option<&str>,
+    ) -> io::Result<Option<crate::store::thread_index::ThreadPageSnapshot>> {
+        JsonlSessionStore::paged_thread_history_around(
+            self,
+            thread_id,
+            around_turn_id,
+            limit,
+            items_view,
+            sort_direction,
+        )
+        .await
+    }
+
     async fn thread_history_head(
         &self,
         thread_id: &str,
@@ -2135,6 +2203,7 @@ impl SessionStore for JsonlSessionStore {
         accel: Option<&crate::runtime_process::RuntimeProcessContext>,
         signal: &crate::types::abort::AbortSignal,
     ) -> io::Result<SessionSearchPage> {
+        let started = std::time::Instant::now();
         let raw_query = options.query.try_to_utf8().map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -2158,8 +2227,35 @@ impl SessionStore for JsonlSessionStore {
             .limit
             .unwrap_or(DEFAULT_SEARCH_LIMIT)
             .min(MAX_SEARCH_LIMIT);
+        let enabled_roles = resolve_enabled_roles(options.roles.as_deref())?;
+        let cursor_anchor = match &options.cursor {
+            Some(raw) => {
+                let raw_utf8 = raw.try_to_utf8().map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "cursor must be valid UTF-8")
+                })?;
+                let trimmed = raw_utf8.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(decode_search_cursor(trimmed)?)
+                }
+            }
+            None => None,
+        };
+        let budget_ms = options
+            .budget_ms
+            .unwrap_or(DEFAULT_SEARCH_BUDGET_MS)
+            .clamp(1, MAX_SEARCH_BUDGET_MS);
+        let budget = std::time::Duration::from_millis(budget_ms);
+        let max_hits_per_session = options
+            .max_hits_per_session
+            .unwrap_or(DEFAULT_MAX_HITS_PER_SESSION)
+            .clamp(1, MAX_HITS_PER_SESSION);
         if limit == 0 {
-            return Ok(SessionSearchPage::default());
+            return Ok(SessionSearchPage {
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                ..SessionSearchPage::default()
+            });
         }
         let archived_only = options.archived_only == Some(true);
         let include_archived = archived_only || options.include_archived == Some(true);
@@ -2168,17 +2264,19 @@ impl SessionStore for JsonlSessionStore {
             .role
             .unwrap_or(crate::schemas::rollout::SessionRole::Main);
 
-        let mut target_roots: Vec<PathBuf> = Vec::new();
+        let mut target_roots: Vec<String> = Vec::new();
         if let Some(cwd) = &options.cwd {
-            target_roots.push(resolve_path(&runtime_path_component_to_store_host(
-                cwd.as_runtime_string(),
-            )));
+            let text = runtime_path_component_to_store_host(cwd.as_runtime_string());
+            if !text.trim().is_empty() {
+                target_roots.push(text);
+            }
         }
         if let Some(cwds) = &options.cwds {
             for cwd in cwds {
-                target_roots.push(resolve_path(&runtime_path_component_to_store_host(
-                    cwd.as_runtime_string(),
-                )));
+                let text = runtime_path_component_to_store_host(cwd.as_runtime_string());
+                if !text.trim().is_empty() {
+                    target_roots.push(text);
+                }
             }
         }
 
@@ -2238,31 +2336,37 @@ impl SessionStore for JsonlSessionStore {
         .await
         .map_err(io::Error::other)??;
 
-        let mut entries: Vec<(ThreadSummary, String)> = raw_entries
+        let mut entries: Vec<(ThreadSummary, String, bool)> = raw_entries
             .into_iter()
             .filter_map(|e| {
+                let is_archived = e.archived;
                 let summary = entry_to_summary(&e);
                 if summary.role != requested_role {
                     return None;
                 }
                 if !target_roots.is_empty() {
-                    let entry_cwd =
-                        resolve_path(&runtime_path_component_to_store_host(&summary.cwd));
-                    let matched = target_roots
-                        .iter()
-                        .any(|root| entry_cwd == *root || entry_cwd.starts_with(root));
-                    if !matched {
+                    let entry_cwd = runtime_path_component_to_store_host(&summary.cwd);
+                    if !workdir_matches_roots(&entry_cwd, &target_roots) {
                         return None;
                     }
                 }
-                Some((summary, e.path))
+                Some((summary, e.path, is_archived))
             })
             .collect();
         entries.sort_by(|a, b| {
-            b.0.created_at
-                .cmp(&a.0.created_at)
-                .then_with(|| b.0.updated_at.cmp(&a.0.updated_at))
+            b.0.updated_at
+                .cmp(&a.0.updated_at)
+                .then_with(|| b.0.created_at.cmp(&a.0.created_at))
+                .then_with(|| {
+                    a.0.id
+                        .try_to_utf8()
+                        .unwrap_or_default()
+                        .cmp(&b.0.id.try_to_utf8().unwrap_or_default())
+                })
         });
+
+        let search_title = enabled_roles.contains("title");
+        let search_body = enabled_roles.iter().any(|r| *r != "title");
 
         // Optional ripgrep candidate pass, per scanned root. A partially
         // unavailable accelerator degrades the WHOLE selection to a full scan
@@ -2270,64 +2374,193 @@ impl SessionStore for JsonlSessionStore {
         // containing JSON-escaped characters bypass raw-byte prefiltering so
         // matches in decoded JSON strings are never dropped.
         let mut candidates: Option<HashSet<String>> = None;
-        if let Some(ctx) = accel.filter(|_| ripgrep_prefilter_is_sound(query)) {
-            let mut names: Option<HashSet<String>> = Some(HashSet::new());
-            if include_active {
-                match (
-                    &mut names,
-                    ripgrep_candidate_names(ctx, &self.dir, query, signal).await?,
-                ) {
-                    (Some(all), Some(active)) => all.extend(active),
-                    _ => names = None,
+        if search_body {
+            if let Some(ctx) = accel.filter(|_| ripgrep_prefilter_is_sound(query)) {
+                let mut names: Option<HashSet<String>> = Some(HashSet::new());
+                if include_active {
+                    match (
+                        &mut names,
+                        ripgrep_candidate_names(ctx, &self.dir, query, signal).await?,
+                    ) {
+                        (Some(all), Some(active)) => all.extend(active),
+                        _ => names = None,
+                    }
                 }
-            }
-            if include_archived && names.is_some() {
-                match (
-                    &mut names,
-                    ripgrep_candidate_names(ctx, &self.archive_root, query, signal).await?,
-                ) {
-                    (Some(all), Some(archived)) => all.extend(archived),
-                    _ => names = None,
+                if include_archived && names.is_some() {
+                    match (
+                        &mut names,
+                        ripgrep_candidate_names(ctx, &self.archive_root, query, signal).await?,
+                    ) {
+                        (Some(all), Some(archived)) => all.extend(archived),
+                        _ => names = None,
+                    }
                 }
+                candidates = names;
             }
-            candidates = names;
         }
 
         let mut items = Vec::new();
         let mut has_more = false;
-        for (thread, path) in entries {
+        let mut complete = true;
+        let mut last_returned_key: Option<(i64, String)> = None;
+        for (thread, path, is_archived) in entries {
             if signal.is_cancelled() {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "session search aborted",
                 ));
             }
-            if let Some(names) = &candidates {
-                if !path.ends_with(".jsonl.zst") && !names.contains(file_name_of(&path)) {
+            let thread_id_str = thread.id.try_to_utf8().unwrap_or_default();
+            let sort_ts = thread.updated_at;
+            if let Some((cursor_ts, ref cursor_id)) = cursor_anchor {
+                let before_or_at_cursor =
+                    sort_ts > cursor_ts || (sort_ts == cursor_ts && thread_id_str <= *cursor_id);
+                if before_or_at_cursor {
                     continue;
                 }
             }
-            match scan_rollout_file(&path, query).await {
-                Ok(Some(found)) => {
-                    if items.len() >= limit {
-                        has_more = true;
-                        break;
+            if started.elapsed() >= budget {
+                complete = false;
+                break;
+            }
+
+            // Check authoritative overlaid title first so renamed titles match even
+            // when the raw `.jsonl` file does not contain the new title text.
+            let title_match = if search_title {
+                thread
+                    .title
+                    .as_ref()
+                    .and_then(|t| t.try_to_utf8().ok())
+                    .and_then(|title| {
+                        let effective_ts = thread.updated_at;
+                        if let Some(since) = options.since_ms {
+                            if effective_ts < since {
+                                return None;
+                            }
+                        }
+                        if let Some(until) = options.until_ms {
+                            if effective_ts > until {
+                                return None;
+                            }
+                        }
+                        snippet_with_spans(&title, query)
+                    })
+            } else {
+                None
+            };
+
+            let should_scan_body = search_body
+                && match &candidates {
+                    Some(names) => {
+                        path.ends_with(".jsonl.zst") || names.contains(file_name_of(&path))
                     }
-                    items.push(SessionSearchHit {
-                        thread,
-                        role: found.role.into(),
-                        snippet: found.snippet.into(),
-                        matches: found.matches,
-                        message_uuid: found.message_uuid.map(Into::into),
+                    None => true,
+                };
+
+            let body_matches = if should_scan_body {
+                match scan_rollout_file(
+                    &path,
+                    query,
+                    &enabled_roles,
+                    options.since_ms,
+                    options.until_ms,
+                    thread.updated_at,
+                    max_hits_per_session,
+                )
+                .await
+                {
+                    Ok(found) => found,
+                    // A session deleted or archived mid-search is skipped, not fatal.
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                None
+            };
+
+            let mut session_hits: Vec<SessionSearchHit> = Vec::new();
+            match (body_matches, title_match) {
+                (Some(body), maybe_title) => {
+                    let total_matches = body.matches + u64::from(maybe_title.is_some());
+                    for hit in body.hits.into_iter().take(max_hits_per_session) {
+                        session_hits.push(SessionSearchHit {
+                            thread: thread.clone(),
+                            is_archived,
+                            role: hit.role.into(),
+                            snippet: hit.snippet.into(),
+                            highlight_spans: hit.highlight_spans,
+                            matches: total_matches,
+                            turn_id: hit.turn_id.map(Into::into),
+                            message_uuid: hit.message_uuid.map(Into::into),
+                            matched_at: Some(hit.matched_at.unwrap_or(thread.updated_at)),
+                            subagent_id: None,
+                            subagent_title: None,
+                        });
+                    }
+                    if session_hits.len() < max_hits_per_session {
+                        if let Some((snippet, highlight_spans)) = maybe_title {
+                            session_hits.push(SessionSearchHit {
+                                thread: thread.clone(),
+                                is_archived,
+                                role: "title".into(),
+                                snippet: snippet.into(),
+                                highlight_spans,
+                                matches: total_matches,
+                                turn_id: None,
+                                message_uuid: None,
+                                matched_at: Some(thread.updated_at),
+                                subagent_id: None,
+                                subagent_title: None,
+                            });
+                        }
+                    }
+                }
+                (None, Some((snippet, highlight_spans))) => {
+                    session_hits.push(SessionSearchHit {
+                        thread: thread.clone(),
+                        is_archived,
+                        role: "title".into(),
+                        snippet: snippet.into(),
+                        highlight_spans,
+                        matches: 1,
+                        turn_id: None,
+                        message_uuid: None,
+                        matched_at: Some(thread.updated_at),
+                        subagent_id: None,
+                        subagent_title: None,
                     });
                 }
-                Ok(None) => {}
-                // A session deleted or archived mid-search is skipped, not fatal.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+                (None, None) => {}
+            }
+
+            if !session_hits.is_empty() {
+                if items.len() >= limit {
+                    has_more = true;
+                    break;
+                }
+                let remaining = limit - items.len();
+                items.extend(session_hits.into_iter().take(remaining));
+                last_returned_key = Some((sort_ts, thread_id_str));
             }
         }
-        Ok(SessionSearchPage { items, has_more })
+        let next_cursor = if has_more {
+            last_returned_key.map(|(ts, id)| RuntimeString::from(encode_search_cursor(ts, &id)))
+        } else {
+            None
+        };
+        Ok(SessionSearchPage {
+            items,
+            next_cursor,
+            has_more,
+            complete,
+            backend: RuntimeString::from("scan"),
+            index_state: RuntimeString::from("none"),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    }
+
+    async fn search_index_status(&self) -> SessionSearchIndexStatus {
+        SessionSearchIndexStatus::scan_default()
     }
 
     async fn archive(&self, thread_id: &str) -> io::Result<String> {

@@ -13,7 +13,7 @@ use crate::schemas::rollout::{
     RolloutItem, SessionMeta, SessionRole, TurnContextSnapshot, UsageLedgerItem,
 };
 use crate::schemas::subagent_lifecycle::SubagentLifecycleRecord;
-use crate::store::search::{SessionSearchOptions, SessionSearchPage};
+use crate::store::search::{SessionSearchIndexStatus, SessionSearchOptions, SessionSearchPage};
 use crate::types::abort::AbortSignal;
 use crate::types::json::Json;
 use async_trait::async_trait;
@@ -855,6 +855,18 @@ pub trait SessionStore: Send + Sync {
     ) -> std::io::Result<Option<crate::store::thread_index::ThreadPageSnapshot>> {
         Ok(None)
     }
+    /// Serve one turn window centered around `around_turn_id` from the backend's
+    /// durable turn index without walking preceding pages sequentially.
+    async fn paged_thread_history_around(
+        &self,
+        _thread_id: &str,
+        _around_turn_id: &str,
+        _limit: Option<usize>,
+        _items_view: Option<&str>,
+        _sort_direction: Option<&str>,
+    ) -> std::io::Result<Option<crate::store::thread_index::ThreadPageSnapshot>> {
+        Ok(None)
+    }
     /// Read the durable content head without creating a provider or loading payloads.
     async fn thread_history_head(
         &self,
@@ -965,6 +977,10 @@ pub trait SessionStore: Send + Sync {
             std::io::ErrorKind::Unsupported,
             "session store does not support full-text search",
         ))
+    }
+    /// Read-only status snapshot of the local session search index without triggering I/O.
+    async fn search_index_status(&self) -> SessionSearchIndexStatus {
+        SessionSearchIndexStatus::scan_default()
     }
     /// Move a session's file into the archived subdir. Returns its new path.
     async fn archive(&self, thread_id: &str) -> std::io::Result<String>;

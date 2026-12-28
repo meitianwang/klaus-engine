@@ -635,6 +635,69 @@ impl TurnIndexDb {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn window_around_turn(
+        &mut self,
+        thread: &str,
+        path: &str,
+        len: u64,
+        stamp: i64,
+        around_turn_id: &str,
+        limit: usize,
+        desc: bool,
+        view: &str,
+    ) -> io::Result<ThreadPageSnapshot> {
+        if !matches!(view, "full" | "summary" | "notLoaded") {
+            return Err(invalid_input("unknown itemsView"));
+        }
+        self.with_corruption_recovery(|db| {
+            db.import_if_missing(thread, path, len, stamp)?;
+            db.backfill_presentations(thread)?;
+            db.read_snapshot(|db| {
+                db.window_around_turn_snapshot(thread, around_turn_id, limit, desc, view)
+            })
+        })
+    }
+    fn window_around_turn_snapshot(
+        &self,
+        thread: &str,
+        around_turn_id: &str,
+        limit: usize,
+        desc: bool,
+        view: &str,
+    ) -> io::Result<ThreadPageSnapshot> {
+        let (ids, start, mut page) =
+            self.turn_window_around(thread, around_turn_id, limit, desc)?;
+        self.encode_page(thread, &mut page)?;
+        let mut records = Vec::new();
+        for turn in &ids {
+            if view == "full" {
+                records.extend(self.messages(thread, turn, None)?);
+            }
+            if view == "summary" {
+                records.extend(self.summary_records(thread, turn)?);
+            }
+        }
+        let (history, file_changes) = self.read_projection(thread, &ids, records, false)?;
+        let presentation_records = if view == "summary" {
+            self.presentation_records(thread, &history, false)?
+        } else {
+            Vec::new()
+        };
+        let mut shells = self.shells(thread, &ids, start, &history)?;
+        for shell in &mut shells {
+            shell.items_view = view.into();
+        }
+        Ok(ThreadPageSnapshot {
+            history,
+            presentation_records,
+            page,
+            shells,
+            file_changes,
+            items_revision: self.items_revision(thread)?,
+        })
+    }
+
     /// Select message UUIDs before reading or decoding any message body.
     #[allow(clippy::too_many_arguments)]
     pub fn turn_slice(
@@ -1072,6 +1135,128 @@ impl TurnIndexDb {
             PageEnvelope {
                 order: if desc { "newest_first" } else { "oldest_first" }.into(),
                 limit,
+                next_cursor,
+                has_more,
+                backwards_cursor,
+            },
+        ))
+    }
+    /// Select a turn window centered around `around_turn_id`, returning both
+    /// older (`next_cursor`) and newer (`backwards_cursor`) continuation cursors.
+    fn turn_window_around(
+        &self,
+        thread: &str,
+        around_turn_id: &str,
+        limit: usize,
+        desc: bool,
+    ) -> io::Result<(Vec<String>, usize, PageEnvelope)> {
+        let anchor_ord = self
+            .turn_ordinal(thread, around_turn_id)?
+            .ok_or_else(|| invalid_input("unknown aroundTurnId"))?;
+        let cap = limit.max(1);
+        let desired_before = cap / 2;
+        let desired_after = cap.saturating_sub(1).saturating_sub(desired_before);
+
+        // Fetch up to `cap` older turns so unused newer slots can spill backwards.
+        let older_fetch = cap.saturating_add(1) as i64;
+        let mut older_stmt = self
+            .conn
+            .prepare(
+                "SELECT turn,ordinal FROM history_turn_projection WHERE thread=?1 AND ordinal<?2 ORDER BY ordinal DESC LIMIT ?3",
+            )
+            .map_err(sql_error)?;
+        let older_all: Vec<(String, i64)> = older_stmt
+            .query_map(params![thread, anchor_ord, older_fetch], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(sql_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sql_error)?;
+
+        // Fetch anchor plus up to `cap` newer turns so unused older slots can spill forwards.
+        let newer_fetch = cap.saturating_add(2) as i64;
+        let mut newer_stmt = self
+            .conn
+            .prepare(
+                "SELECT turn,ordinal FROM history_turn_projection WHERE thread=?1 AND ordinal>=?2 ORDER BY ordinal ASC LIMIT ?3",
+            )
+            .map_err(sql_error)?;
+        let newer_all: Vec<(String, i64)> = newer_stmt
+            .query_map(params![thread, anchor_ord, newer_fetch], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .map_err(sql_error)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(sql_error)?;
+
+        let after_only_len = newer_all.len().saturating_sub(1);
+        let mut take_before = desired_before.min(older_all.len());
+        let mut take_after = desired_after.min(after_only_len);
+        let remaining = cap.saturating_sub(1 + take_before + take_after);
+        if remaining > 0 {
+            let extra_after = remaining.min(after_only_len.saturating_sub(take_after));
+            take_after += extra_after;
+            let remaining = remaining - extra_after;
+            if remaining > 0 {
+                take_before += remaining.min(older_all.len().saturating_sub(take_before));
+            }
+        }
+
+        let has_older = older_all.len() > take_before;
+        let has_newer = after_only_len > take_after;
+        let first_newer_after = if has_newer {
+            newer_all.get(1 + take_after).map(|row| row.0.clone())
+        } else {
+            None
+        };
+
+        let mut rows: Vec<(String, i64)> = older_all.into_iter().take(take_before).collect();
+        rows.reverse();
+        rows.extend(newer_all.into_iter().take(1 + take_after));
+
+        let first_ord = rows.first().map(|row| row.1);
+        let start = first_ord
+            .map(|ord| self.turn_rank(thread, ord))
+            .transpose()?
+            .unwrap_or(0);
+        let ids: Vec<String> = rows.into_iter().map(|row| row.0).collect();
+
+        let (has_more, next_cursor, backwards_cursor) = if desc {
+            (
+                has_older,
+                if has_older {
+                    ids.first().cloned()
+                } else {
+                    None
+                },
+                first_newer_after,
+            )
+        } else {
+            let last_older_before = if has_older {
+                if let Some(first_ord) = first_ord {
+                    self.conn
+                        .query_row(
+                            "SELECT turn FROM history_turn_projection WHERE thread=?1 AND ordinal<?2 ORDER BY ordinal DESC LIMIT 1",
+                            params![thread, first_ord],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .optional()
+                        .map_err(sql_error)?
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (has_newer, first_newer_after, last_older_before)
+        };
+
+        Ok((
+            ids,
+            start,
+            PageEnvelope {
+                order: if desc { "newest_first" } else { "oldest_first" }.into(),
+                limit: cap,
                 next_cursor,
                 has_more,
                 backwards_cursor,

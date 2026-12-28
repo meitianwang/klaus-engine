@@ -127,6 +127,7 @@ typed_results! {
     wire::EngineReadSessionSummaryResult,
     wire::EngineSearchSessionsResult,
     wire::EngineCancelSessionSearchResult,
+    wire::EngineSearchIndexStatusResult,
     wire::EngineProfileActivityResult,
     wire::PermissionRulesResult,
     wire::ConfigResult,
@@ -307,6 +308,8 @@ facade_methods! {
     EngineSearchSessions => "engine/searchSessions" (wire::EngineSearchSessionsParams) -> wire::EngineSearchSessionsResult;
     /// Cancel an in-flight `engine/searchSessions` request by operation id.
     EngineCancelSessionSearch => "engine/cancelSessionSearch" (wire::EngineCancelSessionSearchParams) -> wire::EngineCancelSessionSearchResult;
+    /// Read-only status of the local session search index without triggering I/O.
+    EngineSearchIndexStatus => "engine/searchIndexStatus" (wire::EngineSearchIndexStatusParams) -> wire::EngineSearchIndexStatusResult;
     /// Read durable usage and activity totals without activating saved sessions.
     EngineProfileActivity => "engine/profileActivity" (wire::EngineProfileActivityParams) -> wire::EngineProfileActivityResult;
     EngineShutdown => "engine/shutdown" (wire::EngineShutdownParams) -> RawJson;

@@ -449,6 +449,7 @@ fn protocol_lifecycle_with_config_root(
     let head_store = store.clone();
     let summary_store = store.clone();
     let search_store = store.clone();
+    let search_status_store = store.clone();
     let profile_store = store.clone();
     let read_subagent_store = store.clone();
     let import_store = store.clone();
@@ -523,6 +524,10 @@ fn protocol_lifecycle_with_config_root(
                     .map_err(|error| Box::new(error) as BoxError)
             })
         })),
+        search_index_status: Some(Arc::new(move || {
+            let store = search_status_store.clone();
+            Box::pin(async move { store.search_index_status().await })
+        })),
         import_external_session: Some(Arc::new(move |import| {
             let store = import_store.clone();
             Box::pin(async move {
@@ -587,6 +592,20 @@ fn protocol_lifecycle_with_config_root(
                                     &turn_id,
                                     request.cursor.as_deref(),
                                     request.limit,
+                                    request.sort_direction.as_deref(),
+                                )
+                                .await
+                        }
+                        None if request.around_turn_id.is_some() => {
+                            store
+                                .paged_thread_history_around(
+                                    &thread_id,
+                                    request
+                                        .around_turn_id
+                                        .as_deref()
+                                        .expect("guarded around_turn_id"),
+                                    request.limit,
+                                    request.items_view.as_deref(),
                                     request.sort_direction.as_deref(),
                                 )
                                 .await

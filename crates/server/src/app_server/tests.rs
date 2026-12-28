@@ -4670,3 +4670,287 @@ async fn engine_search_sessions_validates_filters_isolates_roles_and_cancels() {
 
     client.close().await;
 }
+
+#[tokio::test]
+async fn engine_search_v1_contract_quotes_title_noise_cursor_status_and_around_turn() {
+    use klaus_agent_core::schemas::content::{ContentBlock, HarnessEnvelope, TextBlock};
+    use klaus_agent_core::schemas::message::{AssistantMessage, Message, UserMessage};
+    use klaus_agent_core::schemas::rollout::{SessionMeta, TurnContextSnapshot};
+    use klaus_agent_core::store::jsonl_store::{JsonlSessionStore, JsonlSessionStoreOptions};
+    use klaus_agent_core::store::session_store::SessionStore;
+    use klaus_agent_core::types::permission::ExternalPermissionMode;
+
+    let root = tempfile::tempdir().unwrap();
+    let sessions_dir = root.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(JsonlSessionStore::new(JsonlSessionStoreOptions {
+        dir: Some(sessions_dir.to_string_lossy().into_owned()),
+        archive_dir: None,
+    }));
+
+    let make_meta = |id: &str, created_at: i64, cwd: &str, title: &str| SessionMeta {
+        id: id.into(),
+        created_at,
+        cwd: cwd.into(),
+        model: "m".into(),
+        title: Some(title.into()),
+        originator: None,
+        cli_version: None,
+        source: None,
+        role: None,
+        parent_thread_id: None,
+        forked_from_id: None,
+        git: None,
+        host_metadata: None,
+    };
+
+    // Session 1: quotes/backslashes, system-reminder/is_meta noise, and renamed title.
+    let s1 = store
+        .create(make_meta(
+            "s-quotes",
+            1_700_000_100,
+            "ssh://box/srv/app",
+            "Old Legacy Name",
+        ))
+        .await
+        .unwrap();
+    s1.append_turn_context(TurnContextSnapshot {
+        cwd: "ssh://box/srv/app".into(),
+        model: "m".into(),
+        permission_mode: ExternalPermissionMode::Default,
+        turn_id: Some("turn-q1".into()),
+        started_at_ms: Some(1_700_000_111),
+        approval_policy: None,
+        sandbox_mode: None,
+        approvals_reviewer: None,
+        network_allowed: None,
+        writable_roots: None,
+    })
+    .await;
+    s1.append_message(Message::User(UserMessage {
+        question_answer: None,
+        uuid: "u-quotes".into(),
+        is_meta: None,
+        content: vec![
+            ContentBlock::Text(TextBlock {
+                text: r#"Inspect foo "bar" \baz <system-reminder>SECRET_REMINDER_SHOULD_HIDE</system-reminder> now"#.into(),
+                citations: None,
+                harness_envelope: None,
+                message_id: None,
+                phase: None,
+            }),
+            ContentBlock::Text(TextBlock {
+                text: "ENVELOPE_REMINDER_HIDDEN".into(),
+                citations: None,
+                harness_envelope: Some(HarnessEnvelope::SystemReminder),
+                message_id: None,
+                phase: None,
+            }),
+        ],
+    }))
+    .await;
+    s1.append_message(Message::User(UserMessage {
+        question_answer: None,
+        uuid: "u-meta-hidden".into(),
+        is_meta: Some(true),
+        content: vec![ContentBlock::Text(TextBlock {
+            text: "META_PROMPT_SHOULD_HIDE".into(),
+            citations: None,
+            harness_envelope: None,
+            message_id: None,
+            phase: None,
+        })],
+    }))
+    .await;
+    s1.shutdown().await.unwrap();
+    store
+        .update_title("s-quotes", "Authoritative Renamed Title")
+        .await
+        .unwrap();
+
+    // Session 2: 8 turns for aroundTurnId direct window jump.
+    let s2 = store
+        .create(make_meta(
+            "s-turns",
+            1_700_000_200,
+            "/ws/deep",
+            "Deep Thread",
+        ))
+        .await
+        .unwrap();
+    for idx in 1..=8 {
+        let tid = format!("turn-{idx}");
+        s2.append_turn_context(TurnContextSnapshot {
+            cwd: "/ws/deep".into(),
+            model: "m".into(),
+            permission_mode: ExternalPermissionMode::Default,
+            turn_id: Some(tid.clone().into()),
+            started_at_ms: Some(1_700_000_200 + idx * 1000),
+            approval_policy: None,
+            sandbox_mode: None,
+            approvals_reviewer: None,
+            network_allowed: None,
+            writable_roots: None,
+        })
+        .await;
+        s2.append_message(Message::User(UserMessage {
+            question_answer: None,
+            uuid: format!("u-t{idx}").into(),
+            is_meta: None,
+            content: vec![ContentBlock::Text(TextBlock {
+                text: format!("Question in {tid} about shared_token").into(),
+                citations: None,
+                harness_envelope: None,
+                message_id: None,
+                phase: None,
+            })],
+        }))
+        .await;
+        s2.append_message(Message::Assistant(AssistantMessage {
+            uuid: format!("a-t{idx}").into(),
+            model: "m".into(),
+            usage: None,
+            content: vec![ContentBlock::Text(TextBlock {
+                text: format!("Answer for {tid} with unique_marker_{idx}").into(),
+                citations: None,
+                harness_envelope: None,
+                message_id: None,
+                phase: None,
+            })],
+        }))
+        .await;
+    }
+    s2.shutdown().await.unwrap();
+
+    let agent = make_agent_for_tests(vec![]);
+    let create =
+        crate::lifecycle::engine_sessions(agent.clone(), Some(store.clone())).create_session;
+    let lifecycle = crate::lifecycle::protocol_lifecycle(agent, Some(store.clone()));
+    let mut client = TestClient::start_with(create, Some(lifecycle));
+
+    client
+        .send(json!({
+            "id": 1,
+            "method": "initialize",
+            "params": { "capabilities": { "productEvents": true } }
+        }))
+        .await;
+    let _ = client.response_for(1).await;
+
+    // 1. engine/searchIndexStatus returns Phase 1 scan default cleanly.
+    client
+        .send(json!({ "id": 2, "method": "engine/searchIndexStatus", "params": {} }))
+        .await;
+    let (status_res, _) = client.response_for(2).await;
+    assert_eq!(
+        status_res["result"]["backend"],
+        json!("scan"),
+        "{status_res}"
+    );
+    assert_eq!(status_res["result"]["state"], json!("none"), "{status_res}");
+
+    // 2. Quoted and backslashed substrings match cleanly over ssh:// workdir filter.
+    for (req_id, needle) in [(3, r#""bar""#), (4, r#"\baz"#)] {
+        client
+            .send(json!({
+                "id": req_id,
+                "method": "engine/searchSessions",
+                "params": {
+                    "query": needle,
+                    "workdir": "ssh://box/srv/app"
+                }
+            }))
+            .await;
+        let (res, _) = client.response_for(req_id).await;
+        let items = res["result"]["items"].as_array().expect("items");
+        assert_eq!(items.len(), 1, "needle={needle} res={res}");
+        assert_eq!(items[0]["thread"]["id"], json!("s-quotes"));
+        assert_eq!(items[0]["turnId"], json!("turn-q1"));
+        assert_eq!(items[0]["messageUuid"], json!("u-quotes"));
+        assert_eq!(items[0]["isArchived"], json!(false));
+        assert!(
+            !items[0]["highlightSpans"].as_array().unwrap().is_empty(),
+            "missing highlightSpans: {res}"
+        );
+        assert_eq!(res["result"]["complete"], json!(true));
+        assert_eq!(res["result"]["backend"], json!("scan"));
+    }
+
+    // 3. Authoritative renamed title matches; old title & noise tokens do not match.
+    client
+        .send(json!({
+            "id": 5,
+            "method": "engine/searchSessions",
+            "params": { "query": "Authoritative Renamed" }
+        }))
+        .await;
+    let (renamed_res, _) = client.response_for(5).await;
+    let renamed_items = renamed_res["result"]["items"].as_array().unwrap();
+    assert_eq!(renamed_items.len(), 1, "{renamed_res}");
+    assert_eq!(renamed_items[0]["role"], json!("title"));
+    assert_eq!(
+        renamed_items[0]["thread"]["title"],
+        json!("Authoritative Renamed Title")
+    );
+
+    for (req_id, hidden) in [
+        (6, "Old Legacy Name"),
+        (7, "SECRET_REMINDER_SHOULD_HIDE"),
+        (8, "ENVELOPE_REMINDER_HIDDEN"),
+        (9, "META_PROMPT_SHOULD_HIDE"),
+    ] {
+        client
+            .send(json!({
+                "id": req_id,
+                "method": "engine/searchSessions",
+                "params": { "query": hidden }
+            }))
+            .await;
+        let (res, _) = client.response_for(req_id).await;
+        assert_eq!(
+            res["result"]["items"].as_array().unwrap().len(),
+            0,
+            "noise/old title leaked for {hidden}: {res}"
+        );
+    }
+
+    // 4. Deep turn jump via engine/readThreadHistory(aroundTurnId) centers around turn-4.
+    client
+        .send(json!({
+            "id": 10,
+            "method": "engine/readThreadHistory",
+            "params": {
+                "threadId": "s-turns",
+                "aroundTurnId": "turn-4",
+                "limit": 3,
+                "itemsView": "full"
+            }
+        }))
+        .await;
+    let (around_res, _) = client.response_for(10).await;
+    let shells = around_res["result"]["turns"]
+        .as_array()
+        .expect("turns array");
+    let turn_ids: Vec<&str> = shells.iter().filter_map(|t| t["id"].as_str()).collect();
+    assert_eq!(turn_ids, vec!["turn-3", "turn-4", "turn-5"], "{around_res}");
+    assert_eq!(around_res["result"]["page"]["hasMore"], json!(true));
+    assert!(around_res["result"]["page"]["nextCursor"].is_string());
+    assert!(around_res["result"]["page"]["backwardsCursor"].is_string());
+
+    // Combining cursor + aroundTurnId is rejected.
+    client
+        .send(json!({
+            "id": 11,
+            "method": "engine/readThreadHistory",
+            "params": {
+                "threadId": "s-turns",
+                "cursor": "turn-4",
+                "aroundTurnId": "turn-4"
+            }
+        }))
+        .await;
+    let (combo_err, _) = client.response_for(11).await;
+    assert_eq!(combo_err["error"]["code"], json!(-32602), "{combo_err}");
+
+    client.close().await;
+}
