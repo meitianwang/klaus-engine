@@ -629,7 +629,14 @@ pub async fn refresh_tokens(
         )
         .await?;
     if !res.ok {
-        return Err(auth_error(format!("OAuth refresh failed: {}", res.status)));
+        let mut err = auth_error(format!("OAuth refresh failed: {}", res.status));
+        err.status = Some(res.status);
+        if res.status == 429 {
+            err.kind = ProviderErrorKind::RateLimit;
+        } else if res.status >= 500 {
+            err.kind = ProviderErrorKind::Overloaded;
+        }
+        return Err(err);
     }
     let mut tokens = parse_token_response(&res.json()?, (*opts.now)());
     // Some providers omit the refresh token on refresh — keep the old one.

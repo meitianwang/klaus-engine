@@ -100,6 +100,14 @@ impl Fixture {
                         tokio::time::sleep(std::time::Duration::from_millis(75)).await;
                         if body.contains("fixture-refresh-bad") {
                             (400, json!({"error": "fixture-secret-refresh-failure"}))
+                        } else if body.contains("fixture-refresh-401") {
+                            (401, json!({"error": "fixture-secret-refresh-unauthorized"}))
+                        } else if body.contains("fixture-refresh-403") {
+                            (403, json!({"error": "fixture-secret-refresh-forbidden"}))
+                        } else if body.contains("fixture-refresh-429") {
+                            (429, json!({"error": "fixture-secret-refresh-ratelimit"}))
+                        } else if body.contains("fixture-refresh-502") {
+                            (502, json!({"error": "fixture-secret-refresh-gateway"}))
                         } else {
                             (
                                 200,
@@ -621,4 +629,48 @@ async fn claude_usage_facade_deadline_allows_expired_and_forced_refresh_to_settl
         );
         assert_eq!(fixture.requests.lock().unwrap().refresh.len(), 1);
     }
+}
+
+#[tokio::test]
+async fn claude_usage_facade_distinguishes_refresh_network_and_http_errors_from_login_expiry() {
+    for (suffix, expected) in [
+        ("403", "Usage request failed (HTTP 403)"),
+        ("429", "Usage request failed (HTTP 429)"),
+        ("502", "Usage request failed (HTTP 502)"),
+        ("401", "Claude login needs renewal; sign in again"),
+        ("bad", "Claude login needs renewal; sign in again"),
+    ] {
+        let mut entry = account("a", true);
+        entry["tokens"]["refreshToken"] = json!(format!("fixture-refresh-{suffix}"));
+        let fixture = Fixture::new(&[entry], 200, false).await;
+        let result = fixture.query().await;
+        assert_eq!(result["accounts"][0]["state"], "error", "{result}");
+        assert_eq!(result["accounts"][0]["error"], expected, "{result}");
+        assert_safe(&result);
+    }
+
+    // Transport failure on token refresh must surface as a network usage failure,
+    // not as an expired sign-in.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed_addr = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+    let entry = account("a", true);
+    let mut fixture = Fixture::new(&[entry], 200, false).await;
+    fixture.options = UsageOptions::fixture(
+        format!("http://{closed_addr}/usage"),
+        format!("http://{closed_addr}/token"),
+        fixture
+            .root
+            .path()
+            .join("locks")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let result = fixture.query().await;
+    assert_eq!(result["accounts"][0]["state"], "error", "{result}");
+    assert_eq!(
+        result["accounts"][0]["error"], "Usage request failed",
+        "{result}"
+    );
+    assert_safe(&result);
 }

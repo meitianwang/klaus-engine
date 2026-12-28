@@ -284,6 +284,26 @@ pub(super) async fn current_auth(
     prepare_auth(account, store, options, Arc::new(UsageFetch::new()?)).await
 }
 
+fn refresh_error_message(error: ProviderError) -> String {
+    match error.kind {
+        ProviderErrorKind::Network | ProviderErrorKind::Timeout => {
+            "Usage request failed".to_string()
+        }
+        ProviderErrorKind::RateLimit | ProviderErrorKind::Overloaded => match error.status {
+            Some(status) => format!("Usage request failed (HTTP {status})"),
+            None => "Usage request failed".to_string(),
+        },
+        _ => match error.status {
+            // Only explicit OAuth 400/401 rejections (revoked or invalid_grant) or
+            // local auth errors without a non-auth HTTP status mean the login needs
+            // renewal. 403/5xx/etc. on the token endpoint are proxy, WAF, or upstream
+            // failures and must not report an expired sign-in.
+            Some(400 | 401) | None => "Claude login needs renewal; sign in again".to_string(),
+            Some(status) => format!("Usage request failed (HTTP {status})"),
+        },
+    }
+}
+
 async fn account_usage(
     account: &Value,
     store: Option<Arc<dyn CredentialStore>>,
@@ -299,7 +319,7 @@ async fn account_usage(
             tokio::spawn(async move { header_auth.get_headers(&AbortSignal::new()).await })
                 .await
                 .map_err(|_| "Usage request failed")?
-                .map_err(|_| "Claude login needs renewal; sign in again")?;
+                .map_err(refresh_error_message)?;
         let response = fetch
             .fetch(
                 &options.endpoint,
