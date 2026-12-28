@@ -4494,6 +4494,10 @@ pub struct RealtimeAppendTextParams {
     pub request_id: String,
     pub role: String,
     pub text: String,
+    #[serde(default)]
+    pub image_base64: Option<String>,
+    #[serde(default)]
+    pub image_mime_type: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

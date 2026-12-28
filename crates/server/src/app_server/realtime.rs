@@ -77,6 +77,34 @@ impl RealtimeSessions {
     }
 }
 
+#[derive(Clone)]
+struct PendingPreframe {
+    base64: String,
+    mime_type: String,
+    summary: String,
+    captured_at: std::time::Instant,
+}
+
+const MAX_PREFRAME_BASE64_BYTES: usize = 512 * 1024;
+const PREFRAME_TTL: Duration = Duration::from_secs(15);
+
+fn build_delegated_turn_input(prompt: &str, preframe: Option<PendingPreframe>) -> Value {
+    match preframe {
+        Some(frame) => {
+            let combined = if frame.summary.trim().is_empty() {
+                prompt.to_string()
+            } else {
+                format!("{}\n{prompt}", frame.summary.trim())
+            };
+            json!([
+                { "type": "text", "text": combined },
+                { "type": "image", "base64": frame.base64, "mimeType": frame.mime_type }
+            ])
+        }
+        None => json!(prompt),
+    }
+}
+
 struct RealtimeHandle {
     request_id: String,
     protocol: Protocol,
@@ -87,6 +115,28 @@ struct RealtimeHandle {
     done_sender: watch::Sender<Option<Result<(), String>>>,
     finalization: tokio::sync::Mutex<Option<Finalization>>,
     ownership: Mutex<ResponseOwnership>,
+    pending_preframe: Mutex<Option<PendingPreframe>>,
+}
+
+impl RealtimeHandle {
+    fn store_preframe(&self, base64: String, mime_type: String, summary: String) {
+        *self.pending_preframe.lock().unwrap() = Some(PendingPreframe {
+            base64,
+            mime_type,
+            summary,
+            captured_at: std::time::Instant::now(),
+        });
+    }
+
+    fn take_fresh_preframe(&self, max_age: Duration) -> Option<PendingPreframe> {
+        let mut guard = self.pending_preframe.lock().unwrap();
+        let frame = guard.take()?;
+        if frame.captured_at.elapsed() <= max_age {
+            Some(frame)
+        } else {
+            None
+        }
+    }
 }
 #[derive(Default)]
 struct ResponseOwnership {
@@ -269,6 +319,35 @@ pub(super) async fn dispatch(state: Arc<AppServerState>, id: Value, method: Stri
                             || params.text.len() > MAX_TEXT
                         {
                             Err("invalid realtime text item".into())
+                        } else if let Some(image_base64) = params.image_base64 {
+                            let mime = params.image_mime_type.as_deref().unwrap_or("");
+                            if image_base64.is_empty()
+                                || image_base64.len() > MAX_PREFRAME_BASE64_BYTES
+                                || !matches!(mime, "image/jpeg" | "image/png" | "image/webp")
+                            {
+                                Err("invalid realtime preframe image".into())
+                            } else {
+                                let stored = {
+                                    let sessions = state.realtime.sessions.lock().unwrap();
+                                    sessions
+                                        .get(&params.session_id)
+                                        .filter(|h| h.request_id == params.request_id)
+                                        .cloned()
+                                };
+                                if let Some(handle) = stored {
+                                    handle.store_preframe(
+                                        image_base64,
+                                        mime.to_string(),
+                                        params.text.clone(),
+                                    );
+                                }
+                                command(
+                                    &state,
+                                    &params.session_id,
+                                    &params.request_id,
+                                    json!({"type":"conversation.item.create","item":{"id":format!("text_{}", uuid::Uuid::new_v4().simple()),"type":"message","role":params.role,"content":[{"type":if params.role == "assistant" {"output_text"} else {"input_text"},"text":params.text}]}}),
+                                )
+                            }
                         } else {
                             command(
                                 &state,
@@ -830,6 +909,7 @@ async fn start(
         done_sender: done_tx.clone(),
         finalization: tokio::sync::Mutex::new(None),
         ownership: Mutex::new(ResponseOwnership::default()),
+        pending_preframe: Mutex::new(None),
     });
     let existing = {
         let mut sessions = state.realtime.sessions.lock().unwrap();
@@ -1661,7 +1741,9 @@ impl DelegationState {
             return Ok(None);
         }
         ownership.delegations.insert(id.into(), turn_id.clone());
-        if let Err(error)=session.admit_turn(&turn_id,json!({"type":"run","input":prompt,"options":{"metaInput":true,"displayMetadata":{"source":"realtime","requestId":params.request_id,"callId":id}}})) {ownership.delegations.remove(id);return Err(error.into());}
+        let delegated_input =
+            build_delegated_turn_input(prompt, handle.take_fresh_preframe(PREFRAME_TTL));
+        if let Err(error)=session.admit_turn(&turn_id,json!({"type":"run","input":delegated_input,"options":{"metaInput":true,"displayMetadata":{"source":"realtime","requestId":params.request_id,"callId":id}}})) {ownership.delegations.remove(id);return Err(error.into());}
         drop(ownership);
         self.calls.insert(
             id.into(),
@@ -2539,5 +2621,54 @@ mod wire_contract_tests {
             realtime_instructions_for_role(Some(SessionRole::Main), Protocol::Frameless, None);
         assert!(!main.contains("Klaus Screen Companion"));
         assert!(main.contains("speaking with the user in their current task"));
+    }
+
+    #[test]
+    fn delegated_turn_input_attaches_fresh_preframe_and_falls_back_cleanly() {
+        let plain = build_delegated_turn_input("Open WeChat", None);
+        assert_eq!(plain, json!("Open WeChat"));
+
+        let preframe = PendingPreframe {
+            base64: "AAAA".to_string(),
+            mime_type: "image/jpeg".to_string(),
+            summary: "<screen_preframe>1024x640 JPEG</screen_preframe>".to_string(),
+            captured_at: std::time::Instant::now(),
+        };
+        let multimodal = build_delegated_turn_input("Click the Send button", Some(preframe));
+        let parts = multimodal
+            .as_array()
+            .expect("preframe input should serialize as multimodal content array");
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["type"], "text");
+        assert!(parts[0]["text"].as_str().unwrap().contains("1024x640 JPEG"));
+        assert!(parts[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Click the Send button"));
+        assert_eq!(parts[1]["type"], "image");
+        assert_eq!(parts[1]["base64"], "AAAA");
+        assert_eq!(parts[1]["mimeType"], "image/jpeg");
+
+        let with_image: wire::RealtimeAppendTextParams = serde_json::from_value(json!({
+            "sessionId": "s1",
+            "requestId": "r1",
+            "role": "system",
+            "text": "<screen_preframe>frame</screen_preframe>",
+            "imageBase64": "AAAA",
+            "imageMimeType": "image/jpeg"
+        }))
+        .expect("optional preframe fields should deserialize");
+        assert_eq!(with_image.image_base64.as_deref(), Some("AAAA"));
+        assert_eq!(with_image.image_mime_type.as_deref(), Some("image/jpeg"));
+
+        let without_image: wire::RealtimeAppendTextParams = serde_json::from_value(json!({
+            "sessionId": "s1",
+            "requestId": "r1",
+            "role": "system",
+            "text": "Foreground app: Finder"
+        }))
+        .expect("backwards-compatible append text params should deserialize");
+        assert!(without_image.image_base64.is_none());
+        assert!(without_image.image_mime_type.is_none());
     }
 }
