@@ -32,7 +32,7 @@ use crate::store::thread_metadata::ThreadMetadataDb;
 use crate::types::abort::AbortSignal;
 
 pub const SEARCH_INDEX_FILENAME: &str = "search-index.sqlite3";
-const CURRENT_SCHEMA_VERSION: i64 = 1;
+const CURRENT_SCHEMA_VERSION: i64 = 2;
 const COALESCE_DELAY_MS: u64 = 500;
 const BATCH_TX_FILES: usize = 48;
 
@@ -210,9 +210,16 @@ fn session_role_str(role: SessionRole) -> &'static str {
 }
 
 fn base_indexable_roles() -> HashSet<&'static str> {
-    ["user", "assistant", "tool_result", "summary"]
-        .into_iter()
-        .collect()
+    [
+        "user",
+        "assistant",
+        "tool_result",
+        "summary",
+        "thinking",
+        "tool_use",
+    ]
+    .into_iter()
+    .collect()
 }
 
 fn fts5_escape_term(term: &str) -> String {
@@ -1481,6 +1488,11 @@ fn prepare_file_update(
                         &allowed_roles,
                     ));
                 }
+                if file.subagent_id.is_some() {
+                    for seg in &mut new_segments {
+                        seg.role = "subagent";
+                    }
+                }
                 if !has_rollback {
                     let mut role = SessionRole::Main;
                     let mut workdir: Option<String> = None;
@@ -1516,6 +1528,21 @@ fn prepare_file_update(
     // Full parse path (first-time index, `.jsonl.zst`, rollback, or shrunk file).
     let content = read_rollout_text(&file.rollout_path)?;
     let mut meta = parse_first_meta_from_str(&content);
+    if meta.is_none() && file.subagent_id.is_some() {
+        // Subagent rollouts live at `<dir>/<stem>/subagents/agent-<id>.jsonl`;
+        // inherit parent session metadata from sibling `<dir>/<stem>.jsonl[.zst]`.
+        if let Some(stem_dir) = file.rollout_path.parent().and_then(|p| p.parent()) {
+            for ext in [".jsonl", ".jsonl.zst"] {
+                let candidate = PathBuf::from(format!("{}{ext}", stem_dir.display()));
+                if candidate.is_file() {
+                    if let Ok(parent_text) = read_rollout_text(&candidate) {
+                        meta = parse_first_meta_from_str(&parent_text);
+                        break;
+                    }
+                }
+            }
+        }
+    }
     if let Some(db) = meta_db {
         if let Ok(Some(auth)) = db.get(&RuntimeString::from(file.thread_id.clone())) {
             meta = Some(auth);
@@ -1539,7 +1566,12 @@ fn prepare_file_update(
         .as_ref()
         .map(|m| m.created_at)
         .unwrap_or(file.file_mtime_ms);
-    let segments = extract_rollout_segments_from_str(&content, &allowed_roles);
+    let mut segments = extract_rollout_segments_from_str(&content, &allowed_roles);
+    if file.subagent_id.is_some() {
+        for seg in &mut segments {
+            seg.role = "subagent";
+        }
+    }
 
     Ok(Some(PreparedFileUpdate {
         file_key: file.file_key.clone(),
@@ -1610,9 +1642,69 @@ fn collect_rollouts_in_dir(
         };
         out.push(DiscoveredRollout {
             file_key: thread_id.clone(),
-            thread_id,
+            thread_id: thread_id.clone(),
             subagent_id: None,
             subagent_title: None,
+            rollout_path: path.clone(),
+            is_archived,
+            file_len: meta.len() as i64,
+            file_mtime_ns: file_mtime_ns(&meta),
+            file_mtime_ms: file_mtime_ms(&meta),
+        });
+        // Also discover sibling subagent rollouts under `<stem>/subagents/agent-*.jsonl[.zst]`.
+        if let Some(stem) = name
+            .strip_suffix(".jsonl.zst")
+            .or_else(|| name.strip_suffix(".jsonl"))
+        {
+            let subagents_dir = dir.join(stem).join("subagents");
+            if subagents_dir.is_dir() {
+                collect_subagent_rollouts(&subagents_dir, &thread_id, is_archived, out);
+            }
+        }
+    }
+}
+
+fn collect_subagent_rollouts(
+    subagents_dir: &Path,
+    thread_id: &str,
+    is_archived: bool,
+    out: &mut Vec<DiscoveredRollout>,
+) {
+    let Ok(entries) = std::fs::read_dir(subagents_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("agent-") || !compression::is_rollout_name(name) {
+            continue;
+        }
+        let Some(stem) = name
+            .strip_suffix(".jsonl.zst")
+            .or_else(|| name.strip_suffix(".jsonl"))
+        else {
+            continue;
+        };
+        let Some(agent_id) = stem.strip_prefix("agent-").filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let subagent_title = read_subagent_title(subagents_dir, agent_id);
+        out.push(DiscoveredRollout {
+            file_key: format!("{thread_id}::subagent::{agent_id}"),
+            thread_id: thread_id.to_string(),
+            subagent_id: Some(agent_id.to_string()),
+            subagent_title,
             rollout_path: path,
             is_archived,
             file_len: meta.len() as i64,
@@ -1620,6 +1712,21 @@ fn collect_rollouts_in_dir(
             file_mtime_ms: file_mtime_ms(&meta),
         });
     }
+}
+
+fn read_subagent_title(subagents_dir: &Path, agent_id: &str) -> Option<String> {
+    let meta_path = subagents_dir.join(format!("agent-{agent_id}.meta.json"));
+    let raw = std::fs::read_to_string(meta_path).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    for key in ["description", "title", "name", "agentType", "agent_type"] {
+        if let Some(val) = parsed.get(key).and_then(|v| v.as_str()) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(sanitize_visible_text(trimmed));
+            }
+        }
+    }
+    None
 }
 
 fn thread_id_from_rollout_name(name: &str) -> Option<String> {
@@ -2491,6 +2598,308 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(after_del.items.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn secret_redaction_and_extended_roles_thinking_tool_use_and_subagent() {
+        use crate::runtime_values::runtime_json;
+        use crate::schemas::content::{RedactedThinkingBlock, ThinkingBlock, ToolUseBlock};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("sessions");
+        let archive_dir = dir.join("archived");
+        std::fs::create_dir_all(&archive_dir).unwrap();
+
+        let fake_sk = format!(
+            "{}{}",
+            "sk-ant-api03-", "SecretAlphaBetaGammaDelta1234567890"
+        );
+        let fake_ghp = format!("{}{}", "ghp_", "SecretTokenValue1234567890ABCDEF");
+        let fake_pem = format!(
+            "{} {}\nMIIEowIBAAKCAQEAsecretbody\n{} {}",
+            "-----BEGIN RSA", "PRIVATE KEY-----", "-----END RSA", "PRIVATE KEY-----"
+        );
+        let fake_url = format!(
+            "{}://{}:{}@internal.example.com/repo",
+            "https", "alice", "SuperSecretPass99"
+        );
+        let oversized_arg = format!(
+            "run_marker_start {} run_marker_tail_excluded",
+            "x".repeat(5000)
+        );
+
+        let meta = make_meta(
+            "sess-ext",
+            "Phase 2B Extended Scope",
+            "/repo/phase2b",
+            1_700_000_000_000,
+        );
+        let input_json = RuntimeString::from(
+            serde_json::json!({
+                "command": format!("curl -H 'Authorization: Bearer bearer_secret_payload_12345678' {fake_url}"),
+                "gh_token": fake_ghp,
+                "key": fake_pem,
+                "note": oversized_arg,
+            })
+            .to_string(),
+        );
+        let assistant_msg = RolloutItem::Message {
+            message: Message::Assistant(AssistantMessage {
+                uuid: RuntimeString::from("msg-asst-ext"),
+                model: RuntimeString::from("test-model"),
+                content: vec![
+                    ContentBlock::Thinking(ThinkingBlock {
+                        text: RuntimeString::from(format!(
+                            "Reasoning about quantum_lock_strategy with token {fake_sk}"
+                        )),
+                        message_id: None,
+                        signature: None,
+                        encrypted_content: None,
+                    }),
+                    ContentBlock::RedactedThinking(RedactedThinkingBlock {
+                        data: RuntimeString::from("opaque_redacted_thinking_blob_never_search"),
+                    }),
+                    ContentBlock::ToolUse(ToolUseBlock {
+                        id: RuntimeString::from("tu-1"),
+                        name: RuntimeString::from("shell_exec"),
+                        input: runtime_json::parse(&input_json).unwrap(),
+                        tool_kind: None,
+                        thought_signature: None,
+                    }),
+                    text_block("Final visible reply without secrets."),
+                ],
+                usage: None,
+            }),
+        };
+        write_rollout(
+            &dir.join("1700000000000-sess-ext.jsonl"),
+            &meta,
+            &[turn_ctx("turn-ext-1", 1_700_000_001_000), assistant_msg],
+        );
+
+        // Create an active subagent rollout + sibling meta.json under `1700000000000-sess-ext/subagents/`.
+        let sub_dir = dir.join("1700000000000-sess-ext").join("subagents");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(
+            sub_dir.join("agent-sub-42.meta.json"),
+            r#"{"description":"Explore cache locking","agentType":"Explore"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            sub_dir.join("agent-sub-42.jsonl"),
+            serialize_rollout_item(&user_msg(
+                "sub-msg-u1",
+                "Subagent discovered subagent_unique_fingerprint inside worker pool.",
+            )) + "\n",
+        )
+        .unwrap();
+
+        // Create an archived session + archived subagent rollout.
+        let arch_meta = make_meta(
+            "sess-arch-sub",
+            "Archived Parent",
+            "/repo/phase2b",
+            1_699_000_000_000,
+        );
+        write_rollout(
+            &archive_dir.join("1699000000000-sess-arch-sub.jsonl"),
+            &arch_meta,
+            &[],
+        );
+        let arch_sub_dir = archive_dir
+            .join("1699000000000-sess-arch-sub")
+            .join("subagents");
+        std::fs::create_dir_all(&arch_sub_dir).unwrap();
+        std::fs::write(
+            arch_sub_dir.join("agent-sub-arch.jsonl"),
+            serialize_rollout_item(&user_msg(
+                "arch-sub-u1",
+                "Archived subagent found archived_subagent_marker_99.",
+            )) + "\n",
+        )
+        .unwrap();
+
+        let coord = SearchIndexCoordinator::new(dir.clone(), archive_dir.clone());
+        coord.sync_now(true).await.unwrap();
+        let sig = AbortSignal::new();
+
+        // 1. Default roles must NOT return thinking / tool_use / subagent hits.
+        for q in [
+            "quantum_lock_strategy",
+            "run_marker_start",
+            "subagent_unique_fingerprint",
+        ] {
+            let (page, _) = coord
+                .try_query(
+                    &SessionSearchOptions {
+                        query: RuntimeString::from(q),
+                        ..Default::default()
+                    },
+                    &sig,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(page.items.len(), 0, "default roles must exclude {q}");
+        }
+
+        // 2. Thinking enabled finds ThinkingBlock, never RedactedThinkingBlock, and redacts sk- key.
+        let (thinking_page, _) = coord
+            .try_query(
+                &SessionSearchOptions {
+                    query: RuntimeString::from("quantum_lock_strategy"),
+                    roles: Some(vec![RuntimeString::from("thinking")]),
+                    ..Default::default()
+                },
+                &sig,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(thinking_page.items.len(), 1);
+        assert_eq!(
+            thinking_page.items[0].role.try_to_utf8().unwrap(),
+            "thinking"
+        );
+        let thinking_snip = thinking_page.items[0].snippet.try_to_utf8().unwrap();
+        assert!(
+            !thinking_snip.contains("SecretAlphaBeta"),
+            "secret leaked: {thinking_snip}"
+        );
+        assert!(thinking_snip.contains("[REDACTED]"));
+
+        let (redacted_page, _) = coord
+            .try_query(
+                &SessionSearchOptions {
+                    query: RuntimeString::from("opaque_redacted_thinking_blob"),
+                    roles: Some(vec![RuntimeString::from("thinking")]),
+                    ..Default::default()
+                },
+                &sig,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(redacted_page.items.len(), 0);
+
+        // 3. ToolUse enabled finds command summary within 4 KiB cap; tail beyond 4 KiB excluded.
+        let (tu_page, _) = coord
+            .try_query(
+                &SessionSearchOptions {
+                    query: RuntimeString::from("shell_exec"),
+                    roles: Some(vec![RuntimeString::from("tool_use")]),
+                    ..Default::default()
+                },
+                &sig,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tu_page.items.len(), 1);
+        assert_eq!(tu_page.items[0].role.try_to_utf8().unwrap(), "tool_use");
+        let (tu_tail, _) = coord
+            .try_query(
+                &SessionSearchOptions {
+                    query: RuntimeString::from("run_marker_tail_excluded"),
+                    roles: Some(vec![RuntimeString::from("tool_use")]),
+                    ..Default::default()
+                },
+                &sig,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tu_tail.items.len(),
+            0,
+            "tool_use summary must be capped at 4 KiB"
+        );
+
+        // 4. Direct SQLite inspection: zero raw secrets persisted anywhere in `search_docs`!
+        let db = Connection::open(dir.join(SEARCH_INDEX_FILENAME)).unwrap();
+        for forbidden in [
+            "SecretAlphaBeta",
+            "ghp_SecretTokenValue",
+            "MIIEowIBAAKCAQEAsecretbody",
+            "SuperSecretPass99",
+            "bearer_secret_payload",
+        ] {
+            let count: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM search_docs WHERE instr(content, ?1) > 0",
+                    params![forbidden],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                count, 0,
+                "raw secret `{forbidden}` leaked into search_docs!"
+            );
+        }
+
+        // 5. Subagent enabled finds active + archived subagent hits with subagentId & subagentTitle.
+        let (sub_page, _) = coord
+            .try_query(
+                &SessionSearchOptions {
+                    query: RuntimeString::from("subagent_unique_fingerprint"),
+                    roles: Some(vec![RuntimeString::from("subagent")]),
+                    ..Default::default()
+                },
+                &sig,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sub_page.items.len(), 1);
+        assert_eq!(sub_page.items[0].role.try_to_utf8().unwrap(), "subagent");
+        assert_eq!(
+            sub_page.items[0]
+                .subagent_id
+                .as_ref()
+                .and_then(|s| s.try_to_utf8().ok())
+                .as_deref(),
+            Some("sub-42")
+        );
+        assert_eq!(
+            sub_page.items[0]
+                .subagent_title
+                .as_ref()
+                .and_then(|s| s.try_to_utf8().ok())
+                .as_deref(),
+            Some("Explore cache locking")
+        );
+        assert_eq!(
+            sub_page.items[0]
+                .message_uuid
+                .as_ref()
+                .and_then(|s| s.try_to_utf8().ok())
+                .as_deref(),
+            Some("sub-msg-u1")
+        );
+
+        let (arch_sub_page, _) = coord
+            .try_query(
+                &SessionSearchOptions {
+                    query: RuntimeString::from("archived_subagent_marker_99"),
+                    include_archived: Some(true),
+                    roles: Some(vec![RuntimeString::from("subagent")]),
+                    ..Default::default()
+                },
+                &sig,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(arch_sub_page.items.len(), 1);
+        assert!(arch_sub_page.items[0].is_archived);
+        assert_eq!(
+            arch_sub_page.items[0]
+                .subagent_id
+                .as_ref()
+                .and_then(|s| s.try_to_utf8().ok())
+                .as_deref(),
+            Some("sub-arch")
+        );
     }
 
     fn percentile_ms(samples: &mut [f64], p: f64) -> f64 {
