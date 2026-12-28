@@ -4505,3 +4505,168 @@ async fn withdrawn_approval_and_elicitation_clear_reverse_requests_and_ignore_la
 
     client.close().await;
 }
+
+#[tokio::test]
+async fn engine_search_sessions_validates_filters_isolates_roles_and_cancels() {
+    use klaus_agent_core::schemas::content::{ContentBlock, TextBlock};
+    use klaus_agent_core::schemas::message::{Message, UserMessage};
+    use klaus_agent_core::schemas::rollout::{SessionMeta, SessionRole};
+    use klaus_agent_core::store::jsonl_store::{JsonlSessionStore, JsonlSessionStoreOptions};
+    use klaus_agent_core::store::session_store::SessionStore;
+
+    let root = tempfile::tempdir().unwrap();
+    let sessions_dir = root.path().join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    let store: Arc<dyn SessionStore> = Arc::new(JsonlSessionStore::new(JsonlSessionStoreOptions {
+        dir: Some(sessions_dir.to_string_lossy().into_owned()),
+        archive_dir: None,
+    }));
+
+    let make_meta = |id: &str, created_at: i64, cwd: &str, role: Option<SessionRole>| SessionMeta {
+        id: id.into(),
+        created_at,
+        cwd: cwd.into(),
+        model: "m".into(),
+        title: Some(format!("Title {id}").into()),
+        originator: None,
+        cli_version: None,
+        source: None,
+        role,
+        parent_thread_id: None,
+        forked_from_id: None,
+        git: None,
+        host_metadata: None,
+    };
+    let make_user = |uuid: &str, text: &str| {
+        Message::User(UserMessage {
+            question_answer: None,
+            uuid: uuid.into(),
+            content: vec![ContentBlock::Text(TextBlock {
+                text: text.into(),
+                citations: None,
+                harness_envelope: None,
+                message_id: None,
+                phase: None,
+            })],
+            is_meta: None,
+        })
+    };
+
+    let active = store
+        .create(make_meta("rpc-active", 1_700_000_100, "/ws/proj-a", None))
+        .await
+        .unwrap();
+    active
+        .append_message(make_user("u-act", "needle in active project alpha"))
+        .await;
+    active.shutdown().await.unwrap();
+
+    let other = store
+        .create(make_meta("rpc-other", 1_700_000_200, "/ws/proj-b", None))
+        .await
+        .unwrap();
+    other
+        .append_message(make_user("u-oth", "needle in other project beta"))
+        .await;
+    other.shutdown().await.unwrap();
+
+    let side = store
+        .create(make_meta(
+            "rpc-side",
+            1_700_000_300,
+            "/ws/proj-a",
+            Some(SessionRole::SideTask),
+        ))
+        .await
+        .unwrap();
+    side.append_message(make_user("u-side", "needle in hidden side task"))
+        .await;
+    side.shutdown().await.unwrap();
+
+    let archived = store
+        .create(make_meta("rpc-archived", 1_700_000_400, "/ws/proj-a", None))
+        .await
+        .unwrap();
+    archived
+        .append_message(make_user("u-arch", "needle in archived history"))
+        .await;
+    archived.shutdown().await.unwrap();
+    store.archive("rpc-archived").await.unwrap();
+
+    let agent = make_agent_for_tests(vec![]);
+    let create =
+        crate::lifecycle::engine_sessions(agent.clone(), Some(store.clone())).create_session;
+    let lifecycle = crate::lifecycle::protocol_lifecycle(agent, Some(store.clone()));
+    let mut client = TestClient::start_with(create, Some(lifecycle));
+
+    client
+        .send(json!({
+            "id": 1,
+            "method": "initialize",
+            "params": { "capabilities": { "productEvents": true } }
+        }))
+        .await;
+    let _ = client.response_for(1).await;
+
+    // Empty query rejected with INVALID_PARAMS (-32602).
+    client
+        .send(json!({
+            "id": 2,
+            "method": "engine/searchSessions",
+            "params": { "query": "   " }
+        }))
+        .await;
+    let (empty_err, _) = client.response_for(2).await;
+    assert_eq!(empty_err["error"]["code"], json!(-32602), "{empty_err}");
+
+    // Active main-only search excludes side-task and archived sessions.
+    client
+        .send(json!({
+            "id": 3,
+            "method": "engine/searchSessions",
+            "params": { "query": "needle", "operationId": "op-search-1" }
+        }))
+        .await;
+    let (active_res, _) = client.response_for(3).await;
+    let items = active_res["result"]["items"].as_array().expect("items");
+    assert_eq!(items.len(), 2, "{active_res}");
+    assert_eq!(items[0]["thread"]["id"], json!("rpc-other"));
+    assert_eq!(items[0]["messageUuid"], json!("u-oth"));
+    assert_eq!(items[1]["thread"]["id"], json!("rpc-active"));
+    assert_eq!(active_res["result"]["hasMore"], json!(false));
+
+    // Archived-only + cwd filter.
+    client
+        .send(json!({
+            "id": 4,
+            "method": "engine/searchSessions",
+            "params": {
+                "query": "needle",
+                "archivedOnly": true,
+                "cwds": ["/ws/proj-a"]
+            }
+        }))
+        .await;
+    let (arch_res, _) = client.response_for(4).await;
+    let arch_items = arch_res["result"]["items"].as_array().expect("arch items");
+    assert_eq!(arch_items.len(), 1, "{arch_res}");
+    assert_eq!(arch_items[0]["thread"]["id"], json!("rpc-archived"));
+    assert_eq!(arch_items[0]["thread"]["archived"], json!(true));
+
+    // Cancelling an unknown operation succeeds with cancelled=false.
+    client
+        .send(json!({
+            "id": 5,
+            "method": "engine/cancelSessionSearch",
+            "params": { "operationId": "op-missing" }
+        }))
+        .await;
+    let (cancel_res, _) = client.response_for(5).await;
+    assert_eq!(
+        cancel_res["result"]["cancelled"],
+        json!(false),
+        "{cancel_res}"
+    );
+
+    client.close().await;
+}

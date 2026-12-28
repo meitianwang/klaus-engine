@@ -19,15 +19,23 @@ use crate::runtime_values::{
 };
 use crate::schemas::content::{ContentBlock, OutputBlock};
 use crate::schemas::message::Message;
-use crate::schemas::rollout::RolloutItem;
+use crate::schemas::rollout::{RolloutItem, SessionRole};
 use crate::store::rollout::parse_rollout_line;
 use crate::store::session_store::ThreadSummary;
 use crate::types::abort::AbortSignal;
 
 /// Default cap on returned sessions when the caller does not pass a limit.
 pub const DEFAULT_SEARCH_LIMIT: usize = 20;
+/// Hard ceiling on returned sessions for a single search request.
+pub const MAX_SEARCH_LIMIT: usize = 100;
+/// Hard ceiling on query length in Unicode scalar values.
+pub const MAX_SEARCH_QUERY_CHARS: usize = 512;
 /// Characters of context kept on each side of the first match in a snippet.
 const SNIPPET_CONTEXT_CHARS: usize = 80;
+/// Hard ceiling on displayed snippet length in characters.
+const MAX_SNIPPET_CHARS: usize = 240;
+/// Skip JSON parsing of individual rollout lines larger than 2 MiB (e.g. massive base64 payloads).
+const MAX_SEARCH_LINE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Options for a session full-text search.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -39,6 +47,14 @@ pub struct SessionSearchOptions {
     pub limit: Option<usize>,
     /// Include archived sessions (default: false).
     pub include_archived: Option<bool>,
+    /// Restrict results to archived sessions only (default: false).
+    pub archived_only: Option<bool>,
+    /// Restrict results to sessions whose recorded `cwd` equals or lies inside this directory.
+    pub cwd: Option<RuntimePath>,
+    /// Restrict results to sessions whose recorded `cwd` equals or lies inside any of these directories.
+    pub cwds: Option<Vec<RuntimePath>>,
+    /// Session role to search. Missing defaults to [`SessionRole::Main`].
+    pub role: Option<SessionRole>,
 }
 
 impl RuntimeEncode for SessionSearchOptions {
@@ -51,6 +67,18 @@ impl RuntimeEncode for SessionSearchOptions {
         if let Some(value) = &self.include_archived {
             object.field("includeArchived", value)?;
         }
+        if let Some(value) = &self.archived_only {
+            object.field("archivedOnly", value)?;
+        }
+        if let Some(value) = &self.cwd {
+            object.field("cwd", value)?;
+        }
+        if let Some(value) = &self.cwds {
+            object.field("cwds", value)?;
+        }
+        if let Some(value) = &self.role {
+            object.field("role", value)?;
+        }
         out.emit(RuntimeJson::Object(object.finish()))
     }
 }
@@ -62,6 +90,10 @@ impl RuntimeDecode for SessionSearchOptions {
                 query: object.required("query", &[])?,
                 limit: object.optional("limit", &[])?,
                 include_archived: object.optional("includeArchived", &[])?,
+                archived_only: object.optional("archivedOnly", &[])?,
+                cwd: object.optional("cwd", &[])?,
+                cwds: object.optional("cwds", &[])?,
+                role: object.optional("role", &[])?,
             })
         })
     }
@@ -78,6 +110,8 @@ pub struct SessionSearchHit {
     pub snippet: RuntimeString,
     /// Number of conversation records in this session that match.
     pub matches: u64,
+    /// UUID of the first matching conversation message, when available.
+    pub message_uuid: Option<RuntimeString>,
 }
 
 impl RuntimeEncode for SessionSearchHit {
@@ -87,6 +121,9 @@ impl RuntimeEncode for SessionSearchHit {
         object.field("role", &self.role)?;
         object.field("snippet", &self.snippet)?;
         object.field("matches", &self.matches)?;
+        if let Some(value) = &self.message_uuid {
+            object.field("messageUuid", value)?;
+        }
         out.emit(RuntimeJson::Object(object.finish()))
     }
 }
@@ -99,6 +136,7 @@ impl RuntimeDecode for SessionSearchHit {
                 role: object.required("role", &[])?,
                 snippet: object.required("snippet", &[])?,
                 matches: object.required("matches", &[])?,
+                message_uuid: object.optional("messageUuid", &[])?,
             })
         })
     }
@@ -108,12 +146,15 @@ impl RuntimeDecode for SessionSearchHit {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionSearchPage {
     pub items: Vec<SessionSearchHit>,
+    /// True when more matching sessions exist beyond `limit`.
+    pub has_more: bool,
 }
 
 impl RuntimeEncode for SessionSearchPage {
     fn encode_runtime(&self, out: &mut RuntimeEncoder) -> Result<(), RuntimeCodecError> {
         let mut object = RuntimeObjectEncoder::new();
         object.field("items", &self.items)?;
+        object.field("hasMore", &self.has_more)?;
         out.emit(RuntimeJson::Object(object.finish()))
     }
 }
@@ -123,6 +164,7 @@ impl RuntimeDecode for SessionSearchPage {
         runtime_codec::decode_object(value, false, |object| {
             Ok(Self {
                 items: object.required("items", &[])?,
+                has_more: object.optional("hasMore", &[])?.unwrap_or(false),
             })
         })
     }
@@ -134,6 +176,7 @@ pub(crate) struct FileMatches {
     pub role: &'static str,
     pub snippet: String,
     pub matches: u64,
+    pub message_uuid: Option<String>,
 }
 
 /// Locate `needle` in `haystack`: exact match first, then an ASCII
@@ -159,22 +202,44 @@ fn find_ci(haystack: &str, needle: &str) -> Option<usize> {
 }
 
 /// A single-line excerpt of up to [`SNIPPET_CONTEXT_CHARS`] characters around
-/// the match, ellipsized on clipped ends; newlines collapse to spaces.
+/// the match, ellipsized on clipped ends; newlines collapse to spaces and total
+/// length is bounded by [`MAX_SNIPPET_CHARS`].
 fn snippet_around(text: &str, match_start: usize, match_len: usize) -> String {
+    let match_end = (match_start + match_len).min(text.len());
+    let match_chars = text[match_start..match_end].chars().count();
+    let max_body = MAX_SNIPPET_CHARS.saturating_sub(2);
+    let side_budget = if match_chars >= max_body {
+        0
+    } else {
+        SNIPPET_CONTEXT_CHARS.min((max_body - match_chars) / 2)
+    };
+
     let mut start = match_start;
-    for _ in 0..SNIPPET_CONTEXT_CHARS {
+    for _ in 0..side_budget {
         let Some(prev) = text[..start].chars().next_back() else {
             break;
         };
         start -= prev.len_utf8();
     }
-    let mut end = (match_start + match_len).min(text.len());
-    for (taken, ch) in text[end..].chars().enumerate() {
-        if taken == SNIPPET_CONTEXT_CHARS {
-            break;
+
+    let mut end = match_end;
+    if match_chars > max_body {
+        end = match_start;
+        for (taken, ch) in text[match_start..match_end].chars().enumerate() {
+            if taken == max_body {
+                break;
+            }
+            end += ch.len_utf8();
         }
-        end += ch.len_utf8();
+    } else {
+        for (taken, ch) in text[end..].chars().enumerate() {
+            if taken == side_budget {
+                break;
+            }
+            end += ch.len_utf8();
+        }
     }
+
     let mut snippet = String::new();
     if start > 0 {
         snippet.push('…');
@@ -189,14 +254,18 @@ fn snippet_around(text: &str, match_start: usize, match_len: usize) -> String {
 }
 
 /// The human-visible texts of one rollout item, each tagged with its record
-/// kind. Anything else (turn contexts, usage, checkpoints, events, system
-/// reminders) is not conversation content and never matches.
-fn visible_texts(item: &RolloutItem) -> Vec<(&'static str, String)> {
+/// kind and optional message UUID. Anything else (turn contexts, usage,
+/// checkpoints, events, system reminders) is not conversation content and
+/// never matches.
+fn visible_texts(item: &RolloutItem) -> Vec<(&'static str, Option<String>, String)> {
     let mut texts = Vec::new();
-    let mut push = |role: &'static str, text: &RuntimeString| {
+    let mut push = |role: &'static str, uuid: Option<&RuntimeString>, text: &RuntimeString| {
         if let Ok(utf8) = text.try_to_utf8() {
             if !utf8.is_empty() {
-                texts.push((role, utf8));
+                let message_uuid = uuid
+                    .and_then(|value| value.try_to_utf8().ok())
+                    .filter(|value| !value.is_empty());
+                texts.push((role, message_uuid, utf8));
             }
         }
     };
@@ -205,28 +274,30 @@ fn visible_texts(item: &RolloutItem) -> Vec<(&'static str, String)> {
             Message::User(user) => {
                 for block in &user.content {
                     if let ContentBlock::Text(text) = block {
-                        push("user", &text.text);
+                        push("user", Some(&user.uuid), &text.text);
                     }
                 }
             }
             Message::Assistant(assistant) => {
                 for block in &assistant.content {
                     if let ContentBlock::Text(text) = block {
-                        push("assistant", &text.text);
+                        push("assistant", Some(&assistant.uuid), &text.text);
                     }
                 }
             }
             Message::ToolResult(result) => {
                 for block in &result.content {
                     if let OutputBlock::Text(text) = block {
-                        push("tool", &text.text);
+                        push("tool", Some(&result.uuid), &text.text);
                     }
                 }
             }
-            Message::CompactBoundary(boundary) => push("summary", &boundary.summary),
+            Message::CompactBoundary(boundary) => {
+                push("summary", Some(&boundary.uuid), &boundary.summary)
+            }
             Message::System(_) => {}
         },
-        RolloutItem::Compacted(compacted) => push("summary", &compacted.summary),
+        RolloutItem::Compacted(compacted) => push("summary", None, &compacted.summary),
         _ => {}
     }
     texts
@@ -242,8 +313,18 @@ fn raw_prefilter_is_sound(query: &str) -> bool {
         .all(|ch| ch.is_ascii() && !ch.is_ascii_control() && ch != '"' && ch != '\\')
 }
 
+/// Whether the ripgrep candidate pass is safe for this query over UTF-8 JSONL
+/// rollouts written by this store: skip raw-byte prefiltering when the query
+/// contains characters that JSON serialization always escapes (`"`, `\`, or
+/// ASCII control characters).
+pub(crate) fn ripgrep_prefilter_is_sound(query: &str) -> bool {
+    !query
+        .chars()
+        .any(|ch| ch.is_ascii_control() || ch == '"' || ch == '\\')
+}
+
 /// Scan one rollout file for the query. Returns `None` when nothing visible
-/// matches. Corrupt or mid-write lines are skipped, mirroring resume.
+/// matches. Corrupt, oversized, or mid-write lines are skipped, mirroring resume.
 pub(crate) async fn scan_rollout_file(path: &str, query: &str) -> io::Result<Option<FileMatches>> {
     let bytes = crate::store::compression::read(path).await?;
     let Ok(content) = String::from_utf8(bytes) else {
@@ -252,33 +333,38 @@ pub(crate) async fn scan_rollout_file(path: &str, query: &str) -> io::Result<Opt
     if raw_prefilter_is_sound(query) && find_ci(&content, query).is_none() {
         return Ok(None);
     }
-    let mut first: Option<(&'static str, String)> = None;
+    let mut first: Option<(&'static str, Option<String>, String)> = None;
     let mut matches = 0_u64;
     for line in content.split('\n') {
-        if line.is_empty() {
+        if line.is_empty() || line.len() > MAX_SEARCH_LINE_BYTES {
             continue;
         }
         let Some(item) = parse_rollout_line(line) else {
             continue;
         };
         let mut line_matched = false;
-        for (role, text) in visible_texts(&item) {
+        for (role, message_uuid, text) in visible_texts(&item) {
             let Some(start) = find_ci(&text, query) else {
                 continue;
             };
             line_matched = true;
             if first.is_none() {
-                first = Some((role, snippet_around(&text, start, query.len())));
+                first = Some((
+                    role,
+                    message_uuid,
+                    snippet_around(&text, start, query.len()),
+                ));
             }
         }
         if line_matched {
             matches += 1;
         }
     }
-    Ok(first.map(|(role, snippet)| FileMatches {
+    Ok(first.map(|(role, message_uuid, snippet)| FileMatches {
         role,
         snippet,
         matches,
+        message_uuid,
     }))
 }
 
@@ -376,5 +462,21 @@ mod tests {
         assert!(!raw_prefilter_is_sound("back\\slash"));
         assert!(!raw_prefilter_is_sound("死锁"));
         assert!(!raw_prefilter_is_sound("tab\there"));
+        assert!(ripgrep_prefilter_is_sound("plain ascii query"));
+        assert!(ripgrep_prefilter_is_sound("死锁"));
+        assert!(!ripgrep_prefilter_is_sound("with \"quote"));
+        assert!(!ripgrep_prefilter_is_sound("back\\slash"));
+        assert!(!ripgrep_prefilter_is_sound("tab\there"));
+    }
+
+    #[test]
+    fn snippets_cap_total_length_for_long_queries() {
+        let long_needle = "x".repeat(300);
+        let text = format!("prefix {} suffix", long_needle);
+        let start = find_ci(&text, &long_needle).unwrap();
+        let snippet = snippet_around(&text, start, long_needle.len());
+        assert!(snippet.chars().count() <= MAX_SNIPPET_CHARS);
+        assert!(snippet.starts_with('…'));
+        assert!(snippet.ends_with('…'));
     }
 }

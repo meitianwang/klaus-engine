@@ -266,6 +266,7 @@ async fn cold_main_archived_and_child_sources_are_lossless_and_reads_stay_noninv
                 query: "compression search needle".into(),
                 limit: Some(20),
                 include_archived: Some(true),
+                ..Default::default()
             },
             None,
             &AbortSignal::new(),

@@ -1963,6 +1963,11 @@ fn message_uuid(message: &Message) -> &RuntimeString {
 }
 
 impl Agent {
+    /// Process context configured on this agent (shared with store accelerators).
+    pub fn process_context(&self) -> &RuntimeProcessContext {
+        &self.opts.process_context
+    }
+
     /// Build an agent from options. Resolves the effective sub-agent roles once
     /// and, when `process_hardening` is set, strips loader-injection env vars from
     /// this process so no later child spawn inherits them.
