@@ -46,7 +46,7 @@ const SNIPPET_CONTEXT_CHARS: usize = 80;
 /// Hard ceiling on displayed snippet length in characters.
 const MAX_SNIPPET_CHARS: usize = 240;
 /// Skip JSON parsing of individual rollout lines larger than 2 MiB (e.g. massive base64 payloads).
-const MAX_SEARCH_LINE_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_SEARCH_LINE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Default searchable content roles when the caller does not specify `roles`.
 pub const DEFAULT_SEARCH_ROLES: &[&str] = &["title", "user", "assistant", "tool_result", "summary"];
@@ -477,6 +477,9 @@ pub(crate) fn find_ci(haystack: &str, needle: &str) -> Option<usize> {
     if let Some(index) = haystack.find(needle) {
         return Some(index);
     }
+    if !needle.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return None;
+    }
     for (index, _) in haystack.char_indices() {
         let Some(window) = haystack.get(index..index + needle.len()) else {
             continue;
@@ -486,6 +489,109 @@ pub(crate) fn find_ci(haystack: &str, needle: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// Parsed query terms split into trigram-eligible (`>= 3` Unicode chars) and
+/// short (`1..=2` Unicode chars) buckets for deterministic query routing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedSearchQuery {
+    pub raw: String,
+    pub all_terms: Vec<String>,
+    pub long_terms: Vec<String>,
+    pub short_terms: Vec<String>,
+}
+
+pub(crate) fn parse_search_query(raw: &str) -> ParsedSearchQuery {
+    let trimmed = raw.trim();
+    let mut all_terms: Vec<String> = Vec::new();
+    // Preserve quoted multi-word phrases as a single term while keeping
+    // single-token literals like `"bar"` intact so quote characters match literally.
+    if trimmed.len() >= 2
+        && trimmed.starts_with('"')
+        && trimmed.ends_with('"')
+        && trimmed[1..trimmed.len() - 1]
+            .chars()
+            .any(char::is_whitespace)
+    {
+        let inner = trimmed[1..trimmed.len() - 1].trim();
+        if !inner.is_empty() {
+            all_terms.push(inner.to_string());
+        }
+    } else {
+        for part in trimmed.split_whitespace() {
+            if !part.is_empty() && !all_terms.iter().any(|t| t == part) {
+                all_terms.push(part.to_string());
+            }
+        }
+    }
+    let mut long_terms = Vec::new();
+    let mut short_terms = Vec::new();
+    for term in &all_terms {
+        if term.chars().count() >= 3 {
+            long_terms.push(term.clone());
+        } else {
+            short_terms.push(term.clone());
+        }
+    }
+    ParsedSearchQuery {
+        raw: trimmed.to_string(),
+        all_terms,
+        long_terms,
+        short_terms,
+    }
+}
+
+/// Compute sorted, merged UTF-16 highlight spans across one or more query terms.
+pub(crate) fn compute_multi_term_highlight_spans(
+    snippet: &str,
+    terms: &[String],
+) -> Vec<HighlightSpan> {
+    if snippet.is_empty() || terms.is_empty() {
+        return Vec::new();
+    }
+    if terms.len() == 1 {
+        return compute_highlight_spans(snippet, &terms[0]);
+    }
+    let mut spans = Vec::new();
+    for term in terms {
+        spans.extend(compute_highlight_spans(snippet, term));
+    }
+    spans.sort_by_key(|s| (s.start, s.end));
+    let mut merged: Vec<HighlightSpan> = Vec::with_capacity(spans.len());
+    for span in spans {
+        if let Some(last) = merged.last_mut() {
+            if span.start <= last.end {
+                last.end = last.end.max(span.end);
+                continue;
+            }
+        }
+        merged.push(span);
+    }
+    merged
+}
+
+/// Verify that all terms match `text` (case-insensitively) and build a snippet
+/// with UTF-16 highlight spans across all matched terms.
+pub(crate) fn snippet_with_terms_spans(
+    text: &str,
+    terms: &[String],
+) -> Option<(String, Vec<HighlightSpan>)> {
+    if terms.is_empty() {
+        return None;
+    }
+    let mut first_hit: Option<(usize, usize)> = None;
+    for term in terms {
+        let pos = find_ci(text, term)?;
+        match first_hit {
+            None => first_hit = Some((pos, term.len())),
+            Some((prev_pos, _)) if pos < prev_pos => first_hit = Some((pos, term.len())),
+            _ => {}
+        }
+    }
+    let (start, len) = first_hit?;
+    let snippet = snippet_around(text, start, len);
+    let spans = compute_multi_term_highlight_spans(&snippet, terms);
+    Some((snippet, spans))
 }
 
 /// Compute all non-overlapping UTF-16 code unit highlight spans for `needle` in `snippet`.
@@ -663,7 +769,7 @@ fn unwrap_single_envelope(input: &str, open_tag: &str, close_tag: &str) -> Strin
 /// Extract searchable text segments from one rollout item, respecting noise
 /// filters (`is_meta`, `HarnessEnvelope::SystemReminder`, legacy `<system-reminder>`,
 /// delegation envelopes) and tagging each segment with its active turn context.
-fn extract_item_segments(
+pub(crate) fn extract_item_segments(
     item: &RolloutItem,
     turn_id: Option<&str>,
     turn_started_at: Option<i64>,

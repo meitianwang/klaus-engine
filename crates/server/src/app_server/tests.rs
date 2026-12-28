@@ -4873,7 +4873,11 @@ async fn engine_search_v1_contract_quotes_title_noise_cursor_status_and_around_t
             "missing highlightSpans: {res}"
         );
         assert_eq!(res["result"]["complete"], json!(true));
-        assert_eq!(res["result"]["backend"], json!("scan"));
+        let backend = res["result"]["backend"].as_str().unwrap_or("");
+        assert!(
+            matches!(backend, "scan" | "fts5" | "hybrid"),
+            "unexpected search backend: {backend}"
+        );
     }
 
     // 3. Authoritative renamed title matches; old title & noise tokens do not match.

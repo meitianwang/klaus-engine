@@ -15,6 +15,7 @@ mod rollout_admission;
 pub mod rollout_migration;
 pub mod runtime_resume;
 pub mod search;
+pub mod search_index;
 pub(crate) mod session_rollout;
 pub mod session_store;
 pub mod thread_history;
