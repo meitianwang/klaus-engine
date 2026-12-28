@@ -31,7 +31,7 @@ const SIDEBAND_404_BACKOFF_MS: [u64; 4] = [50, 150, 350, 700];
 const MAX_MODEL_OBSERVATIONS: usize = 32;
 const MAX_MODEL_NAME: usize = 256;
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct PrewarmKey {
     auth_mode: Option<String>,
     model_provider_id: Option<String>,
@@ -43,6 +43,7 @@ pub(super) struct RealtimeSessions {
     sessions: Mutex<HashMap<String, Arc<RealtimeHandle>>>,
     observed_models: Mutex<VecDeque<(ModelObservationKey, String)>>,
     prewarm_last: Mutex<HashMap<PrewarmKey, std::time::Instant>>,
+    post_stop_prewarm_count: std::sync::atomic::AtomicU64,
 }
 
 #[derive(PartialEq, Eq)]
@@ -119,6 +120,8 @@ fn build_delegated_turn_input(prompt: &str, preframe: Option<PendingPreframe>) -
 struct RealtimeHandle {
     request_id: String,
     protocol: Protocol,
+    prewarm_source: Provider,
+    prewarm_key: PrewarmKey,
     commands: mpsc::Sender<Value>,
     cancel: watch::Sender<bool>,
     ready: watch::Receiver<Option<Result<wire::RealtimeStartResult, String>>>,
@@ -715,6 +718,54 @@ fn origin_url(url: &url::Url) -> Option<url::Url> {
     url::Url::parse(&origin).ok()
 }
 
+/// Sends zero-billing keep-alive `HEAD` probes to the active provider's realtime
+/// origins so subsequent calls reuse warm TLS/HTTP connections.
+async fn probe_provider_origins(source: &Provider) -> usize {
+    let mut probes: Vec<(reqwest::Client, url::Url)> = Vec::new();
+    let base_origin = origin_url(&source.base_url);
+    if let Some(origin) = base_origin.clone() {
+        probes.push((http_client(source), origin));
+    }
+    if let Some(sideband_origin) = origin_url(&source.sideband_base_url) {
+        let sideband_proxied = klaus_agent_core::provider::proxy_routing::resolve_proxy_for_url(
+            &source.transport_route,
+            &sideband_origin,
+        )
+        .is_some();
+        if sideband_proxied {
+            probes.push((source.transport_route.http1_client(), sideband_origin));
+        } else if base_origin.as_ref() != Some(&sideband_origin) {
+            probes.push((http_client(source), sideband_origin));
+        }
+    }
+    let count = probes.len();
+    let futures = probes.into_iter().map(|(client, url)| async move {
+        let _ = client.head(url).timeout(PREWARM_TIMEOUT).send().await;
+    });
+    futures::future::join_all(futures).await;
+    count
+}
+
+/// Immediately schedules a cooldown-exempt post-stop `HEAD` pre-handshake to
+/// re-warm the HTTP/TLS connection pool after a realtime hangup closes streams.
+fn spawn_post_stop_prewarm(
+    realtime: &RealtimeSessions,
+    source: Provider,
+    key: PrewarmKey,
+) -> tokio::task::JoinHandle<usize> {
+    {
+        let mut guard = realtime.prewarm_last.lock().unwrap();
+        if guard.len() >= 32 {
+            guard.retain(|_, ts| ts.elapsed() < PREWARM_COOLDOWN);
+        }
+        guard.insert(key, std::time::Instant::now());
+    }
+    realtime
+        .post_stop_prewarm_count
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tokio::spawn(async move { probe_provider_origins(&source).await })
+}
+
 /// Lightweight keep-alive pre-handshake for realtime origins plus silent token
 /// freshness check. Throttled per provider/proxy generation and never issues
 /// business POST requests or consumes model tokens.
@@ -754,27 +805,7 @@ async fn prewarm(
             throttled: false,
         };
     };
-    let mut probes: Vec<(reqwest::Client, url::Url)> = Vec::new();
-    let base_origin = origin_url(&source.base_url);
-    if let Some(origin) = base_origin.clone() {
-        probes.push((http_client(&source), origin));
-    }
-    if let Some(sideband_origin) = origin_url(&source.sideband_base_url) {
-        let sideband_proxied = klaus_agent_core::provider::proxy_routing::resolve_proxy_for_url(
-            &source.transport_route,
-            &sideband_origin,
-        )
-        .is_some();
-        if sideband_proxied {
-            probes.push((source.transport_route.http1_client(), sideband_origin));
-        } else if base_origin.as_ref() != Some(&sideband_origin) {
-            probes.push((http_client(&source), sideband_origin));
-        }
-    }
-    let futures = probes.into_iter().map(|(client, url)| async move {
-        let _ = client.head(url).timeout(PREWARM_TIMEOUT).send().await;
-    });
-    futures::future::join_all(futures).await;
+    let _ = probe_provider_origins(&source).await;
     wire::RealtimePrewarmResult {
         warmed: true,
         throttled: false,
@@ -1003,8 +1034,15 @@ async fn start(
     let (cancel, cancellation) = watch::channel(false);
     let (ready_tx, ready) = watch::channel(None);
     let (done_tx, done) = watch::channel(None);
+    let prewarm_key = PrewarmKey {
+        auth_mode: params.auth_mode.clone(),
+        model_provider_id: params.model_provider_id.clone(),
+        proxy_generation: klaus_agent_core::provider::proxy_routing::generation(),
+    };
     let handle = Arc::new(RealtimeHandle {
         protocol: source.protocol,
+        prewarm_source: source.clone(),
+        prewarm_key,
         request_id: params.request_id.clone(),
         commands,
         cancel,
@@ -1175,11 +1213,24 @@ async fn stop(state: &AppServerState, session_id: &str, request_id: &str) -> Res
                 }
             }
             state.notify_session(session_id,"session/realtimeEvent",json!({"sessionId":session_id,"requestId":request_id,"event":{"type":"closed","reason":"stopped","finalizationComplete":true,"transcriptFlushed":true}})).await;
+            drop(spawn_post_stop_prewarm(
+                &state.realtime,
+                handle.prewarm_source.clone(),
+                handle.prewarm_key.clone(),
+            ));
             return Ok(());
         }
     }
     let _ = handle.cancel.send(true);
-    wait_value(handle.done.clone()).await
+    let stopped = wait_value(handle.done.clone()).await;
+    if stopped.is_ok() {
+        drop(spawn_post_stop_prewarm(
+            &state.realtime,
+            handle.prewarm_source.clone(),
+            handle.prewarm_key.clone(),
+        ));
+    }
+    stopped
 }
 pub(super) async fn stop_session(state: &AppServerState, session_id: &str) -> Result<(), String> {
     let request = state
@@ -2910,5 +2961,80 @@ mod wire_contract_tests {
         .expect("backwards-compatible append text params should deserialize");
         assert!(without_image.image_base64.is_none());
         assert!(without_image.image_mime_type.is_none());
+    }
+
+    #[tokio::test]
+    async fn post_stop_prewarm_bypasses_cooldown_and_probes_origin_with_head() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local mock realtime origin");
+        let addr = listener.local_addr().expect("mock origin local addr");
+        let head_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_hits = head_hits.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept().await {
+                    let mut buf = [0u8; 512];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("HEAD ") {
+                        server_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n")
+                        .await;
+                }
+            }
+        });
+
+        let origin = url::Url::parse(&format!("http://{addr}/v1/realtime/calls"))
+            .expect("parse mock realtime url");
+        let route = klaus_agent_core::provider::proxy_routing::TransportRoute::explicit(false);
+        let source = Provider {
+            base_url: origin.clone(),
+            sideband_base_url: origin,
+            api_key: String::new(),
+            credential_identity: [0u8; 32],
+            model: Some("gpt-realtime-1.5".to_string()),
+            protocol: Protocol::Public,
+            source_id: "test".to_string(),
+            transport_route: route,
+            account_id: None,
+            voice: None,
+            transcription_model: None,
+            extra_headers: Vec::new(),
+        };
+        let key = PrewarmKey {
+            auth_mode: Some("codex".to_string()),
+            model_provider_id: None,
+            proxy_generation: 0,
+        };
+        let realtime = RealtimeSessions::default();
+        // Seed cooldown right now to verify post-stop prewarm bypasses PREWARM_COOLDOWN.
+        realtime
+            .prewarm_last
+            .lock()
+            .unwrap()
+            .insert(key.clone(), std::time::Instant::now());
+
+        let count1 = spawn_post_stop_prewarm(&realtime, source.clone(), key.clone())
+            .await
+            .expect("first post-stop prewarm join");
+        let count2 = spawn_post_stop_prewarm(&realtime, source, key)
+            .await
+            .expect("second consecutive post-stop prewarm join");
+        assert_eq!(count1, 1);
+        assert_eq!(count2, 1);
+        assert_eq!(
+            realtime
+                .post_stop_prewarm_count
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+        assert_eq!(head_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }
