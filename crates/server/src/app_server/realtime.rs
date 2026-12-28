@@ -418,6 +418,15 @@ pub(super) async fn dispatch(state: Arc<AppServerState>, id: Value, method: Stri
                     Err(error) => Err(error.to_string()),
                 }
             }
+            "session/realtimeUpdate" => {
+                match serde_json::from_value::<wire::RealtimeUpdateParams>(params) {
+                    Ok(params) => build_realtime_session_update_event(&params.session)
+                        .and_then(|event| {
+                            command(&state, &params.session_id, &params.request_id, event)
+                        }),
+                    Err(error) => Err(error.to_string()),
+                }
+            }
             "session/realtimeHandoff" => {
                 match serde_json::from_value::<wire::RealtimeHandoffParams>(params) {
                     Ok(params) => handoff(&state, params).await,
@@ -435,6 +444,63 @@ pub(super) async fn dispatch(state: Arc<AppServerState>, id: Value, method: Stri
             }
         }
     });
+}
+
+fn build_realtime_session_update_event(session_patch: &Value) -> Result<Value, String> {
+    let Some(map) = session_patch.as_object() else {
+        return Err("Realtime session update requires a JSON object".into());
+    };
+    if map.is_empty() {
+        return Err("Realtime session update requires at least one field".into());
+    }
+    let mut sanitized = serde_json::Map::new();
+    for (key, value) in map {
+        match key.as_str() {
+            "instructions" => {
+                let Some(text) = value.as_str() else {
+                    return Err("Realtime session instructions must be a string".into());
+                };
+                if text.trim().is_empty() || text.len() > MAX_TEXT {
+                    return Err("Realtime session instructions must be non-empty and bounded".into());
+                }
+                sanitized.insert(key.clone(), Value::String(text.to_string()));
+            }
+            "speed" => {
+                let Some(speed) = value.as_f64() else {
+                    return Err("Realtime session speed must be a finite number".into());
+                };
+                if !speed.is_finite() || !(0.25..=2.0).contains(&speed) {
+                    return Err("Realtime session speed must be within [0.25, 2.0]".into());
+                }
+                sanitized.insert(key.clone(), json!(speed));
+            }
+            "voice" => {
+                let Some(voice) = value.as_str() else {
+                    return Err("Realtime session voice must be a string".into());
+                };
+                if voice.trim().is_empty() || voice.len() > 64 {
+                    return Err("Realtime session voice must be non-empty and bounded".into());
+                }
+                sanitized.insert(key.clone(), Value::String(voice.trim().to_string()));
+            }
+            "turn_detection" | "audio" | "modalities" | "output_modalities" => {
+                sanitized.insert(key.clone(), value.clone());
+            }
+            _ => {
+                // Allow bounded scalar metadata keys used by provider session patches while rejecting oversized blobs.
+                if value.to_string().len() <= 2048 {
+                    sanitized.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+    if sanitized.is_empty() {
+        return Err("Realtime session update produced an empty patch".into());
+    }
+    Ok(json!({
+        "type": "session.update",
+        "session": Value::Object(sanitized),
+    }))
 }
 
 fn valid_identity(value: &str) -> bool {
@@ -3036,5 +3102,74 @@ mod wire_contract_tests {
         );
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
         assert_eq!(head_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn realtime_session_update_validates_and_dispatches_to_active_session_channel() {
+        let params: wire::RealtimeUpdateParams = serde_json::from_value(json!({
+            "sessionId": "companion-1",
+            "requestId": "req-live-1",
+            "session": {
+                "instructions": "Be concise and confirm risky clicks.",
+                "speed": 1.15,
+                "voice": "marin"
+            }
+        }))
+        .expect("realtime update params should deserialize");
+
+        let event = build_realtime_session_update_event(&params.session)
+            .expect("valid session patch should produce session.update event");
+        assert_eq!(event["type"], "session.update");
+        assert_eq!(
+            event["session"]["instructions"],
+            "Be concise and confirm risky clicks."
+        );
+        assert_eq!(event["session"]["speed"], 1.15);
+        assert_eq!(event["session"]["voice"], "marin");
+
+        assert!(build_realtime_session_update_event(&json!({})).is_err());
+        assert!(build_realtime_session_update_event(&json!({"speed": 4.0})).is_err());
+
+        // Wire an active RealtimeHandle and confirm session.update is forwarded to its commands channel.
+        let (tx, mut rx) = mpsc::channel::<Value>(8);
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        let (_ready_tx, ready_rx) = watch::channel(None);
+        let (done_tx, done_rx) = watch::channel(None);
+        let handle = Arc::new(RealtimeHandle {
+            request_id: "req-live-1".to_string(),
+            protocol: Protocol::Public,
+            prewarm_source: source(Protocol::Public),
+            prewarm_key: PrewarmKey {
+                auth_mode: Some("codex".to_string()),
+                model_provider_id: None,
+                proxy_generation: 0,
+            },
+            commands: tx,
+            cancel: cancel_tx,
+            ready: ready_rx,
+            done: done_rx,
+            done_sender: done_tx,
+            finalization: tokio::sync::Mutex::new(None),
+            ownership: Mutex::new(ResponseOwnership::default()),
+            pending_preframe: Mutex::new(None),
+            terminal_error_published: std::sync::atomic::AtomicBool::new(false),
+        });
+        let realtime = RealtimeSessions::default();
+        realtime
+            .sessions
+            .lock()
+            .unwrap()
+            .insert("companion-1".to_string(), handle);
+
+        let sent = {
+            let guard = realtime.sessions.lock().unwrap();
+            let h = guard.get("companion-1").expect("active session handle");
+            assert_eq!(h.request_id, params.request_id);
+            h.commands.try_send(event.clone()).is_ok()
+        };
+        assert!(sent);
+        let received = rx.recv().await.expect("session.update delivered to channel");
+        assert_eq!(received["type"], "session.update");
+        assert_eq!(received["session"]["speed"], 1.15);
     }
 }

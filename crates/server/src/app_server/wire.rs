@@ -4599,6 +4599,13 @@ pub struct RealtimeAppendAudioParams {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RealtimeUpdateParams {
+    pub session_id: String,
+    pub request_id: String,
+    pub session: Value,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RealtimeHandoffParams {
     pub session_id: String,
     pub request_id: String,

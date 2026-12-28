@@ -254,6 +254,7 @@ facade_methods! {
     SessionRealtimeAppendText => "session/realtimeAppendText" (wire::RealtimeAppendTextParams) -> Empty;
     SessionRealtimeAppendSpeech => "session/realtimeAppendSpeech" (wire::RealtimeAppendSpeechParams) -> Empty;
     SessionRealtimeAppendAudio => "session/realtimeAppendAudio" (wire::RealtimeAppendAudioParams) -> Empty;
+    SessionRealtimeUpdate => "session/realtimeUpdate" (wire::RealtimeUpdateParams) -> Empty;
     SessionRealtimeHandoff => "session/realtimeHandoff" (wire::RealtimeHandoffParams) -> Empty;
 
     /// Per-session event-stream subscription gate.

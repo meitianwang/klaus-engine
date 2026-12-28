@@ -4813,6 +4813,10 @@ async fn handle_request(state: Arc<AppServerState>, id: Value, method: String, p
             let params = scalar_params!();
             realtime::dispatch(state.clone(), id, method, params).await
         }
+        "session/realtimeUpdate" => {
+            let params = scalar_params!();
+            realtime::dispatch(state.clone(), id, method, params).await
+        }
         "session/realtimeHandoff" => {
             let params = scalar_params!();
             realtime::dispatch(state.clone(), id, method, params).await
