@@ -2252,6 +2252,12 @@ impl SessionStore for JsonlSessionStore {
                 "session search query must not be empty",
             ));
         }
+        if signal.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "session search cancelled",
+            ));
+        }
         if query.chars().count() > MAX_SEARCH_QUERY_CHARS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -6330,8 +6336,12 @@ mod tests {
             .search(&search_options("needle"), None, &search_signal())
             .await
             .unwrap();
-        // The accelerator narrows candidates; it never changes the results.
-        assert_eq!(accelerated, fallback);
+        // The accelerator narrows candidates; it never changes the results
+        // (background FTS5 backfill may become ready between calls, so compare result payload).
+        assert_eq!(accelerated.items, fallback.items);
+        assert_eq!(accelerated.next_cursor, fallback.next_cursor);
+        assert_eq!(accelerated.has_more, fallback.has_more);
+        assert_eq!(accelerated.complete, fallback.complete);
         assert_eq!(accelerated.items.len(), 1);
         assert_eq!(accelerated.items[0].thread.id, "sess-hit");
         assert_eq!(

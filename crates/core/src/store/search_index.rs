@@ -2121,6 +2121,12 @@ impl SearchIndexCoordinator {
         options: &SessionSearchOptions,
         signal: &AbortSignal,
     ) -> io::Result<Option<(SessionSearchPage, HashSet<String>)>> {
+        if signal.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "session search cancelled",
+            ));
+        }
         // Trigger background backfill if index has never been built yet.
         let current_state = self.state_code.load(Ordering::Acquire);
         if current_state == 0 && !self.db_path.exists() {
