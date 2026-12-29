@@ -4134,6 +4134,8 @@ pub struct DeltaNotification {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inference: Option<PublicInference>,
 }
 

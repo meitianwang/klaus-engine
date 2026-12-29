@@ -815,6 +815,7 @@ mod tests {
             },
             EngineEvent::ThinkingDelta {
                 message_id: None,
+                display: None,
                 inference: None,
                 text: "t".into(),
             },

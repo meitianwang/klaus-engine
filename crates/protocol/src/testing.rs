@@ -152,6 +152,7 @@ fn protocol_events() -> Vec<ProtocolEvent> {
         event(
             klaus_agent_core::types::events::EngineEvent::ThinkingDelta {
                 message_id: None,
+                display: None,
                 inference: None,
                 text: "thinking".into(),
             },

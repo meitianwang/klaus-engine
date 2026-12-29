@@ -1229,6 +1229,11 @@ pub enum ModelStreamEvent {
     ThinkingDelta {
         text: RuntimeString,
     },
+    /// A short live thinking status title delta streamed when the provider
+    /// explicitly enables `thinking.display = "titles"`.
+    ThinkingTitleDelta {
+        text: RuntimeString,
+    },
     /// A completed thinking block, delivered at its content_block_stop with the
     /// full accumulated text + an opaque replay token (`signature` for Anthropic
     /// signed-thinking, `encrypted_content` for OpenAI Responses reasoning).
@@ -1368,6 +1373,11 @@ impl RuntimeEncode for ModelStreamEvent {
                 let mut fields = RuntimeObjectEncoder::new();
                 fields.field("text", text)?;
                 ("thinking_delta", fields)
+            }
+            Self::ThinkingTitleDelta { text } => {
+                let mut fields = RuntimeObjectEncoder::new();
+                fields.field("text", text)?;
+                ("thinking_title_delta", fields)
             }
             Self::ThinkingBlock {
                 text,
@@ -1535,6 +1545,7 @@ impl RuntimeDecode for ModelStreamEvent {
                 RuntimeEnumVariant::new("context_edits_applied", &[]),
                 RuntimeEnumVariant::new("server_tool_search_output", &[]),
                 RuntimeEnumVariant::new("reasoning_replay_dropped", &[]),
+                RuntimeEnumVariant::new("thinking_title_delta", &[]),
             ],
             |variant, object| match variant {
                 0 => Ok(Self::MessageStart {
@@ -1620,6 +1631,9 @@ impl RuntimeDecode for ModelStreamEvent {
                 19 => Ok(Self::ReasoningReplayDropped {
                     removed: object.required("removed", &[])?,
                     reasons: object.required("reasons", &[])?,
+                }),
+                20 => Ok(Self::ThinkingTitleDelta {
+                    text: object.required("text", &[])?,
                 }),
                 _ => Err(RuntimeCodecError::new(
                     RuntimeCodecErrorKind::UnknownEnumVariant,

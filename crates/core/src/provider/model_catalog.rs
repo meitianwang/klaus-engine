@@ -137,6 +137,34 @@ pub(crate) fn is_claude_adaptive_only_model(model: &RuntimeString) -> bool {
     })
 }
 
+/// Claude models whose default `thinking.display` is `"omitted"` (so reasoning
+/// text does not stream unless a display mode is requested) and that support
+/// `thinking.display = "titles"` on the first-party streaming Messages API.
+/// Older models (`4-6`, `4-5`, `4`, `3-7`) default to streaming summaries and
+/// are deliberately excluded.
+pub(crate) fn claude_thinking_display_titles_default(model: &RuntimeString) -> bool {
+    model.try_to_utf8().is_ok_and(|id| {
+        matches!(
+            normalize_capability_model_id(&id),
+            "claude-opus-4-7"
+                | "claude-opus-4-8"
+                | "claude-opus-5"
+                | "claude-opus-5-5"
+                | "claude-opus-5-6"
+                | "claude-sonnet-5"
+                | "claude-sonnet-5-5"
+                | "claude-sonnet-5-6"
+                | "claude-haiku-5-5"
+                | "claude-fable-5"
+                | "claude-fable-5-1"
+                | "claude-fable-5-2"
+                | "claude-mythos-5"
+                | "claude-mythos-5-1"
+                | "claude-mythos-5-2"
+        )
+    })
+}
+
 /// OpenAI Responses models that accept cumulative tool batch items. Older
 /// generations namespace tools loaded after the initial declaration and reject
 /// replayed calls without the namespace, so they stay on the eager inventory.

@@ -11329,7 +11329,7 @@ async fn emit_exact_product_notifications(
                     return false;
                 };
                 object.insert("delta", text.clone());
-                for key in ["messageId", "phase"] {
+                for key in ["messageId", "phase", "display"] {
                     if let Some(value) = inner.get(key).filter(|value| value.is_string()) {
                         object.insert(key, value.clone());
                     }

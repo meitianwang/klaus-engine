@@ -959,6 +959,9 @@ pub enum EngineEvent {
         text: RuntimeString,
         /// Stable reasoning item identity shared with its completed block.
         message_id: Option<RuntimeString>,
+        /// Optional reasoning display mode (for example `"titles"` when the
+        /// provider streams short status lines instead of full thinking text).
+        display: Option<RuntimeString>,
         inference: Option<InferenceIdentity>,
     },
     ItemStarted {
@@ -1141,11 +1144,17 @@ impl RuntimeEncode for EngineEvent {
                 "text.delta"
             }
             Self::ThinkingDelta {
-                text, message_id, ..
+                text,
+                message_id,
+                display,
+                ..
             } => {
                 object.field("text", text)?;
                 if let Some(id) = message_id {
                     object.field("messageId", id)?;
+                }
+                if let Some(display) = display {
+                    object.field("display", display)?;
                 }
                 "thinking.delta"
             }
@@ -1318,6 +1327,7 @@ impl RuntimeDecode for EngineEvent {
                     inference: object.optional("inference", &[])?,
                     text: object.required("text", &[])?,
                     message_id: object.optional("messageId", &[])?,
+                    display: object.optional("display", &[])?,
                 },
                 8 => Self::ItemStarted {
                     inference: object.optional("inference", &[])?,

@@ -2816,6 +2816,11 @@ fn schema_bundle_covers_the_api_surface() {
             json!("integer")
         );
     }
+    assert!(
+        bundle["notifications"]["item/reasoning/delta"]["params"]["properties"]["display"]
+            .is_object(),
+        "item/reasoning/delta must publish its optional display mode"
+    );
     let skills = &bundle["requests"]["session/setSkills"];
     assert_eq!(skills["params"]["properties"]["skills"]["type"], "array");
     assert_eq!(

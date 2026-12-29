@@ -170,6 +170,13 @@ fn deferred_placeholder_tool() -> Value {
 /// the model's direct output to a schema via grammar sampling (composes with
 /// thinking). First-party + supported-model only.
 const STRUCTURED_OUTPUTS_BETA: &str = "structured-outputs-2025-12-15";
+/// Thinking display titles beta: requests short streaming status lines via
+/// `thinking.display = "titles"` on models whose default display is `"omitted"`.
+/// First-party streaming Messages API only.
+const THINKING_DISPLAY_TITLES_BETA: &str = "thinking-display-titles-2026-12-01";
+/// Capability key persisted per `(endpoint, model)` when upstream rejects
+/// `thinking.display = "titles"` or its beta header.
+const THINKING_DISPLAY_TITLES_CAPABILITY: &str = "thinking-display-titles";
 /// 1M-context beta: unlocks the 1,000,000-token window on models that support it.
 const CONTEXT_1M_BETA: &str = "context-1m-2025-08-07";
 /// Task-budgets beta: `output_config.task_budget` tells the model how many output
@@ -466,6 +473,7 @@ struct AnthropicRuntimeEnvironment {
     interleaved_thinking_disabled: bool,
     context_1m_disabled: bool,
     context_management_disabled: bool,
+    thinking_display_titles_disabled: bool,
 }
 
 impl AnthropicRuntimeEnvironment {
@@ -476,6 +484,7 @@ impl AnthropicRuntimeEnvironment {
             interleaved_thinking_disabled: false,
             context_1m_disabled: false,
             context_management_disabled: false,
+            thinking_display_titles_disabled: false,
         }
     }
 }
@@ -487,6 +496,7 @@ enum AnthropicFeatureFlag {
     InterleavedThinking,
     Context1m,
     ContextManagement,
+    ThinkingDisplayTitles,
 }
 
 /// The Anthropic Messages provider.
@@ -1492,8 +1502,19 @@ impl ModelProvider for AnthropicProvider {
             if let Some(cm) = context_management {
                 request_params.insert("context_management", cm);
             }
+            let thinking_display_titles = should_request_thinking_display_titles(
+                &req,
+                is_first_party && bedrock.is_none() && vertex.is_none(),
+                frozen_runtime_environment,
+                &native_tool_support,
+                &messages_url,
+            );
             if let Some(t) = &wire_thinking {
-                request_params.insert("thinking", t.clone());
+                let mut thinking = t.clone();
+                if thinking_display_titles {
+                    apply_thinking_display_titles(&mut thinking);
+                }
+                request_params.insert("thinking", thinking);
             }
             let hint_beta_supported = is_first_party
                 && !native_tool_support.disabled_for(&messages_url, &req.model, CONTEXT_HINT_BETA)
@@ -1794,7 +1815,12 @@ impl ModelProvider for AnthropicProvider {
             };
 
             let mut blocks: HashMap<usize, BlockInfo> = HashMap::new();
-            let mut thinking_summary = ThinkingSummaryState::new(native_thinking_summaries && native_response_endpoint);
+            let thinking_display_titles_active =
+                body_declares_thinking_display_titles(&ctx.body.lock_recover());
+            let mut thinking_summary = ThinkingSummaryState::with_display_titles(
+                native_thinking_summaries && native_response_endpoint,
+                thinking_display_titles_active,
+            );
             let mut usage = Usage { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, total_tokens: None };
             let mut stop_reason = ModelStopReason::EndTurn;
             // An automatic result tool may follow ordinary prose. Hold that prose
@@ -2878,6 +2904,7 @@ async fn attempt_with_media_remediation(
     signal: &AbortSignal,
 ) -> Result<AttemptOutcome, RawProviderError> {
     let mut pending_hint_beta_disable: Option<Option<u16>> = None;
+    let mut pending_titles_beta_disable: Option<Option<u16>> = None;
     loop {
         if signal.is_cancelled() {
             return Err(RawProviderError {
@@ -2919,6 +2946,15 @@ async fn attempt_with_media_remediation(
             });
             if !still_unexpected_beta {
                 disable_context_hint_beta(ctx, prior_status);
+            }
+        }
+        if let Some(prior_status) = pending_titles_beta_disable.take() {
+            let still_unexpected_beta = result.as_ref().err().is_some_and(|raw| {
+                matches!(raw.status, Some(400 | 422))
+                    && is_generic_anthropic_beta_rejection(&raw.message)
+            });
+            if !still_unexpected_beta {
+                disable_thinking_display_titles_beta(ctx, prior_status);
             }
         }
         let classified = result.as_ref().err().map(classify_error);
@@ -2992,6 +3028,19 @@ async fn attempt_with_media_remediation(
                         false
                     };
                     if downgrade_tool_protocol_body(ctx, refusal, raw.status) || beta_dropped {
+                        crate::observability::provider_timing::note_stream_liveness();
+                        continue;
+                    }
+                }
+            }
+            if !signal.is_cancelled() {
+                if let Some(explicit_refusal) = classify_thinking_display_titles_rejection(raw) {
+                    if downgrade_thinking_display_titles(&mut ctx.body.lock_recover()) {
+                        if explicit_refusal {
+                            disable_thinking_display_titles_beta(ctx, raw.status);
+                        } else {
+                            pending_titles_beta_disable = Some(raw.status);
+                        }
                         crate::observability::provider_timing::note_stream_liveness();
                         continue;
                     }
@@ -3214,6 +3263,9 @@ async fn attempt_once(
                 if body_declares_inline_tool_values(&body) {
                     merge_beta_header(&mut headers, INLINE_TOOLS_BETA);
                 }
+            }
+            if body_declares_thinking_display_titles(&body) {
+                merge_beta_header(&mut headers, THINKING_DISPLAY_TITLES_BETA);
             }
         }
         if !ctx.native_tool_support.disabled(&ctx.url, &ctx.hint_model) {
@@ -3830,12 +3882,18 @@ fn model_supports_deferred_tool_loading(model: &RuntimeString) -> bool {
 struct ThinkingSummaryState {
     native_source: bool,
     model_summary: bool,
+    display_titles: bool,
 }
 impl ThinkingSummaryState {
+    #[cfg(test)]
     fn new(native_source: bool) -> Self {
+        Self::with_display_titles(native_source, false)
+    }
+    fn with_display_titles(native_source: bool, display_titles: bool) -> Self {
         Self {
             native_source,
             model_summary: false,
+            display_titles,
         }
     }
     fn observe(&mut self, event: &Value) {
@@ -3853,7 +3911,8 @@ impl ThinkingSummaryState {
         }
     }
     fn completed_summary(&self, text: &RuntimeString) -> bool {
-        self.model_summary && text.try_to_utf8().is_ok_and(|text| !text.trim().is_empty())
+        (self.model_summary || (self.native_source && self.display_titles))
+            && text.try_to_utf8().is_ok_and(|text| !text.trim().is_empty())
     }
 }
 
@@ -4019,9 +4078,21 @@ fn handle_event(
                             .get_or_insert_with(RuntimeString::default);
                         *current = current.concat(&think);
                     }
-                    HandledEvent {
-                        events: vec![ModelStreamEvent::ThinkingDelta { text: think }],
-                        ..Default::default()
+                    if thinking_summary.display_titles {
+                        let events = if think.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![ModelStreamEvent::ThinkingTitleDelta { text: think }]
+                        };
+                        HandledEvent {
+                            events,
+                            ..Default::default()
+                        }
+                    } else {
+                        HandledEvent {
+                            events: vec![ModelStreamEvent::ThinkingDelta { text: think }],
+                            ..Default::default()
+                        }
                     }
                 }
                 dt if dt == "signature_delta" => {
@@ -6516,6 +6587,7 @@ fn feature_disabled(
             AnthropicFeatureFlag::InterleavedThinking => frozen.interleaved_thinking_disabled,
             AnthropicFeatureFlag::Context1m => frozen.context_1m_disabled,
             AnthropicFeatureFlag::ContextManagement => frozen.context_management_disabled,
+            AnthropicFeatureFlag::ThinkingDisplayTitles => frozen.thinking_display_titles_disabled,
         };
     }
     env_flag(match flag {
@@ -6524,7 +6596,163 @@ fn feature_disabled(
         AnthropicFeatureFlag::InterleavedThinking => "KLAUS_DISABLE_INTERLEAVED_THINKING",
         AnthropicFeatureFlag::Context1m => "KLAUS_DISABLE_CONTEXT_1M",
         AnthropicFeatureFlag::ContextManagement => "KLAUS_DISABLE_CONTEXT_MANAGEMENT",
+        AnthropicFeatureFlag::ThinkingDisplayTitles => "KLAUS_DISABLE_THINKING_DISPLAY_TITLES",
     })
+}
+
+fn should_request_thinking_display_titles(
+    req: &ModelRequest,
+    first_party_messages_route: bool,
+    frozen: Option<AnthropicRuntimeEnvironment>,
+    native_tool_support: &crate::provider::native_tools::NativeToolSupport,
+    messages_url: &str,
+) -> bool {
+    first_party_messages_route
+        && req.reasoning_summary != crate::types::provider::ReasoningSummary::None
+        && !feature_disabled(frozen, AnthropicFeatureFlag::ThinkingDisplayTitles)
+        && !native_tool_support.disabled_for(
+            messages_url,
+            &req.model,
+            THINKING_DISPLAY_TITLES_CAPABILITY,
+        )
+        && super::model_catalog::claude_thinking_display_titles_default(&req.model)
+}
+
+/// Annotate a streaming `thinking` request object with `display = "titles"`.
+/// Only valid for `"adaptive"` and `"enabled"` thinking modes; `"disabled"`
+/// and `"between_tools"` are rejected with HTTP 400 by the API.
+fn apply_thinking_display_titles(thinking: &mut Value) -> bool {
+    let Some(obj) = thinking.as_object_mut() else {
+        return false;
+    };
+    let eligible = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind == "adaptive" || kind == "enabled");
+    if !eligible {
+        return false;
+    }
+    obj.insert("display", vs("titles"));
+    true
+}
+
+fn body_declares_thinking_display_titles(body: &Value) -> bool {
+    body.get("thinking")
+        .and_then(|thinking| thinking.get("display"))
+        .and_then(Value::as_str)
+        .is_some_and(|display| display == "titles")
+}
+
+fn downgrade_thinking_display_titles(body: &mut Value) -> bool {
+    let Some(thinking) = body.as_object_mut().and_then(|obj| obj.get_mut("thinking")) else {
+        return false;
+    };
+    let Some(obj) = thinking.as_object_mut() else {
+        return false;
+    };
+    let had_titles = obj
+        .get("display")
+        .and_then(Value::as_str)
+        .is_some_and(|display| display == "titles");
+    if !had_titles {
+        return false;
+    }
+    obj.remove("display");
+    true
+}
+
+fn disable_thinking_display_titles_beta(ctx: &AttemptCtx, status: Option<u16>) {
+    ctx.native_tool_support.disable_for(
+        &ctx.url,
+        &ctx.hint_model,
+        THINKING_DISPLAY_TITLES_CAPABILITY,
+    );
+    crate::observability::prefix_attribution::record_downgrade_rebuild(
+        &format!("beta-header:{THINKING_DISPLAY_TITLES_CAPABILITY}"),
+        &diagnostic_string(&ctx.hint_model),
+        status,
+    );
+}
+
+fn has_beta_or_field_validation_cue(lower: &str) -> bool {
+    [
+        "unexpected",
+        "invalid",
+        "unsupported",
+        "not supported",
+        "not permitted",
+        "not allowed",
+        "unknown",
+        "unrecognized",
+        "extra inputs",
+        "extra_forbidden",
+        "not available",
+        "not eligible",
+        "forbid",
+        "cannot be used",
+        "not valid",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn is_generic_anthropic_beta_rejection(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if !lower.contains("anthropic-beta") || !has_beta_or_field_validation_cue(&lower) {
+        return false;
+    }
+    ![
+        CONTEXT_HINT_BETA,
+        TOOL_CHANGES_BETA,
+        INLINE_TOOLS_BETA,
+        STRUCTURED_OUTPUTS_BETA,
+        CONTEXT_1M_BETA,
+        TASK_BUDGETS_BETA,
+        CONTEXT_MANAGEMENT_BETA,
+        CACHE_SCOPE_BETA,
+        EFFORT_BETA,
+        FAST_MODE_BETA,
+        INTERLEAVED_THINKING_BETA,
+        ADVANCED_TOOL_USE_BETA,
+        TOOL_SEARCH_BETA,
+        "tool-search-tool",
+    ]
+    .iter()
+    .any(|other| lower.contains(&other.to_ascii_lowercase()))
+}
+
+/// Classify a 400/422 upstream error as a `thinking.display = "titles"` refusal.
+/// Returns `Some(true)` for an explicit refusal (immediately learn per endpoint
+/// and model), `Some(false)` for a generic `anthropic-beta` refusal (retry
+/// without titles and learn if the generic beta error clears), or `None`.
+fn classify_thinking_display_titles_rejection(raw: &RawProviderError) -> Option<bool> {
+    if !matches!(raw.status, Some(400 | 422)) {
+        return None;
+    }
+    let lower = raw.message.to_ascii_lowercase();
+    if lower.contains("thinking-display-titles") {
+        return Some(true);
+    }
+    if lower.contains("hipaa")
+        && (lower.contains("beta") || lower.contains("thinking") || lower.contains("title"))
+    {
+        return Some(true);
+    }
+    if !lower.contains("signature") {
+        if lower.contains("thinking.display") {
+            return Some(true);
+        }
+        if lower.contains("thinking")
+            && (lower.contains("display") || lower.contains("titles"))
+            && has_beta_or_field_validation_cue(&lower)
+        {
+            return Some(true);
+        }
+    }
+    if is_generic_anthropic_beta_rejection(&raw.message) {
+        return Some(false);
+    }
+    None
 }
 
 /// JavaScript UTF-16 code units/4 + safety buffer. There is no pre-request tokenizer.
@@ -10108,6 +10336,254 @@ mod tests {
                 "{model}: disabled omits wire block instead of sending disabled"
             );
         }
+    }
+
+    #[test]
+    fn thinking_display_titles_eligibility_and_wire_mutation_guards() {
+        let support = crate::provider::native_tools::NativeToolSupport::default();
+        let url = "https://api.anthropic.com/v1/messages";
+        let frozen_on = Some(AnthropicRuntimeEnvironment::protected_first_party_contract());
+        let mut frozen_off = AnthropicRuntimeEnvironment::protected_first_party_contract();
+        frozen_off.thinking_display_titles_disabled = true;
+
+        // Supported omitted-default models on first-party streaming endpoint opt in.
+        for model in [
+            "claude-opus-5-6",
+            "claude-opus-5-6[1m]",
+            "claude-opus-5-6-20261221",
+            "claude-sonnet-5-6",
+            "claude-sonnet-5-6-latest",
+            "claude-opus-5-5",
+            "claude-sonnet-5-5",
+            "claude-haiku-5-5",
+            "claude-opus-4-8",
+            "claude-opus-4-7",
+            "claude-fable-5-2",
+            "claude-mythos-5-2",
+        ] {
+            let mut req = base_req();
+            req.model = model.into();
+            assert!(
+                should_request_thinking_display_titles(&req, true, frozen_on, &support, url),
+                "{model} should opt in on first-party"
+            );
+            // Non-first-party (custom proxy / Vertex / Bedrock) never opts in.
+            assert!(
+                !should_request_thinking_display_titles(&req, false, frozen_on, &support, url),
+                "{model} must not opt in off first-party"
+            );
+            // Explicit ReasoningSummary::None suppresses titles.
+            req.reasoning_summary = crate::types::provider::ReasoningSummary::None;
+            assert!(
+                !should_request_thinking_display_titles(&req, true, frozen_on, &support, url),
+                "{model} must honor ReasoningSummary::None"
+            );
+            // Feature kill-switch disables titles.
+            req.reasoning_summary = crate::types::provider::ReasoningSummary::Auto;
+            assert!(
+                !should_request_thinking_display_titles(
+                    &req,
+                    true,
+                    Some(frozen_off),
+                    &support,
+                    url
+                ),
+                "{model} must honor feature kill-switch"
+            );
+        }
+
+        // Legacy models defaulting to streaming summaries and unknown IDs never opt in.
+        for model in [
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "claude-opus-4-5",
+            "claude-sonnet-4-5",
+            "claude-haiku-4-5",
+            "claude-sonnet-4-20250514",
+            "claude-3-7-sonnet-20250219",
+            "custom-proxy-model",
+        ] {
+            let mut req = base_req();
+            req.model = model.into();
+            assert!(
+                !should_request_thinking_display_titles(&req, true, frozen_on, &support, url),
+                "{model} must stay off display=titles"
+            );
+        }
+
+        // Learned endpoint+model refusal suppresses future attempts only for that pair.
+        let mut req = base_req();
+        req.model = "claude-opus-5-6".into();
+        support.disable_for(url, &req.model, THINKING_DISPLAY_TITLES_CAPABILITY);
+        assert!(!should_request_thinking_display_titles(
+            &req, true, frozen_on, &support, url
+        ));
+        let mut other = base_req();
+        other.model = "claude-sonnet-5-6".into();
+        assert!(should_request_thinking_display_titles(
+            &other, true, frozen_on, &support, url
+        ));
+
+        // apply_thinking_display_titles only annotates adaptive/enabled modes, never disabled/between_tools.
+        let mut adaptive = exact_json!({ "type": "adaptive" });
+        assert!(apply_thinking_display_titles(&mut adaptive));
+        assert_eq!(
+            adaptive,
+            exact_json!({ "type": "adaptive", "display": "titles" })
+        );
+        let mut enabled = exact_json!({ "type": "enabled", "budget_tokens": 2048 });
+        assert!(apply_thinking_display_titles(&mut enabled));
+        assert_eq!(
+            enabled,
+            exact_json!({ "type": "enabled", "budget_tokens": 2048, "display": "titles" })
+        );
+        for forbidden in [
+            exact_json!({ "type": "disabled" }),
+            exact_json!({ "type": "between_tools" }),
+        ] {
+            let mut block = forbidden.clone();
+            assert!(!apply_thinking_display_titles(&mut block));
+            assert_eq!(block, forbidden);
+        }
+
+        // Downgrade removes only `display`, preserving `type` and `budget_tokens`.
+        let mut body = exact_json!({
+            "model": "claude-opus-5-6",
+            "thinking": { "type": "adaptive", "display": "titles" }
+        });
+        assert!(body_declares_thinking_display_titles(&body));
+        assert!(downgrade_thinking_display_titles(&mut body));
+        assert!(!body_declares_thinking_display_titles(&body));
+        assert_eq!(body["thinking"], exact_json!({ "type": "adaptive" }));
+        assert!(!downgrade_thinking_display_titles(&mut body));
+    }
+
+    #[test]
+    fn thinking_display_titles_rejection_classifier_boundaries() {
+        let mk = |status: Option<u16>, message: &str| RawProviderError {
+            status,
+            message: message.to_owned(),
+            ..Default::default()
+        };
+
+        // Explicit rejections immediately learn per (endpoint, model).
+        assert_eq!(
+            classify_thinking_display_titles_rejection(&mk(
+                Some(400),
+                "Unexpected value(s) `thinking-display-titles-2026-12-01` for the `anthropic-beta` header."
+            )),
+            Some(true)
+        );
+        assert_eq!(
+            classify_thinking_display_titles_rejection(&mk(
+                Some(400),
+                "HIPAA-enabled organizations cannot use the thinking titles beta header."
+            )),
+            Some(true)
+        );
+        assert_eq!(
+            classify_thinking_display_titles_rejection(&mk(
+                Some(400),
+                "thinking.display: Extra inputs are not permitted"
+            )),
+            Some(true)
+        );
+        assert_eq!(
+            classify_thinking_display_titles_rejection(&mk(
+                Some(422),
+                "thinking: display='titles' is not supported for this model"
+            )),
+            Some(true)
+        );
+
+        // Generic anthropic-beta rejection downgrades optimistically and learns only if retry clears it.
+        assert_eq!(
+            classify_thinking_display_titles_rejection(&mk(
+                Some(400),
+                "Unexpected value in anthropic-beta header"
+            )),
+            Some(false)
+        );
+
+        // Other known beta errors, signature errors, and non-400/422 statuses are untouched.
+        assert_eq!(
+            classify_thinking_display_titles_rejection(&mk(
+                Some(400),
+                &format!(
+                    "Unexpected value(s) `{CONTEXT_HINT_BETA}` for the `anthropic-beta` header."
+                )
+            )),
+            None
+        );
+        assert_eq!(
+            classify_thinking_display_titles_rejection(&mk(
+                Some(400),
+                "messages.1.content.0.thinking: Invalid `signature` in `thinking` block"
+            )),
+            None
+        );
+        assert_eq!(
+            classify_thinking_display_titles_rejection(&mk(
+                Some(429),
+                "thinking-display-titles-2026-12-01 rate limit"
+            )),
+            None
+        );
+        assert_eq!(
+            classify_thinking_display_titles_rejection(&mk(
+                Some(500),
+                "Unexpected value in anthropic-beta"
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn sse_pipeline_thinking_display_titles_skips_empty_deltas_and_preserves_replay() {
+        let raw = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-opus-5-6\"}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Inspecting authentication routes.\\n\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Verifying token refresh handling.\\n\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"SIG_PART_1\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"_PART_2\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let mut dec = SseDecoder::new();
+        dec.push(raw.as_bytes());
+        let mut blocks = HashMap::new();
+        let mut sjson = RuntimeString::default();
+        let mut summary = ThinkingSummaryState::with_display_titles(true, true);
+        let mut events = Vec::new();
+        while let Some(block) = dec.next_block() {
+            if let Some(ev) = parse_sse_data(&block) {
+                let out = handle_event(&ev, &mut blocks, false, &mut sjson, &mut summary);
+                events.extend(out.events);
+            }
+        }
+        assert_eq!(
+            events,
+            vec![
+                ModelStreamEvent::MessageStart {
+                    model: "claude-opus-5-6".into(),
+                },
+                ModelStreamEvent::ThinkingTitleDelta {
+                    text: "Inspecting authentication routes.\n".into(),
+                },
+                ModelStreamEvent::ThinkingTitleDelta {
+                    text: "Verifying token refresh handling.\n".into(),
+                },
+                ModelStreamEvent::ThinkingBlock {
+                    text: "Inspecting authentication routes.\nVerifying token refresh handling.\n"
+                        .into(),
+                    is_summary: true,
+                    signature: Some("SIG_PART_1_PART_2".into()),
+                    encrypted_content: None,
+                },
+            ]
+        );
     }
 
     #[test]

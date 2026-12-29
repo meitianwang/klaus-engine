@@ -70,6 +70,7 @@ fn event_codecs_accept_old_history_and_preserve_request_identity() {
         },
         EngineEvent::ThinkingDelta {
             message_id: None,
+            display: None,
             text: "reasoning".into(),
             inference: None,
         },

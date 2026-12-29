@@ -206,6 +206,7 @@ impl RequestTiming {
             ModelStreamEvent::ToolUseStop { .. }
             | ModelStreamEvent::TextMessageCompleted { .. }
             | ModelStreamEvent::ThinkingDelta { .. }
+            | ModelStreamEvent::ThinkingTitleDelta { .. }
             | ModelStreamEvent::ThinkingBlock { .. }
             | ModelStreamEvent::RedactedThinkingBlock { .. }
             | ModelStreamEvent::MessageStop { .. }
@@ -580,7 +581,9 @@ fn event_kind(event: &ModelStreamEvent) -> &'static str {
         ModelStreamEvent::TextMessageCompleted { .. } => "text_message_completed",
         ModelStreamEvent::MessageStart { .. } => "message_start",
         ModelStreamEvent::TextDelta { .. } => "text_delta",
-        ModelStreamEvent::ThinkingDelta { .. } => "thinking_delta",
+        ModelStreamEvent::ThinkingDelta { .. } | ModelStreamEvent::ThinkingTitleDelta { .. } => {
+            "thinking_delta"
+        }
         ModelStreamEvent::ThinkingBlock { .. } => "thinking_block",
         ModelStreamEvent::RedactedThinkingBlock { .. } => "redacted_thinking_block",
         ModelStreamEvent::ServerToolSearchOutput { .. } => "server_tool_search_output",

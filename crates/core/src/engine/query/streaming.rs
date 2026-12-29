@@ -938,6 +938,8 @@ async fn stream_and_dispatch_inner(
             StreamStep::Event(Some(ev)) => ev,
             StreamStep::Cancelled => unreachable!("normal request cancellation is provider-owned"),
         };
+        let thinking_delta_display = matches!(ev, ModelStreamEvent::ThinkingTitleDelta { .. })
+            .then(|| RuntimeString::from("titles"));
         match ev {
             ModelStreamEvent::TextMessageCompleted { .. } => {}
             ModelStreamEvent::TextMessage { id, phase } => {
@@ -1003,7 +1005,8 @@ async fn stream_and_dispatch_inner(
                     ld.add_text(&text);
                 }
             }
-            ModelStreamEvent::ThinkingDelta { text } => {
+            ModelStreamEvent::ThinkingDelta { text }
+            | ModelStreamEvent::ThinkingTitleDelta { text } => {
                 if !has_non_thinking_output {
                     if let Some(detection) = thinking_loop_detector
                         .as_mut()
@@ -1041,6 +1044,7 @@ async fn stream_and_dispatch_inner(
                 shared.q.push(EngineEvent::ThinkingDelta {
                     text,
                     message_id: Some(message_id.clone()),
+                    display: thinking_delta_display,
                     inference: None,
                 });
             }
