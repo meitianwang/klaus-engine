@@ -12,6 +12,8 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use super::{exact_payload, wire, AppServerState, SessionHandle};
 use klaus_agent_core::runtime_values::{runtime_json, RuntimeJson, RuntimeString};
+#[path = "companion_dsl.rs"]
+mod companion_dsl;
 #[path = "realtime_wire.rs"]
 mod wire_protocol;
 use klaus_agent_core::config_store;
@@ -2842,6 +2844,7 @@ async fn run(
     tokio::pin!(started_timeout);
     let mut transcript = Transcript::default();
     let mut tasks = DelegationState::default();
+    let mut dsl_stream = companion_dsl::CompactDslStreamState::new();
     let mut task_events = session.realtime_events.subscribe();
     let mut started = !matches!(source.protocol, Protocol::Public | Protocol::Qoder);
     let mut normalizer = TranscriptNormalizer::default();
@@ -2859,6 +2862,9 @@ async fn run(
             _ = &mut started_timeout, if !started => { failure = Some("The realtime provider did not confirm session startup".into()); break; }
             _ = cancellation.changed(), if !stopped => {
                 stopped = true;
+                if let Some(cancelled) = dsl_stream.cancel(None, "session_cancelled") {
+                    publish(&state, params, cancelled.to_event_json()).await;
+                }
                 if source.protocol == Protocol::Public {
                     let _ = socket.send(WsMessage::Text(json!({"type":"response.cancel"}).to_string())).await;
                 } else if source.protocol == Protocol::Frameless {
@@ -2870,6 +2876,17 @@ async fn run(
             command = commands.recv(), if !stopped => {
                 match command {
                     Some(command) => {
+                        if command["type"] == "companion.dsl.cancel" {
+                            let response_id = command["responseId"].as_str();
+                            let reason = command["reason"].as_str().unwrap_or("emergency_stop");
+                            if let Some(cancelled) = dsl_stream.cancel(response_id, reason) {
+                                publish(&state, params, cancelled.to_event_json()).await;
+                            }
+                            if source.protocol == Protocol::Public {
+                                let _ = socket.send(WsMessage::Text(json!({"type":"response.cancel"}).to_string())).await;
+                            }
+                            continue;
+                        }
                         for command in source.protocol.outgoing(command) {
                             if let Err(error) = socket.send(WsMessage::Text(command.to_string())).await {
                                 failure = Some(error.to_string());
@@ -2980,6 +2997,11 @@ async fn run(
                             }
                             publish(&state, params, caption).await;
                             continue;
+                        }
+                        if core.session_role() == Some(klaus_agent_core::schemas::rollout::SessionRole::Companion) {
+                            for dsl_event in dsl_stream.process_realtime_event(&event) {
+                                publish(&state, params, dsl_event).await;
+                            }
                         }
                         if let Err(error) = transcript.receive(&state, &core, &source, params, &event).await { failure = Some(error); break; }
                         publish_media(&state, params, event, source.protocol == Protocol::Qoder).await;
@@ -3558,5 +3580,177 @@ mod wire_contract_tests {
         ]);
         assert!(tracker.observe(&handle, &phantom_event).is_none());
         assert!(tracker.context(&phantom_event).is_none());
+    }
+
+    #[tokio::test]
+    async fn companion_dsl_streams_and_dispatches_before_response_completed_with_emergency_stop() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local ws listener");
+        let addr = listener.local_addr().expect("listener addr");
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept ws client");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("ws handshake");
+
+            // Response 1: stream 4 compact DSL actions split mid-token, then hold 450 ms before completion + full replay.
+            let chunks = [
+                "move 320,",
+                "240\ncli",
+                "ck 320,240\n",
+                "type hello world\n",
+                "confirm 1500 320,240 Submit form\n",
+            ];
+            for chunk in chunks {
+                let frame = json!({
+                    "type": "response.output_text.delta",
+                    "response_id": "resp-stream-1",
+                    "delta": chunk,
+                });
+                ws.send(WsMessage::Text(frame.to_string()))
+                    .await
+                    .expect("send delta");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            let full_replay =
+                "move 320,240\nclick 320,240\ntype hello world\nconfirm 1500 320,240 Submit form\n";
+            ws.send(WsMessage::Text(
+                json!({
+                    "type": "response.output_text.done",
+                    "response_id": "resp-stream-1",
+                    "text": full_replay,
+                })
+                .to_string(),
+            ))
+            .await
+            .expect("send output_text.done");
+            ws.send(WsMessage::Text(
+                json!({
+                    "type": "response.completed",
+                    "response": { "id": "resp-stream-1", "status": "completed" }
+                })
+                .to_string(),
+            ))
+            .await
+            .expect("send response.completed");
+
+            // Response 2: stream 2 actions, then wait briefly while client cancels, then stream 2 more actions.
+            for chunk in ["move 100,100\n", "click 100,100\n"] {
+                ws.send(WsMessage::Text(
+                    json!({
+                        "type": "response.output_text.delta",
+                        "response_id": "resp-stop-2",
+                        "delta": chunk,
+                    })
+                    .to_string(),
+                ))
+                .await
+                .expect("send pre-cancel delta");
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            for chunk in ["type must-not-leak\n", "key Return\n"] {
+                ws.send(WsMessage::Text(
+                    json!({
+                        "type": "response.output_text.delta",
+                        "response_id": "resp-stop-2",
+                        "delta": chunk,
+                    })
+                    .to_string(),
+                ))
+                .await
+                .expect("send post-cancel delta");
+            }
+            ws.send(WsMessage::Text(
+                json!({
+                    "type": "response.completed",
+                    "response": { "id": "resp-stop-2", "status": "completed" }
+                })
+                .to_string(),
+            ))
+            .await
+            .expect("send resp-2 completed");
+            let _ = ws.close(None).await;
+        });
+
+        let (mut client_ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .expect("connect ws client");
+        let mut dsl_stream = companion_dsl::CompactDslStreamState::new();
+        let mut resp1_actions: Vec<Value> = Vec::new();
+        let mut first_action_at_ms: Option<u64> = None;
+        let mut resp1_completed_at_ms: Option<u64> = None;
+        let mut resp1_deduped = 0usize;
+
+        let mut resp2_actions: Vec<Value> = Vec::new();
+        let mut resp2_cancelled = false;
+
+        while let Some(Ok(WsMessage::Text(raw))) = client_ws.next().await {
+            let event: Value = serde_json::from_str(&raw).expect("valid json");
+            let emitted = dsl_stream.process_realtime_event(&event);
+            for item in emitted {
+                match item["type"].as_str().unwrap_or("") {
+                    "companion.dsl.action" => {
+                        let rid = item["responseId"].as_str().unwrap_or("");
+                        if rid == "resp-stream-1" {
+                            if first_action_at_ms.is_none() {
+                                first_action_at_ms = item["dispatchedAtMs"].as_u64();
+                            }
+                            resp1_actions.push(item);
+                        } else if rid == "resp-stop-2" {
+                            resp2_actions.push(item);
+                            if resp2_actions.len() == 2 && !resp2_cancelled {
+                                let cancel = dsl_stream
+                                    .cancel(Some("resp-stop-2"), "escape_stop")
+                                    .expect("cancel active response");
+                                assert_eq!(cancel.response_ids, vec!["resp-stop-2".to_string()]);
+                                resp2_cancelled = true;
+                            }
+                        }
+                    }
+                    "companion.dsl.completed" => {
+                        if item["responseId"] == "resp-stream-1" {
+                            resp1_completed_at_ms = item["completedAtMs"].as_u64();
+                            resp1_deduped = item["dedupedCount"].as_u64().unwrap_or(0) as usize;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let _ = server.await;
+
+        assert_eq!(
+            resp1_actions.len(),
+            4,
+            "all 4 actions dispatched with zero misses and zero dupes"
+        );
+        assert_eq!(
+            resp1_deduped, 4,
+            "full replay on output_text.done must be 100% deduped"
+        );
+        assert_eq!(resp1_actions[0]["action"]["kind"], "move");
+        assert_eq!(resp1_actions[1]["action"]["kind"], "click");
+        assert_eq!(resp1_actions[2]["action"]["kind"], "type");
+        assert_eq!(resp1_actions[3]["action"]["kind"], "confirm");
+        assert_eq!(resp1_actions[3]["requiresConfirmation"], true);
+
+        let first_ms = first_action_at_ms.expect("first action dispatched timestamp");
+        let completed_ms = resp1_completed_at_ms.expect("response completed timestamp");
+        let lead_ms = completed_ms.saturating_sub(first_ms);
+        assert!(
+            lead_ms >= 300,
+            "first action must dispatch >= 300 ms before response.completed, got {lead_ms} ms"
+        );
+
+        assert!(resp2_cancelled, "emergency stop must cancel response 2");
+        assert_eq!(
+            resp2_actions.len(),
+            2,
+            "zero actions may leak after emergency stop"
+        );
     }
 }
