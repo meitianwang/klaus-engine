@@ -420,10 +420,11 @@ pub(super) async fn dispatch(state: Arc<AppServerState>, id: Value, method: Stri
             }
             "session/realtimeUpdate" => {
                 match serde_json::from_value::<wire::RealtimeUpdateParams>(params) {
-                    Ok(params) => build_realtime_session_update_event(&params.session)
-                        .and_then(|event| {
+                    Ok(params) => {
+                        build_realtime_session_update_event(&params.session).and_then(|event| {
                             command(&state, &params.session_id, &params.request_id, event)
-                        }),
+                        })
+                    }
                     Err(error) => Err(error.to_string()),
                 }
             }
@@ -461,7 +462,9 @@ fn build_realtime_session_update_event(session_patch: &Value) -> Result<Value, S
                     return Err("Realtime session instructions must be a string".into());
                 };
                 if text.trim().is_empty() || text.len() > MAX_TEXT {
-                    return Err("Realtime session instructions must be non-empty and bounded".into());
+                    return Err(
+                        "Realtime session instructions must be non-empty and bounded".into(),
+                    );
                 }
                 sanitized.insert(key.clone(), Value::String(text.to_string()));
             }
@@ -1779,10 +1782,79 @@ async fn handoff(
     }
     Ok(json!({}))
 }
+const DIRECT_DISPATCH_ADOPTION_TTL: Duration = Duration::from_secs(8);
+
+fn is_direct_companion_action_transcript(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_TEXT {
+        return false;
+    }
+    let normalized = trimmed
+        .trim_matches(|c: char| {
+            c.is_ascii_punctuation() || matches!(c, '。' | '，' | '！' | '？' | '、' | '…')
+        })
+        .to_lowercase();
+    if normalized.is_empty() {
+        return false;
+    }
+    const FILLERS_OR_CONTROLS: &[&str] = &[
+        "ok",
+        "okay",
+        "yes",
+        "yeah",
+        "yep",
+        "no",
+        "nope",
+        "thanks",
+        "thank you",
+        "hi",
+        "hello",
+        "hey",
+        "uh",
+        "um",
+        "hmm",
+        "stop",
+        "cancel",
+        "pause",
+        "resume",
+        "continue",
+        "wait",
+        "嗯",
+        "哦",
+        "好",
+        "好的",
+        "行",
+        "可以",
+        "谢谢",
+        "你好",
+        "喂",
+        "停",
+        "停止",
+        "取消",
+        "暂停",
+        "继续",
+        "等一下",
+        "别动",
+    ];
+    if FILLERS_OR_CONTROLS.contains(&normalized.as_str()) {
+        return false;
+    }
+    normalized.chars().count() >= 2
+}
+
+struct DirectCompanionDispatch {
+    synthetic_id: String,
+    epoch: u64,
+    dispatched_at: std::time::Instant,
+    completed_output: Option<RuntimeJson>,
+}
+
 #[derive(Default)]
 struct DelegationState {
     calls: HashMap<String, Delegation>,
     superseded: Vec<(String, String)>,
+    direct_dispatch: Option<DirectCompanionDispatch>,
+    direct_seq: u64,
 }
 struct Delegation {
     turn_id: String,
@@ -1916,6 +1988,110 @@ impl DelegationState {
         }
         Ok(outputs)
     }
+    fn begin_direct_companion_transcript(
+        &mut self,
+        session: &SessionHandle,
+        handle: &RealtimeHandle,
+        params: &wire::RealtimeStartParams,
+        transcript: &str,
+    ) -> Result<bool, String> {
+        if !is_direct_companion_action_transcript(transcript) {
+            return Ok(false);
+        }
+        if self.calls.len() >= 256
+            || self.calls.values().filter(|call| !call.delivered).count() >= 8
+        {
+            return Ok(false);
+        }
+        let mut ownership = handle.ownership.lock().unwrap();
+        if *handle.cancel.borrow() {
+            return Ok(false);
+        }
+        let epoch = ownership.epoch;
+        if let Some(existing) = &self.direct_dispatch {
+            if existing.epoch == epoch
+                && existing.dispatched_at.elapsed() <= DIRECT_DISPATCH_ADOPTION_TTL
+            {
+                return Ok(false);
+            }
+        }
+        self.direct_seq = self.direct_seq.wrapping_add(1);
+        let synthetic_id = format!("direct-{}", self.direct_seq);
+        let turn_id = format!("realtime:{}:{synthetic_id}", params.request_id);
+        if session.turns.lock().unwrap().contains(&turn_id)
+            || session.waiters.lock().unwrap().contains_key(&turn_id)
+        {
+            return Ok(false);
+        }
+        ownership
+            .delegations
+            .insert(synthetic_id.clone(), turn_id.clone());
+        let delegated_input =
+            build_delegated_turn_input(transcript.trim(), handle.take_fresh_preframe(PREFRAME_TTL));
+        if let Err(error) = session.admit_turn(
+            &turn_id,
+            json!({
+                "type": "run",
+                "input": delegated_input,
+                "options": {
+                    "metaInput": true,
+                    "displayMetadata": {
+                        "source": "realtime_direct",
+                        "requestId": params.request_id,
+                        "callId": synthetic_id
+                    }
+                }
+            }),
+        ) {
+            ownership.delegations.remove(&synthetic_id);
+            return Err(error.into());
+        }
+        drop(ownership);
+        self.calls.insert(
+            synthetic_id.clone(),
+            Delegation {
+                turn_id: turn_id.clone(),
+                owned: true,
+                delivered: false,
+                progress: RuntimeString::default(),
+                last_context: std::time::Instant::now(),
+            },
+        );
+        self.direct_dispatch = Some(DirectCompanionDispatch {
+            synthetic_id,
+            epoch,
+            dispatched_at: std::time::Instant::now(),
+            completed_output: None,
+        });
+        Ok(true)
+    }
+    fn try_adopt_direct_dispatch(
+        &mut self,
+        handle: &RealtimeHandle,
+        call_id: &str,
+        response_epoch: u64,
+    ) -> Option<Option<Value>> {
+        let direct = self.direct_dispatch.take()?;
+        let fresh = direct.epoch == response_epoch
+            && direct.dispatched_at.elapsed() <= DIRECT_DISPATCH_ADOPTION_TTL;
+        if !fresh {
+            return None;
+        }
+        if let Some(cached_output) = direct.completed_output {
+            let serialized =
+                String::from_utf16_lossy(runtime_json::stringify(&cached_output).as_utf16());
+            return Some(Some(function_output(call_id, &serialized)));
+        }
+        if let Some(call) = self.calls.remove(&direct.synthetic_id) {
+            let mut ownership = handle.ownership.lock().unwrap();
+            if let Some(turn_id) = ownership.delegations.remove(&direct.synthetic_id) {
+                ownership.delegations.insert(call_id.into(), turn_id);
+            }
+            self.calls.insert(call_id.into(), call);
+            return Some(None);
+        }
+        None
+    }
     fn begin_call(
         &mut self,
         session: &SessionHandle,
@@ -1938,6 +2114,9 @@ impl DelegationState {
         };
         if call["name"] != "delegate_task" {
             return Ok(failure("The requested realtime tool is unavailable"));
+        }
+        if let Some(adopted) = self.try_adopt_direct_dispatch(handle, id, response_epoch) {
+            return Ok(adopted);
         }
         if self.calls.len() >= 256
             || self.calls.values().filter(|call| !call.delivered).count() >= 8
@@ -2021,6 +2200,12 @@ impl DelegationState {
         call.delivered = true;
         handle.ownership.lock().unwrap().delegations.remove(id);
         handle.ownership.lock().unwrap().borrowed.remove(id);
+        if let Some(direct) = self.direct_dispatch.as_mut() {
+            if direct.synthetic_id == *id {
+                direct.completed_output = Some(output);
+                return None;
+            }
+        }
         Some((
             id.clone(),
             Protocol::Public
@@ -2729,6 +2914,14 @@ async fn run(
                         if let Some(caption) = normalizer.normalize(source.protocol, &event) {
                             if let Err(error) = transcript.receive(&state, &core, &source, params, &caption).await { failure = Some(error); break; }
                             if caption["type"]=="conversation.item.input_audio_transcription.completed" {
+                                if core.session_role() == Some(klaus_agent_core::schemas::rollout::SessionRole::Companion) {
+                                    if let Some(text) = caption["transcript"].as_str() {
+                                        if let Err(error) = tasks.begin_direct_companion_transcript(&session, &handle, params, text) {
+                                            failure = Some(error);
+                                            break;
+                                        }
+                                    }
+                                }
                                 if let Err(error)=append_current_context(&mut socket,&core,source.protocol).await {failure=Some(error);break;}
                             }
                             publish(&state, params, caption).await;
@@ -3168,8 +3361,107 @@ mod wire_contract_tests {
             h.commands.try_send(event.clone()).is_ok()
         };
         assert!(sent);
-        let received = rx.recv().await.expect("session.update delivered to channel");
+        let received = rx
+            .recv()
+            .await
+            .expect("session.update delivered to channel");
         assert_eq!(received["type"], "session.update");
         assert_eq!(received["session"]["speed"], 1.15);
+    }
+
+    #[test]
+    fn direct_companion_transcript_filter_and_dedup_adoption() {
+        assert!(!is_direct_companion_action_transcript(""));
+        assert!(!is_direct_companion_action_transcript("嗯"));
+        assert!(!is_direct_companion_action_transcript("停止！"));
+        assert!(!is_direct_companion_action_transcript("stop."));
+        assert!(!is_direct_companion_action_transcript("ok"));
+        assert!(is_direct_companion_action_transcript(
+            "打开 Chrome 搜一下天气"
+        ));
+        assert!(is_direct_companion_action_transcript(
+            "Open Notes and type hello"
+        ));
+
+        let (tx, _rx) = mpsc::channel::<Value>(4);
+        let (cancel_tx, _cancel_rx) = watch::channel(false);
+        let (_ready_tx, ready_rx) = watch::channel(None);
+        let (done_tx, done_rx) = watch::channel(None);
+        let handle = RealtimeHandle {
+            request_id: "req-direct".to_string(),
+            protocol: Protocol::Public,
+            prewarm_source: source(Protocol::Public),
+            prewarm_key: PrewarmKey {
+                auth_mode: Some("codex".to_string()),
+                model_provider_id: None,
+                proxy_generation: 0,
+            },
+            commands: tx,
+            cancel: cancel_tx,
+            ready: ready_rx,
+            done: done_rx,
+            done_sender: done_tx,
+            finalization: tokio::sync::Mutex::new(None),
+            ownership: Mutex::new(ResponseOwnership::default()),
+            pending_preframe: Mutex::new(None),
+            terminal_error_published: std::sync::atomic::AtomicBool::new(false),
+        };
+
+        // Case 1: In-flight direct turn is adopted under the model's call_id without duplicate admission.
+        let mut tracker = DelegationState::default();
+        tracker.calls.insert(
+            "direct-1".to_string(),
+            Delegation {
+                turn_id: "realtime:req-direct:direct-1".to_string(),
+                owned: true,
+                delivered: false,
+                progress: RuntimeString::default(),
+                last_context: std::time::Instant::now(),
+            },
+        );
+        handle.ownership.lock().unwrap().delegations.insert(
+            "direct-1".to_string(),
+            "realtime:req-direct:direct-1".to_string(),
+        );
+        tracker.direct_dispatch = Some(DirectCompanionDispatch {
+            synthetic_id: "direct-1".to_string(),
+            epoch: 0,
+            dispatched_at: std::time::Instant::now(),
+            completed_output: None,
+        });
+        let adopted = tracker.try_adopt_direct_dispatch(&handle, "call-abc", 0);
+        assert!(matches!(adopted, Some(None)));
+        assert!(!tracker.calls.contains_key("direct-1"));
+        assert!(tracker.calls.contains_key("call-abc"));
+        assert_eq!(
+            handle
+                .ownership
+                .lock()
+                .unwrap()
+                .delegations
+                .get("call-abc")
+                .map(String::as_str),
+            Some("realtime:req-direct:direct-1")
+        );
+
+        // Case 2: Already-completed direct turn returns cached output immediately on delegate_task.
+        tracker.direct_dispatch = Some(DirectCompanionDispatch {
+            synthetic_id: "direct-2".to_string(),
+            epoch: 0,
+            dispatched_at: std::time::Instant::now(),
+            completed_output: Some(exact_payload::object([
+                ("status", "completed".into()),
+                ("text", "Opened Chrome".into()),
+            ])),
+        });
+        let instant = tracker.try_adopt_direct_dispatch(&handle, "call-xyz", 0);
+        let output = instant
+            .expect("cached direct dispatch should be adopted")
+            .expect("completed direct dispatch should return immediate function output");
+        assert_eq!(output["item"]["call_id"], "call-xyz");
+        assert!(output["item"]["output"]
+            .as_str()
+            .unwrap()
+            .contains("Opened Chrome"));
     }
 }
