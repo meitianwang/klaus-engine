@@ -1782,88 +1782,239 @@ async fn handoff(
     }
     Ok(json!({}))
 }
-const DIRECT_DISPATCH_ADOPTION_TTL: Duration = Duration::from_secs(8);
+const COMPANION_PREWARM_TTL: Duration = Duration::from_secs(8);
+const DELEGATION_DEDUP_WINDOW: Duration = Duration::from_secs(8);
 
-fn is_direct_companion_action_transcript(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > MAX_TEXT {
-        return false;
-    }
-    let normalized = trimmed
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompanionTranscriptDisposition {
+    Ignore,
+    ReadOnlyPrewarm,
+}
+
+fn normalize_companion_transcript(raw: &str) -> String {
+    raw.trim()
         .trim_matches(|c: char| {
             c.is_ascii_punctuation() || matches!(c, '。' | '，' | '！' | '？' | '、' | '…')
         })
-        .to_lowercase();
-    if normalized.is_empty() {
-        return false;
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Strictly classifies a voice transcript for zero-side-effect read-only context
+/// prewarm only. Never authorizes executing desktop side effects before the
+/// realtime model explicitly emits a delegation tool call or handoff.
+fn classify_companion_transcript(raw: &str) -> CompanionTranscriptDisposition {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_TEXT {
+        return CompanionTranscriptDisposition::Ignore;
     }
-    const FILLERS_OR_CONTROLS: &[&str] = &[
-        "ok",
-        "okay",
-        "yes",
-        "yeah",
-        "yep",
-        "no",
-        "nope",
-        "thanks",
-        "thank you",
-        "hi",
-        "hello",
-        "hey",
-        "uh",
-        "um",
-        "hmm",
+    if trimmed.contains('?') || trimmed.contains('？') {
+        return CompanionTranscriptDisposition::Ignore;
+    }
+    let normalized = normalize_companion_transcript(trimmed);
+    if normalized.chars().count() < 2 {
+        return CompanionTranscriptDisposition::Ignore;
+    }
+    const NEGATION_OR_CANCEL_TOKENS: &[&str] = &[
+        "不要",
+        "别",
+        "先别",
+        "不用",
+        "不必",
+        "算了",
+        "停止",
+        "停一下",
+        "停下",
+        "取消",
+        "暂停",
+        "等一下",
+        "等等",
+        "don't",
+        "do not",
+        "dont",
+        "never",
         "stop",
         "cancel",
         "pause",
-        "resume",
-        "continue",
         "wait",
+        "hold on",
+        "abort",
+    ];
+    for neg in NEGATION_OR_CANCEL_TOKENS {
+        if normalized == *neg
+            || normalized.starts_with(neg)
+            || normalized.contains(&format!(" {neg} "))
+            || normalized.ends_with(&format!(" {neg}"))
+            || (!neg.is_ascii() && normalized.contains(neg))
+        {
+            return CompanionTranscriptDisposition::Ignore;
+        }
+    }
+    const QUESTION_OR_CHITCHAT_TOKENS: &[&str] = &[
+        "吗",
+        "什么",
+        "怎么",
+        "为什么",
+        "哪个",
+        "哪里",
+        "几点",
+        "你好",
+        "谢谢",
+        "哈哈",
         "嗯",
         "哦",
-        "好",
         "好的",
-        "行",
         "可以",
-        "谢谢",
-        "你好",
-        "喂",
-        "停",
-        "停止",
-        "取消",
-        "暂停",
-        "继续",
-        "等一下",
-        "别动",
+        "行",
+        "what ",
+        "what's ",
+        "how ",
+        "why ",
+        "who ",
+        "when ",
+        "where ",
+        "which ",
+        "is it ",
+        "can you explain",
+        "tell me about",
+        "hello",
+        "hi ",
+        "thanks",
+        "thank you",
+        "okay",
+        "ok",
+        "yes",
+        "no",
     ];
-    if FILLERS_OR_CONTROLS.contains(&normalized.as_str()) {
-        return false;
+    for token in QUESTION_OR_CHITCHAT_TOKENS {
+        if normalized == *token
+            || normalized.starts_with(token)
+            || (!token.is_ascii() && normalized.contains(token))
+        {
+            return CompanionTranscriptDisposition::Ignore;
+        }
     }
-    normalized.chars().count() >= 2
+    const EXPLICIT_ACTION_PREFIXES: &[&str] = &[
+        "打开",
+        "帮我打开",
+        "点击",
+        "点一下",
+        "帮我点",
+        "搜索",
+        "搜一下",
+        "帮我搜",
+        "输入",
+        "填写",
+        "切换",
+        "滚动",
+        "下拉",
+        "上滑",
+        "关闭",
+        "看看",
+        "open ",
+        "click ",
+        "tap ",
+        "search ",
+        "type ",
+        "paste ",
+        "scroll ",
+        "switch to ",
+        "go to ",
+        "close ",
+        "show me ",
+    ];
+    if EXPLICIT_ACTION_PREFIXES
+        .iter()
+        .any(|prefix| normalized.starts_with(prefix))
+    {
+        return CompanionTranscriptDisposition::ReadOnlyPrewarm;
+    }
+    CompanionTranscriptDisposition::Ignore
 }
 
-struct DirectCompanionDispatch {
-    synthetic_id: String,
+struct CompanionPrewarmTicket {
     epoch: u64,
-    dispatched_at: std::time::Instant,
-    completed_output: Option<RuntimeJson>,
+    prepared_at: std::time::Instant,
+    normalized_transcript: String,
 }
 
 #[derive(Default)]
 struct DelegationState {
     calls: HashMap<String, Delegation>,
     superseded: Vec<(String, String)>,
-    direct_dispatch: Option<DirectCompanionDispatch>,
-    direct_seq: u64,
+    pending_prewarm: Option<CompanionPrewarmTicket>,
 }
 struct Delegation {
     turn_id: String,
     owned: bool,
     delivered: bool,
+    epoch: u64,
+    normalized_prompt: String,
+    started_at: std::time::Instant,
     progress: RuntimeString,
     last_context: std::time::Instant,
 }
 impl DelegationState {
+    fn purge_stale_epoch(&mut self, current_epoch: u64) {
+        if let Some(ticket) = &self.pending_prewarm {
+            if ticket.epoch != current_epoch || ticket.prepared_at.elapsed() > COMPANION_PREWARM_TTL
+            {
+                self.pending_prewarm = None;
+            }
+        }
+    }
+
+    /// Strictly read-only context prewarm signal on companion speech transcription.
+    /// Never admits a turn or executes any desktop side effect.
+    fn prepare_companion_context_prewarm(
+        &mut self,
+        handle: &RealtimeHandle,
+        transcript: &str,
+    ) -> Option<u64> {
+        if classify_companion_transcript(transcript)
+            != CompanionTranscriptDisposition::ReadOnlyPrewarm
+        {
+            return None;
+        }
+        let ownership = handle.ownership.lock().unwrap();
+        if *handle.cancel.borrow() {
+            return None;
+        }
+        let epoch = ownership.epoch;
+        drop(ownership);
+        self.purge_stale_epoch(epoch);
+        let normalized = normalize_companion_transcript(transcript);
+        if let Some(existing) = &self.pending_prewarm {
+            if existing.epoch == epoch
+                && existing.normalized_transcript == normalized
+                && existing.prepared_at.elapsed() <= COMPANION_PREWARM_TTL
+            {
+                return None;
+            }
+        }
+        self.pending_prewarm = Some(CompanionPrewarmTicket {
+            epoch,
+            prepared_at: std::time::Instant::now(),
+            normalized_transcript: normalized,
+        });
+        Some(epoch)
+    }
+
+    fn has_active_duplicate(&self, epoch: u64, prompt: &str) -> bool {
+        let normalized = normalize_companion_transcript(prompt);
+        if normalized.is_empty() {
+            return false;
+        }
+        self.calls.values().any(|call| {
+            !call.delivered
+                && call.epoch == epoch
+                && call.normalized_prompt == normalized
+                && call.started_at.elapsed() <= DELEGATION_DEDUP_WINDOW
+        })
+    }
+
     async fn begin_hosted(
         &mut self,
         state: &AppServerState,
@@ -1878,6 +2029,11 @@ impl DelegationState {
         }
         if !valid_identity(id) || prompt.trim().is_empty() || prompt.len() > MAX_TEXT {
             return Err("The realtime handoff requires a valid identity and bounded prompt".into());
+        }
+        let current_epoch = handle.ownership.lock().unwrap().epoch;
+        self.purge_stale_epoch(current_epoch);
+        if self.has_active_duplicate(current_epoch, prompt) {
+            return Ok(None);
         }
         if self.calls.len() >= 256
             || self.calls.values().filter(|call| !call.delivered).count() >= 8
@@ -1935,12 +2091,16 @@ impl DelegationState {
         } else {
             ownership.borrowed.insert(id.into(), target.clone());
         }
+        self.pending_prewarm = None;
         self.calls.insert(
             id.into(),
             Delegation {
                 turn_id: target,
                 owned,
                 delivered: false,
+                epoch,
+                normalized_prompt: normalize_companion_transcript(prompt),
+                started_at: std::time::Instant::now(),
                 progress: RuntimeString::default(),
                 last_context: std::time::Instant::now(),
             },
@@ -1988,110 +2148,6 @@ impl DelegationState {
         }
         Ok(outputs)
     }
-    fn begin_direct_companion_transcript(
-        &mut self,
-        session: &SessionHandle,
-        handle: &RealtimeHandle,
-        params: &wire::RealtimeStartParams,
-        transcript: &str,
-    ) -> Result<bool, String> {
-        if !is_direct_companion_action_transcript(transcript) {
-            return Ok(false);
-        }
-        if self.calls.len() >= 256
-            || self.calls.values().filter(|call| !call.delivered).count() >= 8
-        {
-            return Ok(false);
-        }
-        let mut ownership = handle.ownership.lock().unwrap();
-        if *handle.cancel.borrow() {
-            return Ok(false);
-        }
-        let epoch = ownership.epoch;
-        if let Some(existing) = &self.direct_dispatch {
-            if existing.epoch == epoch
-                && existing.dispatched_at.elapsed() <= DIRECT_DISPATCH_ADOPTION_TTL
-            {
-                return Ok(false);
-            }
-        }
-        self.direct_seq = self.direct_seq.wrapping_add(1);
-        let synthetic_id = format!("direct-{}", self.direct_seq);
-        let turn_id = format!("realtime:{}:{synthetic_id}", params.request_id);
-        if session.turns.lock().unwrap().contains(&turn_id)
-            || session.waiters.lock().unwrap().contains_key(&turn_id)
-        {
-            return Ok(false);
-        }
-        ownership
-            .delegations
-            .insert(synthetic_id.clone(), turn_id.clone());
-        let delegated_input =
-            build_delegated_turn_input(transcript.trim(), handle.take_fresh_preframe(PREFRAME_TTL));
-        if let Err(error) = session.admit_turn(
-            &turn_id,
-            json!({
-                "type": "run",
-                "input": delegated_input,
-                "options": {
-                    "metaInput": true,
-                    "displayMetadata": {
-                        "source": "realtime_direct",
-                        "requestId": params.request_id,
-                        "callId": synthetic_id
-                    }
-                }
-            }),
-        ) {
-            ownership.delegations.remove(&synthetic_id);
-            return Err(error.into());
-        }
-        drop(ownership);
-        self.calls.insert(
-            synthetic_id.clone(),
-            Delegation {
-                turn_id: turn_id.clone(),
-                owned: true,
-                delivered: false,
-                progress: RuntimeString::default(),
-                last_context: std::time::Instant::now(),
-            },
-        );
-        self.direct_dispatch = Some(DirectCompanionDispatch {
-            synthetic_id,
-            epoch,
-            dispatched_at: std::time::Instant::now(),
-            completed_output: None,
-        });
-        Ok(true)
-    }
-    fn try_adopt_direct_dispatch(
-        &mut self,
-        handle: &RealtimeHandle,
-        call_id: &str,
-        response_epoch: u64,
-    ) -> Option<Option<Value>> {
-        let direct = self.direct_dispatch.take()?;
-        let fresh = direct.epoch == response_epoch
-            && direct.dispatched_at.elapsed() <= DIRECT_DISPATCH_ADOPTION_TTL;
-        if !fresh {
-            return None;
-        }
-        if let Some(cached_output) = direct.completed_output {
-            let serialized =
-                String::from_utf16_lossy(runtime_json::stringify(&cached_output).as_utf16());
-            return Some(Some(function_output(call_id, &serialized)));
-        }
-        if let Some(call) = self.calls.remove(&direct.synthetic_id) {
-            let mut ownership = handle.ownership.lock().unwrap();
-            if let Some(turn_id) = ownership.delegations.remove(&direct.synthetic_id) {
-                ownership.delegations.insert(call_id.into(), turn_id);
-            }
-            self.calls.insert(call_id.into(), call);
-            return Some(None);
-        }
-        None
-    }
     fn begin_call(
         &mut self,
         session: &SessionHandle,
@@ -2115,9 +2171,6 @@ impl DelegationState {
         if call["name"] != "delegate_task" {
             return Ok(failure("The requested realtime tool is unavailable"));
         }
-        if let Some(adopted) = self.try_adopt_direct_dispatch(handle, id, response_epoch) {
-            return Ok(adopted);
-        }
         if self.calls.len() >= 256
             || self.calls.values().filter(|call| !call.delivered).count() >= 8
         {
@@ -2137,6 +2190,10 @@ impl DelegationState {
         else {
             return Ok(failure("A bounded task prompt is required"));
         };
+        self.purge_stale_epoch(response_epoch);
+        if self.has_active_duplicate(response_epoch, prompt) {
+            return Ok(None);
+        }
         let turn_id = format!("realtime:{}:{id}", params.request_id);
         if session.turns.lock().unwrap().contains(&turn_id)
             || session.waiters.lock().unwrap().contains_key(&turn_id)
@@ -2152,12 +2209,16 @@ impl DelegationState {
             build_delegated_turn_input(prompt, handle.take_fresh_preframe(PREFRAME_TTL));
         if let Err(error)=session.admit_turn(&turn_id,json!({"type":"run","input":delegated_input,"options":{"metaInput":true,"displayMetadata":{"source":"realtime","requestId":params.request_id,"callId":id}}})) {ownership.delegations.remove(id);return Err(error.into());}
         drop(ownership);
+        self.pending_prewarm = None;
         self.calls.insert(
             id.into(),
             Delegation {
                 turn_id,
                 owned: true,
                 delivered: false,
+                epoch: response_epoch,
+                normalized_prompt: normalize_companion_transcript(prompt),
+                started_at: std::time::Instant::now(),
                 progress: RuntimeString::default(),
                 last_context: std::time::Instant::now(),
             },
@@ -2200,12 +2261,6 @@ impl DelegationState {
         call.delivered = true;
         handle.ownership.lock().unwrap().delegations.remove(id);
         handle.ownership.lock().unwrap().borrowed.remove(id);
-        if let Some(direct) = self.direct_dispatch.as_mut() {
-            if direct.synthetic_id == *id {
-                direct.completed_output = Some(output);
-                return None;
-            }
-        }
         Some((
             id.clone(),
             Protocol::Public
@@ -2916,9 +2971,8 @@ async fn run(
                             if caption["type"]=="conversation.item.input_audio_transcription.completed" {
                                 if core.session_role() == Some(klaus_agent_core::schemas::rollout::SessionRole::Companion) {
                                     if let Some(text) = caption["transcript"].as_str() {
-                                        if let Err(error) = tasks.begin_direct_companion_transcript(&session, &handle, params, text) {
-                                            failure = Some(error);
-                                            break;
+                                        if let Some(prewarm_epoch) = tasks.prepare_companion_context_prewarm(&handle, text) {
+                                            publish(&state, params, json!({"type":"companion.context_prewarm","epoch":prewarm_epoch})).await;
                                         }
                                     }
                                 }
@@ -3370,27 +3424,66 @@ mod wire_contract_tests {
     }
 
     #[test]
-    fn direct_companion_transcript_filter_and_dedup_adoption() {
-        assert!(!is_direct_companion_action_transcript(""));
-        assert!(!is_direct_companion_action_transcript("嗯"));
-        assert!(!is_direct_companion_action_transcript("停止！"));
-        assert!(!is_direct_companion_action_transcript("stop."));
-        assert!(!is_direct_companion_action_transcript("ok"));
-        assert!(is_direct_companion_action_transcript(
-            "打开 Chrome 搜一下天气"
-        ));
-        assert!(is_direct_companion_action_transcript(
-            "Open Notes and type hello"
-        ));
+    fn companion_transcript_safety_zero_side_effect_and_hosted_dedup() {
+        // 16+ negations, questions, fillers, and chitchat must NEVER trigger prewarm or side effects.
+        let non_action_cases = [
+            "",
+            "嗯",
+            "好的",
+            "ok",
+            "stop.",
+            "停止！",
+            "不要打开浏览器",
+            "先别点发送",
+            "别打开微信",
+            "不用搜索了",
+            "算了别动",
+            "今天天气怎么样",
+            "今天天气怎么样？",
+            "帮我看看这段文字什么意思",
+            "这个按钮是干嘛的？",
+            "Don't open Chrome",
+            "do not click send",
+            "stop right now",
+            "what's the weather today",
+            "how does this feature work?",
+            "just chatting about dinner tonight",
+        ];
+        for sample in non_action_cases {
+            assert_eq!(
+                classify_companion_transcript(sample),
+                CompanionTranscriptDisposition::Ignore,
+                "non-action or negation sample must be ignored: {sample}"
+            );
+        }
+
+        // Explicit positive action commands only qualify for strictly read-only context prewarm.
+        let positive_prewarm_cases = [
+            "打开 Chrome 搜一下天气",
+            "帮我打开备忘录",
+            "点击发送按钮",
+            "搜索附近的咖啡馆",
+            "Open Notes and type hello",
+            "Click the submit button",
+            "Search for Rust docs",
+            "Switch to Safari",
+        ];
+        for sample in positive_prewarm_cases {
+            assert_eq!(
+                classify_companion_transcript(sample),
+                CompanionTranscriptDisposition::ReadOnlyPrewarm,
+                "explicit action sample should allow read-only prewarm: {sample}"
+            );
+        }
 
         let (tx, _rx) = mpsc::channel::<Value>(4);
         let (cancel_tx, _cancel_rx) = watch::channel(false);
         let (_ready_tx, ready_rx) = watch::channel(None);
         let (done_tx, done_rx) = watch::channel(None);
         let handle = RealtimeHandle {
-            request_id: "req-direct".to_string(),
-            protocol: Protocol::Public,
-            prewarm_source: source(Protocol::Public),
+            request_id: "req-hosted-safe".to_string(),
+            protocol: Protocol::V1,
+            prewarm_source: source(Protocol::V1),
             prewarm_key: PrewarmKey {
                 auth_mode: Some("codex".to_string()),
                 model_provider_id: None,
@@ -3407,61 +3500,63 @@ mod wire_contract_tests {
             terminal_error_published: std::sync::atomic::AtomicBool::new(false),
         };
 
-        // Case 1: In-flight direct turn is adopted under the model's call_id without duplicate admission.
         let mut tracker = DelegationState::default();
+        // Read-only prewarm must NEVER admit turns, populate calls, or pollute delegations.
+        assert_eq!(
+            tracker.prepare_companion_context_prewarm(&handle, "不要打开浏览器"),
+            None
+        );
+        assert_eq!(
+            tracker.prepare_companion_context_prewarm(&handle, "打开 Chrome 搜一下天气"),
+            Some(0)
+        );
+        assert!(tracker.calls.is_empty());
+        assert!(handle.ownership.lock().unwrap().delegations.is_empty());
+
+        // Same transcript within the same epoch is deduplicated for prewarm too.
+        assert_eq!(
+            tracker.prepare_companion_context_prewarm(&handle, "打开 Chrome 搜一下天气"),
+            None
+        );
+
+        // Epoch bump (user barge-in) invalidates stale prewarm ticket cleanly.
+        handle.ownership.lock().unwrap().epoch = 1;
+        assert_eq!(
+            tracker.prepare_companion_context_prewarm(&handle, "打开 Chrome 搜一下天气"),
+            Some(1)
+        );
+
+        // Active delegation in epoch 1 prevents duplicate execution across both Hosted and Public paths.
         tracker.calls.insert(
-            "direct-1".to_string(),
+            "handoff-1".to_string(),
             Delegation {
-                turn_id: "realtime:req-direct:direct-1".to_string(),
+                turn_id: "realtime:req-hosted-safe:handoff-1".to_string(),
                 owned: true,
                 delivered: false,
+                epoch: 1,
+                normalized_prompt: normalize_companion_transcript("打开 Chrome 搜一下天气"),
+                started_at: std::time::Instant::now(),
                 progress: RuntimeString::default(),
                 last_context: std::time::Instant::now(),
             },
         );
-        handle.ownership.lock().unwrap().delegations.insert(
-            "direct-1".to_string(),
-            "realtime:req-direct:direct-1".to_string(),
-        );
-        tracker.direct_dispatch = Some(DirectCompanionDispatch {
-            synthetic_id: "direct-1".to_string(),
-            epoch: 0,
-            dispatched_at: std::time::Instant::now(),
-            completed_output: None,
-        });
-        let adopted = tracker.try_adopt_direct_dispatch(&handle, "call-abc", 0);
-        assert!(matches!(adopted, Some(None)));
-        assert!(!tracker.calls.contains_key("direct-1"));
-        assert!(tracker.calls.contains_key("call-abc"));
-        assert_eq!(
-            handle
-                .ownership
-                .lock()
-                .unwrap()
-                .delegations
-                .get("call-abc")
-                .map(String::as_str),
-            Some("realtime:req-direct:direct-1")
-        );
+        assert!(tracker.has_active_duplicate(1, "打开 Chrome 搜一下天气！"));
+        // Different epoch or different prompt is allowed.
+        assert!(!tracker.has_active_duplicate(2, "打开 Chrome 搜一下天气"));
+        assert!(!tracker.has_active_duplicate(1, "打开备忘录"));
 
-        // Case 2: Already-completed direct turn returns cached output immediately on delegate_task.
-        tracker.direct_dispatch = Some(DirectCompanionDispatch {
-            synthetic_id: "direct-2".to_string(),
-            epoch: 0,
-            dispatched_at: std::time::Instant::now(),
-            completed_output: Some(exact_payload::object([
-                ("status", "completed".into()),
-                ("text", "Opened Chrome".into()),
-            ])),
-        });
-        let instant = tracker.try_adopt_direct_dispatch(&handle, "call-xyz", 0);
-        let output = instant
-            .expect("cached direct dispatch should be adopted")
-            .expect("completed direct dispatch should return immediate function output");
-        assert_eq!(output["item"]["call_id"], "call-xyz");
-        assert!(output["item"]["output"]
-            .as_str()
-            .unwrap()
-            .contains("Opened Chrome"));
+        // Zero phantom WebSocket events: observe/context ignore submissions not explicitly owned in calls.
+        let phantom_event = exact_payload::object([
+            (
+                "submissionId",
+                "realtime:req-hosted-safe:unclaimed-9".into(),
+            ),
+            (
+                "event",
+                exact_payload::object([("type", "turn.started".into())]),
+            ),
+        ]);
+        assert!(tracker.observe(&handle, &phantom_event).is_none());
+        assert!(tracker.context(&phantom_event).is_none());
     }
 }
