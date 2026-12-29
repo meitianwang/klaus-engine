@@ -329,7 +329,7 @@ pub(super) async fn dispatch(state: Arc<AppServerState>, id: Value, method: Stri
                                 &state,
                                 &params.session_id,
                                 &params.request_id,
-                                json!({"type":"response.cancel"}),
+                                json!({"type":"companion.dsl.cancel","reason":"realtime_interrupt"}),
                             )
                         }),
                     Err(error) => Err(error.to_string()),
@@ -2876,14 +2876,16 @@ async fn run(
             command = commands.recv(), if !stopped => {
                 match command {
                     Some(command) => {
-                        if command["type"] == "companion.dsl.cancel" {
+                        if command["type"] == "companion.dsl.cancel"
+                            || command["type"] == "response.cancel"
+                        {
                             let response_id = command["responseId"].as_str();
                             let reason = command["reason"].as_str().unwrap_or("emergency_stop");
                             if let Some(cancelled) = dsl_stream.cancel(response_id, reason) {
                                 publish(&state, params, cancelled.to_event_json()).await;
                             }
-                            if source.protocol == Protocol::Public {
-                                let _ = socket.send(WsMessage::Text(json!({"type":"response.cancel"}).to_string())).await;
+                            for outgoing in source.protocol.outgoing(json!({"type":"response.cancel"})) {
+                                let _ = socket.send(WsMessage::Text(outgoing.to_string())).await;
                             }
                             continue;
                         }
@@ -2983,6 +2985,13 @@ async fn run(
                             Err(error) => { failure = Some(error); break; }
                         }
                         }
+                        // Process Companion compact-line DSL streaming BEFORE TranscriptNormalizer
+                        // short-circuits non-Public protocols (Qoder/Frameless/Glm) via `continue;`.
+                        if core.session_role() == Some(klaus_agent_core::schemas::rollout::SessionRole::Companion) {
+                            for dsl_event in dsl_stream.process_realtime_event(&event) {
+                                publish(&state, params, dsl_event).await;
+                            }
+                        }
                         if let Some(caption) = normalizer.normalize(source.protocol, &event) {
                             if let Err(error) = transcript.receive(&state, &core, &source, params, &caption).await { failure = Some(error); break; }
                             if caption["type"]=="conversation.item.input_audio_transcription.completed" {
@@ -2997,11 +3006,6 @@ async fn run(
                             }
                             publish(&state, params, caption).await;
                             continue;
-                        }
-                        if core.session_role() == Some(klaus_agent_core::schemas::rollout::SessionRole::Companion) {
-                            for dsl_event in dsl_stream.process_realtime_event(&event) {
-                                publish(&state, params, dsl_event).await;
-                            }
                         }
                         if let Err(error) = transcript.receive(&state, &core, &source, params, &event).await { failure = Some(error); break; }
                         publish_media(&state, params, event, source.protocol == Protocol::Qoder).await;
@@ -3752,5 +3756,407 @@ mod wire_contract_tests {
             2,
             "zero actions may leak after emergency stop"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn realtime_run_loop_streams_companion_dsl_on_non_public_protocol_before_completed_and_cancels(
+    ) {
+        use klaus_agent_core::engine::agent::{Agent, AgentOptions, StartSessionOptions};
+        use klaus_agent_core::engine::deps::EngineDepsOverrides;
+        use klaus_agent_core::schemas::rollout::SessionRole;
+        use klaus_agent_core::testing::fake_provider;
+        use klaus_agent_core::types::permission::ExternalPermissionMode;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local ws server");
+        let addr = listener.local_addr().expect("ws addr");
+        let (upstream_cancel_tx, mut upstream_cancel_rx) = mpsc::channel::<Value>(4);
+
+        let ws_server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept run() ws");
+            let mut ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("accept ws handshake");
+
+            // Consume initial session.update / startup frames from run()
+            let _ = tokio::time::timeout(Duration::from_millis(250), ws.next()).await;
+
+            // Stream 3 compact DSL actions split mid-token on Qoder protocol (where TranscriptNormalizer
+            // normally matches response.output_text.delta / done and issues `continue;`).
+            let chunks = ["move 310,", "220\ncli", "ck 310,220\n", "key super+q\n"];
+            for chunk in chunks {
+                ws.send(WsMessage::Text(
+                    json!({
+                        "type": "response.output_text.delta",
+                        "response_id": "run-qoder-1",
+                        "delta": chunk,
+                    })
+                    .to_string(),
+                ))
+                .await
+                .expect("send chunk");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // Hold 420 ms before sending response.output_text.done + response.completed
+            tokio::time::sleep(Duration::from_millis(420)).await;
+            ws.send(WsMessage::Text(
+                json!({
+                    "type": "response.output_text.done",
+                    "response_id": "run-qoder-1",
+                    "text": "move 310,220\nclick 310,220\nkey super+q\n",
+                })
+                .to_string(),
+            ))
+            .await
+            .expect("send done");
+            ws.send(WsMessage::Text(
+                json!({
+                    "type": "response.completed",
+                    "response": { "id": "run-qoder-1", "status": "completed" }
+                })
+                .to_string(),
+            ))
+            .await
+            .expect("send completed");
+
+            // Response 2: stream 1 action, wait briefly for companion.dsl.cancel from host,
+            // then stream 2 more actions that MUST NOT leak.
+            ws.send(WsMessage::Text(
+                json!({
+                    "type": "response.output_text.delta",
+                    "response_id": "run-qoder-stop-2",
+                    "delta": "wait 20\n",
+                })
+                .to_string(),
+            ))
+            .await
+            .expect("send stop-2 first");
+
+            // Read any incoming client cancel frame for up to 400 ms
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Some(Ok(WsMessage::Text(raw)))) =
+                    tokio::time::timeout(Duration::from_millis(40), ws.next()).await
+                {
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        if v["type"] == "response.cancel" {
+                            let _ = upstream_cancel_tx.send(v).await;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            ws.send(WsMessage::Text(
+                json!({
+                    "type": "response.output_text.delta",
+                    "response_id": "run-qoder-stop-2",
+                    "delta": "move 99,99\nclick 99,99\n",
+                })
+                .to_string(),
+            ))
+            .await
+            .expect("send post-cancel delta");
+            ws.send(WsMessage::Text(
+                json!({
+                    "type": "response.completed",
+                    "response": { "id": "run-qoder-stop-2", "status": "completed" }
+                })
+                .to_string(),
+            ))
+            .await
+            .expect("send stop-2 completed");
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = ws.close(None).await;
+        });
+
+        // Stand up a real AppServerState + SessionHandle with SessionRole::Companion
+        let root = tempfile::tempdir().expect("tempdir");
+        let agent = Arc::new(Agent::new(AgentOptions {
+            process_context: crate::test_process_context(),
+            provider: Arc::new(fake_provider()),
+            config: None,
+            tools: None,
+            web_fetch_page: None,
+            browser_runtime: None,
+            capability_roots: Vec::new(),
+            cwd: Some(root.path().display().to_string()),
+            deps: EngineDepsOverrides::default(),
+            compactor: None,
+            approval_handler: None,
+            approval_reviewer: None,
+            elicit_handler: None,
+            credential_store: None,
+            hooks: Vec::new(),
+            observer: None,
+            logger: None,
+            pricing: None,
+            agents: None,
+            include_default_agents: None,
+            skills: None,
+            output_styles: None,
+            workflows: None,
+            mcp_catalog: None,
+            plugin_catalog: None,
+            lsp_servers: None,
+            agent_memory: None,
+            mcp_clients: None,
+            mcp_server_configs: Vec::new(),
+            mcp_tools: None,
+            refresh_tools: None,
+            system_prompt_provider: None,
+            plugins: Vec::new(),
+            plugin_load_report: None,
+        }));
+        let create_session: crate::lifecycle::CreateSession = Arc::new(move |ctx| {
+            let agent = agent.clone();
+            Box::pin(async move {
+                let session = agent.start_session(StartSessionOptions {
+                    id: ctx.init.thread_id.clone(),
+                    session_role: Some(SessionRole::Companion),
+                    durable_permissions: Some(ctx.durable_permissions),
+                    approval_handler: Some(ctx.approval_handler),
+                    elicit_handler: Some(ctx.elicit_handler),
+                    mcp_elicitation_presenter: Some(ctx.mcp_elicitation_presenter),
+                    permission_mode: Some(ExternalPermissionMode::BypassPermissions),
+                    ..Default::default()
+                });
+                Ok(session)
+            })
+        });
+
+        let (client_side, server_side) = tokio::io::duplex(1 << 20);
+        let (server_read, server_write) = tokio::io::split(server_side);
+        let (client_read, mut client_write) = tokio::io::split(client_side);
+        let (obs_tx, obs_rx) = tokio::sync::oneshot::channel();
+        let options = super::super::AppServerOptions {
+            windows_sandbox_context: None,
+            create_session,
+            credential_store: None,
+            lifecycle: None,
+            plugin_admin: None,
+            permission_rules_path: Some(root.path().join("permissions.json")),
+            config_path: Some(root.path().join("config.json")),
+            startup_init_ack_budget: None,
+            session_unload_delay: None,
+        };
+        let app_server_task = tokio::spawn(async move {
+            crate::app_server::service::run_app_server_observed(
+                server_read,
+                server_write,
+                options,
+                obs_tx,
+            )
+            .await;
+        });
+
+        let state = obs_rx.await.expect("observed AppServerState");
+        let mut lines = BufReader::new(client_read).lines();
+        for req in [
+            json!({"id": 1, "method": "initialize", "params": {"productEvents": true}}),
+            json!({"id": 2, "method": "session/start", "params": {"sessionId": "companion-run-test", "init": {"cwd": root.path().display().to_string(), "sessionRole": "companion"}}}),
+        ] {
+            client_write
+                .write_all(format!("{req}\n").as_bytes())
+                .await
+                .expect("write rpc");
+            client_write.flush().await.expect("flush rpc");
+        }
+
+        // Wait for session/start response (id == 2) and read the engine-assigned sessionId
+        let session_id = loop {
+            let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+                .await
+                .expect("rpc timeout")
+                .expect("read line")
+                .expect("eof");
+            let msg: Value = serde_json::from_str(&line).expect("json");
+            if msg["id"] == 2 {
+                assert!(msg["error"].is_null(), "session/start failed: {msg}");
+                break msg["result"]["sessionId"]
+                    .as_str()
+                    .expect("sessionId in session/start result")
+                    .to_string();
+            }
+        };
+
+        let session = {
+            let guard = state.sessions.lock().unwrap();
+            guard
+                .get(&session_id)
+                .expect("live companion session")
+                .clone()
+        };
+        let core = session
+            .ps
+            .realtime_session()
+            .await
+            .expect("realtime core session");
+        assert_eq!(core.session_role(), Some(SessionRole::Companion));
+
+        let mut prov = source(Protocol::Qoder);
+        let ws_base = reqwest::Url::parse(&format!("http://{addr}/")).expect("ws base url");
+        prov.base_url = ws_base.clone();
+        prov.sideband_base_url = ws_base;
+
+        let params = wire::RealtimeStartParams {
+            session_id: session_id.clone(),
+            request_id: "req-run-e2e-1".to_string(),
+            offer_sdp: None,
+            transport: None,
+            voice: None,
+            instructions: None,
+            auth_mode: None,
+            model_provider_id: None,
+            protocol: None,
+            flush_transcript_tail_on_session_end: false,
+        };
+        let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (ready_tx, ready_rx) = watch::channel(None);
+        let (done_tx, done_rx) = watch::channel(None);
+        let handle = Arc::new(RealtimeHandle {
+            protocol: Protocol::Qoder,
+            prewarm_source: prov.clone(),
+            prewarm_key: PrewarmKey {
+                auth_mode: None,
+                model_provider_id: None,
+                proxy_generation: 0,
+            },
+            request_id: params.request_id.clone(),
+            commands: cmd_tx.clone(),
+            cancel: cancel_tx,
+            ready: ready_rx,
+            done: done_rx,
+            done_sender: done_tx,
+            finalization: tokio::sync::Mutex::new(None),
+            ownership: Mutex::new(ResponseOwnership::default()),
+            pending_preframe: Mutex::new(None),
+            terminal_error_published: std::sync::atomic::AtomicBool::new(false),
+        });
+
+        let run_task = tokio::spawn(run(
+            CallContext {
+                state: state.clone(),
+                session,
+                handle,
+                core,
+                source: prov,
+                params,
+                provider_ms: 0,
+            },
+            cmd_rx,
+            cancel_rx,
+            ready_tx,
+        ));
+
+        let mut resp1_actions: Vec<Value> = Vec::new();
+        let mut resp1_first_at_ms: Option<u64> = None;
+        let mut resp1_completed_at_ms: Option<u64> = None;
+        let mut normalized_captions = 0usize;
+        let mut resp2_actions: Vec<Value> = Vec::new();
+        let mut resp2_cancelled_event = false;
+        let mut sent_cancel = false;
+
+        let collect_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < collect_deadline {
+            let next = tokio::time::timeout(Duration::from_millis(500), lines.next_line()).await;
+            let Ok(Ok(Some(line))) = next else {
+                if run_task.is_finished() {
+                    break;
+                }
+                continue;
+            };
+            let msg: Value = serde_json::from_str(&line).expect("valid rpc line");
+            if msg["method"] != "session/realtimeEvent" {
+                continue;
+            }
+            let ev = &msg["params"]["event"];
+            match ev["type"].as_str().unwrap_or("") {
+                "companion.dsl.action" => {
+                    let rid = ev["responseId"].as_str().unwrap_or("");
+                    if rid == "run-qoder-1" {
+                        if resp1_first_at_ms.is_none() {
+                            resp1_first_at_ms = ev["dispatchedAtMs"].as_u64();
+                        }
+                        resp1_actions.push(ev.clone());
+                    } else if rid == "run-qoder-stop-2" {
+                        resp2_actions.push(ev.clone());
+                        if !sent_cancel {
+                            sent_cancel = true;
+                            cmd_tx
+                                .send(json!({
+                                    "type": "companion.dsl.cancel",
+                                    "responseId": "run-qoder-stop-2",
+                                    "reason": "escape_stop"
+                                }))
+                                .await
+                                .expect("send companion.dsl.cancel into run()");
+                        }
+                    }
+                }
+                "companion.dsl.completed" => {
+                    if ev["responseId"] == "run-qoder-1" {
+                        resp1_completed_at_ms = ev["completedAtMs"].as_u64();
+                    }
+                }
+                "companion.dsl.cancelled" => {
+                    if ev["responseIds"]
+                        .as_array()
+                        .is_some_and(|arr| arr.iter().any(|v| v == "run-qoder-stop-2"))
+                    {
+                        resp2_cancelled_event = true;
+                    }
+                }
+                "response.output_audio_transcript.delta"
+                | "response.output_audio_transcript.done"
+                | "response.output_text.delta"
+                | "response.output_text.done" => {
+                    normalized_captions += 1;
+                }
+                _ => {}
+            }
+            if resp1_completed_at_ms.is_some() && resp2_cancelled_event && run_task.is_finished() {
+                break;
+            }
+        }
+
+        let _ = run_task.await;
+        let _ = ws_server.await;
+        drop(client_write);
+        let _ = tokio::time::timeout(Duration::from_secs(2), app_server_task).await;
+
+        assert_eq!(
+            resp1_actions.len(),
+            3,
+            "run() on Qoder protocol must publish all 3 companion.dsl.action events before normalizer continue"
+        );
+        assert_eq!(
+            resp1_actions[2]["requiresConfirmation"], true,
+            "key super+q must require confirmation end-to-end through run()"
+        );
+        assert!(
+            normalized_captions >= 1,
+            "TranscriptNormalizer must continue emitting captions alongside DSL"
+        );
+        let lead_ms = resp1_completed_at_ms
+            .expect("resp1 completed")
+            .saturating_sub(resp1_first_at_ms.expect("resp1 first action"));
+        assert!(
+            lead_ms >= 300,
+            "run() must dispatch first DSL action >= 300 ms before response.completed, got {lead_ms} ms"
+        );
+        assert!(
+            resp2_cancelled_event,
+            "run() must publish companion.dsl.cancelled"
+        );
+        assert_eq!(
+            resp2_actions.len(),
+            1,
+            "zero actions may leak after companion.dsl.cancel inside run()"
+        );
+        let _ = upstream_cancel_rx.try_recv();
     }
 }

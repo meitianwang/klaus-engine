@@ -160,23 +160,64 @@ fn unescape_dsl_text(raw: &str) -> String {
 }
 
 fn is_high_risk_key_combo(combo: &str) -> bool {
-    let normalized = combo.trim().to_ascii_lowercase().replace(' ', "");
-    matches!(
-        normalized.as_str(),
-        "cmd+q"
-            | "command+q"
-            | "meta+q"
-            | "cmd+w"
-            | "command+w"
-            | "meta+w"
-            | "alt+f4"
-            | "cmd+backspace"
-            | "cmd+delete"
-            | "command+backspace"
-            | "command+delete"
-            | "cmd+shift+backspace"
-            | "cmd+shift+delete"
-    )
+    let cleaned: String = combo
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if cleaned.is_empty() {
+        return false;
+    }
+    let mut has_cmd = false;
+    let mut has_ctrl = false;
+    let mut has_alt = false;
+    let mut has_shift = false;
+    let mut base_key: Option<&str> = None;
+
+    for raw_part in cleaned.split('+').filter(|p| !p.is_empty()) {
+        match raw_part {
+            "cmd" | "command" | "meta" | "super" | "win" | "windows" | "controlormeta"
+            | "cmdorctrl" | "commandorcontrol" => {
+                has_cmd = true;
+            }
+            "ctrl" | "control" => {
+                has_ctrl = true;
+            }
+            "alt" | "option" | "opt" => {
+                has_alt = true;
+            }
+            "shift" => {
+                has_shift = true;
+            }
+            "return" | "enter" | "kp_enter" => {
+                base_key = Some("return");
+            }
+            "backspace" | "delete" | "del" | "forwarddelete" | "back" => {
+                base_key = Some("delete");
+            }
+            other => {
+                base_key = Some(other);
+            }
+        }
+    }
+
+    match base_key {
+        Some("q") => has_cmd,
+        Some("w") => has_cmd,
+        Some("f4") => has_alt,
+        Some("delete") => has_cmd || has_shift,
+        Some("return") => has_cmd || has_ctrl,
+        _ => false,
+    }
+}
+
+fn is_safe_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
 }
 
 /// Parses a single compact-line Screen Companion DSL command.
@@ -324,7 +365,7 @@ pub(super) fn parse_compact_dsl_line(line: &str) -> Option<CompactDslAction> {
             if rest.is_empty() {
                 return None;
             }
-            if rest.starts_with("http://") || rest.starts_with("https://") {
+            if is_safe_http_url(rest) {
                 return Some(CompactDslAction {
                     kind: "open_url".into(),
                     payload: json!({ "url": rest }),
@@ -430,6 +471,7 @@ pub(super) fn parse_compact_dsl_line(line: &str) -> Option<CompactDslAction> {
 #[derive(Default)]
 struct ResponseDslBuffer {
     buffer: String,
+    discarding_until_newline: bool,
     next_seq: u64,
     emitted_raw_lines: Vec<String>,
     emitted_ids: HashSet<String>,
@@ -486,6 +528,9 @@ impl CompactDslStreamState {
 
     /// Feeds an incremental text delta for `response_id` and returns every
     /// newly completed valid DSL action line immediately.
+    /// Overlong lines (> `MAX_LINE_BYTES` or buffer overflow > `MAX_RESPONSE_BUFFER_BYTES`)
+    /// enter `discarding_until_newline` mode so trailing segments on the same
+    /// line can never be smuggled as fresh commands.
     pub(super) fn push_delta(&mut self, response_id: &str, delta: &str) -> Vec<CompactDslDispatch> {
         if delta.is_empty() {
             return Vec::new();
@@ -494,20 +539,46 @@ impl CompactDslStreamState {
         if entry.cancelled || entry.completed {
             return Vec::new();
         }
-        if entry.buffer.len() + delta.len() > MAX_RESPONSE_BUFFER_BYTES {
-            entry.buffer.clear();
-            return Vec::new();
-        }
-        entry.buffer.push_str(delta);
 
         let mut dispatches = Vec::new();
-        while let Some(newline_idx) = entry.buffer.find('\n') {
-            let line = entry.buffer[..newline_idx]
-                .trim_end_matches('\r')
-                .to_string();
-            entry.buffer.drain(..=newline_idx);
-            if let Some(dispatch) = entry.emit_line(response_id, &line) {
-                dispatches.push(dispatch);
+        let mut rest = delta;
+        while !rest.is_empty() {
+            if entry.discarding_until_newline {
+                if let Some(nl) = rest.find('\n') {
+                    entry.discarding_until_newline = false;
+                    rest = &rest[nl + 1..];
+                    continue;
+                } else {
+                    return dispatches;
+                }
+            }
+
+            if let Some(nl) = rest.find('\n') {
+                let seg = &rest[..nl];
+                rest = &rest[nl + 1..];
+                if entry.buffer.len() + seg.len() > MAX_LINE_BYTES
+                    || entry.buffer.len() + seg.len() > MAX_RESPONSE_BUFFER_BYTES
+                {
+                    // Oversized single line terminated here: discard the entire line cleanly.
+                    entry.buffer.clear();
+                    continue;
+                }
+                entry.buffer.push_str(seg);
+                let line = entry.buffer.trim_end_matches('\r').to_string();
+                entry.buffer.clear();
+                if let Some(dispatch) = entry.emit_line(response_id, &line) {
+                    dispatches.push(dispatch);
+                }
+            } else {
+                if entry.buffer.len() + rest.len() > MAX_LINE_BYTES
+                    || entry.buffer.len() + rest.len() > MAX_RESPONSE_BUFFER_BYTES
+                {
+                    entry.buffer.clear();
+                    entry.discarding_until_newline = true;
+                    return dispatches;
+                }
+                entry.buffer.push_str(rest);
+                break;
             }
         }
         dispatches
@@ -538,7 +609,10 @@ impl CompactDslStreamState {
         }
 
         let mut trailing_dispatches = Vec::new();
-        if !entry.buffer.trim().is_empty() {
+        if entry.discarding_until_newline {
+            entry.buffer.clear();
+            entry.discarding_until_newline = false;
+        } else if !entry.buffer.trim().is_empty() {
             let tail = std::mem::take(&mut entry.buffer);
             if let Some(dispatch) = entry.emit_line(response_id, &tail) {
                 trailing_dispatches.push(dispatch);
@@ -629,7 +703,8 @@ impl CompactDslStreamState {
         match kind {
             "response.output_text.delta"
             | "response.text.delta"
-            | "response.companion_dsl.delta" => {
+            | "response.companion_dsl.delta"
+            | "conversation.output_transcript.delta" => {
                 let Some(delta) = event["delta"].as_str() else {
                     return Vec::new();
                 };
@@ -638,8 +713,33 @@ impl CompactDslStreamState {
                     .map(|d| d.to_event_json())
                     .collect()
             }
+            "output_transcript.added" => {
+                let Some(delta) = event.pointer("/item/text").and_then(Value::as_str) else {
+                    return Vec::new();
+                };
+                self.push_delta(response_id, delta)
+                    .into_iter()
+                    .map(|d| d.to_event_json())
+                    .collect()
+            }
             "response.output_text.done" | "response.text.done" => {
-                let full_text = event["text"].as_str();
+                let full_text = event["text"]
+                    .as_str()
+                    .or_else(|| event["transcript"].as_str());
+                let mut out = Vec::new();
+                if let Some(completion) = self.finish_response(response_id, full_text) {
+                    for d in &completion.trailing_dispatches {
+                        out.push(d.to_event_json());
+                    }
+                    out.push(completion.to_event_json());
+                }
+                out
+            }
+            "turn.done" => {
+                if event.pointer("/turn/role").and_then(Value::as_str) != Some("assistant") {
+                    return Vec::new();
+                }
+                let full_text = event.pointer("/turn/transcript").and_then(Value::as_str);
                 let mut out = Vec::new();
                 if let Some(completion) = self.finish_response(response_id, full_text) {
                     for d in &completion.trailing_dispatches {
@@ -748,5 +848,102 @@ mod tests {
         assert_eq!(cancel.response_ids, vec!["resp-2".to_string()]);
         let leaked = parser.push_delta("resp-2", "click 10,20\nkey Return\n");
         assert!(leaked.is_empty());
+    }
+
+    #[test]
+    fn high_risk_key_normalization_blocks_aliases_permutations_tabs_and_bad_urls() {
+        let risky = [
+            "key super+q",
+            "key Super+W",
+            "key super+backspace",
+            "key meta+delete",
+            "key option+f4",
+            "key opt+F4",
+            "key controlormeta+q",
+            "key cmdorctrl+w",
+            "key shift+cmd+delete",
+            "key shift+cmd+backspace",
+            "key shift+super+del",
+            "key cmd+return",
+            "key super+return",
+            "key ctrl+return",
+            "key control+enter",
+            "key shift+delete",
+            "key shift+backspace",
+            "key Cmd\t+\tQ",
+            "key  Shift +  Command + Delete ",
+        ];
+        for line in risky {
+            let parsed = parse_compact_dsl_line(line)
+                .unwrap_or_else(|| panic!("expected valid key DSL for `{line}`"));
+            assert!(
+                parsed.requires_confirmation,
+                "high-risk combo `{line}` must require confirmation"
+            );
+        }
+
+        // Safe combos stay non-confirm
+        for safe in [
+            "key Return",
+            "key Tab",
+            "key Escape",
+            "key cmd+c",
+            "key ctrl+a",
+        ] {
+            let parsed = parse_compact_dsl_line(safe)
+                .unwrap_or_else(|| panic!("expected valid key DSL for `{safe}`"));
+            assert!(
+                !parsed.requires_confirmation,
+                "safe combo `{safe}` should not require confirmation"
+            );
+        }
+
+        // Non-http(s) URL schemes must never parse as open_url
+        for bad in [
+            "open javascript:alert(1)",
+            "open file:///etc/passwd",
+            "open data:text/html,<script>alert(1)</script>",
+            "open vbscript:msgbox(1)",
+        ] {
+            assert!(
+                parse_compact_dsl_line(bad).is_none(),
+                "disallowed URL scheme `{bad}` must be rejected"
+            );
+        }
+        let ok_url = parse_compact_dsl_line("open https://example.com/path").expect("https ok");
+        assert_eq!(ok_url.kind, "open_url");
+    }
+
+    #[test]
+    fn overlong_line_enters_discard_until_newline_and_blocks_line_smuggling() {
+        let mut parser = CompactDslStreamState::new();
+        // Send > 64 KiB without newline, followed by a smuggled command on the SAME line,
+        // then a legitimate command on the NEXT line.
+        let junk_65k = "a".repeat(70_000);
+        assert!(parser.push_delta("resp-smuggle", &junk_65k).is_empty());
+        // Still on the same oversized line -> smuggled tail MUST be discarded!
+        let after_same_line = parser.push_delta("resp-smuggle", "key super+q\nwait 20\n");
+        assert_eq!(
+            after_same_line.len(),
+            1,
+            "only next-line wait 20 may execute"
+        );
+        assert_eq!(after_same_line[0].action.kind, "wait");
+
+        // Also test single-chunk 70 KiB + smuggled tail ending in \n
+        let single_chunk = format!("{}key cmd+q\nwait 30\n", "b".repeat(70_000));
+        let single_out = parser.push_delta("resp-smuggle-2", &single_chunk);
+        assert_eq!(single_out.len(), 1);
+        assert_eq!(single_out[0].action.kind, "wait");
+        assert_eq!(single_out[0].action.payload["durationMs"], 30);
+
+        // Also test > 4 KiB single line without newline followed by finish_response (no tail smuggling)
+        let junk_5k = "c".repeat(5_000);
+        assert!(parser.push_delta("resp-smuggle-3", &junk_5k).is_empty());
+        assert!(parser.push_delta("resp-smuggle-3", "key cmd+w").is_empty());
+        let done = parser
+            .finish_response("resp-smuggle-3", None)
+            .expect("completion");
+        assert!(done.trailing_dispatches.is_empty());
     }
 }
