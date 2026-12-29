@@ -159,6 +159,13 @@ fn unescape_dsl_text(raw: &str) -> String {
     out
 }
 
+fn strip_single_side_suffix(token: &str) -> &str {
+    token
+        .strip_suffix("_l")
+        .or_else(|| token.strip_suffix("_r"))
+        .unwrap_or(token)
+}
+
 fn is_high_risk_key_combo(combo: &str) -> bool {
     let cleaned: String = combo
         .chars()
@@ -168,14 +175,24 @@ fn is_high_risk_key_combo(combo: &str) -> bool {
     if cleaned.is_empty() {
         return false;
     }
+    let raw_parts: Vec<&str> = cleaned.split('+').collect();
+    if raw_parts.len() >= 2 && raw_parts.iter().any(|p| p.is_empty()) {
+        // Malformed chord such as `cmd+` or `+q`: fail closed.
+        return true;
+    }
+
     let mut has_cmd = false;
     let mut has_ctrl = false;
     let mut has_alt = false;
     let mut has_shift = false;
+    let mut non_modifier_count: usize = 0;
     let mut base_key: Option<&str> = None;
 
-    for raw_part in cleaned.split('+').filter(|p| !p.is_empty()) {
-        match raw_part {
+    for raw_part in raw_parts.into_iter().filter(|p| !p.is_empty()) {
+        // Strip at most ONE trailing `_l` or `_r` (never global replace) so
+        // malformed tokens like `cmd_l_r` or `c_lmd` are never coerced into `cmd`.
+        let stripped = strip_single_side_suffix(raw_part);
+        match stripped {
             "cmd" | "command" | "meta" | "super" | "win" | "windows" | "controlormeta"
             | "cmdorctrl" | "commandorcontrol" => {
                 has_cmd = true;
@@ -190,15 +207,24 @@ fn is_high_risk_key_combo(combo: &str) -> bool {
                 has_shift = true;
             }
             "return" | "enter" | "kp_enter" => {
+                non_modifier_count += 1;
                 base_key = Some("return");
             }
             "backspace" | "delete" | "del" | "forwarddelete" | "back" => {
+                non_modifier_count += 1;
                 base_key = Some("delete");
             }
             other => {
+                non_modifier_count += 1;
                 base_key = Some(other);
             }
         }
+    }
+
+    // Any multi-part chord containing unknown/malformed modifier tokens
+    // (more than one non-modifier token, e.g. `cmd_l_r+q` or `c_lmd+q`) fails closed.
+    if non_modifier_count > 1 {
+        return true;
     }
 
     match base_key {
@@ -213,11 +239,34 @@ fn is_high_risk_key_combo(combo: &str) -> bool {
 
 fn is_safe_http_url(url: &str) -> bool {
     let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if trimmed.is_empty()
+        || trimmed.len() > 2048
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://")
+    let rest = if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    let authority = rest.split(&['/', '?', '#'][..]).next().unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        bracketed.split_once(']').map(|(h, _)| h).unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    !host.is_empty() && host != "." && host != ".."
 }
 
 /// Parses a single compact-line Screen Companion DSL command.
@@ -872,6 +921,21 @@ mod tests {
             "key shift+backspace",
             "key Cmd\t+\tQ",
             "key  Shift +  Command + Delete ",
+            // Single trailing _l/_r modifier suffixes
+            "key cmd_l+q",
+            "key cmd_r+q",
+            "key super_l+q",
+            "key super_r+w",
+            "key option_l+f4",
+            "key shift_l+delete",
+            "key ctrl_r+return",
+            // Malformed multi-suffix / obfuscated modifier tokens fail closed
+            "key cmd_l_r+q",
+            "key super_l_r+w",
+            "key option_l_r+f4",
+            "key shift_l_r+delete",
+            "key ctrl_l_r+return",
+            "key c_lmd+q",
         ];
         for line in risky {
             let parsed = parse_compact_dsl_line(line)
@@ -888,6 +952,8 @@ mod tests {
             "key Tab",
             "key Escape",
             "key cmd+c",
+            "key cmd_l+v",
+            "key alt_r+left",
             "key ctrl+a",
         ] {
             let parsed = parse_compact_dsl_line(safe)
@@ -898,12 +964,16 @@ mod tests {
             );
         }
 
-        // Non-http(s) URL schemes must never parse as open_url
+        // Non-http(s) URL schemes and empty-host URLs must never parse as open_url
         for bad in [
             "open javascript:alert(1)",
             "open file:///etc/passwd",
             "open data:text/html,<script>alert(1)</script>",
             "open vbscript:msgbox(1)",
+            "open https://",
+            "open https:///path",
+            "open http://?q=1",
+            "open https://:443",
         ] {
             assert!(
                 parse_compact_dsl_line(bad).is_none(),
