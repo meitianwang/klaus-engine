@@ -6391,7 +6391,11 @@ async fn establish_stream(
                     for (k, v) in &headers {
                         builder = builder.header(k.as_str(), v.as_str());
                     }
-                } else if let Some(key) = &api_key {
+                } else if let Some(key) = api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
                     builder = builder.bearer_auth(key);
                 }
                 let encoded = encode_openai_request_body(&body.lock_recover());
@@ -6871,7 +6875,12 @@ impl OpenAIProvider {
             opts.http_client.is_some() && opts.classifier_http_client_factory.is_none();
         let explicit_client = opts.http_client;
         let transport_route = opts.transport_route;
-        let api_key = opts.api_key.clone();
+        let api_key = opts
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
         let api = opts.api.unwrap_or_default();
         let retry = opts.retry.unwrap_or_default();
         let info = ProviderInfo {
@@ -8381,6 +8390,54 @@ mod tests {
             socket.write_all(response.as_bytes()).await.unwrap();
         }
         captured
+    }
+
+    #[tokio::test]
+    async fn keyless_or_blank_api_key_omits_authorization_header() {
+        let sse_body = concat!(
+            "data: {\"model\":\"qwen4\",\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"model\":\"qwen4\",\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        for candidate in [None, Some(String::new()), Some("   \t  ".to_string())] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let captured = capture_http_request(&mut socket).await;
+                let response = http_response("200 OK", "text/event-stream", sse_body);
+                socket.write_all(response.as_bytes()).await.unwrap();
+                captured
+            });
+            let provider = OpenAIProvider::new(OpenAIProviderOptions {
+                api_key: candidate.clone(),
+                base_url: Some(format!("http://{address}/v1")),
+                default_model: Some("qwen4".to_string()),
+                api: Some(OpenAiApi::Chat),
+                ..Default::default()
+            });
+
+            let events = provider
+                .stream(base_req(), AbortSignal::new())
+                .collect::<Vec<_>>()
+                .await;
+            let (headers, _) = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+                .await
+                .expect("loopback fixture received request")
+                .unwrap();
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, ModelStreamEvent::Error { .. })),
+                "keyless local request failed for {candidate:?}: {events:?}"
+            );
+            assert!(
+                !headers
+                    .lines()
+                    .any(|line| line.to_ascii_lowercase().starts_with("authorization:")),
+                "blank or absent api_key must never send Authorization header, got:\n{headers}"
+            );
+        }
     }
 
     #[tokio::test]

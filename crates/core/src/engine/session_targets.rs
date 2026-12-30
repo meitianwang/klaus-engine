@@ -199,6 +199,39 @@ impl InferenceBundle {
         Ok(self.bundle_for_target(snapshot, None))
     }
 
+    /// True when a background auxiliary feature would hit the same local/private
+    /// endpoint as the main conversation, risking KV-cache eviction or single-slot
+    /// contention. Returns `false` when the main model is remote or when the slot
+    /// has a dedicated ready target on a different endpoint.
+    pub(crate) fn feature_shares_local_main_endpoint(&self, slot: FeatureSlot) -> bool {
+        let Some(main_url) = self
+            .provider
+            .info()
+            .base_url
+            .as_ref()
+            .and_then(|value| value.try_to_utf8().ok())
+        else {
+            return false;
+        };
+        if !crate::provider::proxy_routing::is_local_or_private_endpoint_url(Some(&main_url)) {
+            return false;
+        }
+        let Some(InferenceTargetState::Ready(target)) = self.feature_targets.get(slot) else {
+            return true;
+        };
+        let Some(feature_url) = target
+            .provider
+            .info()
+            .base_url
+            .as_ref()
+            .and_then(|value| value.try_to_utf8().ok())
+        else {
+            return false;
+        };
+        normalized_endpoint_origin_and_path(&main_url)
+            == normalized_endpoint_origin_and_path(&feature_url)
+    }
+
     pub(super) fn snapshot_for_target(
         &self,
         selection: Option<&RuntimeString>,
@@ -331,6 +364,18 @@ pub(super) fn prepare_feature_requirements_sync(
         }
     }
     Ok(())
+}
+
+fn normalized_endpoint_origin_and_path(raw: &str) -> Option<(String, String, Option<u16>, String)> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let path = parsed.path().trim_end_matches('/').to_string();
+    Some((
+        parsed.scheme().to_ascii_lowercase(),
+        host,
+        parsed.port_or_known_default(),
+        path,
+    ))
 }
 
 /// Degrade a ready slot whose asynchronous preparation failed.

@@ -5008,6 +5008,7 @@ async fn run_turn_loop_guard(
         return false;
     }
     if let Some(ld) = loop_detector.as_mut() {
+        ld.observe_tool_results(tool_results);
         let loop_res = ld.result();
         if loop_res.count > 1 {
             for r in tool_results {
@@ -5045,7 +5046,7 @@ async fn run_turn_loop_guard(
                     .detail
                     .clone()
                     .unwrap_or_else(|| "repetitive actions".into()),
-                "). Stop and take a step back — confirm you are making real forward progress toward the user's goal. If not, change your approach rather than repeating the same text."
+                "). Stop and take a step back — confirm you are making real forward progress toward the user's goal. If not, change your approach rather than repeating the same output or tool call."
                     .into(),
             ]));
             notify(

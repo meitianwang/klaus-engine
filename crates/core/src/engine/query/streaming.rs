@@ -1306,7 +1306,10 @@ async fn stream_and_dispatch_inner(
                     }
                     if !prediction_query && !shared.params.signal.is_cancelled() {
                         if let Some(ld) = loop_detector.as_deref_mut() {
-                            ld.observe_tool_call();
+                            ld.observe_tool_call_with_args(
+                                &call.internal_name,
+                                &call.initial_internal_input,
+                            );
                         }
                         if let Some(tool) = tool {
                             if !blocked_by_prior_barrier
@@ -1610,7 +1613,10 @@ async fn stream_and_dispatch_inner(
                         }
                         if !shared.params.signal.is_cancelled() {
                             if let Some(detector) = loop_detector.as_deref_mut() {
-                                detector.observe_tool_call();
+                                detector.observe_tool_call_with_args(
+                                    &call.internal_name,
+                                    &call.initial_internal_input,
+                                );
                             }
                         }
                         if let Some(payload) = server_search_outputs.remove(&id) {

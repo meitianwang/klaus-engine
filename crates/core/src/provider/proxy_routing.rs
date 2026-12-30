@@ -410,6 +410,46 @@ fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
     }
 }
 
+fn is_strict_local_or_private_ipv4(v4: Ipv4Addr) -> bool {
+    v4.is_unspecified() || v4.is_loopback() || v4.is_private() || v4.is_link_local()
+}
+
+fn is_strict_local_or_private_ipv6(v6: Ipv6Addr) -> bool {
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || ((v6.segments()[0] & 0xfe00) == 0xfc00)
+        || ((v6.segments()[0] & 0xffc0) == 0xfe80)
+        || v6
+            .to_ipv4_mapped()
+            .is_some_and(is_strict_local_or_private_ipv4)
+}
+
+/// Strict local/loopback/RFC1918/link-local endpoint check used for security-sensitive
+/// policies (keyless local custom endpoints and single-slot local KV-cache protection).
+pub fn is_local_or_private_endpoint_url(base_url: Option<&str>) -> bool {
+    let Some(raw) = base_url.map(str::trim).filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Domain(domain)) => {
+            let normalized = domain.trim_end_matches('.').to_ascii_lowercase();
+            normalized == "localhost"
+                || normalized.ends_with(".localhost")
+                || normalized == "localhost.localdomain"
+                || normalized.ends_with(".local")
+        }
+        Some(url::Host::Ipv4(v4)) => is_strict_local_or_private_ipv4(v4),
+        Some(url::Host::Ipv6(v6)) => is_strict_local_or_private_ipv6(v6),
+        None => false,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum BypassRule {
     All,

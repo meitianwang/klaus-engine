@@ -263,6 +263,120 @@ async fn ready_title_feature_target_rides_own_model_and_readback_reports_slots()
 }
 
 #[tokio::test]
+async fn local_main_endpoint_skips_unconfigured_background_features_until_dedicated_target_is_set()
+{
+    let process = RuntimeProcessContext::initialize(
+        super::r7c876d49_spec_restores_latest_permission_policy::process_supervisor(),
+    )
+    .unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "klaus-feature-model-targets-local-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let main_local = Arc::new(RecordingProvider {
+        info: ProviderInfo {
+            name: "openai".into(),
+            default_model: "qwen4:35b-a3b".into(),
+            base_url: Some("http://127.0.0.1:11434/v1".into()),
+            env_key: None,
+        },
+        requests: Mutex::new(Vec::new()),
+    });
+    let dedicated_aux = RecordingProvider::new("openai", "aux-remote-model");
+    let mut opts = agent_options(
+        process.clone(),
+        main_local.clone(),
+        dir.to_string_lossy().into_owned(),
+    );
+    opts.config = Some(serde_json::json!({
+        "model": "qwen4:35b-a3b",
+        "autoMemory": true,
+        "autoDream": true
+    }));
+    let agent = Agent::new(opts);
+    let session = agent.start_session(StartSessionOptions {
+        user_config_dir: Some(dir.to_string_lossy().into_owned().into()),
+        ..Default::default()
+    });
+    // Seed a completed turn so prediction has a valid source turn id.
+    let outcome = session
+        .run(
+            klaus_agent_core::engine::session::Input::Text("hello local".into()),
+            Default::default(),
+        )
+        .await;
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    let calls_after_main_turn = main_local.requests.lock().unwrap().len();
+    assert_eq!(
+        calls_after_main_turn, 1,
+        "auto-memory and auto-dream background tasks must not fire against an unconfigured local main endpoint"
+    );
+    let source_turn_id = session
+        .prediction_context()
+        .await
+        .unwrap()
+        .turn_id
+        .expect("completed turn id")
+        .try_to_utf8()
+        .unwrap();
+
+    // Prediction skips hitting the local main endpoint when no dedicated prediction target is set.
+    let suppressed = session
+        .predict_message_with_signal(
+            "Suggest next".into(),
+            source_turn_id.clone(),
+            None,
+            AbortSignal::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(suppressed, None);
+    assert_eq!(
+        main_local.requests.lock().unwrap().len(),
+        calls_after_main_turn,
+        "unconfigured prediction must not touch the local main provider"
+    );
+
+    // Once a dedicated remote prediction target is configured, predictions run on it without touching main.
+    session
+        .install_feature_targets(FeatureTargets {
+            prediction: Some(InferenceTargetState::Ready(InferenceTarget {
+                source: "openai".into(),
+                model_id: "aux-remote-entry".into(),
+                model: "aux-remote-model".into(),
+                provider: dedicated_aux.clone(),
+                pricing: Vec::new(),
+                review_requirements: None,
+            })),
+            ..Default::default()
+        })
+        .unwrap();
+    let _ = session
+        .predict_message_with_signal(
+            "Suggest next".into(),
+            source_turn_id,
+            None,
+            AbortSignal::new(),
+        )
+        .await;
+    assert_eq!(
+        dedicated_aux.requests.lock().unwrap().len(),
+        1,
+        "dedicated remote prediction target must execute normally"
+    );
+    assert_eq!(
+        main_local.requests.lock().unwrap().len(),
+        calls_after_main_turn,
+        "local main provider remains untouched when dedicated prediction target runs"
+    );
+
+    session.shutdown_and_wait().await.unwrap();
+    process.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
 async fn unset_or_unavailable_title_feature_target_follows_main_model() {
     let fixture = Fixture::new("fallback");
 

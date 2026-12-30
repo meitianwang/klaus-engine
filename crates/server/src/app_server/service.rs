@@ -5584,8 +5584,11 @@ async fn resolve_tier_target(
     }
     let mut value = serde_json::json!({
         "type":"resolved","source":source,"modelId":model_id,
-        "provider":init["provider"],"auth":init["auth"],"capabilities":capabilities,
+        "provider":init["provider"],"capabilities":capabilities,
     });
+    if let Some(auth) = init.get("auth").filter(|auth| !auth.is_null()) {
+        value["auth"] = auth.clone();
+    }
     if let Some(pricing) = init.get("pricing") {
         value["pricing"] = pricing.clone();
     }
@@ -5723,10 +5726,14 @@ async fn resolve_main_model_provider(
         .filter(|window| *window > 0);
     pin_selected_model_over_config_file(object, &provider);
     object.insert("provider".to_string(), provider);
-    object.insert(
-        "auth".to_string(),
-        serde_json::json!({ "type": "api_key_stored", "credentialId": id }),
-    );
+    if provider_has_key(&store, &id).await {
+        object.insert(
+            "auth".to_string(),
+            serde_json::json!({ "type": "api_key_stored", "credentialId": id }),
+        );
+    } else {
+        object.remove("auth");
+    }
     // A BYO model declares its own capabilities in the `[modelProviders]` entry
     // (the settings UI writes them); forward that set so the engine reads it
     // instead of inferring anything from the model id. Absent = minimal.
@@ -5785,6 +5792,13 @@ async fn resolve_main_model_provider(
     Ok(())
 }
 
+fn entry_allows_keyless_local(entry: &Value) -> bool {
+    entry.get("provider").and_then(Value::as_str) == Some("openai")
+        && klaus_agent_core::provider::proxy_routing::is_local_or_private_endpoint_url(
+            entry.get("baseUrl").and_then(Value::as_str),
+        )
+}
+
 /// Identity is shared with the picker facade; credentials qualify only that
 /// chosen entry and must never silently move a session onto another model.
 async fn select_model_provider(
@@ -5794,14 +5808,14 @@ async fn select_model_provider(
     store: &Arc<dyn CredentialStore>,
 ) -> Result<(String, Value), String> {
     let id = super::model_selection::custom_model_id(providers, selection, tier_selections)?;
-    if !provider_has_key(store, id).await {
+    let entry = providers
+        .get(id)
+        .expect("the shared selection names an existing entry");
+    if !provider_has_key(store, id).await && !entry_allows_keyless_local(entry) {
         return Err(format!(
             "the configured model {id} has no stored API key — set one with `klaus engine credential set {id}`"
         ));
     }
-    let entry = providers
-        .get(id)
-        .expect("the shared selection names an existing entry");
     Ok((id.to_string(), entry.clone()))
 }
 
@@ -5824,7 +5838,17 @@ async fn byo_model_tiers(
         .get(&model_credential_key(main_id))
         .await
         .ok()
-        .flatten();
+        .flatten()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let main_keyless_local = main_key.is_none() && entry_allows_keyless_local(main_entry);
+    let same_auth = |candidate_key: &Option<String>, candidate_entry: &Value| {
+        if main_keyless_local {
+            candidate_key.is_none() && entry_allows_keyless_local(candidate_entry)
+        } else {
+            candidate_key.is_some() && *candidate_key == main_key
+        }
+    };
     let wire_identity =
         |entry: &Value| {
             let kind = match entry
@@ -5902,8 +5926,10 @@ async fn byo_model_tiers(
             .get(&model_credential_key(picked))
             .await
             .ok()
-            .flatten();
-        if picked_key.is_none() || picked_key != main_key {
+            .flatten()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        if !same_auth(&picked_key, picked_entry) {
             continue;
         }
         tiers.insert(tier.to_string(), Value::String(picked_model.to_string()));
@@ -5935,8 +5961,14 @@ async fn byo_model_tiers(
         if model == main_model || seen_models.contains(&model) {
             continue;
         }
-        let key = store.get(&model_credential_key(id)).await.ok().flatten();
-        if key.is_none() || key != main_key {
+        let key = store
+            .get(&model_credential_key(id))
+            .await
+            .ok()
+            .flatten()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        if !same_auth(&key, entry) {
             continue;
         }
         seen_models.push(model);
@@ -12027,6 +12059,86 @@ mod model_provider_tests {
         .expect_err("a keyless named selection must not resolve to another entry");
         assert!(error.contains("byo-nokey"), "{error}");
         assert!(error.contains("no stored API key"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn keyless_local_openai_entry_resolves_without_auth_while_public_and_non_openai_stay_rejected(
+    ) {
+        let providers = serde_json::json!({
+            "local-ollama": {
+                "provider": "openai",
+                "model": "qwen4:35b-a3b",
+                "baseUrl": "http://127.0.0.1:11434/v1",
+                "openaiApi": "chat"
+            },
+            "local-sibling": {
+                "provider": "openai",
+                "model": "qwen4:7b",
+                "baseUrl": "http://127.0.0.1:11434/v1",
+                "openaiApi": "chat"
+            },
+            "public-openai": {
+                "provider": "openai",
+                "model": "gpt-4o",
+                "baseUrl": "https://api.openai.com/v1"
+            },
+            "local-anthropic": {
+                "provider": "anthropic",
+                "model": "claude-local",
+                "baseUrl": "http://127.0.0.1:8080"
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let store: Arc<dyn CredentialStore> = Arc::new(InMemoryCredentialStore::new());
+
+        let (id, entry) = select_model_provider(
+            &providers,
+            "custom:local-ollama",
+            &serde_json::Map::new(),
+            &store,
+        )
+        .await
+        .expect("local loopback OpenAI-compatible entry should resolve without an API key");
+        assert_eq!(id, "local-ollama");
+        assert_eq!(entry["model"], "qwen4:35b-a3b");
+
+        let (tiers, sibling_caps) = byo_model_tiers(
+            &providers,
+            &serde_json::Map::new(),
+            "local-ollama",
+            "qwen4:35b-a3b",
+            &providers["local-ollama"],
+            &store,
+        )
+        .await;
+        assert!(tiers.is_empty());
+        assert_eq!(sibling_caps.len(), 1);
+        assert_eq!(sibling_caps[0]["model"], "qwen4:7b");
+
+        let public_err = select_model_provider(
+            &providers,
+            "custom:public-openai",
+            &serde_json::Map::new(),
+            &store,
+        )
+        .await
+        .expect_err("public OpenAI endpoint without a stored API key must be rejected");
+        assert!(public_err.contains("no stored API key"), "{public_err}");
+
+        let non_openai_err = select_model_provider(
+            &providers,
+            "custom:local-anthropic",
+            &serde_json::Map::new(),
+            &store,
+        )
+        .await
+        .expect_err("non-OpenAI local endpoint without a stored API key must still require a key");
+        assert!(
+            non_openai_err.contains("no stored API key"),
+            "{non_openai_err}"
+        );
     }
 
     /// A selection naming an entry that does not exist is refused too: a typo must

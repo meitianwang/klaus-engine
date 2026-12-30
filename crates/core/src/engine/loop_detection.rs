@@ -9,7 +9,9 @@
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
-use crate::runtime_values::RuntimeString;
+use crate::runtime_values::{RuntimeJson, RuntimeString};
+use crate::schemas::content::OutputBlock;
+use crate::schemas::message::ToolResultMessage;
 
 /// The detector's verdict after a feed.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -23,6 +25,8 @@ pub struct LoopCheck {
 const CONTENT_LOOP_THRESHOLD: usize = 10;
 const CONTENT_CHUNK_SIZE: usize = 50;
 const MAX_HISTORY_LENGTH: usize = 5000;
+const TOOL_CALL_LOOP_THRESHOLD: usize = 5;
+const POLLING_TOOL_CALL_LOOP_THRESHOLD: usize = 16;
 
 /// Sliding tail window (in UTF-16 code units) inspected for degenerate
 /// short-period repetition while a stream has produced only reasoning.
@@ -167,6 +171,14 @@ fn sha256_runtime(s: &RuntimeString) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ToolCallSignature {
+    tool_name: RuntimeString,
+    canonical_key: Vec<u8>,
+    digest: String,
+    polling: bool,
+}
+
 #[derive(Default)]
 pub struct LoopDetector {
     // Content chanting.
@@ -174,6 +186,12 @@ pub struct LoopDetector {
     content_stats: HashMap<String, Vec<usize>>,
     last_content_index: usize,
     in_code_block: bool,
+
+    // Consecutive identical tool-call tracking.
+    last_tool_call: Option<ToolCallSignature>,
+    consecutive_tool_calls: usize,
+    last_tool_result_digest: Option<String>,
+    latched_polling_tool_strike: bool,
 
     // Detection latch (cumulative across the run).
     loop_detected: bool,
@@ -210,8 +228,80 @@ impl LoopDetector {
     }
 
     /// A tool boundary separates streamed text passages without classifying the action.
+    #[cfg(test)]
     pub fn observe_tool_call(&mut self) {
         self.reset_content_tracking();
+    }
+
+    /// Observe a resolved tool call `(tool_name, args)` using canonicalized JSON arguments
+    /// so key-order differences compare equal.
+    pub fn observe_tool_call_with_args(
+        &mut self,
+        tool_name: &RuntimeString,
+        args: &RuntimeJson,
+    ) -> LoopCheck {
+        self.reset_content_tracking();
+        if self.loop_detected {
+            return self.latched();
+        }
+        let signature = build_tool_call_signature(tool_name, args);
+        let threshold = if signature.polling {
+            POLLING_TOOL_CALL_LOOP_THRESHOLD
+        } else {
+            TOOL_CALL_LOOP_THRESHOLD
+        };
+        if self
+            .last_tool_call
+            .as_ref()
+            .is_some_and(|prev| prev == &signature)
+        {
+            self.consecutive_tool_calls += 1;
+        } else {
+            self.last_tool_call = Some(signature);
+            self.consecutive_tool_calls = 1;
+            self.last_tool_result_digest = None;
+        }
+        if self.consecutive_tool_calls >= threshold {
+            let is_polling = self.last_tool_call.as_ref().is_some_and(|sig| sig.polling);
+            let count = self.consecutive_tool_calls;
+            let detail = RuntimeString::from("repeating tool call: \"")
+                .concat(tool_name)
+                .concat(&RuntimeString::from(format!(
+                    "\" ({count} identical calls)"
+                )));
+            self.latched_polling_tool_strike = is_polling;
+            return self.trip(detail);
+        }
+        LoopCheck::default()
+    }
+
+    /// Observe tool execution results at the end of a turn step. When a legitimate
+    /// polling/wait tool makes observable non-error progress (its output changes),
+    /// reset the consecutive streak so active polling is not interrupted.
+    pub fn observe_tool_results(&mut self, results: &[ToolResultMessage]) {
+        let Some(current) = self.last_tool_call.as_ref() else {
+            return;
+        };
+        if !current.polling || results.is_empty() {
+            return;
+        }
+        let any_error = results.iter().any(|r| r.is_error || r.skipped);
+        let digest = hash_tool_results(results);
+        let progressed = !any_error
+            && self
+                .last_tool_result_digest
+                .as_ref()
+                .is_some_and(|prev| prev != &digest);
+        self.last_tool_result_digest = Some(digest);
+        if progressed {
+            self.consecutive_tool_calls = 1;
+            if self.latched_polling_tool_strike && self.loop_detected {
+                self.loop_detected = false;
+                self.detected_count = self.detected_count.saturating_sub(1);
+                self.last_detail = None;
+                self.latched_polling_tool_strike = false;
+            }
+        }
     }
 
     /// Feed one streamed text delta.
@@ -226,6 +316,7 @@ impl LoopDetector {
             let around = trim_ecmascript(&RuntimeString::from_utf16(
                 self.stream_content_history[start..end].to_vec(),
             ));
+            self.latched_polling_tool_strike = false;
             return self.trip(
                 RuntimeString::from("repeating content: \"")
                     .concat(&around)
@@ -238,7 +329,9 @@ impl LoopDetector {
     /// Clear the detection latch and text history while keeping the strike count.
     pub fn clear_detection(&mut self) {
         self.loop_detected = false;
+        self.latched_polling_tool_strike = false;
         self.reset_content_tracking();
+        self.reset_tool_call_tracking();
     }
 
     /// Full reset (start of a new run). Production builds a fresh detector
@@ -246,7 +339,9 @@ impl LoopDetector {
     #[cfg(test)]
     pub fn reset(&mut self) {
         self.reset_content_tracking();
+        self.reset_tool_call_tracking();
         self.loop_detected = false;
+        self.latched_polling_tool_strike = false;
         self.detected_count = 0;
         self.last_detail = None;
     }
@@ -255,6 +350,12 @@ impl LoopDetector {
         self.stream_content_history.clear();
         self.content_stats.clear();
         self.last_content_index = 0;
+    }
+
+    fn reset_tool_call_tracking(&mut self) {
+        self.last_tool_call = None;
+        self.consecutive_tool_calls = 0;
+        self.last_tool_result_digest = None;
     }
 
     // --- content tracking ---
@@ -332,6 +433,123 @@ impl LoopDetector {
         }
         false
     }
+}
+
+fn is_polling_or_wait_tool(tool_name: &RuntimeString) -> bool {
+    if crate::tools::is_wait_tool(tool_name) {
+        return true;
+    }
+    let lower = String::from_utf8_lossy(&tool_name.to_node_utf8())
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "yield"
+            | "taskoutput"
+            | "wait_threads"
+            | "waitforteammates"
+            | "listpeers"
+            | "tasklist"
+            | "taskget"
+            | "cronlist"
+    )
+}
+
+fn write_len_prefixed_utf16(value: &RuntimeString, out: &mut Vec<u8>) {
+    let units = value.as_utf16();
+    out.extend_from_slice(&(units.len() as u64).to_le_bytes());
+    for &unit in units {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+}
+
+fn canonicalize_runtime_json(value: &RuntimeJson, out: &mut Vec<u8>) {
+    match value {
+        RuntimeJson::Null => out.push(b'u'),
+        RuntimeJson::Bool(flag) => {
+            out.push(b'b');
+            out.push(u8::from(*flag));
+        }
+        RuntimeJson::Number(number) => {
+            out.push(b'n');
+            let bits = if number.as_f64() == 0.0 {
+                0.0_f64.to_bits()
+            } else {
+                number.to_bits()
+            };
+            out.extend_from_slice(&bits.to_le_bytes());
+        }
+        RuntimeJson::String(text) => {
+            out.push(b's');
+            write_len_prefixed_utf16(text, out);
+        }
+        RuntimeJson::Array(items) => {
+            out.push(b'a');
+            out.extend_from_slice(&(items.len() as u64).to_le_bytes());
+            for item in items {
+                canonicalize_runtime_json(item, out);
+            }
+        }
+        RuntimeJson::Object(object) => {
+            out.push(b'o');
+            let mut entries: Vec<(RuntimeString, &RuntimeJson)> = object.entries().collect();
+            entries.sort_by(|(left, _), (right, _)| left.as_utf16().cmp(right.as_utf16()));
+            out.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+            for (key, val) in entries {
+                write_len_prefixed_utf16(&key, out);
+                canonicalize_runtime_json(val, out);
+            }
+        }
+    }
+}
+
+fn build_tool_call_signature(tool_name: &RuntimeString, args: &RuntimeJson) -> ToolCallSignature {
+    let mut canonical_key = Vec::with_capacity(64);
+    write_len_prefixed_utf16(tool_name, &mut canonical_key);
+    canonicalize_runtime_json(args, &mut canonical_key);
+    let mut hasher = Sha256::new();
+    hasher.update(&canonical_key);
+    let digest = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    ToolCallSignature {
+        tool_name: tool_name.clone(),
+        canonical_key,
+        digest,
+        polling: is_polling_or_wait_tool(tool_name),
+    }
+}
+
+fn hash_tool_results(results: &[ToolResultMessage]) -> String {
+    let mut hasher = Sha256::new();
+    for result in results {
+        hasher.update([u8::from(result.is_error), u8::from(result.skipped)]);
+        for block in &result.content {
+            match block {
+                OutputBlock::Text(text) => {
+                    hasher.update(b"t");
+                    hasher.update(text.text.to_node_utf8());
+                }
+                OutputBlock::Image(image) => {
+                    hasher.update(b"i");
+                    hasher.update(image.base64.to_node_utf8());
+                }
+            }
+        }
+        if let Some(native) = &result.native_tool_output {
+            let mut canonical = Vec::new();
+            canonicalize_runtime_json(native, &mut canonical);
+            hasher.update(b"n");
+            hasher.update(&canonical);
+        }
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn is_loop_detected_for_chunk(
@@ -617,6 +835,132 @@ mod tests {
         detector.reset();
         assert_eq!(detector.result().count, 0);
         assert_eq!(add_text(&mut detector, &"loopy ".repeat(30)).count, 1);
+    }
+
+    fn parse_args(raw: &str) -> RuntimeJson {
+        crate::json_wire::parse(raw).expect("valid json fixture")
+    }
+
+    fn tool_result_text(text: &str, is_error: bool) -> ToolResultMessage {
+        ToolResultMessage {
+            uuid: "u".into(),
+            tool_use_id: "call-1".into(),
+            content: vec![OutputBlock::Text(crate::schemas::content::TextBlock {
+                text: text.into(),
+                citations: None,
+                harness_envelope: None,
+                message_id: None,
+                phase: None,
+            })],
+            is_error,
+            skipped: false,
+            tool_kind: None,
+            native_tool_output: None,
+            output: None,
+            extra_user_blocks: None,
+        }
+    }
+
+    #[test]
+    fn identical_tool_calls_with_reordered_keys_trip_two_strike_latch() {
+        let mut detector = LoopDetector::new();
+        let tool = RuntimeString::from("read");
+        let variants = [
+            r#"{"path":"src/main.rs","opts":{"limit":50,"offset":1}}"#,
+            r#"{"opts":{"offset":1,"limit":50},"path":"src/main.rs"}"#,
+        ];
+        for step in 0..(TOOL_CALL_LOOP_THRESHOLD - 1) {
+            let verdict =
+                detector.observe_tool_call_with_args(&tool, &parse_args(variants[step % 2]));
+            assert_eq!(verdict.count, 0, "step {step} should not trip yet");
+        }
+        let strike1 = detector.observe_tool_call_with_args(&tool, &parse_args(variants[1]));
+        assert_eq!(strike1.count, 1);
+        assert!(
+            strike1
+                .detail
+                .as_ref()
+                .is_some_and(|d| String::from_utf8_lossy(&d.to_node_utf8()).contains("read")),
+            "detail should name the repeated tool: {:?}",
+            strike1.detail
+        );
+
+        detector.clear_detection();
+        assert_eq!(detector.result().count, 0);
+
+        for step in 0..(TOOL_CALL_LOOP_THRESHOLD - 1) {
+            let verdict =
+                detector.observe_tool_call_with_args(&tool, &parse_args(variants[step % 2]));
+            assert_eq!(
+                verdict.count, 0,
+                "after clear_detection, step {step} must require a full repeat streak"
+            );
+        }
+        let strike2 = detector.observe_tool_call_with_args(&tool, &parse_args(variants[0]));
+        assert_eq!(strike2.count, 2);
+    }
+
+    #[test]
+    fn paginated_reads_and_reordered_arrays_do_not_false_trigger() {
+        let mut detector = LoopDetector::new();
+        let read_tool = RuntimeString::from("read");
+        for page in 0..30 {
+            let args = parse_args(&format!(
+                r#"{{"path":"src/large.rs","offset":{},"limit":100}}"#,
+                page * 100 + 1
+            ));
+            assert_eq!(
+                detector
+                    .observe_tool_call_with_args(&read_tool, &args)
+                    .count,
+                0
+            );
+        }
+
+        let list_tool = RuntimeString::from("batch");
+        for step in 0..12 {
+            let args = if step % 2 == 0 {
+                parse_args(r#"{"items":[1,2,3]}"#)
+            } else {
+                parse_args(r#"{"items":[1,3,2]}"#)
+            };
+            assert_eq!(
+                detector
+                    .observe_tool_call_with_args(&list_tool, &args)
+                    .count,
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn polling_tools_use_higher_threshold_and_allow_progressing_output() {
+        let mut detector = LoopDetector::new();
+        let poll_tool = RuntimeString::from("TaskOutput");
+        let args = parse_args(r#"{"task_id":"bg-1"}"#);
+
+        // Progressing status output never trips even beyond the polling threshold.
+        for step in 0..(POLLING_TOOL_CALL_LOOP_THRESHOLD + 10) {
+            let verdict = detector.observe_tool_call_with_args(&poll_tool, &args);
+            assert_eq!(verdict.count, 0, "progressing poll step {step} must pass");
+            detector.observe_tool_results(&[tool_result_text(&format!("progress {step}%"), false)]);
+        }
+
+        // Stalled identical polling output passes the ordinary threshold (5) and trips at 16.
+        let mut stalled = LoopDetector::new();
+        for step in 0..(POLLING_TOOL_CALL_LOOP_THRESHOLD - 1) {
+            let verdict = stalled.observe_tool_call_with_args(&poll_tool, &args);
+            assert_eq!(
+                verdict.count, 0,
+                "polling tool step {step} should not trip before polling threshold"
+            );
+            stalled.observe_tool_results(&[tool_result_text("still running", false)]);
+        }
+        let strike1 = stalled.observe_tool_call_with_args(&poll_tool, &args);
+        assert_eq!(strike1.count, 1);
+        // If that 16th call actually produced fresh output, the polling strike unwinds.
+        stalled.observe_tool_results(&[tool_result_text("finished: exit 0", false)]);
+        assert_eq!(stalled.result().count, 0);
     }
 
     fn push_thinking(

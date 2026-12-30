@@ -4080,6 +4080,20 @@ impl Session {
         // model), resolved through its prompt-catalog fragments. Host-supplied
         // guidance stays an append on top of the resolved instructions.
         let title_inference = self.capture_inference(&signal).await?;
+        if title_inference
+            .bundle
+            .feature_shares_local_main_endpoint(FeatureSlot::Title)
+            && !self.turn.active_stack.lock_recover().is_empty()
+        {
+            // Avoid concurrent title inference colliding with an active main turn on a
+            // single-slot local endpoint and evicting its live KV cache.
+            return Ok(GenerateTitleResult {
+                title: None,
+                persisted: false,
+                raw: RuntimeString::default(),
+                usage: None,
+            });
+        }
         let title_bundle = title_inference
             .bundle
             .for_feature(FeatureSlot::Title)
@@ -4204,6 +4218,15 @@ impl Session {
         }
         let generation = self.turn.next_generation.load(Ordering::SeqCst);
         if !self.prediction_source_is_current(&source_turn_id) {
+            return Ok(None);
+        }
+        let capture = self.capture_inference(&signal).await?;
+        if capture
+            .bundle
+            .feature_shares_local_main_endpoint(FeatureSlot::Prediction)
+        {
+            // Avoid speculative background predictions evicting the main conversation's
+            // warm KV cache on a single-slot local endpoint unless a dedicated target is set.
             return Ok(None);
         }
         let query = self.run_prediction_query(

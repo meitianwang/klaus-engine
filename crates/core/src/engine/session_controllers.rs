@@ -1686,6 +1686,12 @@ impl Session {
         let Ok(inference) = self.begin_inference_activity() else {
             return;
         };
+        if inference
+            .bundle
+            .feature_shares_local_main_endpoint(FeatureSlot::Memory)
+        {
+            return;
+        }
         let inference = Arc::new(inference);
         let now = (self.deps.now)();
         if !self.config.auto_memory {
@@ -2137,6 +2143,12 @@ impl Session {
         let Ok(inference) = self.begin_inference_activity() else {
             return;
         };
+        if inference
+            .bundle
+            .feature_shares_local_main_endpoint(FeatureSlot::Memory)
+        {
+            return;
+        }
         let inference = Arc::new(inference);
         let Some(admission) = self.maintenance_admission.begin() else {
             return;
@@ -2631,6 +2643,12 @@ impl Session {
         let Ok(inference) = self.begin_inference_activity() else {
             return;
         };
+        if inference
+            .bundle
+            .feature_shares_local_main_endpoint(FeatureSlot::Memory)
+        {
+            return;
+        }
         let inference = Arc::new(inference);
         let now = (self.deps.now)();
         if !self.config.auto_dream {

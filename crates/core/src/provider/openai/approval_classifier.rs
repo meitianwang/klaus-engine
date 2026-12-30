@@ -224,7 +224,13 @@ impl ClassifierConnector for OpenAIClassifierConnector {
             for (name, value) in auth.get_headers(signal).await? {
                 headers.insert(name.to_ascii_lowercase(), value);
             }
-        } else if let Some(key) = &self.provider.api_key {
+        } else if let Some(key) = self
+            .provider
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
             headers.insert("authorization".into(), format!("Bearer {key}"));
         }
         if auth_changes

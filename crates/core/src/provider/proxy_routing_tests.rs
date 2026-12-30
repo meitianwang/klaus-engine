@@ -356,6 +356,59 @@ async fn loopback_liveness_probe_and_expanded_domestic_domains_protect_existing_
     }
 }
 
+#[test]
+fn strict_local_or_private_endpoint_url_enforces_security_boundary() {
+    for allowed in [
+        "http://localhost:11434/v1",
+        "http://LOCALHOST./v1",
+        "http://ollama.localhost:11434/v1",
+        "http://localhost.localdomain:8080/v1",
+        "http://mac-studio.local:1234/v1",
+        "http://127.0.0.1:11434/v1",
+        "http://127.0.0.2:8080/v1",
+        "http://0.0.0.0:8000/v1",
+        "http://[::1]:11434/v1",
+        "http://[::]:8000/v1",
+        "http://10.0.0.5:8000/v1",
+        "http://172.16.0.1:8000/v1",
+        "http://172.31.255.254:8000/v1",
+        "http://192.168.1.50:1234/v1",
+        "http://169.254.1.10:8080/v1",
+        "https://[fd00::1]:8443/v1",
+        "http://[fe80::1]:8080/v1",
+        "http://[::ffff:127.0.0.1]:11434/v1",
+        "http://[::ffff:192.168.1.2]:11434/v1",
+    ] {
+        assert!(
+            is_local_or_private_endpoint_url(Some(allowed)),
+            "expected {allowed} to be accepted as local/private"
+        );
+    }
+
+    for rejected in [
+        "",
+        "localhost:11434/v1",
+        "file:///etc/passwd",
+        "ftp://127.0.0.1:21/v1",
+        "https://api.openai.com/v1",
+        "https://fc.example.com/v1",
+        "https://fd.example.com/v1",
+        "https://localhost.example.com/v1",
+        "http://127.0.0.1.nip.io:8080/v1",
+        "http://172.32.0.1:8000/v1",
+        "http://100.64.0.1:8000/v1",
+        "http://8.8.8.8:8000/v1",
+        "http://[2001:db8::1]:8000/v1",
+        "http://[::ffff:8.8.8.8]:8000/v1",
+    ] {
+        assert!(
+            !is_local_or_private_endpoint_url(Some(rejected)),
+            "expected {rejected} to be rejected as non-local"
+        );
+    }
+    assert!(!is_local_or_private_endpoint_url(None));
+}
+
 #[tokio::test]
 async fn unavailable_proxy_rejects_http_and_preserves_direct_routes() {
     let settings = NetworkProxySettings::from_config_json(&serde_json::json!({"mode": "manual"}));

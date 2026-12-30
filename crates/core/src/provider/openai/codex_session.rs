@@ -879,7 +879,7 @@ pub(super) async fn resolve_codex_auth_scope(
         }
         return ("oauth-unresolved".to_string(), None);
     }
-    if let Some(key) = api_key {
+    if let Some(key) = api_key.map(str::trim).filter(|value| !value.is_empty()) {
         let scope = format!("{:x}", Sha256::digest(key.as_bytes()));
         return (scope, None);
     }
@@ -1320,7 +1320,7 @@ async fn open_codex_websocket(
                 header_map.insert(hn, hv);
             }
         }
-    } else if let Some(key) = api_key {
+    } else if let Some(key) = api_key.map(str::trim).filter(|value| !value.is_empty()) {
         if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {key}")) {
             header_map.insert(reqwest::header::AUTHORIZATION, hv);
         }
