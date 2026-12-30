@@ -9,7 +9,7 @@ use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -265,6 +265,7 @@ struct IndexedFileState {
     file_mtime_ns: i64,
     parsed_offset: i64,
     is_archived: bool,
+    doc_count: i64,
 }
 
 /// Synchronous SQLite FTS5 database handle.
@@ -276,6 +277,15 @@ pub struct SearchIndexDb {
 
 static SEARCH_POOL: super::sqlite::Pool<SearchIndexDb> =
     super::sqlite::Pool::new(|db| (!db.quarantined_on_open).then_some(&db.conn));
+
+pub(super) fn close_pooled_under(dir: &Path) -> io::Result<()> {
+    SEARCH_POOL.close_under(dir)
+}
+
+#[cfg(test)]
+pub(super) fn idle_pooled_under(dir: &Path) -> io::Result<usize> {
+    SEARCH_POOL.idle_count_under(dir)
+}
 
 impl SearchIndexDb {
     fn pooled(path: &Path) -> io::Result<super::sqlite::Lease<Self>> {
@@ -454,7 +464,10 @@ impl SearchIndexDb {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT file_key, rollout_path, file_len, file_mtime_ns, parsed_offset, is_archived FROM indexed_files",
+                "SELECT f.file_key, f.rollout_path, f.file_len, f.file_mtime_ns,
+                        f.parsed_offset, f.is_archived,
+                        (SELECT COUNT(*) FROM search_docs d WHERE d.file_key = f.file_key) AS doc_count
+                 FROM indexed_files f",
             )
             .map_err(sql_error)?;
         let rows = stmt
@@ -466,6 +479,7 @@ impl SearchIndexDb {
                     file_mtime_ns: row.get(3)?,
                     parsed_offset: row.get(4)?,
                     is_archived: row.get::<_, i64>(5)? != 0,
+                    doc_count: row.get(6)?,
                 })
             })
             .map_err(sql_error)?;
@@ -1424,13 +1438,15 @@ fn prepare_file_update(
     let rollout_path_str = file.rollout_path.to_string_lossy().to_string();
     let is_zst = rollout_path_str.ends_with(".zst");
 
-    // Unchanged check.
+    // Unchanged check: also re-verify non-empty files whose `search_docs`
+    // rows are missing so stale/partial index state self-heals on reconcile.
     if !force_full {
         if let Some(p) = prev {
             if p.file_len == file.file_len
                 && p.file_mtime_ns == file.file_mtime_ns
                 && p.is_archived == file.is_archived
                 && p.rollout_path == rollout_path_str
+                && (p.doc_count > 0 || file.file_len == 0)
             {
                 return Ok(None);
             }
@@ -1442,7 +1458,8 @@ fn prepare_file_update(
     // Fast path: incremental tail append on uncompressed `.jsonl`.
     if !force_full && !is_zst {
         if let Some(p) = prev {
-            if p.parsed_offset > 0
+            if p.doc_count > 0
+                && p.parsed_offset > 0
                 && file.file_len >= p.parsed_offset
                 && p.rollout_path == rollout_path_str
             {
@@ -1776,6 +1793,7 @@ struct DirtyQueue {
     dirty_threads: HashMap<String, DirtyMode>,
     immediate_ops: Vec<ImmediateOp>,
     full_scan_requested: bool,
+    flush_requested: bool,
 }
 
 /// Process-local coordinator owning the non-blocking background indexing worker
@@ -1786,7 +1804,11 @@ pub struct SearchIndexCoordinator {
     db_path: PathBuf,
     metadata_path: PathBuf,
     queue: StdMutex<DirtyQueue>,
+    drain_lock: StdMutex<()>,
     notify: Notify,
+    flush_notify: Notify,
+    shutdown_notify: Notify,
+    shutdown: AtomicBool,
     worker_started: AtomicBool,
     // 0 = none, 1 = building, 2 = ready, 3 = degraded
     state_code: AtomicUsize,
@@ -1794,6 +1816,12 @@ pub struct SearchIndexCoordinator {
     total_sessions: AtomicUsize,
     pending_dirty: AtomicUsize,
     last_indexed_at: AtomicU64,
+}
+
+impl Drop for SearchIndexCoordinator {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 impl SearchIndexCoordinator {
@@ -1806,7 +1834,11 @@ impl SearchIndexCoordinator {
             db_path,
             metadata_path,
             queue: StdMutex::new(DirtyQueue::default()),
+            drain_lock: StdMutex::new(()),
             notify: Notify::new(),
+            flush_notify: Notify::new(),
+            shutdown_notify: Notify::new(),
+            shutdown: AtomicBool::new(false),
             worker_started: AtomicBool::new(false),
             state_code: AtomicUsize::new(0),
             indexed_sessions: AtomicUsize::new(0),
@@ -1818,6 +1850,29 @@ impl SearchIndexCoordinator {
 
     pub fn db_path(&self) -> &Path {
         &self.db_path
+    }
+
+    pub fn is_uninitialized(&self) -> bool {
+        self.state_code.load(Ordering::Acquire) == 0
+    }
+
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
+    /// Stop background indexing and synchronously wait for any in-flight
+    /// blocking drain to complete before closing cached SQLite handles under
+    /// `sessions_dir`.
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+        self.flush_notify.notify_waiters();
+        self.shutdown_notify.notify_waiters();
+        let _drain = self
+            .drain_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = super::sqlite::close_pools_under(&self.sessions_dir);
     }
 
     pub fn state_str(&self) -> &'static str {
@@ -1844,6 +1899,9 @@ impl SearchIndexCoordinator {
 
     /// Ensure the single background worker is running when inside a Tokio runtime.
     pub fn ensure_worker(self: &Arc<Self>) {
+        if self.is_shutdown() {
+            return;
+        }
         if self.worker_started.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -1851,27 +1909,34 @@ impl SearchIndexCoordinator {
             self.worker_started.store(false, Ordering::Release);
             return;
         }
-        let this = Arc::clone(self);
+        let weak = Arc::downgrade(self);
         tokio::spawn(async move {
-            this.worker_loop().await;
+            Self::worker_loop(weak).await;
         });
     }
 
     /// Schedule a background diff/backfill scan without blocking the caller.
     pub fn schedule_backfill(self: &Arc<Self>) {
+        if self.is_shutdown() {
+            return;
+        }
         {
             let mut q = self.queue.lock().expect("search index queue");
             q.full_scan_requested = true;
         }
-        if self.state_code.load(Ordering::Acquire) == 0 {
-            self.state_code.store(1, Ordering::Release);
-        }
+        let _ = self
+            .state_code
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
         self.ensure_worker();
         self.notify.notify_one();
+        self.flush_notify.notify_waiters();
     }
 
     /// Mark a thread dirty (non-blocking, `< 10 µs` on hot streaming path).
     pub fn mark_dirty(self: &Arc<Self>, thread_id: &str, mode: DirtyMode) {
+        if self.is_shutdown() {
+            return;
+        }
         let pending = {
             let mut q = self.queue.lock().expect("search index queue");
             let entry = q.dirty_threads.entry(thread_id.to_string()).or_insert(mode);
@@ -1885,7 +1950,36 @@ impl SearchIndexCoordinator {
         self.notify.notify_one();
     }
 
+    /// Wake the background indexing worker immediately (bypassing the coalesce
+    /// delay) when the search index is active and has pending work. Called at
+    /// rollout durability barriers (turn completion / flush / shutdown).
+    pub fn request_flush(self: &Arc<Self>) {
+        if self.is_shutdown() {
+            return;
+        }
+        if self.state_code.load(Ordering::Acquire) == 0 && !self.db_path.exists() {
+            return;
+        }
+        let should_wake = {
+            let mut q = self.queue.lock().expect("search index queue");
+            if q.dirty_threads.is_empty() && q.immediate_ops.is_empty() && !q.full_scan_requested {
+                false
+            } else {
+                q.flush_requested = true;
+                true
+            }
+        };
+        if should_wake {
+            self.ensure_worker();
+            self.notify.notify_one();
+            self.flush_notify.notify_waiters();
+        }
+    }
+
     pub fn notify_title_updated(self: &Arc<Self>, thread_id: &str, title: &str) {
+        if self.is_shutdown() {
+            return;
+        }
         let pending = {
             let mut q = self.queue.lock().expect("search index queue");
             q.immediate_ops.push(ImmediateOp::UpdateTitle {
@@ -1905,6 +1999,9 @@ impl SearchIndexCoordinator {
         is_archived: bool,
         new_path: Option<String>,
     ) {
+        if self.is_shutdown() {
+            return;
+        }
         let pending = {
             let mut q = self.queue.lock().expect("search index queue");
             q.immediate_ops.push(ImmediateOp::SetArchived {
@@ -1920,6 +2017,9 @@ impl SearchIndexCoordinator {
     }
 
     pub fn notify_renamed(self: &Arc<Self>, old_id: &str, new_id: &str, new_path: &str) {
+        if self.is_shutdown() {
+            return;
+        }
         let pending = {
             let mut q = self.queue.lock().expect("search index queue");
             q.immediate_ops.push(ImmediateOp::Rename {
@@ -1935,6 +2035,9 @@ impl SearchIndexCoordinator {
     }
 
     pub fn notify_deleted(self: &Arc<Self>, thread_id: &str) {
+        if self.is_shutdown() {
+            return;
+        }
         let pending = {
             let mut q = self.queue.lock().expect("search index queue");
             q.dirty_threads.remove(thread_id);
@@ -1950,6 +2053,9 @@ impl SearchIndexCoordinator {
 
     /// Synchronously flush all pending immediate + dirty work (and optional full diff scan).
     pub async fn sync_now(self: &Arc<Self>, full_scan: bool) -> io::Result<()> {
+        if self.is_shutdown() {
+            return Ok(());
+        }
         if full_scan {
             let mut q = self.queue.lock().expect("search index queue");
             q.full_scan_requested = true;
@@ -1960,22 +2066,92 @@ impl SearchIndexCoordinator {
             .map_err(io::Error::other)?
     }
 
-    async fn worker_loop(self: Arc<Self>) {
+    async fn worker_loop(weak: Weak<Self>) {
         loop {
-            self.notify.notified().await;
-            let has_immediate = {
-                let q = self.queue.lock().expect("search index queue");
-                !q.immediate_ops.is_empty() || q.full_scan_requested
+            let Some(this) = weak.upgrade() else {
+                break;
             };
-            if !has_immediate {
-                // Coalesce bursty streaming appends for 500 ms before touching SQLite.
-                tokio::time::sleep(Duration::from_millis(COALESCE_DELAY_MS)).await;
+            if this.is_shutdown() {
+                break;
+            }
+            let has_work = {
+                let q = this.queue.lock().expect("search index queue");
+                !q.immediate_ops.is_empty() || !q.dirty_threads.is_empty() || q.full_scan_requested
+            };
+            if !has_work {
+                let notified = this.notify.notified();
+                let shutdown = this.shutdown_notify.notified();
+                tokio::pin!(notified);
+                tokio::pin!(shutdown);
+                notified.as_mut().enable();
+                shutdown.as_mut().enable();
+                if this.is_shutdown() {
+                    break;
+                }
+                let recheck_work = {
+                    let q = this.queue.lock().expect("search index queue");
+                    !q.immediate_ops.is_empty()
+                        || !q.dirty_threads.is_empty()
+                        || q.full_scan_requested
+                };
+                if !recheck_work {
+                    tokio::select! {
+                        biased;
+                        _ = &mut shutdown => break,
+                        _ = &mut notified => {}
+                    }
+                }
+            }
+            if this.is_shutdown() {
+                break;
+            }
+            let skip_coalesce = {
+                let mut q = this.queue.lock().expect("search index queue");
+                !q.immediate_ops.is_empty()
+                    || q.full_scan_requested
+                    || std::mem::take(&mut q.flush_requested)
+            };
+            if !skip_coalesce {
+                // Coalesce bursty streaming appends for 500 ms before touching SQLite,
+                // unless a durability barrier or shutdown wakes us earlier.
+                let flush = this.flush_notify.notified();
+                let shutdown = this.shutdown_notify.notified();
+                tokio::pin!(flush);
+                tokio::pin!(shutdown);
+                flush.as_mut().enable();
+                shutdown.as_mut().enable();
+                if this.is_shutdown() {
+                    break;
+                }
+                let flush_now = {
+                    let mut q = this.queue.lock().expect("search index queue");
+                    !q.immediate_ops.is_empty()
+                        || q.full_scan_requested
+                        || std::mem::take(&mut q.flush_requested)
+                };
+                if !flush_now {
+                    tokio::select! {
+                        biased;
+                        _ = &mut shutdown => break,
+                        _ = &mut flush => {
+                            let mut q = this.queue.lock().expect("search index queue");
+                            q.flush_requested = false;
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(COALESCE_DELAY_MS)) => {}
+                    }
+                }
             }
             loop {
-                let this = Arc::clone(&self);
-                let _ = tokio::task::spawn_blocking(move || this.drain_once_blocking()).await;
+                if this.is_shutdown() {
+                    return;
+                }
+                let run = Arc::clone(&this);
+                let _ = tokio::task::spawn_blocking(move || run.drain_once_blocking()).await;
+                if this.is_shutdown() {
+                    return;
+                }
                 let more = {
-                    let q = self.queue.lock().expect("search index queue");
+                    let q = this.queue.lock().expect("search index queue");
                     !q.immediate_ops.is_empty()
                         || !q.dirty_threads.is_empty()
                         || q.full_scan_requested
@@ -1988,8 +2164,16 @@ impl SearchIndexCoordinator {
     }
 
     fn drain_once_blocking(&self) -> io::Result<()> {
+        let _drain = self
+            .drain_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.is_shutdown() {
+            return Ok(());
+        }
         let (immediate_ops, dirty_threads, full_scan) = {
             let mut q = self.queue.lock().expect("search index queue");
+            q.flush_requested = false;
             let ops = std::mem::take(&mut q.immediate_ops);
             let dirty = std::mem::take(&mut q.dirty_threads);
             let scan = std::mem::take(&mut q.full_scan_requested);
@@ -2103,6 +2287,13 @@ impl SearchIndexCoordinator {
                 .store(discovered.len().max(total_now), Ordering::Release);
         }
 
+        drop(meta_db);
+        drop(db);
+        if self.is_shutdown() {
+            let _ = super::sqlite::close_pools_under(&self.sessions_dir);
+            return Ok(());
+        }
+
         let remaining = {
             let q = self.queue.lock().expect("search index queue");
             q.dirty_threads.len() + q.immediate_ops.len()
@@ -2127,18 +2318,29 @@ impl SearchIndexCoordinator {
                 "session search cancelled",
             ));
         }
-        // Trigger background backfill if index has never been built yet.
-        let current_state = self.state_code.load(Ordering::Acquire);
-        if current_state == 0 && !self.db_path.exists() {
-            self.schedule_backfill();
+        if self.is_shutdown() {
             return Ok(None);
         }
-        // Flush any pending immediate lifecycle ops (e.g., rename/title) quickly before querying.
-        let has_immediate = {
+        // Reconcile once per process lifetime even when `search-index.sqlite3`
+        // already exists from a prior run: rollouts written right before an
+        // abrupt exit may be missing from `search_docs` until diffed.
+        let current_state = self.state_code.load(Ordering::Acquire);
+        if current_state == 0 {
+            self.schedule_backfill();
+            if !self.db_path.exists() {
+                return Ok(None);
+            }
+        }
+        // Flush pending immediate lifecycle ops (and queued dirty threads once
+        // reconciled) before querying FTS5 so recent turns are immediately searchable.
+        let should_sync = {
             let q = self.queue.lock().expect("search index queue");
             !q.immediate_ops.is_empty()
+                || (!q.dirty_threads.is_empty()
+                    && !q.full_scan_requested
+                    && self.state_code.load(Ordering::Acquire) == 2)
         };
-        if has_immediate {
+        if should_sync {
             let _ = self.sync_now(false).await;
         }
 
@@ -2149,12 +2351,18 @@ impl SearchIndexCoordinator {
         let this = Arc::clone(self);
 
         let result = tokio::task::spawn_blocking(move || {
+            if this.is_shutdown() {
+                return Ok(None);
+            }
+            // Capture state BEFORE querying so a concurrent backfill completion
+            // cannot mark a pre-reconciliation FTS5 snapshot as "ready".
+            let state_before_query = this.state_code.load(Ordering::Acquire);
             let db = SearchIndexDb::pooled(&db_path)?;
             if db.quarantined_on_open {
                 return Err(corrupt_error("search index was quarantined on open"));
             }
             let indexed_ids = db.indexed_thread_ids()?;
-            if indexed_ids.is_empty() && this.state_code.load(Ordering::Acquire) != 2 {
+            if indexed_ids.is_empty() && state_before_query != 2 {
                 return Ok(None);
             }
             let meta_db = if metadata_path.exists() {
@@ -2163,10 +2371,11 @@ impl SearchIndexCoordinator {
                 None
             };
             let mut page = db.query(&opts, meta_db.as_deref(), &sig)?;
-            let state = this.state_str();
-            if state != "none" {
-                page.index_state = RuntimeString::from(state);
-            }
+            page.index_state = RuntimeString::from(match state_before_query {
+                2 => "ready",
+                3 => "degraded",
+                _ => "building",
+            });
             Ok(Some((page, indexed_ids)))
         })
         .await

@@ -188,6 +188,12 @@ pub struct JsonlSessionStore {
     import_before_publish: StdMutex<Option<ImportTestGate>>,
 }
 
+impl Drop for JsonlSessionStore {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 impl JsonlSessionStore {
     async fn overlay_meta(&self, meta: &mut SessionMeta) -> io::Result<()> {
         let path = join_path(&self.dir, "thread-metadata.sqlite3");
@@ -257,6 +263,13 @@ impl JsonlSessionStore {
         &self,
     ) -> Arc<crate::store::search_index::SearchIndexCoordinator> {
         Arc::clone(&self.search_index)
+    }
+
+    /// Stop background search indexing and synchronously close cached SQLite
+    /// connections under this store's root directory.
+    pub fn close(&self) {
+        self.search_index.shutdown();
+        let _ = super::sqlite::close_pools_under(Path::new(&self.dir));
     }
 
     async fn delete_saved_authority(&self, thread: &str) -> io::Result<()> {
@@ -2645,6 +2658,9 @@ impl SessionStore for JsonlSessionStore {
     }
 
     async fn search_index_status(&self) -> SessionSearchIndexStatus {
+        if self.search_index.is_uninitialized() && self.search_index.db_path().exists() {
+            self.search_index.schedule_backfill();
+        }
         self.search_index.status()
     }
 
@@ -3892,8 +3908,13 @@ fn spawn_writer(
             if failure.is_none() {
                 if let Err(err) = output.sync().await {
                     failure = Some(err.to_string());
-                } else if needs_projection {
-                    needs_projection = !project_rollout(&file, &projection).await;
+                } else {
+                    if needs_projection {
+                        needs_projection = !project_rollout(&file, &projection).await;
+                    }
+                    if let Some(idx) = projection.as_ref().and_then(|p| p.search_index.as_ref()) {
+                        idx.request_flush();
+                    }
                 }
             }
             if let Some(ack) = ack {
@@ -6841,6 +6862,8 @@ mod tests {
             "notifications cannot invent a turn"
         );
         assert_eq!(resumed.turn_index.agent_notifications, vec![receipt]);
+        drop(store);
+        assert_eq!(crate::store::sqlite::pooled_handles_under(&dir).unwrap(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -7698,6 +7721,9 @@ mod tests {
         writer.append_message(user()).await;
         writer.shutdown().await.unwrap();
         assert_eq!(fresh.resume("sess-1").await.unwrap().messages.len(), 1);
+        drop(fresh);
+        drop(store);
+        assert_eq!(crate::store::sqlite::pooled_handles_under(&dir).unwrap(), 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -9712,6 +9738,411 @@ mod tests {
 
         let loaded = store.load_sub_agent("sess-1", "agent-A").await.unwrap();
         assert_eq!(loaded.meta.unwrap().created_at, 111);
+        drop(store);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn restart_reconciles_unindexed_session_into_search_docs_and_aligns_status() {
+        let dir = temp_dir();
+        let store1 = store_at(&dir);
+
+        // Seed an earlier session and build `search-index.sqlite3` so the DB
+        // already exists on disk before the new session runs.
+        let mut old_meta = meta();
+        old_meta.id = "sess-old".into();
+        let old_live = store1.create(old_meta).await.unwrap();
+        old_live.append_message(msg("u-old", "SEEDOLDTOKEN")).await;
+        old_live.flush().await.unwrap();
+        old_live.shutdown().await.unwrap();
+        store1
+            .search_index_coordinator()
+            .sync_now(true)
+            .await
+            .unwrap();
+        assert!(dir
+            .join(crate::store::search_index::SEARCH_INDEX_FILENAME)
+            .exists());
+
+        // Write a new two-turn session ending with turn_lifecycle barriers,
+        // flush rollout + page_records_v2, then abruptly close the store
+        // without waiting for any debounce grace period.
+        let mut new_meta = meta();
+        new_meta.id = "sess-new".into();
+        new_meta.created_at = 1_700_000_010;
+        let live = store1.create(new_meta).await.unwrap();
+        live.append_turn_context(ctx("/x", "m", ExternalPermissionMode::Default, Some("t1")))
+            .await;
+        live.append_message(msg("u-1", "BENCHPROBERESTART1")).await;
+        live.append_event(
+            TURN_LIFECYCLE_EVENT.into(),
+            Some(AppendEventOptions {
+                turn_id: Some("t1".into()),
+                payload: None,
+            }),
+        )
+        .await;
+        live.append_turn_context(ctx("/x", "m", ExternalPermissionMode::Default, Some("t2")))
+            .await;
+        live.append_message(msg("u-2", "BENCHPROBERESTART2")).await;
+        live.append_event(
+            TURN_LIFECYCLE_EVENT.into(),
+            Some(AppendEventOptions {
+                turn_id: Some("t2".into()),
+                payload: None,
+            }),
+        )
+        .await;
+        live.flush().await.unwrap();
+        live.shutdown().await.unwrap();
+        // Close immediately (simulating SIGKILL right after turn 2 done) and
+        // ensure the unindexed pre-crash state is reproduced deterministically.
+        drop(store1);
+        {
+            let conn = rusqlite::Connection::open(
+                dir.join(crate::store::search_index::SEARCH_INDEX_FILENAME),
+            )
+            .unwrap();
+            conn.execute("DELETE FROM search_docs WHERE thread_id = 'sess-new'", [])
+                .unwrap();
+            conn.execute("DELETE FROM indexed_files WHERE thread_id = 'sess-new'", [])
+                .unwrap();
+        }
+
+        // Verify page_records_v2 has the new session before restart search.
+        {
+            let conn = rusqlite::Connection::open(dir.join("threads-index.sqlite3")).unwrap();
+            let page_rows: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM page_records_v2 WHERE thread = 'sess-new'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                page_rows >= 4,
+                "expected materialized page_records_v2 rows, got {page_rows}"
+            );
+        }
+
+        // Reopen a brand-new store (fresh engine process) over the same dir.
+        let store2 = store_at(&dir);
+        let resumed = store2.resume("sess-new").await.unwrap();
+        assert_eq!(resumed.messages.len(), 2);
+
+        let opts = crate::store::search::SessionSearchOptions {
+            query: "BENCHPROBERESTART2".into(),
+            limit: Some(10),
+            budget_ms: Some(3000),
+            ..Default::default()
+        };
+        let first_page = store2
+            .search(&opts, None, &crate::types::abort::AbortSignal::new())
+            .await
+            .unwrap();
+        assert!(
+            first_page
+                .items
+                .iter()
+                .any(|hit| hit.thread.id == "sess-new"),
+            "first post-restart search must not miss unindexed session: {first_page:?}"
+        );
+        let immediate_status = store2.search_index_status().await;
+        assert_eq!(immediate_status.backend, "fts5");
+        assert!(
+            immediate_status.state == "building" || immediate_status.state == "ready",
+            "status must align with active fTS5 reconciliation: {immediate_status:?}"
+        );
+
+        // Wait for background reconciliation to finish and verify FTS5 + search_docs.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let st = store2.search_index_status().await;
+                if st.state == "ready" && st.indexed_sessions >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("background search reconciliation must reach ready state");
+
+        let ready_page = store2
+            .search(&opts, None, &crate::types::abort::AbortSignal::new())
+            .await
+            .unwrap();
+        assert_eq!(ready_page.backend, "fts5");
+        assert_eq!(ready_page.index_state, "ready");
+        assert!(
+            ready_page
+                .items
+                .iter()
+                .any(|hit| hit.thread.id == "sess-new"),
+            "reconciled FTS5 index must return sess-new: {ready_page:?}"
+        );
+
+        drop(store2);
+        {
+            let conn = rusqlite::Connection::open(
+                dir.join(crate::store::search_index::SEARCH_INDEX_FILENAME),
+            )
+            .unwrap();
+            let doc_rows: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM search_docs WHERE thread_id = 'sess-new'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                doc_rows > 0,
+                "search_docs must contain sess-new after reconcile"
+            );
+        }
+        assert_eq!(crate::store::sqlite::pooled_handles_under(&dir).unwrap(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn restart_self_heals_stale_search_index_when_page_records_exist_without_search_docs() {
+        let dir = temp_dir();
+        let store1 = store_at(&dir);
+
+        for (id, token, ts) in [
+            ("sess-base", "BASEANCHORTOKEN", 1_700_000_000),
+            ("sess-zero-docs", "ZERODOCSHEALTOKEN", 1_700_000_020),
+        ] {
+            let mut m = meta();
+            m.id = id.into();
+            m.created_at = ts;
+            let live = store1.create(m).await.unwrap();
+            live.append_message(msg("u-1", token)).await;
+            live.flush().await.unwrap();
+            live.shutdown().await.unwrap();
+        }
+        store1
+            .search_index_coordinator()
+            .sync_now(true)
+            .await
+            .unwrap();
+        drop(store1);
+
+        // Simulate a stale DB where `indexed_files` still records `sess-zero-docs`
+        // with matching length/mtime, `page_records_v2` is intact, yet `search_docs`
+        // has 0 rows for it.
+        {
+            let conn = rusqlite::Connection::open(
+                dir.join(crate::store::search_index::SEARCH_INDEX_FILENAME),
+            )
+            .unwrap();
+            conn.execute(
+                "DELETE FROM search_docs WHERE thread_id = 'sess-zero-docs'",
+                [],
+            )
+            .unwrap();
+            let remaining: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM search_docs WHERE thread_id = 'sess-zero-docs'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(remaining, 0);
+        }
+
+        let store2 = store_at(&dir);
+        // Trigger startup reconciliation via searchIndexStatus first to verify
+        // both entry points heal and stay consistent.
+        let status0 = store2.search_index_status().await;
+        assert_eq!(status0.backend, "fts5");
+        assert!(status0.state == "building" || status0.state == "ready");
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if store2.search_index_status().await.state == "ready" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("reconciliation must complete");
+
+        let opts = crate::store::search::SessionSearchOptions {
+            query: "ZERODOCSHEALTOKEN".into(),
+            limit: Some(10),
+            budget_ms: Some(3000),
+            ..Default::default()
+        };
+        let page = store2
+            .search(&opts, None, &crate::types::abort::AbortSignal::new())
+            .await
+            .unwrap();
+        assert_eq!(page.backend, "fts5");
+        assert_eq!(page.index_state, "ready");
+        assert!(
+            page.items
+                .iter()
+                .any(|hit| hit.thread.id == "sess-zero-docs"),
+            "self-healed FTS5 must match sess-zero-docs: {page:?}"
+        );
+
+        drop(store2);
+        {
+            let conn = rusqlite::Connection::open(
+                dir.join(crate::store::search_index::SEARCH_INDEX_FILENAME),
+            )
+            .unwrap();
+            let healed_docs: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM search_docs WHERE thread_id = 'sess-zero-docs'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                healed_docs > 0,
+                "search_docs must be rebuilt for sess-zero-docs"
+            );
+        }
+        assert_eq!(crate::store::sqlite::pooled_handles_under(&dir).unwrap(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_store_evicts_all_pooled_sqlite_handles_under_dir() {
+        let dir_a = temp_dir();
+        let dir_b = temp_dir();
+        let store_a = store_at(&dir_a);
+        let store_b = store_at(&dir_b);
+
+        for (store, token) in [(&store_a, "POOLHANDLEDIRA"), (&store_b, "POOLHANDLEDIRB")] {
+            let live = store.create(meta()).await.unwrap();
+            live.append_message(msg("u-1", token)).await;
+            live.flush().await.unwrap();
+            live.shutdown().await.unwrap();
+            let _ = store.resume("sess-1").await.unwrap();
+            store
+                .search_index_coordinator()
+                .sync_now(true)
+                .await
+                .unwrap();
+            let opts = crate::store::search::SessionSearchOptions {
+                query: token.into(),
+                limit: Some(5),
+                budget_ms: Some(2000),
+                ..Default::default()
+            };
+            let _ = store
+                .search(&opts, None, &crate::types::abort::AbortSignal::new())
+                .await
+                .unwrap();
+        }
+
+        // All three SQLite pools (threads-index, thread-metadata, search-index)
+        // hold reusable idle handles while each store is alive.
+        assert!(
+            crate::store::sqlite::pooled_handles_under(&dir_a).unwrap() >= 3,
+            "expected pooled handles in dir_a before drop"
+        );
+        assert!(
+            crate::store::sqlite::pooled_handles_under(&dir_b).unwrap() >= 3,
+            "expected pooled handles in dir_b before drop"
+        );
+
+        // Queue one more dirty marker right before dropping store_a to confirm
+        // shutdown stops the background search worker cleanly too.
+        store_a
+            .search_index_coordinator()
+            .mark_dirty("sess-1", crate::store::search_index::DirtyMode::Incremental);
+        drop(store_a);
+        assert_eq!(
+            crate::store::sqlite::pooled_handles_under(&dir_a).unwrap(),
+            0,
+            "dropping store_a must synchronously evict all cached SQLite handles under dir_a"
+        );
+        assert!(
+            crate::store::sqlite::pooled_handles_under(&dir_b).unwrap() >= 3,
+            "dropping store_a must not evict unrelated dir_b handles"
+        );
+        std::fs::remove_dir_all(&dir_a).unwrap();
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !dir_a.exists(),
+            "stopped search worker must not recreate deleted dir_a"
+        );
+        assert_eq!(
+            crate::store::sqlite::pooled_handles_under(&dir_a).unwrap(),
+            0
+        );
+
+        drop(store_b);
+        assert_eq!(
+            crate::store::sqlite::pooled_handles_under(&dir_b).unwrap(),
+            0
+        );
+        std::fs::remove_dir_all(&dir_b).unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_barrier_flush_wakes_search_index_without_coalesce_delay() {
+        let dir = temp_dir();
+        let store = store_at(&dir);
+
+        let mut seed = meta();
+        seed.id = "sess-seed".into();
+        let live_seed = store.create(seed).await.unwrap();
+        live_seed
+            .append_message(msg("u-seed", "SEEDBARRIERTOKEN"))
+            .await;
+        live_seed.flush().await.unwrap();
+        live_seed.shutdown().await.unwrap();
+        store
+            .search_index_coordinator()
+            .sync_now(true)
+            .await
+            .unwrap();
+
+        let mut active = meta();
+        active.id = "sess-barrier".into();
+        active.created_at = 1_700_000_030;
+        let live = store.create(active).await.unwrap();
+        live.append_turn_context(ctx("/x", "m", ExternalPermissionMode::Default, Some("t1")))
+            .await;
+        live.append_message(msg("u-b1", "FASTBARRIERTOKEN")).await;
+        live.append_event(
+            TURN_LIFECYCLE_EVENT.into(),
+            Some(AppendEventOptions {
+                turn_id: Some("t1".into()),
+                payload: None,
+            }),
+        )
+        .await;
+        live.flush().await.unwrap();
+
+        // Immediate search on a ready index must flush pending dirty work and
+        // return the new turn without waiting for the 500ms coalesce window.
+        let opts = crate::store::search::SessionSearchOptions {
+            query: "FASTBARRIERTOKEN".into(),
+            limit: Some(10),
+            budget_ms: Some(3000),
+            ..Default::default()
+        };
+        let page = store
+            .search(&opts, None, &crate::types::abort::AbortSignal::new())
+            .await
+            .unwrap();
+        assert_eq!(page.backend, "fts5");
+        assert_eq!(page.index_state, "ready");
+        assert!(
+            page.items.iter().any(|hit| hit.thread.id == "sess-barrier"),
+            "ready index must flush dirty threads before querying: {page:?}"
+        );
+
+        live.shutdown().await.unwrap();
+        drop(store);
+        assert_eq!(crate::store::sqlite::pooled_handles_under(&dir).unwrap(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -158,6 +158,43 @@ impl<T: Send> Pool<T> {
         }
         Ok(())
     }
+
+    // Normal close path for store teardown: let SQLite checkpoint WAL and close
+    // every cached handle under `dir` so callers can remove the directory cleanly
+    // on Windows without sharing-violation errors.
+    pub(super) fn close_under(&self, dir: &Path) -> io::Result<()> {
+        let dir = std::path::absolute(dir)?;
+        let removed = {
+            let mut idle = self.idle.lock().expect("idle sqlite handles");
+            let (removed, keep): (VecDeque<_>, _) =
+                idle.drain(..).partition(|e| e.path.starts_with(&dir));
+            *idle = keep;
+            removed
+        };
+        drop(removed);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn idle_count_under(&self, dir: &Path) -> io::Result<usize> {
+        let dir = std::path::absolute(dir)?;
+        let idle = self.idle.lock().expect("idle sqlite handles");
+        Ok(idle.iter().filter(|e| e.path.starts_with(&dir)).count())
+    }
+}
+
+pub(super) fn close_pools_under(dir: &Path) -> io::Result<()> {
+    super::thread_index::close_pooled_under(dir)?;
+    super::thread_metadata::close_pooled_under(dir)?;
+    super::search_index::close_pooled_under(dir)?;
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn pooled_handles_under(dir: &Path) -> io::Result<usize> {
+    Ok(super::thread_index::idle_pooled_under(dir)?
+        + super::thread_metadata::idle_pooled_under(dir)?
+        + super::search_index::idle_pooled_under(dir)?)
 }
 
 pub(super) struct Lease<T: 'static> {

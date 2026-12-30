@@ -32,6 +32,15 @@ pub struct ThreadMetadataDb {
 static METADATA_POOL: super::sqlite::Pool<ThreadMetadataDb> =
     super::sqlite::Pool::new(|db| Some(&db.connection));
 
+pub(super) fn close_pooled_under(dir: &Path) -> io::Result<()> {
+    METADATA_POOL.close_under(dir)
+}
+
+#[cfg(test)]
+pub(super) fn idle_pooled_under(dir: &Path) -> io::Result<usize> {
+    METADATA_POOL.idle_count_under(dir)
+}
+
 impl ThreadMetadataDb {
     pub(super) fn pooled(path: &Path) -> io::Result<super::sqlite::Lease<Self>> {
         METADATA_POOL.checkout(path, || Self::open(path))

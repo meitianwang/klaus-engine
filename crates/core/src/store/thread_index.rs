@@ -155,6 +155,15 @@ static INDEX_POOL: super::sqlite::Pool<TurnIndexDb> = super::sqlite::Pool::new(|
         .map(|_| &db.conn)
 });
 
+pub(super) fn close_pooled_under(dir: &Path) -> io::Result<()> {
+    INDEX_POOL.close_under(dir)
+}
+
+#[cfg(test)]
+pub(super) fn idle_pooled_under(dir: &Path) -> io::Result<usize> {
+    INDEX_POOL.idle_count_under(dir)
+}
+
 impl TurnIndexDb {
     pub(super) fn pooled(path: &str) -> io::Result<super::sqlite::Lease<Self>> {
         INDEX_POOL.checkout(Path::new(path), || Self::open(path))
