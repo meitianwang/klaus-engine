@@ -39,6 +39,7 @@ const KNOWN_SOURCES: &[&str] = &[
     "qwenwork",
     "workbuddy",
     "antigravity",
+    "gemini",
     "trae",
     "kiro",
     "kimi",

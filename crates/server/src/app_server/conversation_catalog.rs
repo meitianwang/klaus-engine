@@ -281,6 +281,22 @@ fn dedicated_identity(source: &str, key: &str) -> bool {
             key == "image-01" || key.starts_with("speech-") || key.starts_with("minimax-h3")
         }
         "zhipu" => key.starts_with("glm-tts") || key.starts_with("glm-asr"),
+        "gemini" => {
+            [
+                "imagen-",
+                "veo-",
+                "lyria-",
+                "embedding-",
+                "text-embedding-",
+                "gemini-embedding-",
+            ]
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+                || key == "aqa"
+                || key.contains("-tts")
+                || key.contains("-image")
+                || key.contains("native-audio")
+        }
         "qwenwork" => [
             "open-image-",
             "banana-image-",

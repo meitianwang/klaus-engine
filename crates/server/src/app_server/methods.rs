@@ -626,6 +626,14 @@ facade_methods! {
     ArkConsoleStatus => "ark/consoleStatus" (wire::QoderParams) -> Value;
     ArkConsoleLogout => "ark/consoleLogout" (wire::QoderParams) -> Value;
 
+    /// Direct Google Gemini API Key source (`x-goog-api-key` against
+    /// `{base}/v1beta/models`), reusing the engine's Gemini streaming transport.
+    GeminiStatus => "gemini/status" (wire::QoderParams) -> Value;
+    /// Verify and store (or hydrate) a Gemini API key.
+    GeminiSetApiKey => "gemini/setApiKey" (wire::GeminiApiKeyParams) -> Value;
+    GeminiLogout => "gemini/logout" (wire::QoderParams) -> Value;
+    GeminiModels => "gemini/models" (wire::QoderModelsParams) -> Value;
+
     /// The ChatGPT/Codex subscription's model catalog, for the same reason: which
     /// models the plan serves and how wide each one's context is is only knowable
     /// from the service, and the engine already needs the answer to declare a

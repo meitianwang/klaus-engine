@@ -12,7 +12,14 @@ static TEST_LOCK: Mutex<()> = Mutex::const_new(());
 #[test]
 fn builtin_source_defaults_separate_overseas_dual_site_and_domestic() {
     let empty = HashSet::new();
-    for source in ["subscription", "codex", "antigravity", "cursor", "kiro"] {
+    for source in [
+        "subscription",
+        "codex",
+        "antigravity",
+        "gemini",
+        "cursor",
+        "kiro",
+    ] {
         assert!(
             default_use_proxy_for_source(source, &empty),
             "expected {source} to default to proxied"

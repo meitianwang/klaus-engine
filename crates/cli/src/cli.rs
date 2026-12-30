@@ -1206,6 +1206,9 @@ pub enum AuthSource {
     /// A Volcengine Ark Coding Plan key, used by `--model ark:…`.
     #[value(name = "ark")]
     Ark,
+    /// An official Google Gemini API key, used by `--model gemini:…`.
+    #[value(name = "gemini")]
+    Gemini,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

@@ -11,6 +11,7 @@ pub(crate) fn credential_file(source: &str) -> String {
         "minimax" => "minimax-mplan.json".into(),
         "zhipu" => "zhipu-codingplan.json".into(),
         "ark" => "ark-codingplan.json".into(),
+        "gemini" => "gemini-api-key.json".into(),
         _ => format!("{source}-subscription-oauth.json"),
     }
 }
@@ -27,6 +28,10 @@ pub(crate) fn store_credential(source: &str, root: &Path, account: &str) -> Valu
         }),
         "ark" => json!({
             "apiKey": format!("secret-{identity}"), "region": "cn-beijing"
+        }),
+        "gemini" => json!({
+            "apiKey": format!("secret-{identity}"),
+            "apiBase": "https://generativelanguage.googleapis.com"
         }),
         _ => json!({
             "machineId": "0123456789abcdef0123456789abcdef",

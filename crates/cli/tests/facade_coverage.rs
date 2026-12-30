@@ -732,6 +732,23 @@ const COVERAGE: &[(&str, Reach)] = &[
         "ArkConsoleLogout",
         Reach::Withheld("the console session is cleared from the desktop card; the CLI holds none"),
     ),
+    // ---- Direct Google Gemini API Key source ---------------------------------
+    (
+        "GeminiStatus",
+        Reach::Withheld("`klaus auth status` reads the same record in process"),
+    ),
+    (
+        "GeminiSetApiKey",
+        Reach::Withheld("`klaus login gemini` drives `gemini::auth::set_api_key` in process"),
+    ),
+    (
+        "GeminiLogout",
+        Reach::Withheld("`klaus logout gemini` drives `gemini::auth::logout` in process"),
+    ),
+    (
+        "GeminiModels",
+        Reach::Withheld("`klaus` lists no provider catalogs; `--model` takes an id"),
+    ),
     // The Codex catalog is withheld for the same reason as `QoderModels`, plus the
     // in-process one: `klaus` links this engine, so the resolver reads the catalog
     // module directly while binding a session's capability set. A `--model` value

@@ -114,6 +114,10 @@ pub(super) async fn resolve(
             super::ark::set_config_root(&model_sources::config_root_of(config_path));
             model_sources::ark_main_model(value, &params.model_tier_selections)
         }
+        "gemini" => {
+            super::gemini::set_config_root(&model_sources::config_root_of(config_path));
+            model_sources::gemini_main_model(value, &params.model_tier_selections)
+        }
         _ => unreachable!("validated source"),
     };
     Ok(ModelSelectionResolution {

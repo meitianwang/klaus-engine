@@ -1182,9 +1182,23 @@ fn is_grounding_tool_conflict(message: &RuntimeString) -> bool {
 fn raw_from_gemini(err: &GeminiApiError) -> RawProviderError {
     let parsed =
         crate::runtime_values::runtime_json::parse(&RuntimeString::from(err.message.as_str())).ok();
-    let code = parsed
+    let mut code = parsed
         .as_ref()
         .and_then(crate::provider::util::extract_nested_error_code);
+    // The Gemini Generative Language API returns HTTP 400 with INVALID_ARGUMENT
+    // and reason=API_KEY_INVALID for a bad or expired API key rather than 401.
+    // Promote that signal to `authentication_error` so the shared classifier
+    // routes it to auth recovery instead of invalid-request.
+    if code.is_none() || err.status == Some(400) {
+        let lower = err.message.to_ascii_lowercase();
+        if lower.contains("api_key_invalid")
+            || lower.contains("api key not valid")
+            || lower.contains("api_key_expired")
+            || lower.contains("api key expired")
+        {
+            code = Some("authentication_error".to_string());
+        }
+    }
     RawProviderError {
         status: err.status,
         code,
@@ -6646,5 +6660,20 @@ mod tests {
         assert_eq!(calls[0].config.max_output_tokens, 8_192);
         assert_eq!(calls[1].config.max_output_tokens, 65_536);
         assert_eq!(calls[2].config.max_output_tokens, 2_048);
+    }
+
+    #[test]
+    fn raw_from_gemini_promotes_http_400_api_key_invalid_to_authentication_error() {
+        let raw = raw_from_gemini(&GeminiApiError {
+            status: Some(400),
+            message: r#"{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"API_KEY_INVALID"}]}}"#.to_string(),
+            headers: None,
+        });
+        assert_eq!(raw.code.as_deref(), Some("authentication_error"));
+        let classified = classify_error(&raw);
+        assert_eq!(
+            classified.kind,
+            crate::types::errors::ProviderErrorKind::Auth
+        );
     }
 }

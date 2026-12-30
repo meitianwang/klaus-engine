@@ -35,8 +35,14 @@ pub const BUILTIN_BYPASS_RULES: &[&str] = &[
 ];
 
 /// Overseas built-in sources that default to using the configured proxy.
-pub const OVERSEAS_MODEL_SOURCES: &[&str] =
-    &["subscription", "codex", "antigravity", "cursor", "kiro"];
+pub const OVERSEAS_MODEL_SOURCES: &[&str] = &[
+    "subscription",
+    "codex",
+    "antigravity",
+    "gemini",
+    "cursor",
+    "kiro",
+];
 
 /// Dual-site sources that default to direct unless bound to an international site.
 pub const DUAL_SITE_MODEL_SOURCES: &[&str] = &["workbuddy", "bailian", "minimax", "zhipu", "kimi"];

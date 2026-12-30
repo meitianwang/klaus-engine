@@ -1080,6 +1080,23 @@ pub async fn resolve(
             pricing: None,
         }));
     }
+    // Direct Google Gemini API Key source: reuses the engine's GeminiProvider
+    // streaming transport (`streamGenerateContent?alt=sse` + `x-goog-api-key`).
+    if let Some(key) = selection.strip_prefix("gemini:") {
+        super::gemini::set_config_root(config_root);
+        let key = gemini_main_model(key, tiers);
+        let model = super::gemini::resolved_model(&key).await;
+        let (provider, auth) = super::gemini::resolve(&model).await?;
+        let (model_tiers, capabilities_by_model) = gemini_tiers(&model, tiers).await;
+        return Ok(Some(Resolved {
+            provider,
+            auth,
+            capabilities: super::gemini::model_capabilities(&model).await,
+            capabilities_by_model,
+            model_tiers,
+            pricing: None,
+        }));
+    }
     Ok(None)
 }
 
@@ -1712,6 +1729,14 @@ pub(super) fn ark_main_model<'a>(model: &'a str, tiers: &'a TierSelections) -> S
         other => other,
     };
     super::ark::wire_model(pick)
+}
+
+pub(super) fn gemini_main_model<'a>(model: &'a str, tiers: &'a TierSelections) -> String {
+    let pick = match model {
+        tier @ ("high" | "medium" | "low") => tier_pick(tiers, tier).unwrap_or(""),
+        other => other,
+    };
+    super::gemini::wire_model(pick)
 }
 
 /// The ChatGPT/Codex subscription provider: the OpenAI responses wire pointed at
@@ -2372,6 +2397,33 @@ async fn ark_tiers(
         by_model.push(json!({
             "model": pick,
             "capabilities": super::ark::model_capabilities(pick).await,
+        }));
+    }
+    (tiers, by_model)
+}
+
+async fn gemini_tiers(
+    main_model: &str,
+    selections: &TierSelections,
+) -> (Map<String, Value>, Vec<Value>) {
+    let mut tiers = Map::new();
+    let mut by_model = Vec::new();
+    let mut seen = vec![main_model.to_string()];
+    for tier in ["high", "medium", "low"] {
+        let Some(pick) = tier_pick(selections, tier) else {
+            continue;
+        };
+        if super::gemini::lookup_model(pick).await.is_none() {
+            continue;
+        }
+        tiers.insert(tier.to_string(), json!(pick));
+        if seen.contains(&pick.to_string()) {
+            continue;
+        }
+        seen.push(pick.to_string());
+        by_model.push(json!({
+            "model": pick,
+            "capabilities": super::gemini::model_capabilities(pick).await,
         }));
     }
     (tiers, by_model)

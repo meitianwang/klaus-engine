@@ -3852,6 +3852,12 @@ async fn handle_request(state: Arc<AppServerState>, id: Value, method: String, p
             let params = scalar_params!();
             dispatch_ark_console(state, id, &method, params).await;
         }
+        // Direct Google Gemini API Key source (`x-goog-api-key` against
+        // `{base}/v1beta/models`), reusing the engine's Gemini streaming wire.
+        "gemini/status" | "gemini/setApiKey" | "gemini/logout" | "gemini/models" => {
+            let params = scalar_params!();
+            dispatch_gemini(state, id, &method, params).await;
+        }
         // The Codex catalog, endpoint state for the same reason: a model picker
         // reads it with no session bound, and the engine is the only fetcher of it.
         "claude/transcribeAudio" | "codex/transcribeAudio" | "bailian/transcribeAudio" => {
@@ -7836,6 +7842,55 @@ async fn dispatch_zhipu(state: Arc<AppServerState>, id: Value, method: &str, par
                 Err(error) => Err(error),
             },
             "zhipu/usage" => super::zhipu::usage().await,
+            other => Err(format!("unknown method {other}")),
+        };
+        match outcome {
+            Ok(value) => state.send(wire::response(&id, value)).await,
+            Err(error) => {
+                state
+                    .send(wire::error_response(&id, wire::ENGINE_ERROR, &error))
+                    .await
+            }
+        }
+    });
+}
+
+async fn dispatch_gemini(state: Arc<AppServerState>, id: Value, method: &str, params: Value) {
+    super::gemini::set_config_root(&super::model_sources::config_root_of(&state.config_path));
+    let method = method.to_string();
+    tokio::spawn(async move {
+        let outcome: Result<Value, String> = match method.as_str() {
+            "gemini/status" => Ok(super::gemini::status()),
+            "gemini/setApiKey" => match decode_qoder::<wire::GeminiApiKeyParams>(&params) {
+                Ok(params) => super::gemini::set_api_key(
+                    &params.api_key,
+                    params.base_url.as_deref(),
+                    params.persist_secret.unwrap_or(true),
+                    params.hydrate.unwrap_or(false),
+                )
+                .await
+                .map_err(render_qoder_error),
+                Err(error) => Err(error),
+            },
+            "gemini/logout" => super::gemini::logout().map_err(render_qoder_error),
+            "gemini/models" => match decode_qoder::<wire::QoderModelsParams>(&params) {
+                Ok(params) => {
+                    let models = match params.read {
+                        wire::QoderCatalogRead::Warm => super::gemini::fetch_models_warm().await,
+                        wire::QoderCatalogRead::Cached => super::gemini::fetch_models().await,
+                    };
+                    models
+                        .map(|models| super::conversation_catalog::response("gemini", models))
+                        .map_err(|error| {
+                            if error.login_expired {
+                                "gemini_key_rejected".to_string()
+                            } else {
+                                error.message
+                            }
+                        })
+                }
+                Err(error) => Err(error),
+            },
             other => Err(format!("unknown method {other}")),
         };
         match outcome {

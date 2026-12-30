@@ -36,7 +36,8 @@ use klaus_agent_core::provider::oauth::{generate_pkce, HttpFetch, HttpRequest, R
 use klaus_agent_core::runtime_process::RuntimeProcessContext;
 use klaus_agent_server::app_server::model_sources::{self, SignIn};
 use klaus_agent_server::app_server::{
-    antigravity, ark, bailian, cursor, kimi, kiro, minimax, qoder, qwenwork, trae, workbuddy, zhipu,
+    antigravity, ark, bailian, cursor, gemini, kimi, kiro, minimax, qoder, qwenwork, trae,
+    workbuddy, zhipu,
 };
 use serde_json::{json, Value};
 
@@ -69,10 +70,11 @@ pub async fn login(
                 | AuthSource::Minimax
                 | AuthSource::Zhipu
                 | AuthSource::Ark
+                | AuthSource::Gemini
         )
     {
         return Err(CliError::usage(format!(
-            "`--api-key` is only supported for kimi, bailian, minimax, zhipu and ark (not {})",
+            "`--api-key` is only supported for kimi, bailian, minimax, zhipu, ark and gemini (not {})",
             source_slug(source)
         )));
     }
@@ -160,6 +162,20 @@ pub async fn login(
             )
             .await
         }
+        AuthSource::Gemini => {
+            plan_key_login(
+                "Gemini API Key",
+                "gemini",
+                api_key,
+                None,
+                printer,
+                |key, _reg| async move {
+                    gemini::set_config_root(&root);
+                    gemini::auth::set_api_key(&key, None, true, false).await
+                },
+            )
+            .await
+        }
     }
 }
 
@@ -179,6 +195,7 @@ fn source_slug(source: AuthSource) -> &'static str {
         AuthSource::Minimax => "minimax",
         AuthSource::Zhipu => "zhipu",
         AuthSource::Ark => "ark",
+        AuthSource::Gemini => "gemini",
     }
 }
 
@@ -270,6 +287,7 @@ fn collect_module_statuses(root: &std::path::Path) -> Vec<(&'static str, Value)>
     minimax::set_config_root(root);
     zhipu::set_config_root(root);
     ark::set_config_root(root);
+    gemini::set_config_root(root);
     vec![
         ("qoder", qoder::auth_status()),
         ("antigravity", antigravity::auth::status()),
@@ -283,6 +301,7 @@ fn collect_module_statuses(root: &std::path::Path) -> Vec<(&'static str, Value)>
         ("minimax", minimax::auth::status()),
         ("zhipu", zhipu::auth::status()),
         ("ark", ark::auth::status()),
+        ("gemini", gemini::auth::status()),
     ]
 }
 
@@ -454,6 +473,12 @@ pub async fn logout(source: AuthSource, printer: &Printer) -> CliResult<()> {
             ark::set_config_root(&root);
             let signed_in = ark::auth::status().get("loggedIn") == Some(&json!(true));
             ark::auth::logout().map_err(|error| CliError::engine(render_auth_error(&error)))?;
+            signed_in
+        }
+        AuthSource::Gemini => {
+            gemini::set_config_root(&root);
+            let signed_in = gemini::auth::status().get("loggedIn") == Some(&json!(true));
+            gemini::auth::logout().map_err(|error| CliError::engine(render_auth_error(&error)))?;
             signed_in
         }
     };

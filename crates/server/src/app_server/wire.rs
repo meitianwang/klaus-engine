@@ -2195,6 +2195,33 @@ pub struct ZhipuApiKeyParams {
     pub submission_id: Option<String>,
 }
 
+/// `gemini/setApiKey` params: an official Google Gemini API key.
+///
+/// The desktop host stores the secret in the OS credential store (macOS
+/// Keychain / Windows DPAPI) and sets `persistSecret: false` so only
+/// non-secret metadata is written to disk while the key stays in engine memory.
+/// Setting `hydrate: true` loads a previously stored key into memory on startup
+/// or engine restart without making a network round trip.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct GeminiApiKeyParams {
+    pub api_key: String,
+    /// Optional custom API base URL. Defaults to
+    /// `https://generativelanguage.googleapis.com`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Whether the engine should persist the raw key in `gemini-api-key.json`.
+    /// Defaults to `true` for CLI/headless callers; the desktop host passes
+    /// `false` once it encrypts the key in OS secure storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persist_secret: Option<bool>,
+    /// Load the key into engine memory without performing a live catalog check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hydrate: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission_id: Option<String>,
+}
+
 /// One row of the `engine/builtinSkills` reply: the identity a host needs to
 /// list a code-defined built-in skill, without its body (the prompt text is
 /// the engine's business and would dwarf the roster).
