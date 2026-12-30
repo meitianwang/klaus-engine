@@ -170,6 +170,10 @@ pub struct JsonlSessionStore {
     dir: String,
     archive_root: String,
     dir_ensured: AtomicBool,
+    pending_migrations_recovered: AtomicBool,
+    pending_migration_recovery_lock: Mutex<()>,
+    #[cfg(test)]
+    pending_migration_scan_count: std::sync::atomic::AtomicUsize,
     index: Mutex<HeaderIndex>,
     catalog_snapshots: StdMutex<VecDeque<CatalogSnapshot>>,
     /// Same-process lifecycle admission. The on-disk advisory lock below
@@ -306,6 +310,10 @@ impl JsonlSessionStore {
             dir,
             archive_root,
             dir_ensured: AtomicBool::new(false),
+            pending_migrations_recovered: AtomicBool::new(false),
+            pending_migration_recovery_lock: Mutex::new(()),
+            #[cfg(test)]
+            pending_migration_scan_count: std::sync::atomic::AtomicUsize::new(0),
             index: Mutex::new(HeaderIndex::new()),
             catalog_snapshots: StdMutex::new(VecDeque::new()),
             lifecycle_ops: StdMutex::new(HashSet::new()),
@@ -1092,6 +1100,16 @@ impl JsonlSessionStore {
         Ok(())
     }
     async fn recover_pending_migrations(&self) -> io::Result<()> {
+        if self.pending_migrations_recovered.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _guard = self.pending_migration_recovery_lock.lock().await;
+        if self.pending_migrations_recovered.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        self.pending_migration_scan_count
+            .fetch_add(1, Ordering::AcqRel);
         let root = PathBuf::from(&self.dir);
         let archive = PathBuf::from(&self.archive_root);
         let paths =
@@ -1101,6 +1119,8 @@ impl JsonlSessionStore {
         for path in paths {
             self.recover_pending_path(&path.to_string_lossy()).await?;
         }
+        self.pending_migrations_recovered
+            .store(true, Ordering::Release);
         Ok(())
     }
 
@@ -3848,7 +3868,11 @@ fn spawn_writer(
                             } else {
                                 crate::store::search_index::DirtyMode::Incremental
                             };
-                            idx.mark_dirty(&proj.thread, mode);
+                            idx.mark_dirty_with_path(
+                                &proj.thread,
+                                mode,
+                                Some(PathBuf::from(&file)),
+                            );
                         }
                         // Companion sessions defer pooling and projection to
                         // durability boundaries so inline frames stay off the
@@ -10143,6 +10167,49 @@ mod tests {
         live.shutdown().await.unwrap();
         drop(store);
         assert_eq!(crate::store::sqlite::pooled_handles_under(&dir).unwrap(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_recovers_pending_migrations_once_per_store_lifetime() {
+        let dir = temp_dir();
+        let store = store_at(&dir);
+        let mut m = meta();
+        m.id = "sess-mig-once".into();
+        m.created_at = 1000;
+        m.title = Some("Once".into());
+        let live = store.create(m).await.unwrap();
+        live.shutdown().await.unwrap();
+        drop(store);
+
+        let reopened = store_at(&dir);
+        let (first, concurrent) = tokio::join!(
+            reopened.list(ListOptions::default()),
+            reopened.list(ListOptions::default()),
+        );
+        assert_eq!(first.unwrap().items.len(), 1);
+        assert_eq!(concurrent.unwrap().items.len(), 1);
+        assert_eq!(
+            reopened
+                .pending_migration_scan_count
+                .load(Ordering::Acquire),
+            1,
+            "concurrent initial list() calls must coalesce into one migration recovery scan"
+        );
+
+        let second = reopened.list(ListOptions::default()).await.unwrap();
+        let third = reopened.list(ListOptions::default()).await.unwrap();
+        assert_eq!(second.items.len(), 1);
+        assert_eq!(third.items.len(), 1);
+        assert_eq!(
+            reopened
+                .pending_migration_scan_count
+                .load(Ordering::Acquire),
+            1,
+            "subsequent list() calls must not rescan rollouts for pending migrations"
+        );
+
+        drop(reopened);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

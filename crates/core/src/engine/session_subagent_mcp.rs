@@ -691,6 +691,9 @@ impl SubagentMcpRuntime {
 
 impl Drop for SubagentMcpRuntime {
     fn drop(&mut self) {
+        if self.clients.is_empty() {
+            return;
+        }
         let clients = self.clients.clone();
         let close = async move {
             for client in clients {
@@ -712,7 +715,61 @@ impl Drop for SubagentMcpRuntime {
     }
 }
 
+/// Returns whether an explicit sub-agent tool allowlist can invoke or depend on
+/// any MCP server tool, resource, prompt, or browser dependency.
+pub(crate) fn explicit_tools_require_mcp(
+    tools: &[Arc<dyn Tool>],
+    browser_mapping: Option<&crate::browser::BrowserHostToolMapping>,
+) -> bool {
+    tools.iter().any(|tool| {
+        if tool.native_mcp_binding().is_some() {
+            return true;
+        }
+        let name = tool.name();
+        let Ok(name_str) = name.try_to_utf8() else {
+            return true;
+        };
+        if name_str.starts_with("mcp__")
+            || matches!(
+                name_str.as_str(),
+                "tool_search"
+                    | "call_mcp_tool"
+                    | "list_mcp_resources"
+                    | "read_mcp_resource"
+                    | "list_mcp_prompts"
+                    | "get_mcp_prompt"
+                    | "REPL"
+                    | "web_search"
+            )
+        {
+            return true;
+        }
+        if let Some(mapping) = browser_mapping {
+            if crate::engine::browser_tool_dependencies::bindings(mapping)
+                .into_iter()
+                .any(|(owner, _)| owner == name_str)
+            {
+                return true;
+            }
+        }
+        false
+    })
+}
+
 impl Session {
+    pub(crate) fn empty_subagent_mcp(&self) -> Arc<SubagentMcpRuntime> {
+        Arc::new(SubagentMcpRuntime {
+            clients: Vec::new(),
+            router: self.mcp_elicitation_router.fork_owner(),
+            native_pool: Vec::new(),
+            resource_clients: Vec::new(),
+            opaque_resources: Vec::new(),
+            instruction_sources: Mutex::new(Vec::new()),
+            instruction_tools: Mutex::new(Vec::new()),
+            initialization: Mutex::new(None),
+        })
+    }
+
     pub(crate) fn current_subagent_mcp_capture(&self) -> SubagentMcpCapture {
         let (mut tools, _) = self.capture_tool_generation();
         tools.extend(Self::mcp_tools_from_clients(
@@ -820,5 +877,90 @@ impl Session {
             instruction_tools: Mutex::new(Vec::new()),
             initialization: Mutex::new(Some((initialization, signal))),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime_values::RuntimeString;
+    use crate::types::errors::ToolError;
+    use crate::types::tool::{ToolContext, ToolProgress, ToolResult};
+    use async_trait::async_trait;
+
+    struct DummyTool {
+        name: &'static str,
+    }
+
+    #[async_trait]
+    impl Tool for DummyTool {
+        fn name(&self) -> RuntimeString {
+            RuntimeString::from(self.name)
+        }
+        fn description(&self) -> RuntimeString {
+            RuntimeString::from("test")
+        }
+        fn input_schema(&self) -> RuntimeJson {
+            runtime_json::parse(&RuntimeString::from(r#"{"type":"object"}"#)).unwrap()
+        }
+        fn is_enabled(&self) -> bool {
+            true
+        }
+        fn is_concurrency_safe(&self, _input: &RuntimeJson) -> bool {
+            true
+        }
+        fn is_read_only(&self, _input: &RuntimeJson) -> bool {
+            true
+        }
+        async fn call(
+            &self,
+            _input: RuntimeJson,
+            _ctx: &ToolContext,
+            _on_progress: Option<ToolProgress>,
+        ) -> Result<ToolResult, ToolError> {
+            unreachable!("unit test only inspects tool metadata")
+        }
+    }
+
+    fn tool(name: &'static str) -> Arc<dyn Tool> {
+        Arc::new(DummyTool { name })
+    }
+
+    #[test]
+    fn explicit_tools_require_mcp_distinguishes_local_vs_mcp_tools() {
+        let local_only = vec![
+            tool("read"),
+            tool("write"),
+            tool("edit"),
+            tool("glob"),
+            tool("grep"),
+            tool("ls"),
+        ];
+        assert!(!explicit_tools_require_mcp(&local_only, None));
+
+        assert!(explicit_tools_require_mcp(
+            &[tool("read"), tool("mcp__demo__ping")],
+            None
+        ));
+        assert!(explicit_tools_require_mcp(
+            &[tool("read"), tool("tool_search")],
+            None
+        ));
+        assert!(explicit_tools_require_mcp(
+            &[tool("read"), tool("call_mcp_tool")],
+            None
+        ));
+        assert!(explicit_tools_require_mcp(
+            &[tool("read"), tool("list_mcp_resources")],
+            None
+        ));
+        assert!(explicit_tools_require_mcp(
+            &[tool("read"), tool("REPL")],
+            None
+        ));
+        assert!(explicit_tools_require_mcp(
+            &[tool("read"), tool("web_search")],
+            None
+        ));
     }
 }

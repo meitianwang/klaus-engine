@@ -613,11 +613,10 @@ const OAUTH_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_sec
 impl ReqwestMcpFetch {
     pub fn new() -> Self {
         Self {
-            client: reqwest::Client::builder()
-                .connect_timeout(OAUTH_CONNECT_TIMEOUT)
-                .timeout(OAUTH_REQUEST_TIMEOUT)
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
+            client: crate::mcp::transports::shared_http_client(
+                OAUTH_CONNECT_TIMEOUT,
+                Some(OAUTH_REQUEST_TIMEOUT),
+            ),
         }
     }
 }

@@ -1580,8 +1580,18 @@ impl Session {
             let child_abort = parent_signal.child_token();
             let role_mcp = def.as_ref().and_then(|definition| definition.mcp_servers.as_deref())
                 .unwrap_or_default();
+            let skip_mcp = creation_snapshot.is_none()
+                && role_mcp.is_empty()
+                && opts.tools.as_deref().is_some_and(|tools| {
+                    !super::subagent_mcp::explicit_tools_require_mcp(
+                        tools,
+                        child_runtime_capabilities.capabilities().browser_tool_mapping.as_ref(),
+                    )
+                });
             let mcp_runtime = if let Some(snapshot) = &creation_snapshot {
                 snapshot.mcp_runtime.clone()
+            } else if skip_mcp {
+                this.empty_subagent_mcp()
             } else {
                 let mut parent_mcp = match opts.inherited_context.as_ref() {
                     Some(context) => context.mcp.clone(),

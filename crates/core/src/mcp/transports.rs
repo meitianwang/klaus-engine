@@ -37,12 +37,151 @@ use tokio::sync::Mutex as AsyncMutex;
 
 const HTTP_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 const HTTP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_SHARED_HTTP_CLIENTS: usize = 16;
+
+const HTTP_CLIENT_PROXY_ENV_VARS: [&str; 8] = [
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
+
+const HTTP_CLIENT_CA_ENV_VARS: [&str; 4] = [
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CaEnvStamp {
+    value: Option<std::ffi::OsString>,
+    meta: Option<(u64, u128)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SharedHttpClientKey {
+    connect_timeout_ms: u64,
+    request_timeout_ms: Option<u64>,
+    proxy_env: Vec<Option<std::ffi::OsString>>,
+    ca_env: Vec<CaEnvStamp>,
+}
+
+impl SharedHttpClientKey {
+    fn capture(
+        connect_timeout: std::time::Duration,
+        request_timeout: Option<std::time::Duration>,
+    ) -> Self {
+        let proxy_env = HTTP_CLIENT_PROXY_ENV_VARS
+            .iter()
+            .map(std::env::var_os)
+            .collect();
+        let ca_env = HTTP_CLIENT_CA_ENV_VARS
+            .iter()
+            .map(|name| {
+                let value = std::env::var_os(name);
+                let meta = value.as_ref().and_then(|path| {
+                    let meta = std::fs::metadata(path).ok()?;
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0);
+                    Some((meta.len(), mtime))
+                });
+                CaEnvStamp { value, meta }
+            })
+            .collect();
+        Self {
+            connect_timeout_ms: connect_timeout.as_millis().min(u64::MAX as u128) as u64,
+            request_timeout_ms: request_timeout.map(|d| d.as_millis().min(u64::MAX as u128) as u64),
+            proxy_env,
+            ca_env,
+        }
+    }
+}
+
+struct SharedHttpClientPool {
+    entries: HashMap<SharedHttpClientKey, (u64, Arc<std::sync::OnceLock<reqwest::Client>>)>,
+    tick: u64,
+}
+
+impl SharedHttpClientPool {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+        }
+    }
+
+    fn slot_for(&mut self, key: SharedHttpClientKey) -> Arc<std::sync::OnceLock<reqwest::Client>> {
+        self.tick = self.tick.wrapping_add(1);
+        let now = self.tick;
+        if let Some((last_used, slot)) = self.entries.get_mut(&key) {
+            *last_used = now;
+            return Arc::clone(slot);
+        }
+        if self.entries.len() >= MAX_SHARED_HTTP_CLIENTS {
+            if let Some(evict_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (used, _))| *used)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&evict_key);
+            }
+        }
+        let slot = Arc::new(std::sync::OnceLock::new());
+        self.entries.insert(key, (now, Arc::clone(&slot)));
+        slot
+    }
+}
+
+static SHARED_HTTP_CLIENT_POOL: std::sync::OnceLock<Mutex<SharedHttpClientPool>> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+static SHARED_HTTP_CLIENT_BUILDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn shared_http_client_build_count() -> usize {
+    SHARED_HTTP_CLIENT_BUILDS.load(Ordering::SeqCst)
+}
+
+/// Reuse a process-scoped `reqwest::Client` across MCP HTTP/SSE/OAuth transports
+/// that share identical timeout, proxy, and CA environment configuration. This
+/// avoids repeatedly reloading the OS root certificate store on every connection
+/// while preserving proxy and CA isolation when configuration changes.
+pub(crate) fn shared_http_client(
+    connect_timeout: std::time::Duration,
+    request_timeout: Option<std::time::Duration>,
+) -> reqwest::Client {
+    let key = SharedHttpClientKey::capture(connect_timeout, request_timeout);
+    let pool = SHARED_HTTP_CLIENT_POOL.get_or_init(|| Mutex::new(SharedHttpClientPool::new()));
+    let slot = pool
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .slot_for(key);
+    slot.get_or_init(|| {
+        #[cfg(test)]
+        SHARED_HTTP_CLIENT_BUILDS.fetch_add(1, Ordering::SeqCst);
+        let mut builder = reqwest::Client::builder().connect_timeout(connect_timeout);
+        if let Some(timeout) = request_timeout {
+            builder = builder.timeout(timeout);
+        }
+        builder.build().unwrap_or_else(|_| reqwest::Client::new())
+    })
+    .clone()
+}
 
 fn build_remote_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .connect_timeout(HTTP_CONNECT_TIMEOUT)
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    shared_http_client(HTTP_CONNECT_TIMEOUT, None)
 }
 
 /// Grace period between the polite termination signal and the forced kill of
@@ -2480,5 +2619,28 @@ mod tests {
             other => panic!("expected stdout response after oversized stderr, got {other:?}"),
         }
         transport.close().await.expect("close stdio transport");
+    }
+
+    #[test]
+    fn shared_http_client_reuses_matching_config_and_isolates_distinct_timeouts() {
+        // Warm the default remote transport client slot once, then verify repeated
+        // HttpTransport::new calls reuse the pooled client without rebuilding.
+        let _first = HttpTransport::new("http://127.0.0.1:9/mcp".to_string(), HashMap::new());
+        let after_first = shared_http_client_build_count();
+        let _second = HttpTransport::new("http://127.0.0.1:9/mcp".to_string(), HashMap::new());
+        let _third = HttpTransport::new("http://127.0.0.1:10/mcp".to_string(), HashMap::new());
+        assert_eq!(
+            shared_http_client_build_count(),
+            after_first,
+            "repeated HttpTransport::new calls with identical proxy/CA/timeout config must reuse one reqwest::Client"
+        );
+
+        // Distinct request timeout allocates its own pooled entry once and reuses it.
+        let unique_timeout = Duration::from_millis(12_345);
+        let _distinct1 = shared_http_client(HTTP_CONNECT_TIMEOUT, Some(unique_timeout));
+        let after_distinct = shared_http_client_build_count();
+        assert_eq!(after_distinct, after_first + 1);
+        let _distinct2 = shared_http_client(HTTP_CONNECT_TIMEOUT, Some(unique_timeout));
+        assert_eq!(shared_http_client_build_count(), after_distinct);
     }
 }

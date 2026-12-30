@@ -3307,6 +3307,76 @@ pub async fn connect_mcp_server(
     client
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_standby_stdio_managed_client(
+    name: String,
+    config: &McpServerConfig,
+    opts: &ConnectMcpOptions,
+    snapshot: StdioCatalogSnapshot,
+    auth_status: McpAuthStatus,
+    connect_timeout_ms: u64,
+    call_timeout_ms: u64,
+    stdio_cache: Option<(StdioCatalogCache, String)>,
+) -> ManagedClient {
+    let server_always_load = config_always_load(config);
+    let raw_tools = Arc::new(Mutex::new(snapshot.tools.clone()));
+    let tool_config = Arc::new(Mutex::new(config.clone()));
+    let tool_refresh_lock = Arc::new(Mutex::new(()));
+    let tools_arc = Arc::new(Mutex::new(Vec::new()));
+    let mut standby_opts = opts.clone();
+    standby_opts.signal = None;
+    standby_opts.lazy_stdio_startup = Some(false);
+    standby_opts.skip_tool_catalog_cache = Some(true);
+
+    let lazy = Arc::new(LazyStdioConnection {
+        opts: standby_opts,
+        live: tokio::sync::Mutex::new(LazyLiveState::Standby),
+        raw_tools: raw_tools.clone(),
+        tool_config: tool_config.clone(),
+        tool_refresh_lock: tool_refresh_lock.clone(),
+        tools: Arc::downgrade(&tools_arc),
+        connect_timeout_ms,
+        call_timeout_ms,
+        stdio_cache,
+    });
+    let wrapped = wrap_listed_with_call(
+        make_lazy_tool_call(lazy.clone(), call_timeout_ms),
+        &name,
+        server_always_load,
+        snapshot.tools,
+        config,
+    );
+    *tools_arc.lock().unwrap() = wrapped;
+    ManagedClient {
+        declaration: None,
+        startup_retry: None,
+        name: RuntimeString::from(name),
+        state: McpConnectionState::Ready,
+        resources: snapshot.resources,
+        resource_templates: snapshot.resource_templates,
+        prompts: snapshot.prompts,
+        instructions: snapshot.instructions,
+        server_info: snapshot.server_info,
+        auth_status,
+        authorization_url: None,
+        failure_reason: None,
+        error: None,
+        tools: tools_arc,
+        raw_tools: Some(raw_tools),
+        tool_config: Some(tool_config),
+        tool_refresh_lock: Some(tool_refresh_lock),
+        lease: None,
+        client: None,
+        lazy_stdio: Some(lazy),
+        recoverable_remote: None,
+        call_timeout_ms,
+        refresh_cell: Some(Arc::new(Mutex::new(ToolsRefreshSlot {
+            last_attempt_ms: None,
+            inflight: None,
+        }))),
+    }
+}
+
 async fn connect_mcp_server_inner(
     config: &McpServerConfig,
     opts: &ConnectMcpOptions,
@@ -3390,72 +3460,27 @@ async fn connect_mcp_server_inner(
         None
     };
 
-    if opts.lazy_stdio_startup == Some(true)
+    let lazy_stdio_eligible = matches!(config, McpServerConfig::Stdio { .. })
+        && opts.lazy_stdio_startup == Some(true)
         && opts.skip_tool_catalog_cache != Some(true)
-        && config.options().required != Some(true)
-    {
+        && config.options().required != Some(true);
+
+    if lazy_stdio_eligible {
         if let Some((ref cache, ref fingerprint)) = stdio_cache {
             if let Some(cached) = cache
                 .get_fresh(fingerprint, STDIO_CATALOG_TTL_MS, now_ms())
                 .await
             {
-                let server_always_load = config_always_load(config);
-                let raw_tools = Arc::new(Mutex::new(cached.tools.clone()));
-                let tool_config = Arc::new(Mutex::new(config.clone()));
-                let tool_refresh_lock = Arc::new(Mutex::new(()));
-                let tools_arc = Arc::new(Mutex::new(Vec::new()));
-                let mut standby_opts = opts.clone();
-                standby_opts.signal = None;
-                standby_opts.lazy_stdio_startup = Some(false);
-                standby_opts.skip_tool_catalog_cache = Some(true);
-
-                let lazy = Arc::new(LazyStdioConnection {
-                    opts: standby_opts,
-                    live: tokio::sync::Mutex::new(LazyLiveState::Standby),
-                    raw_tools: raw_tools.clone(),
-                    tool_config: tool_config.clone(),
-                    tool_refresh_lock: tool_refresh_lock.clone(),
-                    tools: Arc::downgrade(&tools_arc),
+                return build_standby_stdio_managed_client(
+                    name,
+                    config,
+                    opts,
+                    cached,
+                    auth_status,
                     connect_timeout_ms,
                     call_timeout_ms,
-                    stdio_cache: stdio_cache.clone(),
-                });
-                let wrapped = wrap_listed_with_call(
-                    make_lazy_tool_call(lazy.clone(), call_timeout_ms),
-                    &name,
-                    server_always_load,
-                    cached.tools,
-                    config,
+                    stdio_cache,
                 );
-                *tools_arc.lock().unwrap() = wrapped;
-                return ManagedClient {
-                    declaration: None,
-                    startup_retry: None,
-                    name: RuntimeString::from(name),
-                    state: McpConnectionState::Ready,
-                    resources: cached.resources,
-                    resource_templates: cached.resource_templates,
-                    prompts: cached.prompts,
-                    instructions: cached.instructions,
-                    server_info: cached.server_info,
-                    auth_status,
-                    authorization_url: None,
-                    failure_reason: None,
-                    error: None,
-                    tools: tools_arc,
-                    raw_tools: Some(raw_tools),
-                    tool_config: Some(tool_config),
-                    tool_refresh_lock: Some(tool_refresh_lock),
-                    lease: None,
-                    client: None,
-                    lazy_stdio: Some(lazy),
-                    recoverable_remote: None,
-                    call_timeout_ms,
-                    refresh_cell: Some(Arc::new(Mutex::new(ToolsRefreshSlot {
-                        last_attempt_ms: None,
-                        inflight: None,
-                    }))),
-                };
             }
         }
     }
@@ -3660,16 +3685,43 @@ async fn connect_mcp_server_inner(
     let instructions = truncate_instructions(client.instructions());
     let server_info = client.server_info();
 
-    if let Some((ref cache, ref fingerprint)) = stdio_cache {
-        let snapshot = StdioCatalogSnapshot {
+    let stdio_snapshot = if stdio_cache.is_some() || lazy_stdio_eligible {
+        Some(StdioCatalogSnapshot {
             tools: raw_tools.lock().unwrap().clone(),
             resources: resources.clone(),
             resource_templates: resource_templates.clone(),
             prompts: prompts.clone(),
             instructions: instructions.clone(),
             server_info: server_info.clone(),
-        };
-        cache.put(fingerprint, &snapshot, now_ms()).await;
+        })
+    } else {
+        None
+    };
+
+    if let (Some((ref cache, ref fingerprint)), Some(ref snapshot)) =
+        (&stdio_cache, &stdio_snapshot)
+    {
+        cache.put(fingerprint, snapshot, now_ms()).await;
+    }
+
+    if lazy_stdio_eligible {
+        if let Some(snapshot) = stdio_snapshot {
+            // Cold catalog probe finished and was persisted; close the probe
+            // subprocess and return a Standby lazy handle so idle sessions do
+            // not keep dozens of unused stdio child processes alive.
+            safe_close_client(&client).await;
+            drop(lease);
+            return build_standby_stdio_managed_client(
+                name,
+                config,
+                opts,
+                snapshot,
+                auth_status,
+                connect_timeout_ms,
+                call_timeout_ms,
+                stdio_cache,
+            );
+        }
     }
 
     let tools_arc = Arc::new(Mutex::new(tools));
@@ -8155,6 +8207,112 @@ done
         assert_eq!(count_spawns(), 3);
         manager.shutdown().await;
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cold_lazy_stdio_probe_closes_subprocess_and_returns_standby_then_wakes_on_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let spawns_file = dir.join("spawns.log");
+        let script_file = dir.join("mock_lazy_probe.sh");
+        let script = format!(
+            r#"#!/bin/sh
+echo "$$" >> "{spawns}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2025-11-25","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"lazy","version":"1.0"}},"instructions":"Probe cached."}}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[{{"name":"echo","description":"Echo tool","inputSchema":{{"type":"object","properties":{{}}}}}}]}}}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"woken-on-demand"}}]}}}}\n' "$id"
+      ;;
+    *)
+      if [ -n "$id" ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32601,"message":"Method not found"}}}}\n' "$id"
+      fi
+      ;;
+  esac
+done
+"#,
+            spawns = spawns_file.display()
+        );
+        std::fs::write(&script_file, script).unwrap();
+
+        let count_spawns = || -> usize {
+            std::fs::read_to_string(&spawns_file)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        };
+
+        let config = McpServerConfig::Stdio {
+            name: "lazy".into(),
+            command: "/bin/sh".into(),
+            args: Some(vec![script_file.to_string_lossy().into_owned()]),
+            env: None,
+            options: McpServerOptions::default(),
+        };
+        let opts = ConnectMcpOptions {
+            cwd: Some(RuntimePath::from(dir.to_string_lossy().into_owned())),
+            lazy_stdio_startup: Some(true),
+            tool_catalog_cache_dir: Some(dir.to_string_lossy().into_owned()),
+            ..test_connect_options()
+        };
+
+        // Cold connect probes once, writes cache, closes the probe child process,
+        // and returns a Standby handle BEFORE close() is ever called.
+        let cold = connect_mcp_server(&config, &opts).await;
+        assert_eq!(cold.state, McpConnectionState::Ready);
+        assert_eq!(count_spawns(), 1);
+        assert!(
+            cold.client.is_none(),
+            "cold lazy stdio client must not hold a live handle"
+        );
+        let lazy = cold
+            .lazy_stdio
+            .as_ref()
+            .expect("cold lazy stdio client must return a Standby lazy handle");
+        assert!(
+            matches!(*lazy.live.lock().await, LazyLiveState::Standby),
+            "post-probe lazy stdio state must be Standby"
+        );
+
+        let probe_pid = std::fs::read_to_string(&spawns_file)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .parse::<i32>()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while unsafe { libc::kill(probe_pid, 0) } == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+        })
+        .await
+        .expect("probe stdio subprocess should exit immediately after catalog caching");
+
+        // Invoking a tool on that Standby client wakes a fresh subprocess on demand.
+        let echo = cold
+            .tools()
+            .into_iter()
+            .find(|t| t.name() == "mcp__lazy__echo")
+            .expect("echo tool present after cold probe");
+        assert!(call_text(&echo, json!({}))
+            .await
+            .contains("woken-on-demand"));
+        assert_eq!(count_spawns(), 2);
+
+        cold.close().await;
         let _ = std::fs::remove_dir_all(dir);
     }
 

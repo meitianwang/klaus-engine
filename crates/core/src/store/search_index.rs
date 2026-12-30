@@ -491,6 +491,68 @@ impl SearchIndexDb {
         Ok(map)
     }
 
+    fn load_indexed_for_threads(
+        &self,
+        thread_ids: &HashMap<String, DirtyMode>,
+    ) -> io::Result<HashMap<String, IndexedFileState>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached(
+                "SELECT f.file_key, f.rollout_path, f.file_len, f.file_mtime_ns,
+                        f.parsed_offset, f.is_archived,
+                        (SELECT COUNT(*) FROM search_docs d WHERE d.file_key = f.file_key) AS doc_count
+                 FROM indexed_files f
+                 WHERE f.thread_id = ?1",
+            )
+            .map_err(sql_error)?;
+        let mut map = HashMap::new();
+        for thread_id in thread_ids.keys() {
+            let rows = stmt
+                .query_map(params![thread_id], |row| {
+                    Ok(IndexedFileState {
+                        file_key: row.get(0)?,
+                        rollout_path: row.get(1)?,
+                        file_len: row.get(2)?,
+                        file_mtime_ns: row.get(3)?,
+                        parsed_offset: row.get(4)?,
+                        is_archived: row.get::<_, i64>(5)? != 0,
+                        doc_count: row.get(6)?,
+                    })
+                })
+                .map_err(sql_error)?;
+            for row in rows {
+                let item = row.map_err(sql_error)?;
+                map.insert(item.file_key.clone(), item);
+            }
+        }
+        Ok(map)
+    }
+
+    fn prune_keys(&mut self, stale: &[String]) -> io::Result<usize> {
+        if stale.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        {
+            let mut del_docs = tx
+                .prepare_cached("DELETE FROM search_docs WHERE file_key = ?1")
+                .map_err(sql_error)?;
+            let mut del_file = tx
+                .prepare_cached("DELETE FROM indexed_files WHERE file_key = ?1")
+                .map_err(sql_error)?;
+            for key in stale {
+                del_docs.execute(params![key]).map_err(sql_error)?;
+                del_file.execute(params![key]).map_err(sql_error)?;
+            }
+        }
+        tx.commit().map_err(sql_error)?;
+        self.tighten_files();
+        Ok(stale.len())
+    }
+
     /// O(1) title update without re-reading the rollout file.
     pub fn update_title(&mut self, thread_id: &str, new_title: &str) -> io::Result<()> {
         let cleaned = sanitize_visible_text(new_title);
@@ -820,28 +882,7 @@ impl SearchIndexDb {
             .into_keys()
             .filter(|k| !live_keys.contains(k))
             .collect();
-        if stale.is_empty() {
-            return Ok(0);
-        }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
-        {
-            let mut del_docs = tx
-                .prepare_cached("DELETE FROM search_docs WHERE file_key = ?1")
-                .map_err(sql_error)?;
-            let mut del_file = tx
-                .prepare_cached("DELETE FROM indexed_files WHERE file_key = ?1")
-                .map_err(sql_error)?;
-            for key in &stale {
-                del_docs.execute(params![key]).map_err(sql_error)?;
-                del_file.execute(params![key]).map_err(sql_error)?;
-            }
-        }
-        tx.commit().map_err(sql_error)?;
-        self.tighten_files();
-        Ok(stale.len())
+        self.prune_keys(&stale)
     }
 
     /// Deterministic 3-route query execution:
@@ -1624,6 +1665,178 @@ pub(crate) fn discover_main_rollouts(
     found
 }
 
+fn push_discovered_main_and_subagents(
+    path: PathBuf,
+    thread_id: &str,
+    is_archived: bool,
+    out: &mut Vec<DiscoveredRollout>,
+) -> bool {
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    out.push(DiscoveredRollout {
+        file_key: thread_id.to_string(),
+        thread_id: thread_id.to_string(),
+        subagent_id: None,
+        subagent_title: None,
+        rollout_path: path.clone(),
+        is_archived,
+        file_len: meta.len() as i64,
+        file_mtime_ns: file_mtime_ns(&meta),
+        file_mtime_ms: file_mtime_ms(&meta),
+    });
+    if let (Some(dir), Some(stem)) = (
+        path.parent(),
+        name.strip_suffix(".jsonl.zst")
+            .or_else(|| name.strip_suffix(".jsonl")),
+    ) {
+        let subagents_dir = dir.join(stem).join("subagents");
+        if subagents_dir.is_dir() {
+            collect_subagent_rollouts(&subagents_dir, thread_id, is_archived, out);
+        }
+    }
+    true
+}
+
+fn push_rollout_pair(candidates: &mut Vec<(PathBuf, bool)>, path: PathBuf, is_archived: bool) {
+    let raw = path.to_string_lossy().into_owned();
+    if let Some(stem) = raw.strip_suffix(".jsonl.zst") {
+        candidates.push((PathBuf::from(format!("{stem}.jsonl")), is_archived));
+        candidates.push((path, is_archived));
+    } else if let Some(stem) = raw.strip_suffix(".jsonl") {
+        let zst = PathBuf::from(format!("{stem}.jsonl.zst"));
+        candidates.push((path, is_archived));
+        candidates.push((zst, is_archived));
+    } else {
+        candidates.push((path, is_archived));
+    }
+}
+
+fn main_candidates_from_hint(
+    hint: &Path,
+    archive_root: &Path,
+    candidates: &mut Vec<(PathBuf, bool)>,
+) {
+    let is_archived = hint.starts_with(archive_root);
+    if hint
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        == Some("subagents")
+    {
+        if let Some(stem_dir) = hint.parent().and_then(|p| p.parent()) {
+            let base = stem_dir.to_string_lossy();
+            candidates.push((PathBuf::from(format!("{base}.jsonl")), is_archived));
+            candidates.push((PathBuf::from(format!("{base}.jsonl.zst")), is_archived));
+            return;
+        }
+    }
+    push_rollout_pair(candidates, hint.to_path_buf(), is_archived);
+}
+
+/// Targeted discovery for incremental dirty updates: resolves each dirty thread
+/// via O(1) path hints, existing indexed path, or `thread-metadata.sqlite3`,
+/// only falling back to a filename-filtered directory pass for unlocated new
+/// threads without ever stat'ing or descending into unrelated sessions.
+fn discover_rollouts_for_threads(
+    sessions_dir: &Path,
+    archive_root: &Path,
+    dirty_threads: &HashMap<String, DirtyMode>,
+    path_hints: &HashMap<String, PathBuf>,
+    existing: &HashMap<String, IndexedFileState>,
+    meta_db: Option<&ThreadMetadataDb>,
+) -> (Vec<DiscoveredRollout>, usize) {
+    let mut found = Vec::new();
+    let mut unresolved: HashSet<String> = HashSet::new();
+    let mut fallback_dir_scans = 0usize;
+
+    for thread_id in dirty_threads.keys() {
+        let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+        if let Some(hint) = path_hints.get(thread_id) {
+            main_candidates_from_hint(hint, archive_root, &mut candidates);
+        }
+        if let Some(prev) = existing.get(thread_id) {
+            let prev_path = PathBuf::from(&prev.rollout_path);
+            let prev_archived = prev.is_archived || prev_path.starts_with(archive_root);
+            push_rollout_pair(&mut candidates, prev_path, prev_archived);
+        }
+        if let Some(db) = meta_db {
+            if let Ok(Some(meta)) = db.get(&RuntimeString::from(thread_id.clone())) {
+                let prefixed = format!("{}-{thread_id}", meta.created_at);
+                for (root, archived) in [(sessions_dir, false), (archive_root, true)] {
+                    candidates.push((root.join(format!("{prefixed}.jsonl")), archived));
+                    candidates.push((root.join(format!("{prefixed}.jsonl.zst")), archived));
+                }
+            }
+        }
+        for (root, archived) in [(sessions_dir, false), (archive_root, true)] {
+            candidates.push((root.join(format!("{thread_id}.jsonl")), archived));
+            candidates.push((root.join(format!("{thread_id}.jsonl.zst")), archived));
+        }
+
+        let mut resolved = false;
+        let mut tried: HashSet<PathBuf> = HashSet::new();
+        for (candidate, is_archived) in candidates {
+            if !tried.insert(candidate.clone()) {
+                continue;
+            }
+            if push_discovered_main_and_subagents(candidate, thread_id, is_archived, &mut found) {
+                resolved = true;
+                break;
+            }
+        }
+        if !resolved {
+            unresolved.insert(thread_id.clone());
+        }
+    }
+
+    if !unresolved.is_empty() {
+        fallback_dir_scans += 1;
+        for (dir, is_archived) in [(sessions_dir, false), (archive_root, true)] {
+            if unresolved.is_empty() {
+                break;
+            }
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str() else {
+                    continue;
+                };
+                if !compression::is_rollout_name(name) {
+                    continue;
+                }
+                let Some(thread_id) = thread_id_from_rollout_name(name) else {
+                    continue;
+                };
+                if !unresolved.contains(&thread_id) {
+                    continue;
+                }
+                if push_discovered_main_and_subagents(
+                    entry.path(),
+                    &thread_id,
+                    is_archived,
+                    &mut found,
+                ) {
+                    unresolved.remove(&thread_id);
+                    if unresolved.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    (found, fallback_dir_scans)
+}
+
 fn collect_rollouts_in_dir(
     dir: &Path,
     is_archived: bool,
@@ -1791,6 +2004,7 @@ enum ImmediateOp {
 #[derive(Default)]
 struct DirtyQueue {
     dirty_threads: HashMap<String, DirtyMode>,
+    dirty_paths: HashMap<String, PathBuf>,
     immediate_ops: Vec<ImmediateOp>,
     full_scan_requested: bool,
     flush_requested: bool,
@@ -1816,6 +2030,10 @@ pub struct SearchIndexCoordinator {
     total_sessions: AtomicUsize,
     pending_dirty: AtomicUsize,
     last_indexed_at: AtomicU64,
+    #[cfg(test)]
+    full_scan_runs: AtomicUsize,
+    #[cfg(test)]
+    incremental_fallback_scans: AtomicUsize,
 }
 
 impl Drop for SearchIndexCoordinator {
@@ -1845,6 +2063,10 @@ impl SearchIndexCoordinator {
             total_sessions: AtomicUsize::new(0),
             pending_dirty: AtomicUsize::new(0),
             last_indexed_at: AtomicU64::new(0),
+            #[cfg(test)]
+            full_scan_runs: AtomicUsize::new(0),
+            #[cfg(test)]
+            incremental_fallback_scans: AtomicUsize::new(0),
         })
     }
 
@@ -1934,6 +2156,17 @@ impl SearchIndexCoordinator {
 
     /// Mark a thread dirty (non-blocking, `< 10 µs` on hot streaming path).
     pub fn mark_dirty(self: &Arc<Self>, thread_id: &str, mode: DirtyMode) {
+        self.mark_dirty_with_path(thread_id, mode, None);
+    }
+
+    /// Mark a thread dirty with an optional rollout path hint so incremental
+    /// indexing locates the target rollout in O(1) without directory scans.
+    pub fn mark_dirty_with_path(
+        self: &Arc<Self>,
+        thread_id: &str,
+        mode: DirtyMode,
+        path_hint: Option<PathBuf>,
+    ) {
         if self.is_shutdown() {
             return;
         }
@@ -1942,6 +2175,9 @@ impl SearchIndexCoordinator {
             let entry = q.dirty_threads.entry(thread_id.to_string()).or_insert(mode);
             if mode == DirtyMode::FullReindex {
                 *entry = DirtyMode::FullReindex;
+            }
+            if let Some(path) = path_hint {
+                q.dirty_paths.insert(thread_id.to_string(), path);
             }
             q.dirty_threads.len() + q.immediate_ops.len()
         };
@@ -2041,6 +2277,7 @@ impl SearchIndexCoordinator {
         let pending = {
             let mut q = self.queue.lock().expect("search index queue");
             q.dirty_threads.remove(thread_id);
+            q.dirty_paths.remove(thread_id);
             q.immediate_ops.push(ImmediateOp::Delete {
                 thread_id: thread_id.to_string(),
             });
@@ -2171,13 +2408,14 @@ impl SearchIndexCoordinator {
         if self.is_shutdown() {
             return Ok(());
         }
-        let (immediate_ops, dirty_threads, full_scan) = {
+        let (immediate_ops, dirty_threads, dirty_paths, full_scan) = {
             let mut q = self.queue.lock().expect("search index queue");
             q.flush_requested = false;
             let ops = std::mem::take(&mut q.immediate_ops);
             let dirty = std::mem::take(&mut q.dirty_threads);
+            let paths = std::mem::take(&mut q.dirty_paths);
             let scan = std::mem::take(&mut q.full_scan_requested);
-            (ops, dirty, scan)
+            (ops, dirty, paths, scan)
         };
         if immediate_ops.is_empty() && dirty_threads.is_empty() && !full_scan {
             return Ok(());
@@ -2232,6 +2470,8 @@ impl SearchIndexCoordinator {
         };
 
         if need_full {
+            #[cfg(test)]
+            self.full_scan_runs.fetch_add(1, Ordering::AcqRel);
             let discovered = discover_main_rollouts(&self.sessions_dir, &self.archive_root);
             self.total_sessions
                 .store(discovered.len(), Ordering::Release);
@@ -2265,8 +2505,30 @@ impl SearchIndexCoordinator {
             self.total_sessions
                 .store(discovered.len().max(total_now), Ordering::Release);
         } else if !dirty_threads.is_empty() {
-            let discovered = discover_main_rollouts(&self.sessions_dir, &self.archive_root);
-            let existing = db.load_indexed_map()?;
+            let existing = db.load_indexed_for_threads(&dirty_threads)?;
+            let (discovered, fallback_scans) = discover_rollouts_for_threads(
+                &self.sessions_dir,
+                &self.archive_root,
+                &dirty_threads,
+                &dirty_paths,
+                &existing,
+                meta_db.as_deref(),
+            );
+            #[cfg(test)]
+            if fallback_scans > 0 {
+                self.incremental_fallback_scans
+                    .fetch_add(fallback_scans, Ordering::AcqRel);
+            }
+            let _ = fallback_scans;
+            let live_keys: HashSet<&str> = discovered.iter().map(|d| d.file_key.as_str()).collect();
+            let stale_keys: Vec<String> = existing
+                .keys()
+                .filter(|k| !live_keys.contains(k.as_str()))
+                .cloned()
+                .collect();
+            if !stale_keys.is_empty() {
+                let _ = db.prune_keys(&stale_keys);
+            }
             let mut batch = Vec::new();
             for item in &discovered {
                 let Some(mode) = dirty_threads.get(&item.thread_id) else {
@@ -2283,8 +2545,9 @@ impl SearchIndexCoordinator {
             }
             let total_now = db.indexed_file_count().unwrap_or(0);
             self.indexed_sessions.store(total_now, Ordering::Release);
+            let prev_total = self.total_sessions.load(Ordering::Acquire);
             self.total_sessions
-                .store(discovered.len().max(total_now), Ordering::Release);
+                .store(prev_total.max(total_now), Ordering::Release);
         }
 
         drop(meta_db);
@@ -3464,5 +3727,91 @@ mod tests {
             report["results"]["sessions_1000"]["cjk_short_zero_hit_count"],
             0
         );
+    }
+
+    #[tokio::test]
+    async fn incremental_dirty_drain_touches_only_dirty_threads_without_full_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let archive = dir.join("archive");
+        std::fs::create_dir_all(&archive).unwrap();
+
+        let clean_meta = make_meta("sess-clean-1", "Clean Thread", "/proj", 100);
+        write_rollout(
+            &dir.join("100-sess-clean-1.jsonl"),
+            &clean_meta,
+            &[user_msg("u-c1", "clean_initial_marker_alpha")],
+        );
+        let dirty_path = dir.join("200-sess-dirty-1.jsonl");
+        let dirty_meta = make_meta("sess-dirty-1", "Dirty Thread", "/proj", 200);
+        write_rollout(
+            &dirty_path,
+            &dirty_meta,
+            &[user_msg("u-d1", "dirty_initial_marker_beta")],
+        );
+
+        let coord = SearchIndexCoordinator::new(dir.clone(), archive.clone());
+        coord.sync_now(true).await.unwrap();
+        assert_eq!(coord.full_scan_runs.load(Ordering::Acquire), 1);
+
+        // Append a new message to the dirty thread AND drop a brand-new unindexed
+        // rollout on disk that is NOT marked dirty.
+        let extra = serialize_rollout_item(&user_msg("u-d2", "dirty_incremental_delta_gamma"));
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&dirty_path)
+                .unwrap();
+            writeln!(f, "{extra}").unwrap();
+        }
+        let untouched_meta = make_meta("sess-untouched-new", "Untouched", "/proj", 400);
+        write_rollout(
+            &dir.join("400-sess-untouched-new.jsonl"),
+            &untouched_meta,
+            &[user_msg("u-u1", "untouched_should_not_be_scanned_delta")],
+        );
+
+        coord.mark_dirty_with_path(
+            "sess-dirty-1",
+            DirtyMode::Incremental,
+            Some(dirty_path.clone()),
+        );
+        coord.sync_now(false).await.unwrap();
+
+        assert_eq!(
+            coord.full_scan_runs.load(Ordering::Acquire),
+            1,
+            "incremental drain must never run full discover_main_rollouts"
+        );
+        assert_eq!(
+            coord.incremental_fallback_scans.load(Ordering::Acquire),
+            0,
+            "known dirty thread with path/index row must not scan sessions_dir"
+        );
+
+        let sig = AbortSignal::new();
+        let (dirty_page, indexed_ids) = coord
+            .try_query(
+                &SessionSearchOptions {
+                    query: RuntimeString::from("dirty_incremental_delta_gamma"),
+                    ..Default::default()
+                },
+                &sig,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dirty_page.items.len(), 1);
+        assert_eq!(
+            dirty_page.items[0].thread.id.try_to_utf8().unwrap(),
+            "sess-dirty-1"
+        );
+        assert!(
+            !indexed_ids.contains("sess-untouched-new"),
+            "unrelated rollout on disk must not be indexed during targeted dirty drain"
+        );
+
+        coord.shutdown();
     }
 }

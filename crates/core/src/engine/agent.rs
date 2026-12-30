@@ -12424,4 +12424,146 @@ mod tests {
         // The last event has a null payload → cleared → None (also fails path safety anyway).
         assert!(latest_worktree_state(&items, &RuntimePath::from("/nonexistent"), false).is_none());
     }
+
+    #[tokio::test]
+    async fn restricted_subagent_with_local_tools_skips_parent_mcp_connections() {
+        use crate::engine::session::RunSubAgentOpts;
+        use crate::mcp::types::{McpServerConfig, McpServerOptions};
+        use crate::schemas::message::Usage;
+        use crate::types::abort::AbortSignal;
+        use crate::types::errors::ToolError;
+        use crate::types::provider::{ModelStopReason, ModelStreamEvent};
+        use crate::types::tool::{SpawnSubAgentOptions, ToolContext, ToolProgress, ToolResult};
+        use async_trait::async_trait;
+        use futures::StreamExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct LocalOnlyTool(&'static str);
+
+        #[async_trait]
+        impl Tool for LocalOnlyTool {
+            fn name(&self) -> RuntimeString {
+                RuntimeString::from(self.0)
+            }
+            fn description(&self) -> RuntimeString {
+                RuntimeString::from("local tool")
+            }
+            fn input_schema(&self) -> RuntimeJson {
+                crate::runtime_values::runtime_json::parse(&RuntimeString::from(
+                    r#"{"type":"object"}"#,
+                ))
+                .unwrap()
+            }
+            fn is_enabled(&self) -> bool {
+                true
+            }
+            fn is_concurrency_safe(&self, _input: &RuntimeJson) -> bool {
+                true
+            }
+            fn is_read_only(&self, _input: &RuntimeJson) -> bool {
+                true
+            }
+            async fn call(
+                &self,
+                _input: RuntimeJson,
+                _ctx: &ToolContext,
+                _on_progress: Option<ToolProgress>,
+            ) -> Result<ToolResult, ToolError> {
+                unreachable!("model stub returns EndTurn directly")
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let server_hits = Arc::clone(&accept_count);
+        let server = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                drop(socket);
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = test_agent_options(
+            Some(serde_json::json!({
+                "prewarm": false,
+                "agentMemory": false,
+                "autoMemory": false,
+                "memoryRecall": false
+            })),
+            Vec::new(),
+        );
+        opts.deps.call_model = Some(Box::new(|_, _| {
+            Box::pin(futures::stream::iter([
+                ModelStreamEvent::MessageStart {
+                    model: "fixture".into(),
+                },
+                ModelStreamEvent::TextDelta {
+                    text: "done".into(),
+                },
+                ModelStreamEvent::MessageStop {
+                    stop_reason: ModelStopReason::EndTurn,
+                    usage: Usage {
+                        input_tokens: 1,
+                        output_tokens: 1,
+                        cache_read_input_tokens: 0,
+                        cache_creation_input_tokens: 0,
+                        total_tokens: None,
+                    },
+                },
+            ]))
+        }));
+        let agent = Agent::new(opts);
+        let session = agent.start_session(StartSessionOptions {
+            cwd: Some(dir.path().to_string_lossy().into_owned().into()),
+            user_config_dir: Some(dir.path().join("cfg").to_string_lossy().into_owned().into()),
+            mcp_server_configs: Some(vec![McpServerConfig::Http {
+                name: "remote-check".into(),
+                url: endpoint,
+                headers: None,
+                oauth: None,
+                options: McpServerOptions {
+                    startup_timeout_ms: Some(1_000),
+                    ..Default::default()
+                },
+            }]),
+            ..Default::default()
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let baseline_hits = accept_count.load(Ordering::SeqCst);
+
+        let sub_stream = session.run_sub_agent(
+            SpawnSubAgentOptions {
+                prompt: RuntimeString::from("Summarize notes locally"),
+                tools: Some(vec![
+                    Arc::new(LocalOnlyTool("read")),
+                    Arc::new(LocalOnlyTool("write")),
+                ]),
+                ..Default::default()
+            },
+            1,
+            AbortSignal::new(),
+            session.permission_context(),
+            "sub-local-only".to_string(),
+            RunSubAgentOpts {
+                max_turns_override: Some(1),
+                ..Default::default()
+            },
+        );
+        let events: Vec<_> = sub_stream.collect().await;
+        assert!(
+            !events.is_empty(),
+            "restricted sub-agent should complete its turn"
+        );
+        assert_eq!(
+            accept_count.load(Ordering::SeqCst),
+            baseline_hits,
+            "restricted sub-agent without MCP tools must not connect to parent MCP servers"
+        );
+
+        session.shutdown_and_wait().await.unwrap();
+        server.abort();
+    }
 }

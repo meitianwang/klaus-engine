@@ -13,13 +13,17 @@ use crate::fs::lockfile::{with_lock, LockOptions};
 use crate::mcp::types::{
     McpResourceTemplateDescriptor, McpServerConfig, McpServerInfo, McpToolDescriptor,
 };
+use crate::runtime_process::RuntimeEnv;
 use crate::runtime_values::{
     runtime_codec, runtime_json, RuntimeCodecError, RuntimeDecode, RuntimeEncode, RuntimeEncoder,
     RuntimeJson, RuntimeObject, RuntimeObjectEncoder, RuntimePath, RuntimeString,
 };
 use crate::types::tool::{McpPromptDescriptor, McpResourceDescriptor};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 /// How long a cached `stdio` server catalog remains valid without a live refresh.
@@ -109,6 +113,30 @@ pub struct StdioCatalogCache {
     file: String,
 }
 
+enum PendingCacheOp {
+    Put {
+        key: RuntimeString,
+        encoded: RuntimeJson,
+        now: i64,
+    },
+    Remove {
+        key: String,
+    },
+}
+
+#[derive(Default)]
+struct FileBatchState {
+    flushing: bool,
+    ops: Vec<PendingCacheOp>,
+    waiters: Vec<tokio::sync::oneshot::Sender<()>>,
+}
+
+static STDIO_CACHE_BATCHES: OnceLock<StdMutex<HashMap<String, FileBatchState>>> = OnceLock::new();
+static STDIO_CACHE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+static STDIO_CACHE_DISK_WRITES: AtomicU64 = AtomicU64::new(0);
+
 impl StdioCatalogCache {
     pub fn new(file: impl Into<String>) -> Self {
         Self { file: file.into() }
@@ -139,25 +167,73 @@ impl StdioCatalogCache {
         }) else {
             return;
         };
-        let key = RuntimeString::from(fingerprint);
-        self.mutate(now, move |map| {
-            map.insert(key, encoded);
+        self.enqueue_mutation(PendingCacheOp::Put {
+            key: RuntimeString::from(fingerprint),
+            encoded,
+            now,
         })
         .await;
     }
 
     pub async fn remove(&self, fingerprint: &str) {
-        let key = fingerprint.to_string();
-        self.mutate(0, move |map| {
-            map.remove(key.as_str());
+        self.enqueue_mutation(PendingCacheOp::Remove {
+            key: fingerprint.to_string(),
         })
         .await;
     }
 
-    async fn mutate<F>(&self, now: i64, f: F)
-    where
-        F: FnOnce(&mut RuntimeObject),
-    {
+    async fn enqueue_mutation(&self, op: PendingCacheOp) {
+        let batches = STDIO_CACHE_BATCHES.get_or_init(|| StdMutex::new(HashMap::new()));
+        let (rx, is_flusher) = {
+            let mut guard = batches
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let state = guard.entry(self.file.clone()).or_default();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            state.ops.push(op);
+            state.waiters.push(tx);
+            if state.flushing {
+                (rx, false)
+            } else {
+                state.flushing = true;
+                (rx, true)
+            }
+        };
+
+        if !is_flusher {
+            let _ = rx.await;
+            return;
+        }
+
+        loop {
+            let (ops, waiters) = {
+                let mut guard = batches
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let Some(state) = guard.get_mut(&self.file) else {
+                    break;
+                };
+                if state.ops.is_empty() {
+                    state.flushing = false;
+                    if state.waiters.is_empty() {
+                        guard.remove(&self.file);
+                    }
+                    break;
+                }
+                let ops = std::mem::take(&mut state.ops);
+                let waiters = std::mem::take(&mut state.waiters);
+                (ops, waiters)
+            };
+
+            self.flush_batch(ops).await;
+            for waiter in waiters {
+                let _ = waiter.send(());
+            }
+        }
+        let _ = rx.await;
+    }
+
+    async fn flush_batch(&self, ops: Vec<PendingCacheOp>) {
         if let Some(parent) = Path::new(&self.file).parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
         }
@@ -172,22 +248,56 @@ impl StdioCatalogCache {
                         .unwrap_or_default(),
                     Err(_) => RuntimeObject::new(),
                 };
-                if now > 0 {
-                    let expired: Vec<RuntimeString> = map
-                        .entries()
-                        .filter_map(|(k, value)| {
-                            let fresh = value
-                                .get("ts")
-                                .and_then(RuntimeJson::as_i64)
-                                .is_some_and(|ts| now.saturating_sub(ts) < STDIO_CATALOG_TTL_MS);
-                            (!fresh).then(|| k.clone())
-                        })
-                        .collect();
+                let max_now = ops
+                    .iter()
+                    .filter_map(|op| match op {
+                        PendingCacheOp::Put { now, .. } => Some(*now),
+                        PendingCacheOp::Remove { .. } => None,
+                    })
+                    .max()
+                    .unwrap_or(0);
+                let mut changed = false;
+                if max_now > 0 {
+                    let expired: Vec<RuntimeString> =
+                        map.entries()
+                            .filter_map(|(k, value)| {
+                                let fresh =
+                                    value.get("ts").and_then(RuntimeJson::as_i64).is_some_and(
+                                        |ts| max_now.saturating_sub(ts) < STDIO_CATALOG_TTL_MS,
+                                    );
+                                (!fresh).then(|| k.clone())
+                            })
+                            .collect();
                     for stale_key in expired {
                         map.remove(stale_key);
+                        changed = true;
                     }
                 }
-                f(&mut map);
+                for op in ops {
+                    match op {
+                        PendingCacheOp::Put { key, encoded, now } => {
+                            let skip_identical = map.get(&key).is_some_and(|prev| {
+                                let same_snapshot = prev.get("snapshot") == encoded.get("snapshot");
+                                let still_fresh = prev
+                                    .get("ts")
+                                    .and_then(RuntimeJson::as_i64)
+                                    .is_some_and(|prev_ts| {
+                                        now.saturating_sub(prev_ts) < STDIO_CATALOG_TTL_MS / 2
+                                    });
+                                same_snapshot && still_fresh
+                            });
+                            if !skip_identical {
+                                map.insert(key, encoded);
+                                changed = true;
+                            }
+                        }
+                        PendingCacheOp::Remove { key } => {
+                            if map.remove(key.as_str()).is_some() {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
                 if map.len() > MAX_STDIO_CATALOG_ENTRIES {
                     let mut timestamps: Vec<(RuntimeString, i64)> = map
                         .entries()
@@ -200,10 +310,26 @@ impl StdioCatalogCache {
                     let drop_count = timestamps.len().saturating_sub(MAX_STDIO_CATALOG_ENTRIES);
                     for (stale_key, _) in timestamps.into_iter().take(drop_count) {
                         map.remove(stale_key);
+                        changed = true;
                     }
                 }
+                if !changed {
+                    return Ok(());
+                }
                 let serialized = runtime_json::stringify(&RuntimeJson::Object(map)).to_node_utf8();
-                tokio::fs::write(&file, serialized).await
+                let seq = STDIO_CACHE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp = format!("{file}.tmp.{}.{seq}", std::process::id());
+                if let Err(err) = tokio::fs::write(&tmp, serialized).await {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Err(err);
+                }
+                if let Err(err) = tokio::fs::rename(&tmp, &file).await {
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Err(err);
+                }
+                #[cfg(test)]
+                STDIO_CACHE_DISK_WRITES.fetch_add(1, Ordering::Relaxed);
+                Ok(())
             },
             LockOptions::default(),
         )
@@ -280,9 +406,14 @@ pub fn stdio_catalog_fingerprint(
         }
     }
 
+    let include_cwd = stdio_config_depends_on_cwd(command, args.as_deref(), env.as_ref());
     hasher.update(b"\0cwd:");
-    if let Some(cwd) = cwd {
-        hasher.update(cwd.as_runtime_string().to_node_utf8());
+    if include_cwd {
+        if let Some(cwd) = cwd {
+            hasher.update(cwd.as_runtime_string().to_node_utf8());
+        }
+    } else {
+        hasher.update(b"none");
     }
 
     let digest = hasher.finalize();
@@ -292,6 +423,132 @@ pub fn stdio_catalog_fingerprint(
         let _ = write!(&mut hex, "{byte:02x}");
     }
     Some(hex)
+}
+
+fn is_cross_platform_absolute_path(token: &str) -> bool {
+    if token.starts_with('/') || token.starts_with("\\\\") {
+        return true;
+    }
+    let bytes = token.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn is_windows_short_flag(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() == 2 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic()
+}
+
+fn token_looks_relative_path(token: &str) -> bool {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if matches!(trimmed, "." | "..")
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with(".\\")
+        || trimmed.starts_with("..\\")
+    {
+        return true;
+    }
+    if is_cross_platform_absolute_path(trimmed)
+        || is_windows_short_flag(trimmed)
+        || trimmed.contains("://")
+    {
+        return false;
+    }
+    trimmed.contains('/') || trimmed.contains('\\')
+}
+
+fn env_value_looks_relative(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if matches!(trimmed, "." | "..")
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with(".\\")
+        || trimmed.starts_with("..\\")
+        || trimmed.contains(":./")
+        || trimmed.contains(":../")
+        || trimmed.contains(";.\\")
+        || trimmed.contains(";..\\")
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns whether a `stdio` server's discovered tool catalog can vary with
+/// the session working directory. Global plugins launched with an absolute
+/// binary or an interpreter (`node`/`python3`/`cmd.exe`) pointing at an
+/// absolute entrypoint and no relative path arguments or env entries share one
+/// catalog fingerprint across workspaces.
+pub(crate) fn stdio_config_depends_on_cwd(
+    command: &str,
+    args: Option<&[String]>,
+    env: Option<&RuntimeEnv>,
+) -> bool {
+    let command_is_abs = is_cross_platform_absolute_path(command);
+    let command_is_bare = !command.is_empty()
+        && !command.contains('/')
+        && !command.contains('\\')
+        && command != "."
+        && command != "..";
+    if !command_is_abs && !command_is_bare {
+        return true;
+    }
+
+    let args_slice = args.unwrap_or(&[]);
+    let mut has_absolute_entrypoint = command_is_abs;
+
+    for arg in args_slice {
+        if arg.starts_with('-') {
+            if let Some((_, rhs)) = arg.split_once('=') {
+                if token_looks_relative_path(rhs) {
+                    return true;
+                }
+            }
+            continue;
+        }
+        if is_windows_short_flag(arg) {
+            continue;
+        }
+        if is_cross_platform_absolute_path(arg) {
+            has_absolute_entrypoint = true;
+            continue;
+        }
+        if token_looks_relative_path(arg) {
+            return true;
+        }
+    }
+
+    if !has_absolute_entrypoint {
+        return true;
+    }
+
+    if let Some(env_map) = env {
+        for (key, value) in env_map.entries() {
+            let Ok(key_str) = key.try_to_utf8() else {
+                return true;
+            };
+            if matches!(key_str.as_str(), "PWD" | "OLDPWD") {
+                return true;
+            }
+            let Ok(val_str) = value.try_to_utf8() else {
+                return true;
+            };
+            if env_value_looks_relative(&val_str) {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 fn update_local_file_stamp(hasher: &mut Sha256, token: &str, cwd: Option<&str>) {
@@ -414,6 +671,159 @@ mod tests {
         std::fs::write(&script, "console.log('version-two-longer-payload');").unwrap();
         let fp3 = stdio_catalog_fingerprint(&make_cfg("--mode=a"), Some(&cwd)).unwrap();
         assert_ne!(fp1, fp3);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn fingerprint_strips_cwd_for_global_absolute_plugins_and_keeps_cwd_for_relative_configs() {
+        let dir_a = temp_dir("cwd-a");
+        let dir_b = temp_dir("cwd-b");
+        let plugin_dir = temp_dir("plugin-root");
+        let script = plugin_dir.join("server.mjs");
+        std::fs::write(&script, "console.log('plugin');").unwrap();
+        let cwd_a = RuntimePath::from(dir_a.to_string_lossy().into_owned());
+        let cwd_b = RuntimePath::from(dir_b.to_string_lossy().into_owned());
+
+        // 1. Global plugin launched via bare interpreter + absolute script path shares fingerprint across cwds.
+        let node_plugin = McpServerConfig::Stdio {
+            name: "latex".into(),
+            command: "node".into(),
+            args: Some(vec![script.to_string_lossy().into_owned()]),
+            env: None,
+            options: McpServerOptions::default(),
+        };
+        assert_eq!(
+            stdio_catalog_fingerprint(&node_plugin, Some(&cwd_a)),
+            stdio_catalog_fingerprint(&node_plugin, Some(&cwd_b))
+        );
+
+        // 2. Absolute binary with non-path flags shares fingerprint across cwds.
+        let abs_bin = McpServerConfig::Stdio {
+            name: "abs-bin".into(),
+            command: "/usr/local/bin/example-mcp".into(),
+            args: Some(vec!["--stdio".into()]),
+            env: None,
+            options: McpServerOptions::default(),
+        };
+        assert_eq!(
+            stdio_catalog_fingerprint(&abs_bin, Some(&cwd_a)),
+            stdio_catalog_fingerprint(&abs_bin, Some(&cwd_b))
+        );
+
+        // 3. Windows cmd.exe wrapper with short slash flags + Windows absolute entrypoint shares fingerprint.
+        let win_plugin = McpServerConfig::Stdio {
+            name: "win-plugin".into(),
+            command: "cmd.exe".into(),
+            args: Some(vec![
+                "/d".into(),
+                "/s".into(),
+                "/c".into(),
+                r"C:\plugins\example\run-mcp.cmd".into(),
+            ]),
+            env: None,
+            options: McpServerOptions::default(),
+        };
+        assert_eq!(
+            stdio_catalog_fingerprint(&win_plugin, Some(&cwd_a)),
+            stdio_catalog_fingerprint(&win_plugin, Some(&cwd_b))
+        );
+
+        // 4. Relative command, relative script arg, bare relative script, '.' arg, '--dir=./sub',
+        //    and relative env value all keep cwd in the fingerprint so workspaces stay isolated.
+        let relative_cases = vec![
+            McpServerConfig::Stdio {
+                name: "rel-cmd".into(),
+                command: "./bin/local-mcp".into(),
+                args: None,
+                env: None,
+                options: McpServerOptions::default(),
+            },
+            McpServerConfig::Stdio {
+                name: "rel-arg".into(),
+                command: "node".into(),
+                args: Some(vec!["./scripts/mcp.mjs".into()]),
+                env: None,
+                options: McpServerOptions::default(),
+            },
+            McpServerConfig::Stdio {
+                name: "bare-script".into(),
+                command: "node".into(),
+                args: Some(vec!["mcp.mjs".into()]),
+                env: None,
+                options: McpServerOptions::default(),
+            },
+            McpServerConfig::Stdio {
+                name: "dot-arg".into(),
+                command: "/usr/local/bin/fs-mcp".into(),
+                args: Some(vec![".".into()]),
+                env: None,
+                options: McpServerOptions::default(),
+            },
+            McpServerConfig::Stdio {
+                name: "flag-rel-arg".into(),
+                command: "/usr/local/bin/fs-mcp".into(),
+                args: Some(vec!["--root=./workspace".into()]),
+                env: None,
+                options: McpServerOptions::default(),
+            },
+            {
+                let mut env = RuntimeEnv::new();
+                env.insert(
+                    RuntimeString::from("MCP_CONFIG"),
+                    RuntimeString::from("./local.json"),
+                );
+                McpServerConfig::Stdio {
+                    name: "rel-env".into(),
+                    command: "/usr/local/bin/fs-mcp".into(),
+                    args: Some(vec!["--stdio".into()]),
+                    env: Some(env),
+                    options: McpServerOptions::default(),
+                }
+            },
+        ];
+        for cfg in relative_cases {
+            assert_ne!(
+                stdio_catalog_fingerprint(&cfg, Some(&cwd_a)),
+                stdio_catalog_fingerprint(&cfg, Some(&cwd_b)),
+                "relative stdio config {:?} must retain cwd in fingerprint",
+                cfg.name()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+        let _ = std::fs::remove_dir_all(plugin_dir);
+    }
+
+    #[tokio::test]
+    async fn cache_skips_redundant_disk_write_for_identical_fresh_snapshot() {
+        let dir = temp_dir("dedup");
+        let cache = StdioCatalogCache::new(
+            dir.join("mcp-stdio-catalog-cache.json")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let snapshot = StdioCatalogSnapshot {
+            tools: vec![McpToolDescriptor {
+                name: "echo".into(),
+                title: None,
+                description: Some("Echo".into()),
+                input_schema: None,
+                annotations: None,
+                meta: None,
+            }],
+            ..Default::default()
+        };
+
+        cache.put("fp-dedup", &snapshot, 10_000).await;
+        let writes_after_first = STDIO_CACHE_DISK_WRITES.load(Ordering::Relaxed);
+        cache.put("fp-dedup", &snapshot, 10_500).await;
+        assert_eq!(
+            STDIO_CACHE_DISK_WRITES.load(Ordering::Relaxed),
+            writes_after_first,
+            "identical fresh snapshot put should not rewrite cache file"
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }
