@@ -29,7 +29,14 @@ pub struct ThreadMetadataDb {
     connection: Connection,
 }
 
+static METADATA_POOL: super::sqlite::Pool<ThreadMetadataDb> =
+    super::sqlite::Pool::new(|db| Some(&db.connection));
+
 impl ThreadMetadataDb {
+    pub(super) fn pooled(path: &Path) -> io::Result<super::sqlite::Lease<Self>> {
+        METADATA_POOL.checkout(path, || Self::open(path))
+    }
+
     pub fn open(path: &Path) -> io::Result<Self> {
         if let Some(parent) = path
             .parent()
@@ -37,17 +44,18 @@ impl ThreadMetadataDb {
         {
             crate::fs::private_permissions::create_private_dir_all(parent)?;
         }
+        if !super::sqlite::has_valid_header(path)? {
+            METADATA_POOL.evict(path)?;
+            return Err(invalid_data(
+                "invalid sqlite database header in thread metadata",
+            ));
+        }
         let created = crate::fs::private_permissions::prepare_private_sqlite_file(path)?;
         let connection = Connection::open(path).map_err(sql_error)?;
         connection
             .busy_timeout(Duration::from_secs(5))
             .map_err(sql_error)?;
-        connection
-            .pragma_update(None, "journal_mode", "WAL")
-            .map_err(sql_error)?;
-        connection
-            .pragma_update(None, "synchronous", "FULL")
-            .map_err(sql_error)?;
+        crate::store::sqlite::configure_journal(&connection).map_err(sql_error)?;
         connection.execute_batch(SCHEMA).map_err(sql_error)?;
         crate::fs::private_permissions::tighten_sqlite_files(path, created)?;
         Ok(Self { connection })

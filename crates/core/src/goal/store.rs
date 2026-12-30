@@ -368,12 +368,7 @@ fn open_database(root: &Path) -> io::Result<Connection> {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(sql_error)?;
     validate_database(&connection, version)?;
-    connection
-        .pragma_update(None, "journal_mode", "WAL")
-        .map_err(sql_error)?;
-    connection
-        .pragma_update(None, "synchronous", "FULL")
-        .map_err(sql_error)?;
+    crate::store::sqlite::configure_journal(&connection).map_err(sql_error)?;
     if version == SCHEMA_VERSION {
         crate::fs::private_permissions::tighten_sqlite_files(&db_path, created)?;
         return Ok(connection);

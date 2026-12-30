@@ -4,6 +4,48 @@ use serde_json::{json, Value};
 use std::io::Write;
 
 #[test]
+fn pooled_index_reuses_wal_connection_and_reopens_after_truncation() {
+    let dir = TempDir::new();
+    let path = dir.path().join("threads-index.sqlite3");
+    let name = path.to_str().unwrap();
+    let db = TurnIndexDb::pooled(name).unwrap();
+    let mode: String = db
+        .conn
+        .pragma_query_value(None, "journal_mode", |r| r.get(0))
+        .unwrap();
+    let sync: i64 = db
+        .conn
+        .pragma_query_value(None, "synchronous", |r| r.get(0))
+        .unwrap();
+    assert_eq!((mode.as_str(), sync), ("wal", 1));
+    db.conn
+        .execute_batch("CREATE TEMP TABLE proof(value); INSERT INTO proof VALUES(42);")
+        .unwrap();
+    drop(db);
+    // A temp table is visible only to the very same SQLite connection.
+    let db = TurnIndexDb::pooled(name).unwrap();
+    let value: i64 = db
+        .conn
+        .query_row("SELECT value FROM proof", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(value, 42);
+    // Leave outstanding WAL frames so stale close cannot mask damage.
+    drop(db);
+    std::fs::write(&path, b"bad").unwrap();
+    let db = TurnIndexDb::pooled(name).unwrap();
+    assert_eq!(
+        std::fs::read(dir.path().join("threads-index.sqlite3.corrupt")).unwrap(),
+        b"bad"
+    );
+    assert_eq!(
+        db.conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+            .unwrap(),
+        "ok"
+    );
+}
+
+#[test]
 fn header_distinguishes_legacy_users_from_answers_without_copying_the_payload() {
     for (field, present) in [
         ("", false),

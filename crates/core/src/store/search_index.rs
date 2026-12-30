@@ -274,7 +274,14 @@ pub struct SearchIndexDb {
     pub(crate) quarantined_on_open: bool,
 }
 
+static SEARCH_POOL: super::sqlite::Pool<SearchIndexDb> =
+    super::sqlite::Pool::new(|db| (!db.quarantined_on_open).then_some(&db.conn));
+
 impl SearchIndexDb {
+    fn pooled(path: &Path) -> io::Result<super::sqlite::Lease<Self>> {
+        SEARCH_POOL.checkout(path, || Self::open(path))
+    }
+
     pub fn open(db_path: &Path) -> io::Result<Self> {
         if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             crate::fs::private_permissions::create_private_dir_all(parent)?;
@@ -310,32 +317,16 @@ impl SearchIndexDb {
     }
 
     fn open_connection(db_path: &Path, holds_lock: bool) -> io::Result<Connection> {
-        if let Ok(meta) = std::fs::metadata(db_path) {
-            if meta.len() > 0 && meta.len() < 100 {
-                return Err(corrupt_error("truncated sqlite header in search index"));
-            }
-            if meta.len() >= 100 {
-                let mut f = File::open(db_path)?;
-                let mut magic = [0u8; 16];
-                f.read_exact(&mut magic)?;
-                if &magic != b"SQLite format 3\0" {
-                    return Err(corrupt_error("invalid sqlite magic in search index"));
-                }
-            }
+        if !super::sqlite::has_valid_header(db_path)? {
+            return Err(corrupt_error(
+                "invalid sqlite database header in search index",
+            ));
         }
         let created = crate::fs::private_permissions::prepare_private_sqlite_file(db_path)?;
         let conn = Connection::open(db_path).map_err(sql_error)?;
         conn.busy_timeout(Duration::from_millis(5000))
             .map_err(sql_error)?;
-        let journal: String = conn
-            .pragma_query_value(None, "journal_mode", |row| row.get(0))
-            .map_err(sql_error)?;
-        if !journal.eq_ignore_ascii_case("wal") {
-            conn.pragma_update(None, "journal_mode", "WAL")
-                .map_err(sql_error)?;
-        }
-        conn.pragma_update(None, "synchronous", "NORMAL")
-            .map_err(sql_error)?;
+        crate::store::sqlite::configure_journal(&conn).map_err(sql_error)?;
         conn.pragma_update(None, "temp_store", "MEMORY")
             .map_err(sql_error)?;
         conn.pragma_update(None, "cache_size", -16000)
@@ -394,6 +385,7 @@ impl SearchIndexDb {
     }
 
     fn quarantine_files_under_lock(db_path: &Path) -> io::Result<()> {
+        SEARCH_POOL.evict(db_path)?;
         let ts = now_epoch_ms();
         let suffixes = ["", "-wal", "-shm"];
         for suffix in suffixes {
@@ -2007,7 +1999,7 @@ impl SearchIndexCoordinator {
             return Ok(());
         }
 
-        let mut db = match SearchIndexDb::open(&self.db_path) {
+        let mut db = match SearchIndexDb::pooled(&self.db_path) {
             Ok(db) => db,
             Err(err) => {
                 self.state_code.store(3, Ordering::Release);
@@ -2039,6 +2031,7 @@ impl SearchIndexCoordinator {
             };
             if let Err(err) = res {
                 if is_corruption_io_error(&err) {
+                    drop(db);
                     let _ = SearchIndexDb::quarantine_corrupt_files(&self.db_path);
                     self.state_code.store(1, Ordering::Release);
                     let mut q = self.queue.lock().expect("search index queue");
@@ -2049,7 +2042,7 @@ impl SearchIndexCoordinator {
         }
 
         let meta_db = if self.metadata_path.exists() {
-            ThreadMetadataDb::open(&self.metadata_path).ok()
+            ThreadMetadataDb::pooled(&self.metadata_path).ok()
         } else {
             None
         };
@@ -2070,7 +2063,7 @@ impl SearchIndexCoordinator {
                     .get(&item.thread_id)
                     .map(|m| *m == DirtyMode::FullReindex)
                     .unwrap_or(false);
-                if let Ok(Some(upd)) = prepare_file_update(item, prev, force, meta_db.as_ref()) {
+                if let Ok(Some(upd)) = prepare_file_update(item, prev, force, meta_db.as_deref()) {
                     batch.push(upd);
                     if batch.len() >= BATCH_TX_FILES {
                         db.apply_batch(&batch)?;
@@ -2097,7 +2090,7 @@ impl SearchIndexCoordinator {
                 };
                 let prev = existing.get(&item.file_key);
                 let force = *mode == DirtyMode::FullReindex;
-                if let Ok(Some(upd)) = prepare_file_update(item, prev, force, meta_db.as_ref()) {
+                if let Ok(Some(upd)) = prepare_file_update(item, prev, force, meta_db.as_deref()) {
                     batch.push(upd);
                 }
             }
@@ -2156,7 +2149,7 @@ impl SearchIndexCoordinator {
         let this = Arc::clone(self);
 
         let result = tokio::task::spawn_blocking(move || {
-            let db = SearchIndexDb::open(&db_path)?;
+            let db = SearchIndexDb::pooled(&db_path)?;
             if db.quarantined_on_open {
                 return Err(corrupt_error("search index was quarantined on open"));
             }
@@ -2165,11 +2158,11 @@ impl SearchIndexCoordinator {
                 return Ok(None);
             }
             let meta_db = if metadata_path.exists() {
-                ThreadMetadataDb::open(&metadata_path).ok()
+                ThreadMetadataDb::pooled(&metadata_path).ok()
             } else {
                 None
             };
-            let mut page = db.query(&opts, meta_db.as_ref(), &sig)?;
+            let mut page = db.query(&opts, meta_db.as_deref(), &sig)?;
             let state = this.state_str();
             if state != "none" {
                 page.index_state = RuntimeString::from(state);

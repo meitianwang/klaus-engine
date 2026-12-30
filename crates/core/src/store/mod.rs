@@ -18,6 +18,7 @@ pub mod search;
 pub mod search_index;
 pub(crate) mod session_rollout;
 pub mod session_store;
+pub(crate) mod sqlite;
 pub mod thread_history;
 pub mod thread_index;
 pub mod thread_metadata;

@@ -102,7 +102,7 @@ pub struct TurnIndexDb {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct IndexFileIdentity {
+pub(super) struct IndexFileIdentity {
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
@@ -148,7 +148,18 @@ struct Record {
     message_id: Option<String>,
 }
 
+static INDEX_POOL: super::sqlite::Pool<TurnIndexDb> = super::sqlite::Pool::new(|db| {
+    db.conn
+        .path()
+        .filter(|path| !path.is_empty())
+        .map(|_| &db.conn)
+});
+
 impl TurnIndexDb {
+    pub(super) fn pooled(path: &str) -> io::Result<super::sqlite::Lease<Self>> {
+        INDEX_POOL.checkout(Path::new(path), || Self::open(path))
+    }
+
     pub fn open(path: &str) -> io::Result<Self> {
         let db_path = std::path::PathBuf::from(path);
         if let Some(parent) = db_path.parent() {
@@ -188,36 +199,16 @@ impl TurnIndexDb {
         db_path: &Path,
         holds_exclusive_lock: bool,
     ) -> io::Result<(Connection, Option<IndexFileIdentity>)> {
-        if let Ok(meta) = std::fs::metadata(db_path) {
-            if meta.len() > 0 && meta.len() < 100 {
-                return Err(corrupt_index_error(
-                    "truncated sqlite database header in thread index",
-                ));
-            }
-            if meta.len() >= 100 {
-                let mut file = std::fs::File::open(db_path)?;
-                let mut magic = [0u8; 16];
-                file.read_exact(&mut magic)?;
-                if &magic != b"SQLite format 3\0" {
-                    return Err(corrupt_index_error(
-                        "invalid sqlite database header magic in thread index",
-                    ));
-                }
-            }
+        if !super::sqlite::has_valid_header(db_path)? {
+            return Err(corrupt_index_error(
+                "invalid sqlite database header in thread index",
+            ));
         }
         let created = crate::fs::private_permissions::prepare_private_sqlite_file(db_path)?;
         let conn = Connection::open(db_path).map_err(sql_error)?;
         conn.busy_timeout(std::time::Duration::from_millis(3000))
             .map_err(sql_error)?;
-        let journal: String = conn
-            .pragma_query_value(None, "journal_mode", |row| row.get(0))
-            .map_err(sql_error)?;
-        if !journal.eq_ignore_ascii_case("wal") {
-            conn.pragma_update(None, "journal_mode", "WAL")
-                .map_err(sql_error)?;
-        }
-        conn.pragma_update(None, "synchronous", "FULL")
-            .map_err(sql_error)?;
+        crate::store::sqlite::configure_journal(&conn).map_err(sql_error)?;
         let mut version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .map_err(sql_error)?;
@@ -284,6 +275,7 @@ impl TurnIndexDb {
             }
         }
 
+        INDEX_POOL.evict(db_path)?;
         Self::quarantine_index_files(db_path)?;
         tracing::warn!(
             path = %db_path.display(),
@@ -2155,7 +2147,7 @@ pub(crate) fn is_sqlite_corruption_error(error: &io::Error) -> bool {
 }
 
 #[cfg(unix)]
-fn index_file_identity(path: &Path) -> io::Result<Option<IndexFileIdentity>> {
+pub(super) fn index_file_identity(path: &Path) -> io::Result<Option<IndexFileIdentity>> {
     use std::os::unix::fs::MetadataExt;
     match std::fs::metadata(path) {
         Ok(metadata) => Ok(Some(IndexFileIdentity {
@@ -2168,7 +2160,7 @@ fn index_file_identity(path: &Path) -> io::Result<Option<IndexFileIdentity>> {
 }
 
 #[cfg(windows)]
-fn index_file_identity(path: &Path) -> io::Result<Option<IndexFileIdentity>> {
+pub(super) fn index_file_identity(path: &Path) -> io::Result<Option<IndexFileIdentity>> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -2203,7 +2195,7 @@ fn index_file_identity(path: &Path) -> io::Result<Option<IndexFileIdentity>> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn index_file_identity(path: &Path) -> io::Result<Option<IndexFileIdentity>> {
+pub(super) fn index_file_identity(path: &Path) -> io::Result<Option<IndexFileIdentity>> {
     match std::fs::metadata(path) {
         Ok(metadata) => Ok(Some(IndexFileIdentity {
             len: metadata.len(),

@@ -10,6 +10,9 @@
 //! - The file header records what broke, the one-line root cause, and the
 //!   fixing commit / work item for traceability.
 
+#[path = "regressions/r20261230_rollout_batching.rs"]
+mod r20261230_rollout_batching;
+
 #[path = "regressions/r20261229_anthropic_thinking_display_titles.rs"]
 mod r20261229_anthropic_thinking_display_titles;
 

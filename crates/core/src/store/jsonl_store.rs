@@ -193,7 +193,7 @@ impl JsonlSessionStore {
         let path = join_path(&self.dir, "thread-metadata.sqlite3");
         let mut value = meta.clone();
         *meta = tokio::task::spawn_blocking(move || {
-            let db = crate::store::thread_metadata::ThreadMetadataDb::open(Path::new(&path))?;
+            let db = crate::store::thread_metadata::ThreadMetadataDb::pooled(Path::new(&path))?;
             db.overlay_meta(&mut value)?;
             Ok::<_, io::Error>(value)
         })
@@ -209,7 +209,7 @@ impl JsonlSessionStore {
         }
         let mut value = summary.clone();
         *summary = tokio::task::spawn_blocking(move || {
-            let db = crate::store::thread_metadata::ThreadMetadataDb::open(Path::new(&path))?;
+            let db = crate::store::thread_metadata::ThreadMetadataDb::pooled(Path::new(&path))?;
             db.overlay_summary(&mut value)?;
             Ok::<_, io::Error>(value)
         })
@@ -225,7 +225,7 @@ impl JsonlSessionStore {
         }
         let id = meta.id.clone();
         let current = tokio::task::spawn_blocking(move || {
-            crate::store::thread_metadata::ThreadMetadataDb::open(Path::new(&path))?.get(&id)
+            crate::store::thread_metadata::ThreadMetadataDb::pooled(Path::new(&path))?.get(&id)
         })
         .await
         .map_err(io::Error::other)??;
@@ -263,12 +263,12 @@ impl JsonlSessionStore {
         let root = self.dir.clone();
         let thread = thread.to_string();
         tokio::task::spawn_blocking(move || {
-            crate::store::thread_metadata::ThreadMetadataDb::open(Path::new(&join_path(
+            crate::store::thread_metadata::ThreadMetadataDb::pooled(Path::new(&join_path(
                 &root,
                 "thread-metadata.sqlite3",
             )))?
             .delete(&thread.clone().into())?;
-            crate::store::thread_index::TurnIndexDb::open(&join_path(
+            crate::store::thread_index::TurnIndexDb::pooled(&join_path(
                 &root,
                 "threads-index.sqlite3",
             ))?
@@ -380,7 +380,7 @@ impl JsonlSessionStore {
                     "unknown sortDirection",
                 ));
             }
-            let mut db = crate::store::thread_index::TurnIndexDb::open(&db_path)?;
+            let mut db = crate::store::thread_index::TurnIndexDb::pooled(&db_path)?;
             db.window(
                 &thread,
                 &path,
@@ -426,7 +426,7 @@ impl JsonlSessionStore {
                     "unknown sortDirection",
                 ));
             }
-            let mut db = crate::store::thread_index::TurnIndexDb::open(&db_path)?;
+            let mut db = crate::store::thread_index::TurnIndexDb::pooled(&db_path)?;
             db.window_around_turn(
                 &thread,
                 &path,
@@ -458,7 +458,7 @@ impl JsonlSessionStore {
         let db_path = join_path(&self.dir, "threads-index.sqlite3");
         let thread = thread_id.to_string();
         let head = tokio::task::spawn_blocking(move || {
-            let mut db = crate::store::thread_index::TurnIndexDb::open(&db_path)?;
+            let mut db = crate::store::thread_index::TurnIndexDb::pooled(&db_path)?;
             db.history_head(&thread)
         })
         .await
@@ -526,7 +526,7 @@ impl JsonlSessionStore {
             ));
         }
         let snapshot = tokio::task::spawn_blocking(move || {
-            let mut db = crate::store::thread_index::TurnIndexDb::open(&db_path)?;
+            let mut db = crate::store::thread_index::TurnIndexDb::pooled(&db_path)?;
             if let Some(anchor) = before_item_id {
                 return db.turn_slice_before(
                     &thread,
@@ -569,7 +569,7 @@ impl JsonlSessionStore {
         let db_path = join_path(&self.dir, "threads-index.sqlite3");
         let thread = thread_id.to_owned();
         tokio::task::spawn_blocking(move || {
-            let mut db = crate::store::thread_index::TurnIndexDb::open(&db_path)?;
+            let mut db = crate::store::thread_index::TurnIndexDb::pooled(&db_path)?;
             db.file_changes(&thread, &path, len, stamp).map(Some)
         })
         .await
@@ -939,12 +939,7 @@ impl JsonlSessionStore {
                     schema_version: ROLLOUT_SCHEMA_VERSION,
                     meta: meta.clone(),
                 };
-                let _ = tx
-                    .send(WriteCmd::Line(format!(
-                        "{}\n",
-                        serialize_rollout_item(&header)
-                    )))
-                    .await;
+                let _ = tx.send(WriteCmd::Line(WriteBatch::record(&header))).await;
             }
         }
 
@@ -1472,13 +1467,13 @@ impl SessionStore for JsonlSessionStore {
             )?;
             let metadata_path = join_path(&directory, "thread-metadata.sqlite3");
             let db =
-                crate::store::thread_metadata::ThreadMetadataDb::open(Path::new(&metadata_path))?;
+                crate::store::thread_metadata::ThreadMetadataDb::pooled(Path::new(&metadata_path))?;
             if !result.already_imported {
                 db.delete(&import_meta.id)?;
             }
             db.seed_if_absent(&import_meta)?;
             let projection = (|| {
-                let mut db = crate::store::thread_index::TurnIndexDb::open(&join_path(
+                let mut db = crate::store::thread_index::TurnIndexDb::pooled(&join_path(
                     &directory,
                     "threads-index.sqlite3",
                 ))?;
@@ -2127,7 +2122,7 @@ impl SessionStore for JsonlSessionStore {
         let metadata_path = join_path(&self.dir, "thread-metadata.sqlite3");
         entries = tokio::task::spawn_blocking(move || {
             let db =
-                crate::store::thread_metadata::ThreadMetadataDb::open(Path::new(&metadata_path))?;
+                crate::store::thread_metadata::ThreadMetadataDb::pooled(Path::new(&metadata_path))?;
             for entry in &mut entries {
                 // Catalog observation must not make an externally replaced
                 // legacy header authoritative. Writer ownership seeds metadata.
@@ -2378,7 +2373,7 @@ impl SessionStore for JsonlSessionStore {
         let metadata_path = join_path(&self.dir, "thread-metadata.sqlite3");
         raw_entries = tokio::task::spawn_blocking(move || {
             let db =
-                crate::store::thread_metadata::ThreadMetadataDb::open(Path::new(&metadata_path))?;
+                crate::store::thread_metadata::ThreadMetadataDb::pooled(Path::new(&metadata_path))?;
             for entry in &mut raw_entries {
                 if let Some(authority) = db.get(&entry.meta.id)? {
                     entry.meta = authority;
@@ -3387,9 +3382,9 @@ impl SessionStore for JsonlSessionStore {
         let old_thread = thread_id.to_string();
         tokio::task::spawn_blocking(move || {
             let mut authority =
-                crate::store::thread_metadata::ThreadMetadataDb::open(Path::new(&metadata_path))?;
+                crate::store::thread_metadata::ThreadMetadataDb::pooled(Path::new(&metadata_path))?;
             authority.rename(&old_meta_id, &new_meta_id)?;
-            crate::store::thread_index::TurnIndexDb::open(&projection_path)?
+            crate::store::thread_index::TurnIndexDb::pooled(&projection_path)?
                 .delete_thread(&old_thread)
         })
         .await
@@ -3676,7 +3671,9 @@ struct BuildLiveOptions {
 /// A command on a live rollout's ordered write queue.
 enum WriteCmd {
     /// Append one serialized line to the rollout file.
-    Line(String),
+    Line(WriteBatch),
+    #[cfg(test)]
+    ObserveSync(mpsc::UnboundedSender<()>),
     /// Persist the authoritative title at this position in the ordered writer
     /// chain, preserving append-vs-metadata happens-before semantics.
     UpdateTitle {
@@ -3700,6 +3697,76 @@ enum WriteCmd {
 const WRITE_BATCH_ITEMS: usize = 256;
 const WRITE_BATCH_BYTES: usize = 1024 * 1024;
 
+struct WriteBatch {
+    data: String,
+    barrier: bool,
+    rollback: bool,
+}
+
+impl WriteBatch {
+    fn record(item: &RolloutItem) -> Self {
+        let rollback = matches!(item, RolloutItem::Rollback(_));
+        let barrier = rollback
+            || matches!(item, RolloutItem::Compacted(_))
+            || matches!(item, RolloutItem::Event(event) if event.event == TURN_LIFECYCLE_EVENT);
+        Self {
+            data: format!("{}\n", serialize_rollout_item(item)),
+            barrier,
+            rollback,
+        }
+    }
+
+    // A fixed deadline bounds latency even when producers never stop. A
+    // durability record may finish a batch, but never absorbs a later record.
+    async fn collect(
+        &mut self,
+        rx: &mut mpsc::Receiver<WriteCmd>,
+        max_wait: Duration,
+    ) -> Option<WriteCmd> {
+        let deadline = tokio::time::Instant::now() + max_wait;
+        for _ in 1..WRITE_BATCH_ITEMS {
+            if self.barrier || self.data.len() >= WRITE_BATCH_BYTES {
+                break;
+            }
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(WriteCmd::Line(next)))
+                    if self.data.len().saturating_add(next.data.len()) <= WRITE_BATCH_BYTES =>
+                {
+                    self.data.push_str(&next.data);
+                    self.barrier = next.barrier;
+                    self.rollback = next.rollback;
+                }
+                Ok(other) => return other,
+                Err(_) => break,
+            }
+        }
+        None
+    }
+}
+
+#[derive(Default)]
+struct WriterFile {
+    handle: Option<tokio::fs::File>,
+    dirty: bool,
+    #[cfg(test)]
+    sync_observer: Option<mpsc::UnboundedSender<()>>,
+}
+
+impl WriterFile {
+    async fn sync(&mut self) -> io::Result<()> {
+        if self.dirty {
+            let handle = self.handle.as_ref().expect("dirty rollout has a handle");
+            handle.sync_data().await?;
+            self.dirty = false;
+            #[cfg(test)]
+            if let Some(observer) = &self.sync_observer {
+                let _ = observer.send(());
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Spawn the single writer task that drains a rollout's write queue in order.
 /// The first append failure poisons the chain: later appends are skipped and
 /// every subsequent flush/shutdown reports the original error.
@@ -3712,75 +3779,76 @@ fn spawn_writer(
     let (finished_send, finished_receive) = oneshot::channel();
     tokio::spawn(async move {
         let mut failure: Option<String> = None;
-        let mut handle = None;
+        let mut output = WriterFile::default();
         let mut pending = None;
+        let mut projection_due = None;
+        // A resumed rollout may need an initial catch-up even without appends.
+        let mut needs_projection = true;
+        let batch_wait = if companion {
+            Duration::from_millis(8)
+        } else {
+            Duration::from_millis(16)
+        };
         loop {
-            let cmd = match pending.take() {
-                Some(cmd) => cmd,
-                None => match rx.recv().await {
-                    Some(cmd) => cmd,
-                    None => break,
-                },
-            };
-            match cmd {
-                WriteCmd::Line(mut line) => {
-                    if failure.is_some() {
-                        continue; // a poisoned chain never runs later appends
-                    }
-                    // Coalesce only adjacent appends. Metadata and durability
-                    // commands remain ordered barriers, including when a batch
-                    // reaches its item or byte budget.
-                    // Give adjacent companion records one short window to share
-                    // a sync. A queued flush, metadata change or shutdown wakes
-                    // the receiver immediately and remains an ordered barrier.
-                    let deadline =
-                        companion.then(|| tokio::time::Instant::now() + Duration::from_millis(8));
-                    let mut count = 1;
-                    while count < WRITE_BATCH_ITEMS && line.len() < WRITE_BATCH_BYTES {
-                        let next = match deadline {
-                            Some(end) => {
-                                tokio::time::timeout_at(end, rx.recv()).await.ok().flatten()
-                            }
-                            None => rx.try_recv().ok(),
-                        };
-                        match next {
-                            Some(WriteCmd::Line(next)) => {
-                                if line.len().saturating_add(next.len()) > WRITE_BATCH_BYTES {
-                                    pending = Some(WriteCmd::Line(next));
-                                    break;
-                                }
-                                line.push_str(&next);
-                                count += 1;
-                            }
-                            Some(barrier) => {
-                                pending = Some(barrier);
-                                break;
-                            }
-                            None => break,
-                        }
-                    }
-                    if let Err(err) = append_to_file(&file, &mut handle, &line).await {
-                        failure = Some(err.to_string());
-                    } else {
-                        // Inline frames are already durable in the rollout. Pool
-                        // and index them once at the companion flush boundary,
-                        // off the provider admission path.
-                        if !companion {
-                            project_durable(&file, &projection).await;
-                        }
-                        if let Some(proj) = projection.as_ref() {
-                            if let Some(idx) = proj.search_index.as_ref() {
-                                let mode = if line.contains("\"kind\":\"rollback\"") {
-                                    crate::store::search_index::DirtyMode::FullReindex
-                                } else {
-                                    crate::store::search_index::DirtyMode::Incremental
-                                };
-                                idx.mark_dirty(&proj.thread, mode);
-                            }
-                        }
-                    }
+            let receive = async {
+                match pending.take() {
+                    Some(cmd) => Some(cmd),
+                    None => rx.recv().await,
                 }
-                WriteCmd::UpdateTitle { title, ack } => {
+            };
+            // Oversized adjacent records can keep the lookahead occupied.
+            // Give a due projection priority over that path as well.
+            let cmd = if let Some(deadline) = projection_due {
+                tokio::select! {
+                    biased;
+                    _ = tokio::time::sleep_until(deadline) => {
+                        projection_due = None;
+                        needs_projection = !project_rollout(&file, &projection).await;
+                        continue;
+                    }
+                    cmd = receive => cmd,
+                }
+            } else {
+                receive.await
+            };
+            let shutdown = matches!(cmd, Some(WriteCmd::Shutdown(_)) | None);
+            let ack = match cmd {
+                Some(WriteCmd::Line(mut batch)) => {
+                    if failure.is_some() {
+                        continue;
+                    }
+                    pending = batch.collect(&mut rx, batch_wait).await;
+                    if let Err(err) = append_to_file(&file, &mut output.handle, &batch.data).await {
+                        failure = Some(err.to_string());
+                        projection_due = None;
+                        continue;
+                    }
+                    output.dirty = true;
+                    needs_projection = true;
+                    if let Some(proj) = projection.as_ref() {
+                        if let Some(idx) = proj.search_index.as_ref() {
+                            let mode = if batch.rollback {
+                                crate::store::search_index::DirtyMode::FullReindex
+                            } else {
+                                crate::store::search_index::DirtyMode::Incremental
+                            };
+                            idx.mark_dirty(&proj.thread, mode);
+                        }
+                        // Companion sessions defer pooling and projection to
+                        // durability boundaries so inline frames stay off the
+                        // provider admission path.
+                        if !proj.search_index_only && !companion {
+                            projection_due.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + Duration::from_millis(250)
+                            });
+                        }
+                    }
+                    if !batch.barrier {
+                        continue;
+                    }
+                    None
+                }
+                Some(WriteCmd::UpdateTitle { title, ack }) => {
                     let result = match &failure {
                         Some(message) => Err(message.clone()),
                         None => match projection.as_ref() {
@@ -3794,8 +3862,9 @@ fn spawn_writer(
                         },
                     };
                     let _ = ack.send(result);
+                    continue;
                 }
-                WriteCmd::UpdateHostMetadata { host_metadata, ack } => {
+                Some(WriteCmd::UpdateHostMetadata { host_metadata, ack }) => {
                     let result = match &failure {
                         Some(message) => Err(message.clone()),
                         None => match projection.as_ref() {
@@ -3809,31 +3878,34 @@ fn spawn_writer(
                         },
                     };
                     let _ = ack.send(result);
+                    continue;
                 }
-                WriteCmd::Flush(ack) => {
-                    if failure.is_none() {
-                        project_durable(&file, &projection).await;
-                    }
-                    let _ = ack.send(match &failure {
-                        Some(message) => Err(message.clone()),
-                        None => Ok(()),
-                    });
+                #[cfg(test)]
+                Some(WriteCmd::ObserveSync(observer)) => {
+                    output.sync_observer = Some(observer);
+                    continue;
                 }
-                WriteCmd::Shutdown(ack) => {
-                    if failure.is_none() {
-                        project_durable(&file, &projection).await;
-                    }
-                    let _ = ack.send(match &failure {
-                        Some(message) => Err(message.clone()),
-                        None => Ok(()),
-                    });
-                    break;
+                Some(WriteCmd::Flush(ack) | WriteCmd::Shutdown(ack)) => Some(ack),
+                None => None,
+            };
+            projection_due = None;
+            if failure.is_none() {
+                if let Err(err) = output.sync().await {
+                    failure = Some(err.to_string());
+                } else if needs_projection {
+                    needs_projection = !project_rollout(&file, &projection).await;
                 }
+            }
+            if let Some(ack) = ack {
+                let _ = ack.send(failure.clone().map_or(Ok(()), Err));
+            }
+            if shutdown {
+                break;
             }
         }
         // Completion retires the writer's file ownership before its caller
         // releases the single-writer lock or reopens the rollout.
-        drop(handle);
+        drop(output);
         let _ = finished_send.send(());
     });
     (tx, finished_receive)
@@ -3855,8 +3927,7 @@ async fn append_to_file(
     }
     let handle = handle.as_mut().expect("opened rollout append handle");
     handle.write_all(data.as_bytes()).await?;
-    handle.flush().await?;
-    handle.sync_data().await
+    handle.flush().await
 }
 
 async fn read_file_meta(file: &str) -> io::Result<SessionMeta> {
@@ -3903,7 +3974,7 @@ async fn update_metadata(
     let path = join_path(&projection.root, "thread-metadata.sqlite3");
     let title_for_index = title.clone();
     let updated = tokio::task::spawn_blocking(move || {
-        let mut db = crate::store::thread_metadata::ThreadMetadataDb::open(Path::new(&path))?;
+        let mut db = crate::store::thread_metadata::ThreadMetadataDb::pooled(Path::new(&path))?;
         let meta = db.seed_if_absent(&meta)?;
         if let Some(title) = title {
             let title = title.trim();
@@ -3932,17 +4003,17 @@ async fn update_metadata(
     Ok(updated)
 }
 
-async fn project_durable(file: &str, projection: &Option<WriterProjection>) {
+async fn project_rollout(file: &str, projection: &Option<WriterProjection>) -> bool {
     let Some(projection) = projection.clone() else {
-        return;
+        return true;
     };
     if projection.search_index_only {
-        return;
+        return true;
     }
     let file = file.to_string();
     let result = tokio::task::spawn_blocking(move || {
         let path = join_path(&projection.root, "threads-index.sqlite3");
-        let mut db = crate::store::thread_index::TurnIndexDb::open(&path)?;
+        let mut db = crate::store::thread_index::TurnIndexDb::pooled(&path)?;
         match db.materialize_rollout(&projection.thread, &file) {
             Ok(()) => Ok(()),
             Err(error) => {
@@ -3957,10 +4028,11 @@ async fn project_durable(file: &str, projection: &Option<WriterProjection>) {
     })
     .await;
     match result {
-        Ok(Ok(())) => {}
-        Ok(Err(error)) => tracing::warn!(%error,"failed to project durable rollout"),
-        Err(error) => tracing::warn!(%error,"durable rollout projection task failed"),
+        Ok(Ok(())) => return true,
+        Ok(Err(error)) => tracing::warn!(%error,"failed to project rollout"),
+        Err(error) => tracing::warn!(%error,"rollout projection task failed"),
     }
+    false
 }
 
 /// The live writing handle over one rollout file: an ordered write queue plus
@@ -4068,7 +4140,7 @@ impl LiveRollout for JsonlLiveRollout {
                 let count = items.len() as u64;
                 let commands = items
                     .iter()
-                    .map(|item| WriteCmd::Line(format!("{}\n", serialize_rollout_item(item))))
+                    .map(|item| WriteCmd::Line(WriteBatch::record(item)))
                     .collect();
                 let mut writer = state.lock().expect("writer state");
                 permit.send_many(commands);
@@ -5770,7 +5842,7 @@ mod external_import_tests;
 fn invalidate_migration_indexes(root: &Path, archive: &Path) -> io::Result<()> {
     let index_path = root.join("threads-index.sqlite3");
     if index_path.exists() {
-        crate::store::thread_index::TurnIndexDb::open(&index_path.to_string_lossy())?
+        crate::store::thread_index::TurnIndexDb::pooled(&index_path.to_string_lossy())?
             .invalidate_all()?;
     }
     for path in [
@@ -6187,6 +6259,70 @@ mod tests {
 
     fn search_signal() -> crate::types::abort::AbortSignal {
         crate::types::abort::AbortSignal::new()
+    }
+
+    #[tokio::test]
+    async fn writer_syncs_only_dirty_barriers_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout.jsonl");
+        let (tx, finished) = spawn_writer(path.to_string_lossy().into_owned(), None, false);
+        let (observe, mut syncs) = mpsc::unbounded_channel();
+        tx.send(WriteCmd::ObserveSync(observe)).await.unwrap();
+        let send = |item: RolloutItem| tx.send(WriteCmd::Line(WriteBatch::record(&item)));
+        let message = || RolloutItem::Message {
+            message: msg("id", "text"),
+        };
+        for _ in 0..100 {
+            send(message()).await.unwrap();
+        }
+        // Force the batch out of the queue without requesting durability.
+        let (ack, receipt) = oneshot::channel();
+        tx.send(WriteCmd::UpdateTitle {
+            title: "test".into(),
+            ack,
+        })
+        .await
+        .unwrap();
+        assert!(receipt.await.unwrap().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 100);
+        assert!(syncs.try_recv().is_err());
+        for item in [
+            RolloutItem::Event(EventItem {
+                event: TURN_LIFECYCLE_EVENT.into(),
+                turn_id: None,
+                payload: None,
+            }),
+            RolloutItem::Compacted(CompactedItem {
+                summary: "summary".into(),
+                replaced_range: (0, 1),
+                replacement_history: None,
+                source_message_ids: None,
+                approval_parent_history: None,
+            }),
+            RolloutItem::Rollback(RollbackItem { num_turns: 1 }),
+        ] {
+            send(item).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), syncs.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        send(message()).await.unwrap();
+        for _ in 0..2 {
+            let (ack, receipt) = oneshot::channel();
+            tx.send(WriteCmd::Flush(ack)).await.unwrap();
+            receipt.await.unwrap().unwrap();
+        }
+        assert_eq!(syncs.try_recv(), Ok(()));
+        assert!(syncs.try_recv().is_err());
+        send(message()).await.unwrap();
+        let (ack, receipt) = oneshot::channel();
+        tx.send(WriteCmd::Shutdown(ack)).await.unwrap();
+        receipt.await.unwrap().unwrap();
+        finished.await.unwrap();
+        assert_eq!(syncs.try_recv(), Ok(()));
+        assert_eq!(syncs.recv().await, None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 105);
     }
 
     #[tokio::test]

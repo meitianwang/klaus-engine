@@ -616,7 +616,19 @@ fn source_entry_count(dir: &std::path::Path) -> usize {
     std::fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
-        .filter(|name| name != "threads-index.sqlite3" && name != "threads-index.sqlite3.lock")
+        // A pooled index keeps its WAL and shared-memory sidecar open.
+        // Count every other entry, including unexpected rollout artifacts.
+        .filter(|name| {
+            !matches!(
+                name.to_str(),
+                Some(
+                    "threads-index.sqlite3"
+                        | "threads-index.sqlite3.lock"
+                        | "threads-index.sqlite3-wal"
+                        | "threads-index.sqlite3-shm"
+                )
+            )
+        })
         .count()
 }
 
