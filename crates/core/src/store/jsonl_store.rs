@@ -930,7 +930,9 @@ impl JsonlSessionStore {
         let use_lock = opts.lock;
         // Funnel all writes through a single ordered queue so append order is
         // preserved.
-        let (tx, finished) = spawn_writer(file.to_string(), projection);
+        let companion =
+            meta.and_then(|m| m.role) == Some(crate::schemas::rollout::SessionRole::Companion);
+        let (tx, finished) = spawn_writer(file.to_string(), projection, companion);
         if opts.header {
             if let Some(meta) = meta {
                 let header = RolloutItem::SessionMeta {
@@ -1980,7 +1982,7 @@ impl SessionStore for JsonlSessionStore {
         let (lock_handle, lock_path) = writer_lock.into_live_parts();
         let rollout = Self::build_live_with_lock_handle(
             &file,
-            None,
+            Some(&resume.meta),
             BuildLiveOptions {
                 header: false,
                 resumed: true,
@@ -2055,7 +2057,7 @@ impl SessionStore for JsonlSessionStore {
         let (lock_handle, lock_path) = writer_lock.into_live_parts();
         let rollout = Self::build_live_with_lock_handle(
             &file,
-            None,
+            Some(&resume.meta),
             BuildLiveOptions {
                 header: false,
                 resumed: true,
@@ -3704,6 +3706,7 @@ const WRITE_BATCH_BYTES: usize = 1024 * 1024;
 fn spawn_writer(
     file: String,
     projection: Option<WriterProjection>,
+    companion: bool,
 ) -> (mpsc::Sender<WriteCmd>, oneshot::Receiver<()>) {
     let (tx, mut rx) = mpsc::channel::<WriteCmd>(WRITE_BATCH_ITEMS);
     let (finished_send, finished_receive) = oneshot::channel();
@@ -3727,10 +3730,21 @@ fn spawn_writer(
                     // Coalesce only adjacent appends. Metadata and durability
                     // commands remain ordered barriers, including when a batch
                     // reaches its item or byte budget.
+                    // Give adjacent companion records one short window to share
+                    // a sync. A queued flush, metadata change or shutdown wakes
+                    // the receiver immediately and remains an ordered barrier.
+                    let deadline =
+                        companion.then(|| tokio::time::Instant::now() + Duration::from_millis(8));
                     let mut count = 1;
                     while count < WRITE_BATCH_ITEMS && line.len() < WRITE_BATCH_BYTES {
-                        match rx.try_recv() {
-                            Ok(WriteCmd::Line(next)) => {
+                        let next = match deadline {
+                            Some(end) => {
+                                tokio::time::timeout_at(end, rx.recv()).await.ok().flatten()
+                            }
+                            None => rx.try_recv().ok(),
+                        };
+                        match next {
+                            Some(WriteCmd::Line(next)) => {
                                 if line.len().saturating_add(next.len()) > WRITE_BATCH_BYTES {
                                     pending = Some(WriteCmd::Line(next));
                                     break;
@@ -3738,17 +3752,22 @@ fn spawn_writer(
                                 line.push_str(&next);
                                 count += 1;
                             }
-                            Ok(barrier) => {
+                            Some(barrier) => {
                                 pending = Some(barrier);
                                 break;
                             }
-                            Err(_) => break,
+                            None => break,
                         }
                     }
                     if let Err(err) = append_to_file(&file, &mut handle, &line).await {
                         failure = Some(err.to_string());
                     } else {
-                        project_durable(&file, &projection).await;
+                        // Inline frames are already durable in the rollout. Pool
+                        // and index them once at the companion flush boundary,
+                        // off the provider admission path.
+                        if !companion {
+                            project_durable(&file, &projection).await;
+                        }
                         if let Some(proj) = projection.as_ref() {
                             if let Some(idx) = proj.search_index.as_ref() {
                                 let mode = if line.contains("\"kind\":\"rollback\"") {
@@ -7191,6 +7210,42 @@ mod tests {
             result.turn_index.turn_errors.get(&t1),
             Some(&RuntimeString::from("404 url.not_found"))
         );
+    }
+
+    #[tokio::test]
+    async fn companion_flush_and_shutdown_drain_ordered_batches() {
+        let dir = temp_dir();
+        let store = store_at(&dir);
+        let mut metadata = meta();
+        metadata.role = Some(crate::schemas::rollout::SessionRole::Companion);
+        let live = store.create(metadata).await.unwrap();
+        for i in 0..300 {
+            live.append_message(msg(&format!("u-{i}"), "frame")).await;
+        }
+        live.flush().await.unwrap();
+        let ids = |items: Vec<RolloutItem>| {
+            items
+                .into_iter()
+                .filter_map(|item| match item {
+                    RolloutItem::Message {
+                        message: Message::User(user),
+                    } => Some(user.uuid),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = (0..300)
+            .map(|i| RuntimeString::from(format!("u-{i}")))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ids(store.resume("sess-1").await.unwrap().raw_items),
+            expected
+        );
+        live.append_message(msg("last", "frame")).await;
+        live.shutdown().await.unwrap();
+        let saved = ids(store.resume("sess-1").await.unwrap().raw_items);
+        assert_eq!(&saved[..300], expected.as_slice());
+        assert_eq!(saved[300], "last");
     }
 
     #[tokio::test]

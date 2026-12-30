@@ -2383,14 +2383,19 @@ impl Session {
             }
             #[cfg(any(test, feature = "testing"))]
             if let Some(goal) = this2.goal_observation_runtime() { goal.testing_note_phase("setup.initClosed.ready"); }
-            // A real run cannot cross SessionStart/provider admission until
-            // the InitClosed marker, any pre-admitted Setup terminal, and this
-            // turn's context are acknowledged by the rollout writer. The
-            // dedicated receipt may settle before append_turn_context above,
-            // so this second barrier is intentionally not redundant.
+            // Companion turns have already awaited ordered prefix admission and
+            // the durable InitClosed receipt. Let their writer sync turn context
+            // alongside inference. Terminal, explicit flush and shutdown still
+            // drain that same queue and propagate write failures. Other roles
+            // require a second durability barrier before SessionStart.
             #[cfg(any(test, feature = "testing"))]
             if let Some(goal) = this2.goal_observation_runtime() { goal.testing_note_phase("setup.flush"); }
-            if let Err(error) = this2.flush_setup_rollout().await {
+            let admission = if this2.meta.role == Some(SessionRole::Companion) {
+                Ok(())
+            } else {
+                this2.flush_setup_rollout().await
+            };
+            if let Err(error) = admission {
                 #[cfg(any(test, feature = "testing"))]
                 if let Some(goal) = this2.goal_observation_runtime() { goal.testing_note_phase("setup.flush.error"); }
                 yield EngineEvent::TurnFailed { inference: None,

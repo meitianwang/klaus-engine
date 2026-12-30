@@ -25,7 +25,7 @@ pub const DEFAULT_TAIL_IMAGE_CHUNK_EVICT_TOKENS: u64 = 24_000;
 /// Maximum number of most-recent screen frames retained verbatim in outgoing
 /// Screen Companion model requests so multi-turn visual sessions stay fast and
 /// never grow linearly in prompt image tokens.
-pub const COMPANION_ROLLING_IMAGE_WINDOW: usize = 2;
+pub const COMPANION_ROLLING_IMAGE_WINDOW: usize = 4;
 
 /// Default maximum for each encoded pixel axis.
 pub const IMAGE_MAX_DIMENSION: u32 = 2000;
@@ -1279,10 +1279,9 @@ fn omit_oldest_content_images(blocks: &mut [ContentBlock], remaining: &mut usize
 
 /// Rolling frame window projection for Screen Companion sessions.
 ///
-/// Retains only the most recent `max_recent_images` image blocks verbatim
-/// across user preframes and desktop tool observations, replacing every older
-/// frame with a short text placeholder so multi-turn companion sessions stay
-/// bounded without mutating persisted rollout history.
+/// On overflow, trim back to two frames. Count from the unmodified history so
+/// retries and subsequent requests omit exactly the same prefix until the next
+/// overflow, including when a single tool result delivers several frames.
 pub fn project_companion_rolling_image_window(
     messages: &[Message],
     max_recent_images: usize,
@@ -1291,7 +1290,8 @@ pub fn project_companion_rolling_image_window(
     if total <= max_recent_images {
         return Cow::Borrowed(messages);
     }
-    let mut to_evict = total - max_recent_images;
+    let batch = max_recent_images.saturating_sub(1).max(1);
+    let mut to_evict = (total - max_recent_images).div_ceil(batch) * batch;
     let mut projected = messages.to_vec();
     for message in &mut projected {
         if to_evict == 0 {
@@ -1793,7 +1793,7 @@ mod tests {
     }
 
     #[test]
-    fn companion_rolling_image_window_retains_only_most_recent_two_frames() {
+    fn companion_rolling_image_window_preserves_prefix_between_evictions() {
         let mut history: Vec<Message> = Vec::new();
         for i in 1..=10 {
             if i % 2 == 1 {
@@ -1810,6 +1810,18 @@ mod tests {
                 history.push(tool_result_image_message(&format!("obs-{i}"), 1280, 800));
             }
         }
+        let mut previous = Vec::new();
+        for (index, kept) in [1, 2, 3, 4, 2, 3, 4, 2, 3, 4].into_iter().enumerate() {
+            let current = project_companion_rolling_image_window(
+                &history[..=index],
+                COMPANION_ROLLING_IMAGE_WINDOW,
+            );
+            assert_eq!(count_message_images(&current), kept);
+            if index != 4 && index != 7 {
+                assert_eq!(&current[..index], previous.as_slice());
+            }
+            previous = current.into_owned();
+        }
         assert_eq!(count_message_images(&history), 10);
 
         let projected =
@@ -1819,15 +1831,15 @@ mod tests {
         assert_eq!(
             count_message_images(&projected),
             COMPANION_ROLLING_IMAGE_WINDOW,
-            "10 consecutive companion turns must retain at most 2 verbatim frames"
+            "the fourth frame fits before the next batch eviction"
         );
-        // 1280x800 ~= 1335 tokens per frame -> 2 frames stay well under 8,000 tokens.
+        // 1280x800 ~= 1335 tokens per frame -> 4 frames stay under 8,000 tokens.
         assert!(
             total_image_tokens(&projected) <= 8_000,
             "retained companion frame tokens should stay bounded <= 8000, got {}",
             total_image_tokens(&projected)
         );
-        // Oldest 8 frames are replaced with placeholders; newest 2 frames remain intact.
+        // Old frames become placeholders only in the outgoing projection.
         assert!(matches!(
             &projected[0],
             Message::User(u) if matches!(&u.content[1], ContentBlock::Text(t) if t.text.contains("Earlier screen frame omitted"))

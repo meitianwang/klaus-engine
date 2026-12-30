@@ -272,7 +272,7 @@ pub(crate) fn project_request_media(
 }
 
 /// Role-aware media projection. Screen Companion sessions enforce a rolling
-/// 2-frame image window before general media budgeting so multi-turn desktop
+/// batched frame window before general media budgeting so multi-turn desktop
 /// guidance never accumulates stale screenshot tokens.
 pub(crate) fn project_request_media_for_role(
     request: &mut crate::types::provider::ModelRequest,
@@ -2965,7 +2965,7 @@ mod project_request_media_tests {
     }
 
     #[test]
-    fn project_request_media_for_companion_role_enforces_rolling_two_frame_window() {
+    fn project_request_media_for_companion_role_enforces_batched_frame_window() {
         use super::project_request_media_for_role;
         let messages: Vec<Message> = (1..=10)
             .map(|i| tool_image_message(&format!("comp-{i}"), 1280, 800))
@@ -2987,7 +2987,7 @@ mod project_request_media_tests {
             .iter()
             .filter(|m| matches!(m, Message::ToolResult(r) if matches!(&r.content[0], OutputBlock::Image(_))))
             .count();
-        assert_eq!(retained_images, 2);
+        assert_eq!(retained_images, 4);
 
         // Default role keeps all 10 frames (well below 48k default high watermark).
         let mut default_req = bare_request(messages);

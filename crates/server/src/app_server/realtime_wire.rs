@@ -197,6 +197,9 @@ impl Protocol {
             return vec![event];
         }
         match event["type"].as_str().unwrap_or("") {
+            // Frameless owns speech endpointing. Sending a manual commit
+            // yields invalid_value and interrupts an otherwise valid turn.
+            "input_audio_buffer.commit" | "session.input_audio.commit" if self == Self::Frameless => Vec::new(),
             "response.cancel" => Vec::new(),
             "response.create" => event
                 .pointer("/response/input/0/content/0/text")
@@ -647,6 +650,18 @@ impl TranscriptNormalizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn frameless_uses_server_endpointing_without_manual_commit() {
+        let session = Protocol::Frameless.session("test", None, None, None);
+        assert!(session.get("turn_detection").is_none());
+        assert!(session.pointer("/audio/input").is_none());
+        for kind in ["input_audio_buffer.commit", "session.input_audio.commit"] {
+            let event = json!({"type":kind});
+            assert!(Protocol::Frameless.outgoing(event.clone()).is_empty());
+            assert_eq!(Protocol::Public.outgoing(event.clone()), vec![event]);
+        }
+    }
+
     #[test]
     fn appended_text_preserves_message_roles_and_default_context_delivery() {
         for (input, expected) in [
