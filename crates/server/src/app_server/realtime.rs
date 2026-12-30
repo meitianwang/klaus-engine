@@ -2353,7 +2353,15 @@ where
     if text.is_empty() {
         return Ok(());
     }
-    for frame in protocol.context(&format!("{CONTEXT_PREFIX}{text}"), None, false, false) {
+    let payload = if core.session_role()
+        == Some(klaus_agent_core::schemas::rollout::SessionRole::Companion)
+    {
+        let local_clock = chrono::Local::now().format("%Y-%m-%d (%A) %H:%M UTC%:z");
+        format!("{CONTEXT_PREFIX}Current local date and time: {local_clock}.\n{text}")
+    } else {
+        format!("{CONTEXT_PREFIX}{text}")
+    };
+    for frame in protocol.context(&payload, None, false, false) {
         socket
             .send(WsMessage::Text(frame.to_string()))
             .await

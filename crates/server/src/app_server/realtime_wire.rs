@@ -307,7 +307,7 @@ pub(super) struct TranscriptNormalizer {
     finished_order: std::collections::VecDeque<String>,
     last_done: std::collections::HashMap<String, String>,
     partial: std::collections::HashMap<String, String>,
-    bidi_turns: std::collections::HashMap<String, String>,
+    bidi_turns: std::collections::HashMap<String, (String, bool)>,
     bidi_turn_order: std::collections::VecDeque<String>,
     recent: Vec<(String, String)>,
     fresh: std::collections::HashSet<String>,
@@ -328,8 +328,41 @@ pub(super) fn extract_user_bidi_turn_id(event: &Value) -> Option<&str> {
         })
         .or_else(|| event.pointer("/turn/bidi_turn_id").and_then(Value::as_str))
         .or_else(|| event["bidi_turn_id"].as_str())
+        .or_else(|| {
+            // In frameless quicksilver=v2 traffic, `turn.done` carries the user bidi turn ID
+            // under `/turn/id` (matching `delegation.created`'s `/item/user_bidi_turn_id`).
+            if event["type"].as_str() == Some("turn.done")
+                && event.pointer("/turn/role").and_then(Value::as_str) == Some("user")
+            {
+                event.pointer("/turn/id").and_then(Value::as_str)
+            } else {
+                None
+            }
+        })
         .map(str::trim)
         .filter(|value| !value.is_empty())
+}
+fn compact_speech_text(text: &str) -> String {
+    text.chars()
+        .filter(|ch| {
+            !ch.is_whitespace()
+                && !matches!(
+                    ch,
+                    '，' | '。'
+                        | '？'
+                        | '！'
+                        | '、'
+                        | ','
+                        | '.'
+                        | '?'
+                        | '!'
+                        | ';'
+                        | '；'
+                        | ':'
+                        | '：'
+                )
+        })
+        .collect()
 }
 impl TranscriptNormalizer {
     fn record_bidi_turn(&mut self, btid: &str, text: &str, done: bool) {
@@ -341,16 +374,18 @@ impl TranscriptNormalizer {
                 }
             }
         }
+        let entry = self
+            .bidi_turns
+            .entry(btid.into())
+            .or_insert_with(|| (String::new(), false));
         if done {
-            let entry = self.bidi_turns.entry(btid.into()).or_default();
-            if text.trim().len() >= entry.trim().len() {
-                *entry = text.into();
+            entry.1 = true;
+            if entry.0.trim().is_empty() || text.trim().len() >= entry.0.trim().len() {
+                entry.0 = text.into();
             }
-        } else {
-            let entry = self.bidi_turns.entry(btid.into()).or_default();
-            if entry.len() + text.len() <= 64 * 1024 {
-                entry.push_str(text);
-            }
+        } else if !entry.1 && entry.0.len() + text.len() <= 64 * 1024 {
+            // Never append late deltas onto an already finalized bidi turn.
+            entry.0.push_str(text);
         }
     }
     pub fn normalize(&mut self, protocol: Protocol, event: &Value) -> Option<Value> {
@@ -502,7 +537,8 @@ impl TranscriptNormalizer {
     pub(super) fn resolve_delegation_input(&self, event: Option<&Value>, input: &str) -> String {
         let trimmed = input.trim();
         if let Some(btid) = event.and_then(extract_user_bidi_turn_id) {
-            if let Some(full) = self.bidi_turns.get(btid).map(|s| s.trim()) {
+            if let Some((full_raw, _)) = self.bidi_turns.get(btid) {
+                let full = full_raw.trim();
                 if !full.is_empty() && (trimmed.is_empty() || full.len() > trimmed.len()) {
                     return full.into();
                 }
@@ -511,29 +547,33 @@ impl TranscriptNormalizer {
         if trimmed.is_empty() {
             return String::new();
         }
-        let compact_raw: String = trimmed.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let compact_raw = compact_speech_text(trimmed);
         if compact_raw.is_empty() {
             return trimmed.into();
         }
-        for candidate in [
-            self.partial.get("user").map(String::as_str),
-            self.last_done.get("user").map(String::as_str),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let candidate_trimmed = candidate.trim();
-            if candidate_trimmed.is_empty() {
-                continue;
+        // Active unfinished user turn (delegation.created frequently arrives before turn.done):
+        // recover full utterance on both suffix and prefix/middle/punctuation truncations.
+        if let Some(partial) = self.partial.get("user").map(String::as_str) {
+            let candidate_trimmed = partial.trim();
+            if !candidate_trimmed.is_empty() {
+                let compact_candidate = compact_speech_text(candidate_trimmed);
+                if compact_candidate.len() > compact_raw.len()
+                    && (compact_candidate.ends_with(&compact_raw)
+                        || compact_candidate.contains(&compact_raw))
+                {
+                    return candidate_trimmed.into();
+                }
             }
-            let compact_candidate: String = candidate_trimmed
-                .chars()
-                .filter(|ch| !ch.is_whitespace())
-                .collect();
-            if compact_candidate.len() > compact_raw.len()
-                && compact_candidate.ends_with(&compact_raw)
-            {
-                return candidate_trimmed.into();
+        }
+        if let Some(last_done) = self.last_done.get("user").map(String::as_str) {
+            let candidate_trimmed = last_done.trim();
+            if !candidate_trimmed.is_empty() {
+                let compact_candidate = compact_speech_text(candidate_trimmed);
+                if compact_candidate.len() > compact_raw.len()
+                    && compact_candidate.ends_with(&compact_raw)
+                {
+                    return candidate_trimmed.into();
+                }
             }
         }
         trimmed.into()
@@ -553,11 +593,20 @@ impl TranscriptNormalizer {
         {
             return None;
         }
+        // When delegation.created arrives before turn.done, keep any unfinished partial
+        // utterance intact if resolved did not already consume it cleanly.
+        let saved_partial = self.partial.get("user").cloned();
         let mut synthetic = json!({"type":"conversation.input_transcript.turn_marked","item_id":event["item_id"].as_str().or_else(||event.pointer("/item/id").and_then(Value::as_str)),"transcript":resolved});
         if let Some(btid) = extract_user_bidi_turn_id(event) {
             synthetic["user_bidi_turn_id"] = json!(btid);
         }
-        self.normalize(protocol, &synthetic)
+        let result = self.normalize(protocol, &synthetic);
+        if let Some(partial) = saved_partial {
+            if !partial.trim().is_empty() && partial.trim() != resolved {
+                self.partial.insert("user".into(), partial);
+            }
+        }
+        result
     }
     pub fn task_prompt_for_event(&mut self, event: Option<&Value>, input: &str) -> String {
         let resolved = self.resolve_delegation_input(event, input);
@@ -858,20 +907,55 @@ mod tests {
             "unexpected prompt2: {prompt2}"
         );
 
-        // Recovery by exact user_bidi_turn_id (covers all three real-world truncated utterances)
+        // Recovery by exact user_bidi_turn_id using real frameless wire shape where
+        // turn.done stores the bidi turn id in `/turn/id` and delegation.created in `/item/user_bidi_turn_id`.
         let mut by_bidi = TranscriptNormalizer::default();
         let done_loc = by_bidi
             .normalize(
                 Protocol::Frameless,
-                &json!({"type":"turn.done","user_bidi_turn_id":"bt-loc-1","turn":{"id":"t-loc","role":"user","transcript":"那你根据定位获取我所在地区啊"}}),
+                &json!({"type":"turn.done","turn":{"id":"turn_F0c9y0D2ddgWLjL6YR5eQ","role":"user","start_ms":15200,"end_ms":18200,"transcript":"那你根据定位获取我所在地区啊"}}),
             )
             .unwrap();
-        assert_eq!(done_loc["user_bidi_turn_id"], "bt-loc-1");
-        let loc_delegation = json!({"type":"delegation.created","user_bidi_turn_id":"bt-loc-1","item":{"id":"d-loc"}});
-        let loc_prompt = by_bidi.task_prompt_for_event(Some(&loc_delegation), "所在地区啊");
+        assert_eq!(done_loc["user_bidi_turn_id"], "turn_F0c9y0D2ddgWLjL6YR5eQ");
+        // Late delta for an already finalized bidi turn must never append onto the finalized text.
+        by_bidi.normalize(
+            Protocol::Frameless,
+            &json!({"type":"conversation.input_transcript.delta","user_bidi_turn_id":"turn_F0c9y0D2ddgWLjL6YR5eQ","delta":" 噪声尾巴"}),
+        );
+        // Even with non-suffix truncation ("根据定位"), exact `/item/user_bidi_turn_id` lookup recovers the full turn.
+        let loc_delegation = json!({"type":"delegation.created","item":{"id":"item_F0c8CTFpB1zmW0k0LUPCx","type":"delegation","target":"client","user_bidi_turn_id":"turn_F0c9y0D2ddgWLjL6YR5eQ","content":[{"type":"input_text","text":"根据定位"}]}});
+        let loc_prompt = by_bidi.task_prompt_for_event(Some(&loc_delegation), "根据定位");
         assert!(
             loc_prompt.starts_with("Voice request:\n那你根据定位获取我所在地区啊\n"),
             "unexpected loc_prompt: {loc_prompt}"
+        );
+
+        // When delegation.created arrives BEFORE turn.done with middle/prefix truncation,
+        // recover from active partial["user"] and keep partial intact if unrelated.
+        let mut pre_done = TranscriptNormalizer::default();
+        pre_done.normalize(
+            Protocol::Frameless,
+            &json!({"type":"input_transcript.added","item":{"id":"u10","text":"今天是几号，顺便看下天气"}}),
+        );
+        let pre_evt = json!({"type":"delegation.created","item":{"id":"d10","user_bidi_turn_id":"turn_F0c8AT3LweiNUBst7QUBm"}});
+        let pre_recovered = pre_done.resolve_delegation_input(Some(&pre_evt), "今天是几号");
+        assert_eq!(pre_recovered, "今天是几号，顺便看下天气");
+        // If delegation had unrelated text while user speech is still ongoing, handoff_input must not wipe partial["user"].
+        let _ = pre_done.handoff_input(Protocol::Frameless, &pre_evt, "Check weather");
+        assert_eq!(
+            pre_done.partial.get("user").map(String::as_str),
+            Some("今天是几号，顺便看下天气")
+        );
+        // Subsequent turn.done with `/turn/id` still emits exact user_bidi_turn_id.
+        let done_after = pre_done
+            .normalize(
+                Protocol::Frameless,
+                &json!({"type":"turn.done","turn":{"id":"turn_F0c8AT3LweiNUBst7QUBm","role":"user","transcript":" 今天是几号"}}),
+            )
+            .unwrap();
+        assert_eq!(
+            done_after["user_bidi_turn_id"],
+            "turn_F0c8AT3LweiNUBst7QUBm"
         );
 
         // Non-suffix synthesized prompts stay untouched
