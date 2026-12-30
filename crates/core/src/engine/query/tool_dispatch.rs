@@ -264,12 +264,36 @@ pub(crate) fn gate_request_images(request: &mut crate::types::provider::ModelReq
 
 /// Project aggregate native media only on an outgoing request copy. The image
 /// preparation pass must run first so validation sees each final encoded image.
+#[cfg(test)]
 pub(crate) fn project_request_media(
     request: &mut crate::types::provider::ModelRequest,
+) -> Result<(), Box<crate::types::errors::InputValidationError>> {
+    project_request_media_for_role(request, false)
+}
+
+/// Role-aware media projection. Screen Companion sessions enforce a rolling
+/// 2-frame image window before general media budgeting so multi-turn desktop
+/// guidance never accumulates stale screenshot tokens.
+pub(crate) fn project_request_media_for_role(
+    request: &mut crate::types::provider::ModelRequest,
+    is_companion: bool,
 ) -> Result<(), Box<crate::types::errors::InputValidationError>> {
     use crate::context::media_budget::{
         MediaBudget, MEDIA_BASE64_HEADROOM, MEDIA_COUNT_HEADROOM, OTHER_MEDIA_BASE64_BYTES,
     };
+    if is_companion {
+        let rolling = crate::context::images::project_companion_rolling_image_window(
+            &request.messages,
+            crate::context::images::COMPANION_ROLLING_IMAGE_WINDOW,
+        );
+        if let std::borrow::Cow::Owned(projected) = rolling {
+            request.messages = projected;
+            request
+                .wire_caps
+                .get_or_insert_with(Default::default)
+                .media_trimmed = true;
+        }
+    }
     let max_blocks = request
         .max_media_blocks
         .unwrap_or(crate::types::provider::DEFAULT_MAX_MEDIA_BLOCKS)
@@ -2938,5 +2962,41 @@ mod project_request_media_tests {
             req17.messages[..17],
             "hot path must preserve byte-identical prefix between chunk boundaries"
         );
+    }
+
+    #[test]
+    fn project_request_media_for_companion_role_enforces_rolling_two_frame_window() {
+        use super::project_request_media_for_role;
+        let messages: Vec<Message> = (1..=10)
+            .map(|i| tool_image_message(&format!("comp-{i}"), 1280, 800))
+            .collect();
+
+        let mut companion_req = bare_request(messages.clone());
+        project_request_media_for_role(&mut companion_req, true).unwrap();
+        assert!(companion_req
+            .wire_caps
+            .as_ref()
+            .is_some_and(|c| c.media_trimmed));
+        assert!(
+            total_image_tokens(&companion_req.messages) <= 8_000,
+            "companion rolling window should keep 10-turn image tokens <= 8000, got {}",
+            total_image_tokens(&companion_req.messages)
+        );
+        let retained_images = companion_req
+            .messages
+            .iter()
+            .filter(|m| matches!(m, Message::ToolResult(r) if matches!(&r.content[0], OutputBlock::Image(_))))
+            .count();
+        assert_eq!(retained_images, 2);
+
+        // Default role keeps all 10 frames (well below 48k default high watermark).
+        let mut default_req = bare_request(messages);
+        project_request_media_for_role(&mut default_req, false).unwrap();
+        let default_images = default_req
+            .messages
+            .iter()
+            .filter(|m| matches!(m, Message::ToolResult(r) if matches!(&r.content[0], OutputBlock::Image(_))))
+            .count();
+        assert_eq!(default_images, 10);
     }
 }

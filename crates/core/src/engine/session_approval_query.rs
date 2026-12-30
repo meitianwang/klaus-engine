@@ -369,6 +369,7 @@ impl Session {
         };
         let params = QueryParams {
             reply_gate: None,
+            session_role: None,
             multi_agent_instructions: false,
             thread_id,
             turn_id: turn_id.clone(),

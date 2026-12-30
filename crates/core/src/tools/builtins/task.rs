@@ -1139,6 +1139,7 @@ pub(super) async fn dispatch_native_message_tool(
         reply_gate: Some(std::sync::Arc::new(
             crate::types::tool::ReplyScopedGate::default(),
         )),
+        session_role: None,
         retained_tool_tasks: None,
         precompute: None,
         prepare_request_usage: None,

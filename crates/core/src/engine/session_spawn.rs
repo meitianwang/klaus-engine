@@ -2588,6 +2588,7 @@ impl Session {
             };
             let mut params = QueryParams {
             reply_gate: Some(child_reply_gate.clone()),
+                session_role: None,
                 retained_tool_tasks: Some(this.persistence.tool_tasks.clone()),
                 prepare_request_usage: Some(this.request_usage_recorder({
                     let bundle = bundle.clone();

@@ -3165,6 +3165,7 @@ fn mk_params(messages: Vec<Message>, tools: Vec<Arc<dyn Tool>>) -> QueryParams {
     let specs = to_tool_specs(&tools);
     QueryParams {
         reply_gate: None,
+        session_role: None,
         retained_tool_tasks: None,
         precompute: None,
         prepare_request_usage: None,

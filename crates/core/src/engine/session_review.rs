@@ -654,6 +654,7 @@ impl Session {
             RuntimeString::from(":review:").concat(&RuntimeString::from((self.deps.uuid)()));
         let params = QueryParams {
             reply_gate: None,
+            session_role: None,
             multi_agent_instructions: false,
             thread_id: self.id.concat(&review_suffix),
             turn_id: RuntimeString::from((self.deps.uuid)()),

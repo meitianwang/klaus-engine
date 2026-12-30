@@ -529,6 +529,8 @@ pub struct QueryParams {
         Option<Arc<Mutex<crate::context::total_tokens_reminder::TaskCountdownAnchor>>>,
     /// This sub-agent's role, surfaced on the SubagentStop hook input.
     pub agent_type: Option<RuntimeString>,
+    /// Session role for the owning conversation (for example `Companion`).
+    pub session_role: Option<crate::schemas::rollout::SessionRole>,
     /// Mid-turn model override written by `set_active_turn_model`. The query
     /// loop drains this (take) into `TurnContext.model` before each LLM call.
     pub live_model_override: Option<Arc<Mutex<Option<RuntimeString>>>>,

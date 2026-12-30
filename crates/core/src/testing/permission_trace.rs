@@ -398,6 +398,7 @@ fn approval_query_params(
     let process_context = process_context.clone();
     QueryParams {
         reply_gate: None,
+        session_role: None,
         retained_tool_tasks: None,
         multi_agent_instructions: false,
         thread_id: "thread-permission".into(),

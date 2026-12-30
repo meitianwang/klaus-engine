@@ -4569,6 +4569,7 @@ impl Session {
         };
         let params = QueryParams {
             reply_gate: None,
+            session_role: None,
             multi_agent_instructions: false,
             thread_id: self.id.concat(&readonly_suffix),
             turn_id: RuntimeString::from((self.deps.uuid)()),
@@ -5341,6 +5342,7 @@ impl Session {
 
         let params = QueryParams {
             reply_gate: None,
+            session_role: self.meta.role,
             multi_agent_instructions: !is_side_task,
             thread_id: self.id.clone(),
             turn_id: RuntimeString::from(format!("prediction:{}", (self.deps.uuid)())),
@@ -5598,6 +5600,7 @@ impl Session {
         };
         let params = QueryParams {
             reply_gate: None,
+            session_role: None,
             multi_agent_instructions: false,
             thread_id: dedicated_thread_id.clone(),
             turn_id: RuntimeString::from(format!("prediction:{}", (self.deps.uuid)())),

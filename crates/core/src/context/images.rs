@@ -22,6 +22,10 @@ pub const DEFAULT_TAIL_IMAGE_KEEP_TOKENS: u64 = 24_000;
 /// batch eviction of the oldest images so intermediate turns keep a byte-stable
 /// prompt prefix for provider prefix caching.
 pub const DEFAULT_TAIL_IMAGE_CHUNK_EVICT_TOKENS: u64 = 24_000;
+/// Maximum number of most-recent screen frames retained verbatim in outgoing
+/// Screen Companion model requests so multi-turn visual sessions stay fast and
+/// never grow linearly in prompt image tokens.
+pub const COMPANION_ROLLING_IMAGE_WINDOW: usize = 2;
 
 /// Default maximum for each encoded pixel axis.
 pub const IMAGE_MAX_DIMENSION: u32 = 2000;
@@ -1201,6 +1205,116 @@ pub fn project_chunked_tail_image_budget(
     Cow::Owned(projected)
 }
 
+fn companion_frame_omitted_marker() -> TextBlock {
+    plain_marker(RuntimeString::from(
+        "[Earlier screen frame omitted from companion context; refer to the most recent frames and action summaries.]",
+    ))
+}
+
+fn count_output_images(blocks: &[OutputBlock]) -> usize {
+    blocks
+        .iter()
+        .filter(|block| matches!(block, OutputBlock::Image(_)))
+        .count()
+}
+
+fn count_content_images(blocks: &[ContentBlock]) -> usize {
+    let mut total = 0usize;
+    for block in blocks {
+        match block {
+            ContentBlock::Image(_) => total += 1,
+            ContentBlock::ToolResult(result) => total += count_output_images(&result.content),
+            _ => {}
+        }
+    }
+    total
+}
+
+fn count_message_images(messages: &[Message]) -> usize {
+    let mut total = 0usize;
+    for message in messages {
+        match message {
+            Message::User(user) => total += count_content_images(&user.content),
+            Message::ToolResult(result) => {
+                total += count_output_images(&result.content);
+                if let Some(extra) = &result.extra_user_blocks {
+                    total += count_content_images(extra);
+                }
+            }
+            _ => {}
+        }
+    }
+    total
+}
+
+fn omit_oldest_output_images(blocks: &mut [OutputBlock], remaining: &mut usize) {
+    for block in blocks {
+        if *remaining == 0 {
+            break;
+        }
+        if matches!(block, OutputBlock::Image(_)) {
+            *remaining -= 1;
+            *block = OutputBlock::Text(companion_frame_omitted_marker());
+        }
+    }
+}
+
+fn omit_oldest_content_images(blocks: &mut [ContentBlock], remaining: &mut usize) {
+    for block in blocks {
+        if *remaining == 0 {
+            break;
+        }
+        match block {
+            ContentBlock::Image(_) => {
+                *remaining -= 1;
+                *block = ContentBlock::Text(companion_frame_omitted_marker());
+            }
+            ContentBlock::ToolResult(result) => {
+                omit_oldest_output_images(&mut result.content, remaining);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Rolling frame window projection for Screen Companion sessions.
+///
+/// Retains only the most recent `max_recent_images` image blocks verbatim
+/// across user preframes and desktop tool observations, replacing every older
+/// frame with a short text placeholder so multi-turn companion sessions stay
+/// bounded without mutating persisted rollout history.
+pub fn project_companion_rolling_image_window(
+    messages: &[Message],
+    max_recent_images: usize,
+) -> Cow<'_, [Message]> {
+    let total = count_message_images(messages);
+    if total <= max_recent_images {
+        return Cow::Borrowed(messages);
+    }
+    let mut to_evict = total - max_recent_images;
+    let mut projected = messages.to_vec();
+    for message in &mut projected {
+        if to_evict == 0 {
+            break;
+        }
+        match message {
+            Message::User(user) => {
+                omit_oldest_content_images(&mut user.content, &mut to_evict);
+            }
+            Message::ToolResult(result) => {
+                omit_oldest_output_images(&mut result.content, &mut to_evict);
+                if to_evict > 0 {
+                    if let Some(extra) = &mut result.extra_user_blocks {
+                        omit_oldest_content_images(extra, &mut to_evict);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Cow::Owned(projected)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1676,5 +1790,62 @@ mod tests {
                 Message::ToolResult(r) if matches!(&r.content[0], OutputBlock::Image(_))
             ));
         }
+    }
+
+    #[test]
+    fn companion_rolling_image_window_retains_only_most_recent_two_frames() {
+        let mut history: Vec<Message> = Vec::new();
+        for i in 1..=10 {
+            if i % 2 == 1 {
+                history.push(Message::User(UserMessage {
+                    question_answer: None,
+                    uuid: format!("u-{i}").into(),
+                    content: vec![
+                        ContentBlock::Text(plain_marker(format!("Turn {i} screen request").into())),
+                        ContentBlock::Image(png_block(1280, 800)),
+                    ],
+                    is_meta: None,
+                }));
+            } else {
+                history.push(tool_result_image_message(&format!("obs-{i}"), 1280, 800));
+            }
+        }
+        assert_eq!(count_message_images(&history), 10);
+
+        let projected =
+            project_companion_rolling_image_window(&history, COMPANION_ROLLING_IMAGE_WINDOW);
+        assert!(matches!(projected, Cow::Owned(_)));
+        let projected = projected.into_owned();
+        assert_eq!(
+            count_message_images(&projected),
+            COMPANION_ROLLING_IMAGE_WINDOW,
+            "10 consecutive companion turns must retain at most 2 verbatim frames"
+        );
+        // 1280x800 ~= 1335 tokens per frame -> 2 frames stay well under 8,000 tokens.
+        assert!(
+            total_image_tokens(&projected) <= 8_000,
+            "retained companion frame tokens should stay bounded <= 8000, got {}",
+            total_image_tokens(&projected)
+        );
+        // Oldest 8 frames are replaced with placeholders; newest 2 frames remain intact.
+        assert!(matches!(
+            &projected[0],
+            Message::User(u) if matches!(&u.content[1], ContentBlock::Text(t) if t.text.contains("Earlier screen frame omitted"))
+        ));
+        assert!(matches!(
+            &projected[8],
+            Message::User(u) if matches!(&u.content[1], ContentBlock::Image(_))
+        ));
+        assert!(matches!(
+            &projected[9],
+            Message::ToolResult(r) if matches!(&r.content[0], OutputBlock::Image(_))
+        ));
+
+        // When <= 2 images exist, returns borrowed without cloning.
+        let small = &history[8..];
+        assert!(matches!(
+            project_companion_rolling_image_window(small, COMPANION_ROLLING_IMAGE_WINDOW),
+            Cow::Borrowed(_)
+        ));
     }
 }

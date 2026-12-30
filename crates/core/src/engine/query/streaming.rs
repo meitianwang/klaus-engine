@@ -703,7 +703,11 @@ async fn stream_and_dispatch_inner(
             };
         }
     }
-    if let Err(error) = super::tool_dispatch::project_request_media(&mut wire_req) {
+    let is_companion_session =
+        shared.params.session_role == Some(crate::schemas::rollout::SessionRole::Companion);
+    if let Err(error) =
+        super::tool_dispatch::project_request_media_for_role(&mut wire_req, is_companion_session)
+    {
         return Outcome::InputError { error: *error };
     }
     if attempt.is_cancelled() {

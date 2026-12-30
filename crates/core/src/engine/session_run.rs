@@ -2128,6 +2128,7 @@ impl Session {
         }
         let params = QueryParams {
             reply_gate: Some(main_reply_gate.clone()),
+            session_role: this.meta.role,
             multi_agent_instructions: this.meta.role
                 != Some(crate::schemas::rollout::SessionRole::SideTask),
             thread_id: this.id.clone(),

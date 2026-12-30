@@ -84,6 +84,7 @@ fn query_params(
     let specs = to_tool_specs(&tools);
     QueryParams {
         reply_gate: None,
+        session_role: None,
         retained_tool_tasks: None,
         multi_agent_instructions: false,
         thread_id: "thread-1".into(),
