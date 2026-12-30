@@ -92,12 +92,150 @@ impl UsageFetch {
     }
 }
 
-fn transport_error() -> ProviderError {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransportFailureReason {
+    Timeout,
+    ConnectionReset,
+    ConnectionRefused,
+    DnsError,
+    TlsError,
+    NetworkUnreachable,
+}
+
+impl TransportFailureReason {
+    fn code(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::ConnectionReset => "connection_reset",
+            Self::ConnectionRefused => "connection_refused",
+            Self::DnsError => "dns_error",
+            Self::TlsError => "tls_error",
+            Self::NetworkUnreachable => "network_unreachable",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::ConnectionReset => "connection reset",
+            Self::ConnectionRefused => "connection refused",
+            Self::DnsError => "DNS error",
+            Self::TlsError => "TLS error",
+            Self::NetworkUnreachable => "network unreachable",
+        }
+    }
+
+    fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "timeout" => Some(Self::Timeout),
+            "connection_reset" => Some(Self::ConnectionReset),
+            "connection_refused" => Some(Self::ConnectionRefused),
+            "dns_error" => Some(Self::DnsError),
+            "tls_error" => Some(Self::TlsError),
+            "network_unreachable" => Some(Self::NetworkUnreachable),
+            _ => None,
+        }
+    }
+}
+
+fn classify_io_error_kind(kind: std::io::ErrorKind) -> Option<TransportFailureReason> {
+    match kind {
+        std::io::ErrorKind::TimedOut => Some(TransportFailureReason::Timeout),
+        std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::BrokenPipe
+        | std::io::ErrorKind::UnexpectedEof => Some(TransportFailureReason::ConnectionReset),
+        std::io::ErrorKind::ConnectionRefused => Some(TransportFailureReason::ConnectionRefused),
+        std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::HostUnreachable => {
+            Some(TransportFailureReason::NetworkUnreachable)
+        }
+        _ => None,
+    }
+}
+
+fn classify_transport_message(message: &str) -> Option<TransportFailureReason> {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return Some(TransportFailureReason::Timeout);
+    }
+    if lower.contains("connection reset")
+        || lower.contains("reset by peer")
+        || lower.contains("forcibly closed")
+        || lower.contains("connection aborted")
+        || lower.contains("broken pipe")
+        || lower.contains("connection closed before message completed")
+        || lower.contains("incomplete message")
+        || lower.contains("unexpected eof")
+        || lower.contains("early eof")
+        || lower.contains("unexpected end of file")
+    {
+        return Some(TransportFailureReason::ConnectionReset);
+    }
+    if lower.contains("connection refused") || lower.contains("actively refused") {
+        return Some(TransportFailureReason::ConnectionRefused);
+    }
+    if lower.contains("network is unreachable")
+        || lower.contains("network unreachable")
+        || lower.contains("host is unreachable")
+        || lower.contains("no route to host")
+    {
+        return Some(TransportFailureReason::NetworkUnreachable);
+    }
+    if lower.contains("dns error")
+        || lower.contains("failed to lookup address")
+        || lower.contains("no such host")
+        || lower.contains("name or service not known")
+        || lower.contains("nodename nor servname")
+    {
+        return Some(TransportFailureReason::DnsError);
+    }
+    if lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("certificate")
+        || lower.contains("handshake")
+    {
+        return Some(TransportFailureReason::TlsError);
+    }
+    None
+}
+
+fn classify_reqwest_error(error: &reqwest::Error) -> Option<TransportFailureReason> {
+    if error.is_timeout() {
+        return Some(TransportFailureReason::Timeout);
+    }
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(source) = current {
+        if let Some(io_err) = source.downcast_ref::<std::io::Error>() {
+            if let Some(reason) = classify_io_error_kind(io_err.kind()) {
+                return Some(reason);
+            }
+        }
+        current = source.source();
+    }
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(source) = current {
+        if let Some(reason) = classify_transport_message(&source.to_string()) {
+            return Some(reason);
+        }
+        current = source.source();
+    }
+    None
+}
+
+fn transport_error(reason: Option<TransportFailureReason>) -> ProviderError {
+    let kind = match reason {
+        Some(TransportFailureReason::Timeout) => ProviderErrorKind::Timeout,
+        _ => ProviderErrorKind::Network,
+    };
+    let message = match reason {
+        Some(reason) => format!("Claude usage transport failed ({})", reason.label()),
+        None => "Claude usage transport failed".to_string(),
+    };
     ProviderError {
-        kind: ProviderErrorKind::Network,
-        message: "Claude usage transport failed".into(),
+        kind,
+        message: message.into(),
         status: None,
-        code: None,
+        code: reason.map(|reason| reason.code().into()),
         error_type: None,
         media_origins: None,
         media_repair_complete: false,
@@ -107,11 +245,15 @@ fn transport_error() -> ProviderError {
     }
 }
 
+fn transport_error_from_reqwest(error: &reqwest::Error) -> ProviderError {
+    transport_error(classify_reqwest_error(error))
+}
+
 #[async_trait::async_trait]
 impl HttpFetch for UsageFetch {
     async fn fetch(&self, url: &str, request: HttpRequest) -> Result<HttpResponse, ProviderError> {
         let method = reqwest::Method::from_bytes(request.method.as_bytes())
-            .map_err(|_| transport_error())?;
+            .map_err(|_| transport_error(None))?;
         let mut builder = self.0.request(method, url);
         for (name, value) in request.headers {
             builder = builder.header(name, value);
@@ -120,24 +262,24 @@ impl HttpFetch for UsageFetch {
             .body(request.body)
             .send()
             .await
-            .map_err(|_| transport_error())?;
+            .map_err(|err| transport_error_from_reqwest(&err))?;
         let status = response.status();
         if response
             .content_length()
             .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
         {
-            return Err(transport_error());
+            return Err(transport_error(None));
         }
         let mut stream = response.bytes_stream();
         let mut bytes = Vec::new();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|_| transport_error())?;
+            let chunk = chunk.map_err(|err| transport_error_from_reqwest(&err))?;
             if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-                return Err(transport_error());
+                return Err(transport_error(None));
             }
             bytes.extend_from_slice(&chunk);
         }
-        let body = String::from_utf8(bytes).map_err(|_| transport_error())?;
+        let body = String::from_utf8(bytes).map_err(|_| transport_error(None))?;
         Ok(HttpResponse {
             ok: status.is_success(),
             status: status.as_u16(),
@@ -284,11 +426,31 @@ pub(super) async fn current_auth(
     prepare_auth(account, store, options, Arc::new(UsageFetch::new()?)).await
 }
 
+fn transport_error_message(error: &ProviderError) -> String {
+    let message = String::from_utf16_lossy(error.message.as_utf16());
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("proxy_guard_blocked") || lower.contains("proxy protection blocked") {
+        return "proxy_guard_blocked".to_string();
+    }
+    if error.kind == ProviderErrorKind::Timeout {
+        return "Usage request failed (timeout)".to_string();
+    }
+    if let Some(reason) = error
+        .code
+        .as_ref()
+        .and_then(|code| code.try_to_utf8().ok())
+        .as_deref()
+        .and_then(TransportFailureReason::from_code)
+        .or_else(|| classify_transport_message(&message))
+    {
+        return format!("Usage request failed ({})", reason.label());
+    }
+    "Usage request failed".to_string()
+}
+
 fn refresh_error_message(error: ProviderError) -> String {
     match error.kind {
-        ProviderErrorKind::Network | ProviderErrorKind::Timeout => {
-            "Usage request failed".to_string()
-        }
+        ProviderErrorKind::Network | ProviderErrorKind::Timeout => transport_error_message(&error),
         ProviderErrorKind::RateLimit | ProviderErrorKind::Overloaded => match error.status {
             Some(status) => format!("Usage request failed (HTTP {status})"),
             None => "Usage request failed".to_string(),
@@ -336,14 +498,17 @@ async fn account_usage(
                 },
             )
             .await
-            .map_err(|_| "Usage request failed")?;
+            .map_err(|error| transport_error_message(&error))?;
         if response.status == 401 && attempt == 0 {
             // Let the shared refresh settle even if the usage deadline expires.
             // Dropping its last polling caller would retain a pending refresh lock.
-            if tokio::spawn(auth.force_refresh()).await.unwrap_or(false) {
-                continue;
+            match tokio::spawn(auth.force_refresh_result())
+                .await
+                .map_err(|_| "Usage request failed".to_string())?
+            {
+                Ok(()) => continue,
+                Err(error) => return Err(refresh_error_message(error)),
             }
-            return Err("Claude login needs renewal; sign in again".to_string());
         }
         if !response.ok {
             // Upstream bodies may echo credentials; only the HTTP status crosses the facade.
@@ -488,6 +653,56 @@ mod tests {
             "https://example.com/usage#secret",
         ] {
             assert!(validate_endpoint(endpoint).is_err(), "{endpoint}");
+        }
+    }
+
+    #[test]
+    fn transport_failure_classification_preserves_safe_categories() {
+        for (raw, expected) in [
+            (
+                "An existing connection was forcibly closed by the remote host (os error 10054)",
+                "Usage request failed (connection reset)",
+            ),
+            (
+                "connection closed before message completed",
+                "Usage request failed (connection reset)",
+            ),
+            (
+                "connection reset by peer",
+                "Usage request failed (connection reset)",
+            ),
+            (
+                "connection refused",
+                "Usage request failed (connection refused)",
+            ),
+            (
+                "failed to lookup address information: nodename nor servname provided",
+                "Usage request failed (DNS error)",
+            ),
+            ("TLS handshake eof", "Usage request failed (TLS error)"),
+            ("operation timed out", "Usage request failed (timeout)"),
+            (
+                "Proxy protection blocked the request",
+                "proxy_guard_blocked",
+            ),
+            (
+                "unexpected internal transport detail",
+                "Usage request failed",
+            ),
+        ] {
+            let err = super::ProviderError {
+                kind: super::ProviderErrorKind::Network,
+                message: raw.into(),
+                status: None,
+                code: None,
+                error_type: None,
+                media_origins: None,
+                media_repair_complete: false,
+                credential_recovery: None,
+                retry_after_ms: None,
+                request_id: None,
+            };
+            assert_eq!(super::transport_error_message(&err), expected, "{raw}");
         }
     }
 }

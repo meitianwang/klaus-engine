@@ -127,6 +127,29 @@ fn network_error(message: impl Into<RuntimeString>) -> ProviderError {
     }
 }
 
+fn timeout_error(message: impl Into<RuntimeString>) -> ProviderError {
+    ProviderError {
+        kind: ProviderErrorKind::Timeout,
+        message: message.into(),
+        status: None,
+        code: None,
+        error_type: None,
+        media_origins: None,
+        media_repair_complete: false,
+        credential_recovery: None,
+        retry_after_ms: None,
+        request_id: None,
+    }
+}
+
+fn reqwest_transport_error(error: reqwest::Error) -> ProviderError {
+    if error.is_timeout() {
+        timeout_error(error.to_string())
+    } else {
+        network_error(error.to_string())
+    }
+}
+
 fn runtime_oauth_json_to_credential_store_host(
     value: &RuntimeString,
 ) -> Result<String, ProviderError> {
@@ -361,13 +384,10 @@ impl HttpFetch for ReqwestFetch {
             .body(req.body)
             .send()
             .await
-            .map_err(|e| network_error(e.to_string()))?;
+            .map_err(reqwest_transport_error)?;
         let status = response.status().as_u16();
         let ok = response.status().is_success();
-        let body = response
-            .text()
-            .await
-            .map_err(|e| network_error(e.to_string()))?;
+        let body = response.text().await.map_err(reqwest_transport_error)?;
         Ok(HttpResponse { ok, status, body })
     }
 }
@@ -675,7 +695,7 @@ pub struct OAuthAuthOptions {
     pub access: Option<ProviderAuthAccess>,
 }
 
-type RefreshFuture = Shared<BoxFuture<'static, bool>>;
+type RefreshFuture = Shared<BoxFuture<'static, Result<(), ProviderError>>>;
 
 struct OAuthInner {
     config: OAuthConfig,
@@ -1118,44 +1138,37 @@ impl OAuthInner {
         Ok(headers)
     }
 
-    /// The refresh body of `force_refresh`: refresh regardless of local expiry,
-    /// swallowing refresh/save failures into `false`.
-    async fn do_force_refresh(inner: &Arc<OAuthInner>) -> bool {
-        let tokens = match inner.load().await {
-            Ok(tokens) => tokens,
-            Err(_) => return false,
-        };
-        let tokens = match tokens {
+    /// The refresh body of `force_refresh_result`: refresh regardless of local
+    /// expiry, preserving the underlying `ProviderError` on failure.
+    async fn do_force_refresh(inner: &Arc<OAuthInner>) -> Result<(), ProviderError> {
+        let tokens = match inner.load().await? {
             Some(tokens) => tokens,
             None => {
-                let _ = inner.access.evaluate(
+                inner.access.evaluate(
                     ProviderCredentialKind::OAuthAccessToken,
                     CredentialOperation::Refresh,
                     false,
                     true,
                     false,
-                );
-                return false;
+                )?;
+                return Err(auth_error(
+                    "Not logged in — run the subscription login flow first.",
+                ));
             }
         };
         let refresh_token_available = tokens.refresh_token.is_some();
-        if inner
-            .access
-            .evaluate(
-                ProviderCredentialKind::OAuthAccessToken,
-                CredentialOperation::Refresh,
-                true,
-                true,
-                refresh_token_available,
-            )
-            .is_err()
-        {
-            return false;
-        }
+        inner.access.evaluate(
+            ProviderCredentialKind::OAuthAccessToken,
+            CredentialOperation::Refresh,
+            true,
+            true,
+            refresh_token_available,
+        )?;
         if tokens.refresh_token.is_none() {
-            return false;
+            return Err(auth_error("OAuth refresh token is missing; sign in again."));
         }
-        inner.refresh_coordinated(tokens, true).await.is_ok()
+        inner.refresh_coordinated(tokens, true).await?;
+        Ok(())
     }
 
     /// Register (or join) the single-flight force-refresh and hand back the
@@ -1168,7 +1181,7 @@ impl OAuthInner {
         }
         let my_gen = inner.gen_counter.fetch_add(1, Ordering::SeqCst);
         let inner2 = Arc::clone(inner);
-        let fut: BoxFuture<'static, bool> = Box::pin(async move {
+        let fut: BoxFuture<'static, Result<(), ProviderError>> = Box::pin(async move {
             let result = OAuthInner::do_force_refresh(&inner2).await;
             {
                 let mut pending = inner2.pending.lock().unwrap();
@@ -1282,12 +1295,21 @@ impl OAuthAuth {
         self.inner.replace_tokens(tokens).await
     }
 
+    /// Force a token refresh regardless of the local expiry check, preserving
+    /// the underlying [`ProviderError`] when the refresh fails. Single-flight:
+    /// concurrent callers share one round-trip.
+    pub fn force_refresh_result(&self) -> BoxFuture<'static, Result<(), ProviderError>> {
+        OAuthInner::begin_force_refresh(&self.inner).boxed()
+    }
+
     /// Force a token refresh regardless of the local expiry check (reactive
     /// 401/403 recovery). Single-flight: concurrent callers share one refresh,
     /// so a burst of 401s triggers just one round-trip. `true` when a fresh
-    /// access token was obtained, `false` when there's no refresh token to use.
+    /// access token was obtained, `false` when there's no refresh token to use
+    /// or the refresh request failed.
     pub fn force_refresh(&self) -> BoxFuture<'static, bool> {
-        OAuthInner::begin_force_refresh(&self.inner).boxed()
+        let fut = OAuthInner::begin_force_refresh(&self.inner);
+        async move { fut.await.is_ok() }.boxed()
     }
 }
 
@@ -2663,6 +2685,82 @@ mod tests {
             ..Default::default()
         });
         assert!(!auth.force_refresh().await);
+    }
+
+    #[tokio::test]
+    async fn force_refresh_result_preserves_http_status_network_and_missing_refresh_token() {
+        for (status, expected_kind) in [
+            (403, ProviderErrorKind::Auth),
+            (429, ProviderErrorKind::RateLimit),
+            (503, ProviderErrorKind::Overloaded),
+            (401, ProviderErrorKind::Auth),
+        ] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let fetch: Arc<dyn HttpFetch> = Arc::new(FakeFetch {
+                calls: calls.clone(),
+                resp: Resp::NotOk { status },
+                yielding: false,
+            });
+            let auth = OAuthAuth::new(OAuthAuthOptions {
+                config: cfg(),
+                tokens: Some(OAuthTokens {
+                    access_token: "old".into(),
+                    refresh_token: Some("r0".into()),
+                    ..Default::default()
+                }),
+                fetch: Some(fetch),
+                ..Default::default()
+            });
+            let err = auth
+                .force_refresh_result()
+                .await
+                .expect_err("non-2xx refresh must return ProviderError");
+            assert_eq!(err.status, Some(status));
+            assert_eq!(err.kind, expected_kind);
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let fetch: Arc<dyn HttpFetch> = Arc::new(FakeFetch {
+            calls: calls.clone(),
+            resp: Resp::Throw,
+            yielding: false,
+        });
+        let auth = OAuthAuth::new(OAuthAuthOptions {
+            config: cfg(),
+            tokens: Some(OAuthTokens {
+                access_token: "old".into(),
+                refresh_token: Some("r0".into()),
+                ..Default::default()
+            }),
+            fetch: Some(fetch),
+            ..Default::default()
+        });
+        let err = auth
+            .force_refresh_result()
+            .await
+            .expect_err("transport error must be preserved");
+        assert_eq!(err.kind, ProviderErrorKind::Network);
+        assert_eq!(err.status, None);
+
+        let no_refresh = OAuthAuth::new(OAuthAuthOptions {
+            config: cfg(),
+            tokens: Some(OAuthTokens {
+                access_token: "old".into(),
+                ..Default::default()
+            }),
+            fetch: Some(Arc::new(FakeFetch {
+                calls: Arc::new(AtomicUsize::new(0)),
+                resp: Resp::Throw,
+                yielding: false,
+            })),
+            ..Default::default()
+        });
+        let err = no_refresh
+            .force_refresh_result()
+            .await
+            .expect_err("missing refresh token must return auth error");
+        assert_eq!(err.kind, ProviderErrorKind::Auth);
+        assert_eq!(err.status, None);
     }
 
     #[test]

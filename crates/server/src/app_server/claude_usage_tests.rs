@@ -97,7 +97,21 @@ impl Fixture {
                         .unwrap_or_default();
                     let (status, response) = if headers.starts_with("POST /token ") {
                         trace.lock().unwrap().refresh.push(body.to_string());
-                        tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+                        if body.contains("fixture-refresh-reset") {
+                            #[allow(deprecated)]
+                            let _ = socket.set_linger(Some(std::time::Duration::ZERO));
+                            drop(socket);
+                            return;
+                        }
+                        if body.contains("fixture-refresh-eof") {
+                            drop(socket);
+                            return;
+                        }
+                        if body.contains("fixture-refresh-slow") {
+                            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                        } else {
+                            tokio::time::sleep(std::time::Duration::from_millis(75)).await;
+                        }
                         if body.contains("fixture-refresh-bad") {
                             (400, json!({"error": "fixture-secret-refresh-failure"}))
                         } else if body.contains("fixture-refresh-401") {
@@ -108,6 +122,8 @@ impl Fixture {
                             (429, json!({"error": "fixture-secret-refresh-ratelimit"}))
                         } else if body.contains("fixture-refresh-502") {
                             (502, json!({"error": "fixture-secret-refresh-gateway"}))
+                        } else if body.contains("fixture-refresh-503") {
+                            (503, json!({"error": "fixture-secret-refresh-unavailable"}))
                         } else {
                             (
                                 200,
@@ -123,6 +139,16 @@ impl Fixture {
                         let gate = trace.lock().unwrap().usage_gate.clone();
                         if let Some(gate) = gate {
                             gate.wait().await;
+                        }
+                        if bearer.contains("-reset") {
+                            #[allow(deprecated)]
+                            let _ = socket.set_linger(Some(std::time::Duration::ZERO));
+                            drop(socket);
+                            return;
+                        }
+                        if bearer.contains("-eof") {
+                            drop(socket);
+                            return;
                         }
                         if bearer.contains("slow") {
                             tokio::time::sleep(std::time::Duration::from_millis(800)).await;
@@ -649,8 +675,8 @@ async fn claude_usage_facade_distinguishes_refresh_network_and_http_errors_from_
         assert_safe(&result);
     }
 
-    // Transport failure on token refresh must surface as a network usage failure,
-    // not as an expired sign-in.
+    // Transport failure on token refresh must surface its specific network category,
+    // not as an expired sign-in or generic network failure.
     let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let closed_addr = closed_listener.local_addr().unwrap();
     drop(closed_listener);
@@ -669,8 +695,117 @@ async fn claude_usage_facade_distinguishes_refresh_network_and_http_errors_from_
     let result = fixture.query().await;
     assert_eq!(result["accounts"][0]["state"], "error", "{result}");
     assert_eq!(
-        result["accounts"][0]["error"], "Usage request failed",
+        result["accounts"][0]["error"], "Usage request failed (connection refused)",
         "{result}"
     );
     assert_safe(&result);
+}
+
+#[tokio::test]
+async fn claude_usage_facade_preserves_connection_reset_on_usage_and_expired_refresh() {
+    // Direct GET /usage TCP RST and premature EOF.
+    for id in ["usage-reset", "usage-eof"] {
+        let fixture = Fixture::new(&[account(id, false)], 200, false).await;
+        let result = fixture.query().await;
+        assert_eq!(result["accounts"][0]["state"], "error", "{id}: {result}");
+        assert_eq!(
+            result["accounts"][0]["error"], "Usage request failed (connection reset)",
+            "{id}: {result}"
+        );
+        assert_safe(&result);
+        let trace = fixture.requests.lock().unwrap();
+        assert_eq!(trace.usage.len(), 1);
+        assert!(trace.refresh.is_empty());
+    }
+
+    // Expired token refresh TCP RST and premature EOF.
+    for suffix in ["reset", "eof"] {
+        let mut entry = account("a", true);
+        entry["tokens"]["refreshToken"] = json!(format!("fixture-refresh-{suffix}"));
+        let fixture = Fixture::new(&[entry], 200, false).await;
+        let result = fixture.query().await;
+        assert_eq!(
+            result["accounts"][0]["state"], "error",
+            "{suffix}: {result}"
+        );
+        assert_eq!(
+            result["accounts"][0]["error"], "Usage request failed (connection reset)",
+            "{suffix}: {result}"
+        );
+        assert_safe(&result);
+        let trace = fixture.requests.lock().unwrap();
+        assert!(trace.usage.is_empty());
+        assert_eq!(trace.refresh.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn claude_usage_facade_401_forced_refresh_preserves_refresh_error_matrix() {
+    for (suffix, expected) in [
+        ("403", "Usage request failed (HTTP 403)"),
+        ("429", "Usage request failed (HTTP 429)"),
+        ("502", "Usage request failed (HTTP 502)"),
+        ("503", "Usage request failed (HTTP 503)"),
+        ("reset", "Usage request failed (connection reset)"),
+        ("eof", "Usage request failed (connection reset)"),
+        ("401", "Claude login needs renewal; sign in again"),
+        ("bad", "Claude login needs renewal; sign in again"),
+    ] {
+        let mut entry = account("a", false);
+        entry["tokens"]["refreshToken"] = json!(format!("fixture-refresh-{suffix}"));
+        let fixture = Fixture::new(&[entry], 200, true).await;
+        let result = fixture.query().await;
+        assert_eq!(
+            result["accounts"][0]["state"], "error",
+            "{suffix}: {result}"
+        );
+        assert_eq!(
+            result["accounts"][0]["error"], expected,
+            "{suffix}: {result}"
+        );
+        assert_safe(&result);
+        let trace = fixture.requests.lock().unwrap();
+        assert_eq!(trace.usage.len(), 1, "{suffix}");
+        assert_eq!(trace.refresh.len(), 1, "{suffix}");
+    }
+
+    // 401 -> forced refresh timeout.
+    let mut slow_entry = account("a", false);
+    slow_entry["tokens"]["refreshToken"] = json!("fixture-refresh-slow");
+    let mut slow_fixture = Fixture::new(&[slow_entry], 200, true).await;
+    slow_fixture.options = slow_fixture
+        .options
+        .clone()
+        .with_budget(std::time::Duration::from_millis(120));
+    let slow_result = slow_fixture.query().await;
+    assert_eq!(
+        slow_result["accounts"][0]["state"], "error",
+        "{slow_result}"
+    );
+    assert_eq!(
+        slow_result["accounts"][0]["error"], "Usage request failed (timeout)",
+        "{slow_result}"
+    );
+    assert_safe(&slow_result);
+
+    // 401 -> missing refresh token must still report login renewal required.
+    let mut no_refresh = account("a", false);
+    no_refresh["tokens"]
+        .as_object_mut()
+        .unwrap()
+        .remove("refreshToken");
+    let no_refresh_fixture = Fixture::new(&[no_refresh], 200, true).await;
+    let no_refresh_result = no_refresh_fixture.query().await;
+    assert_eq!(
+        no_refresh_result["accounts"][0]["state"], "error",
+        "{no_refresh_result}"
+    );
+    assert_eq!(
+        no_refresh_result["accounts"][0]["error"], "Claude login needs renewal; sign in again",
+        "{no_refresh_result}"
+    );
+    assert_safe(&no_refresh_result);
+    let trace = no_refresh_fixture.requests.lock().unwrap();
+    assert_eq!(trace.usage.len(), 1);
+    assert!(trace.refresh.is_empty());
 }
