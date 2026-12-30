@@ -1273,6 +1273,7 @@ mod tests {
 
         let cmd = format!(
             "'{}' --headless=new --no-first-run --no-default-browser-check \
+             --password-store=basic --use-mock-keychain \
              --remote-debugging-port=0 --user-data-dir='{}' about:blank </dev/null >/dev/null 2>&1 & \
              cpid=$!; echo \"$cpid\" > '{}'; \
              deadline=$((SECONDS + 10)); \
