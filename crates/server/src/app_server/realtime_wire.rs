@@ -307,11 +307,52 @@ pub(super) struct TranscriptNormalizer {
     finished_order: std::collections::VecDeque<String>,
     last_done: std::collections::HashMap<String, String>,
     partial: std::collections::HashMap<String, String>,
+    bidi_turns: std::collections::HashMap<String, String>,
+    bidi_turn_order: std::collections::VecDeque<String>,
     recent: Vec<(String, String)>,
     fresh: std::collections::HashSet<String>,
     sequence: u64,
 }
+pub(super) fn extract_user_bidi_turn_id(event: &Value) -> Option<&str> {
+    event["user_bidi_turn_id"]
+        .as_str()
+        .or_else(|| {
+            event
+                .pointer("/item/user_bidi_turn_id")
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            event
+                .pointer("/turn/user_bidi_turn_id")
+                .and_then(Value::as_str)
+        })
+        .or_else(|| event.pointer("/turn/bidi_turn_id").and_then(Value::as_str))
+        .or_else(|| event["bidi_turn_id"].as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
 impl TranscriptNormalizer {
+    fn record_bidi_turn(&mut self, btid: &str, text: &str, done: bool) {
+        if !self.bidi_turns.contains_key(btid) {
+            self.bidi_turn_order.push_back(btid.into());
+            while self.bidi_turn_order.len() > 256 {
+                if let Some(old) = self.bidi_turn_order.pop_front() {
+                    self.bidi_turns.remove(&old);
+                }
+            }
+        }
+        if done {
+            let entry = self.bidi_turns.entry(btid.into()).or_default();
+            if text.trim().len() >= entry.trim().len() {
+                *entry = text.into();
+            }
+        } else {
+            let entry = self.bidi_turns.entry(btid.into()).or_default();
+            if entry.len() + text.len() <= 64 * 1024 {
+                entry.push_str(text);
+            }
+        }
+    }
     pub fn normalize(&mut self, protocol: Protocol, event: &Value) -> Option<Value> {
         if protocol == Protocol::Public {
             return None;
@@ -400,6 +441,14 @@ impl TranscriptNormalizer {
             self.current.insert(role.into(), id.clone());
             id
         };
+        let bidi_turn_id = if role == "user" {
+            extract_user_bidi_turn_id(event).map(String::from)
+        } else {
+            None
+        };
+        if let Some(ref btid) = bidi_turn_id {
+            self.record_bidi_turn(btid, text, done);
+        }
         if done {
             self.current.remove(role);
             self.partial.remove(role);
@@ -444,12 +493,21 @@ impl TranscriptNormalizer {
             }
             self.fresh.remove(role);
         }
-        Some(
-            json!({"type":match(role,done){("user",false)=>"conversation.item.input_audio_transcription.delta",("user",true)=>"conversation.item.input_audio_transcription.completed",(_,false)=>"response.output_audio_transcript.delta",(_,true)=>"response.output_audio_transcript.done"},"item_id":id,(if done{"transcript"}else{"delta"}):text}),
-        )
+        let mut normalized = json!({"type":match(role,done){("user",false)=>"conversation.item.input_audio_transcription.delta",("user",true)=>"conversation.item.input_audio_transcription.completed",(_,false)=>"response.output_audio_transcript.delta",(_,true)=>"response.output_audio_transcript.done"},"item_id":id,(if done{"transcript"}else{"delta"}):text});
+        if let Some(btid) = bidi_turn_id {
+            normalized["user_bidi_turn_id"] = json!(btid);
+        }
+        Some(normalized)
     }
-    fn resolve_delegation_input(&self, input: &str) -> String {
+    pub(super) fn resolve_delegation_input(&self, event: Option<&Value>, input: &str) -> String {
         let trimmed = input.trim();
+        if let Some(btid) = event.and_then(extract_user_bidi_turn_id) {
+            if let Some(full) = self.bidi_turns.get(btid).map(|s| s.trim()) {
+                if !full.is_empty() && (trimmed.is_empty() || full.len() > trimmed.len()) {
+                    return full.into();
+                }
+            }
+        }
         if trimmed.is_empty() {
             return String::new();
         }
@@ -486,7 +544,7 @@ impl TranscriptNormalizer {
         event: &Value,
         input: &str,
     ) -> Option<Value> {
-        let resolved = self.resolve_delegation_input(input);
+        let resolved = self.resolve_delegation_input(Some(event), input);
         if resolved.is_empty()
             || self
                 .last_done
@@ -495,10 +553,14 @@ impl TranscriptNormalizer {
         {
             return None;
         }
-        self.normalize(protocol,&json!({"type":"conversation.input_transcript.turn_marked","item_id":event["item_id"].as_str().or_else(||event.pointer("/item/id").and_then(Value::as_str)),"transcript":resolved}))
+        let mut synthetic = json!({"type":"conversation.input_transcript.turn_marked","item_id":event["item_id"].as_str().or_else(||event.pointer("/item/id").and_then(Value::as_str)),"transcript":resolved});
+        if let Some(btid) = extract_user_bidi_turn_id(event) {
+            synthetic["user_bidi_turn_id"] = json!(btid);
+        }
+        self.normalize(protocol, &synthetic)
     }
-    pub fn task_prompt(&mut self, input: &str) -> String {
-        let resolved = self.resolve_delegation_input(input);
+    pub fn task_prompt_for_event(&mut self, event: Option<&Value>, input: &str) -> String {
+        let resolved = self.resolve_delegation_input(event, input);
         let mut lines = std::mem::take(&mut self.recent)
             .into_iter()
             .map(|(role, text)| format!("{role}: {text}"))
@@ -526,6 +588,10 @@ impl TranscriptNormalizer {
                 &transcript[start..]
             )
         }
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn task_prompt(&mut self, input: &str) -> String {
+        self.task_prompt_for_event(None, input)
     }
 }
 
@@ -790,6 +856,22 @@ mod tests {
         assert!(
             prompt2.starts_with("Voice request:\n你帮 我 开\n"),
             "unexpected prompt2: {prompt2}"
+        );
+
+        // Recovery by exact user_bidi_turn_id (covers all three real-world truncated utterances)
+        let mut by_bidi = TranscriptNormalizer::default();
+        let done_loc = by_bidi
+            .normalize(
+                Protocol::Frameless,
+                &json!({"type":"turn.done","user_bidi_turn_id":"bt-loc-1","turn":{"id":"t-loc","role":"user","transcript":"那你根据定位获取我所在地区啊"}}),
+            )
+            .unwrap();
+        assert_eq!(done_loc["user_bidi_turn_id"], "bt-loc-1");
+        let loc_delegation = json!({"type":"delegation.created","user_bidi_turn_id":"bt-loc-1","item":{"id":"d-loc"}});
+        let loc_prompt = by_bidi.task_prompt_for_event(Some(&loc_delegation), "所在地区啊");
+        assert!(
+            loc_prompt.starts_with("Voice request:\n那你根据定位获取我所在地区啊\n"),
+            "unexpected loc_prompt: {loc_prompt}"
         );
 
         // Non-suffix synthesized prompts stay untouched

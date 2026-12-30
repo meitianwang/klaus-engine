@@ -1605,8 +1605,9 @@ fn realtime_instructions_for_role(
     };
     let prefix = caller_instructions.unwrap_or("");
     if role == Some(klaus_agent_core::schemas::rollout::SessionRole::Companion) {
+        let local_clock = chrono::Local::now().format("%Y-%m-%d (%A) %H:%M UTC%:z");
         return format!(
-            "{prefix}\nYou are Klaus Screen Companion, a live, continuous full-duplex voice assistant for on-screen tasks. Always identify yourself only as Klaus Screen Companion and never adopt another assistant name or persona. {delegation} immediately whenever the user asks to check the current date, time, weather, location, launch or switch apps, inspect the screen, click, type, scroll, or show screen guides. Never guess, invent, or speculate about dates, times, weather, locations, or screen contents before the delegated task returns confirmed results; while waiting, speak only one brief acknowledgment and wait for the result. Ignore faint ambient noise or brief echo fragments rather than treating them as a new location or command without confirmation. Report action outcomes only after the delegated task confirms them. Stay in continuous multi-turn context without asking the user to click again, and pivot immediately when the user interrupts mid-speech or mid-action."
+            "IDENTITY LOCK: You are Klaus Screen Companion. Always identify yourself strictly as Klaus Screen Companion and never introduce yourself under any other or third-party assistant name.\nCurrent local date and time: {local_clock}.\n{prefix}\nYou are Klaus Screen Companion, a live, continuous full-duplex voice assistant for on-screen tasks. For simple questions about today's date, day of the week, or local clock time, answer directly and accurately from the current local date and time above without guessing. {delegation} immediately whenever the user asks to check weather, location, launch or switch apps, inspect the screen, click, type, scroll, or show screen guides. Never guess, invent, or speculate about dates, times, weather, locations, or screen contents before a delegated task returns confirmed results; while waiting, speak only one brief acknowledgment and wait for the result. Ignore faint ambient noise or brief echo fragments rather than treating them as a new location or command without confirmation. Report action outcomes only after the delegated task confirms them. Stay in continuous multi-turn context without asking the user to click again, and pivot immediately when the user interrupts mid-speech or mid-action."
         );
     }
     format!(
@@ -2953,12 +2954,14 @@ async fn run(
                             match owned_response(&handle,&params.request_id,json!({"type":"response.create"})) {Ok(response)=>if let Err(error)=socket.send(WsMessage::Text(response.to_string())).await {failure=Some(error.to_string());break;},Err(error)=>{failure=Some(error);break;}}
                         }
                         if let Some((handoff, prompt)) = source.protocol.handoff(&event) {
+                            let resolved_utterance = normalizer.resolve_delegation_input(Some(&event), &prompt);
+                            let bidi_turn_id = wire_protocol::extract_user_bidi_turn_id(&event).map(String::from);
                             if let Some(input)=normalizer.handoff_input(source.protocol,&event,&prompt) {
                                 if let Err(error)=transcript.receive(&state,&core,&source,params,&input).await {failure=Some(error);break;}
                                 publish(&state,params,input).await;
                                 if let Err(error)=append_current_context(&mut socket,&core,source.protocol).await {failure=Some(error);break;}
                             }
-                            let prompt=normalizer.task_prompt(&prompt);
+                            let prompt=normalizer.task_prompt_for_event(Some(&event), &prompt);
                             let duplicate = tasks.calls.contains_key(&handoff);
                             match tasks.begin_hosted(&state, &session, &handle, params, &handoff, &prompt).await {
                                 Ok(Some(output)) => {
@@ -2973,7 +2976,11 @@ async fn run(
                                     }
                                     if !duplicate {
                                         if let Some(call) = tasks.calls.get(&handoff) {
-                                            publish(&state, params, json!({"type":"task.queued","handoffId":handoff,"turnId":call.turn_id,"owned":call.owned})).await;
+                                            let mut queued = json!({"type":"task.queued","handoffId":handoff,"turnId":call.turn_id,"owned":call.owned,"utterance":resolved_utterance});
+                                            if let Some(ref btid) = bidi_turn_id {
+                                                queued["user_bidi_turn_id"] = json!(btid);
+                                            }
+                                            publish(&state, params, queued).await;
                                         }
                                     }
                                 }
@@ -4158,5 +4165,27 @@ mod wire_contract_tests {
             "zero actions may leak after companion.dsl.cancel inside run()"
         );
         let _ = upstream_cancel_rx.try_recv();
+    }
+
+    #[test]
+    fn companion_realtime_instructions_lock_identity_and_inject_local_clock() {
+        let prompt = realtime_instructions_for_role(
+            Some(klaus_agent_core::schemas::rollout::SessionRole::Companion),
+            Protocol::Frameless,
+            Some("Extra caller context"),
+        );
+        assert!(
+            prompt.starts_with("IDENTITY LOCK: You are Klaus Screen Companion."),
+            "identity lock must lead companion instructions: {prompt}"
+        );
+        assert!(
+            prompt.contains("Current local date and time: "),
+            "companion instructions must inject current local date/time: {prompt}"
+        );
+        let year = chrono::Local::now().format("%Y").to_string();
+        assert!(
+            prompt.contains(&year),
+            "companion instructions must include current local year {year}: {prompt}"
+        );
     }
 }

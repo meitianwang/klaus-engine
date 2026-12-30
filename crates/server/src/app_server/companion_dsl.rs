@@ -206,6 +206,7 @@ fn is_high_risk_key_combo(combo: &str) -> bool {
             "shift" => {
                 has_shift = true;
             }
+            "fn" | "globe" => {}
             "return" | "enter" | "kp_enter" => {
                 non_modifier_count += 1;
                 base_key = Some("return");
@@ -953,6 +954,9 @@ mod tests {
             "key Escape",
             "key cmd+c",
             "key cmd_l+v",
+            "key ctrl+fn+Right",
+            "key fn+f",
+            "key globe+c",
             "key alt_r+left",
             "key ctrl+a",
         ] {
