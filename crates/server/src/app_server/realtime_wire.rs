@@ -448,18 +448,57 @@ impl TranscriptNormalizer {
             json!({"type":match(role,done){("user",false)=>"conversation.item.input_audio_transcription.delta",("user",true)=>"conversation.item.input_audio_transcription.completed",(_,false)=>"response.output_audio_transcript.delta",(_,true)=>"response.output_audio_transcript.done"},"item_id":id,(if done{"transcript"}else{"delta"}):text}),
         )
     }
+    fn resolve_delegation_input(&self, input: &str) -> String {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let compact_raw: String = trimmed.chars().filter(|ch| !ch.is_whitespace()).collect();
+        if compact_raw.is_empty() {
+            return trimmed.into();
+        }
+        for candidate in [
+            self.partial.get("user").map(String::as_str),
+            self.last_done.get("user").map(String::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let candidate_trimmed = candidate.trim();
+            if candidate_trimmed.is_empty() {
+                continue;
+            }
+            let compact_candidate: String = candidate_trimmed
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .collect();
+            if compact_candidate.len() > compact_raw.len()
+                && compact_candidate.ends_with(&compact_raw)
+            {
+                return candidate_trimmed.into();
+            }
+        }
+        trimmed.into()
+    }
     pub fn handoff_input(
         &mut self,
         protocol: Protocol,
         event: &Value,
         input: &str,
     ) -> Option<Value> {
-        if input.trim().is_empty() || self.last_done.get("user").is_some_and(|text| text == input) {
+        let resolved = self.resolve_delegation_input(input);
+        if resolved.is_empty()
+            || self
+                .last_done
+                .get("user")
+                .is_some_and(|text| text.trim() == resolved)
+        {
             return None;
         }
-        self.normalize(protocol,&json!({"type":"conversation.input_transcript.turn_marked","item_id":event["item_id"].as_str().or_else(||event.pointer("/item/id").and_then(Value::as_str)),"transcript":input}))
+        self.normalize(protocol,&json!({"type":"conversation.input_transcript.turn_marked","item_id":event["item_id"].as_str().or_else(||event.pointer("/item/id").and_then(Value::as_str)),"transcript":resolved}))
     }
     pub fn task_prompt(&mut self, input: &str) -> String {
+        let resolved = self.resolve_delegation_input(input);
         let mut lines = std::mem::take(&mut self.recent)
             .into_iter()
             .map(|(role, text)| format!("{role}: {text}"))
@@ -474,10 +513,10 @@ impl TranscriptNormalizer {
         while !transcript.is_char_boundary(start) {
             start += 1;
         }
-        let prompt = if input.trim().is_empty() {
+        let prompt = if resolved.is_empty() {
             transcript[start..].to_string()
         } else {
-            input.into()
+            resolved
         };
         if transcript.is_empty() {
             prompt
@@ -715,5 +754,51 @@ mod tests {
         assert!(prompt.contains("Current request"));
         assert!(prompt.len() < 9 * 1024);
         assert!(state.recent.is_empty());
+    }
+    #[test]
+    fn delegation_recovers_full_user_utterance_when_upstream_truncates_prefix() {
+        let mut state = TranscriptNormalizer::default();
+        state.normalize(
+            Protocol::Frameless,
+            &json!({"type":"input_transcript.added","item":{"id":"u1","text":" 今天"}}),
+        );
+        state.normalize(
+            Protocol::Frameless,
+            &json!({"type":"input_transcript.added","item":{"id":"u2","text":"是几号"}}),
+        );
+        let handoff_evt = json!({"type":"delegation.created","item":{"id":"d1"}});
+        let input = state
+            .handoff_input(Protocol::Frameless, &handoff_evt, "是几号")
+            .unwrap();
+        assert_eq!(
+            input["transcript"].as_str().map(str::trim),
+            Some("今天是几号")
+        );
+        let prompt = state.task_prompt("是几号");
+        assert!(
+            prompt.starts_with("Voice request:\n今天是几号\n"),
+            "unexpected prompt: {prompt}"
+        );
+
+        // Recovery after turn.done when upstream drops leading words and includes inner spaces
+        let mut completed = TranscriptNormalizer::default();
+        completed.normalize(Protocol::Frameless, &json!({"type":"turn.done","turn":{"id":"t2","role":"user","transcript":" 你帮 我 开"}}));
+        assert!(completed
+            .handoff_input(Protocol::Frameless, &json!({"item":{"id":"d2"}}), "开")
+            .is_none());
+        let prompt2 = completed.task_prompt("开");
+        assert!(
+            prompt2.starts_with("Voice request:\n你帮 我 开\n"),
+            "unexpected prompt2: {prompt2}"
+        );
+
+        // Non-suffix synthesized prompts stay untouched
+        let mut synth = TranscriptNormalizer::default();
+        synth.normalize(Protocol::Frameless, &json!({"type":"turn.done","turn":{"id":"t3","role":"user","transcript":"帮我看看今天杭州天气"}}));
+        let prompt3 = synth.task_prompt("Check weather for Hangzhou");
+        assert!(
+            prompt3.starts_with("Voice request:\nCheck weather for Hangzhou\n"),
+            "unexpected prompt3: {prompt3}"
+        );
     }
 }
