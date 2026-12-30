@@ -2855,13 +2855,17 @@ async fn run(
     let mut tasks = DelegationState::default();
     let mut dsl_stream = companion_dsl::CompactDslStreamState::new();
     let mut task_events = session.realtime_events.subscribe();
+    let connect_timings = json!({
+        "sdpPostMs": sdp_post_ms,
+        "sidebandConnectMs": sideband_connect_ms,
+    });
     let mut started = !matches!(source.protocol, Protocol::Public | Protocol::Qoder);
     let mut normalizer = TranscriptNormalizer::default();
     if started {
         publish(
             &state,
             params,
-            json!({"type":"started","callId":call.call_id,"model":source.model,"protocol":source.protocol.name(),"transcriptSource":"engine"}),
+            json!({"type":"started","callId":call.call_id,"model":source.model,"protocol":source.protocol.name(),"transcriptSource":"engine","connectTimings":connect_timings}),
         ).await;
     }
     let mut stopped = false;
@@ -2955,7 +2959,7 @@ async fn run(
                                 if !has_configured_model { source.model = Some(model); }
                             }
                         }
-                        if !started && confirms_start { started = true; publish(&state, params, json!({"type":"started","callId":call.call_id,"model":source.model})).await; }
+                        if !started && confirms_start { started = true; publish(&state, params, json!({"type":"started","callId":call.call_id,"model":source.model,"connectTimings":connect_timings})).await; }
                         if started && source.protocol==Protocol::Public && (event["type"]=="input_audio_buffer.committed" || (event["type"]=="conversation.item.created"&&event.pointer("/item/role")==Some(&json!("user"))&&event.pointer("/item/content").and_then(Value::as_array).is_some_and(|content|content.iter().any(|part|part["type"]=="input_text")))) {
                             let context=core.realtime_context_text(MAX_CONTEXT_BYTES-CONTEXT_PREFIX.len());
                             if !context.is_empty(){if let Err(error)=socket.send(WsMessage::Text(json!({"type":"conversation.item.create","item":{"type":"message","role":"system","content":[{"type":"input_text","text":format!("{CONTEXT_PREFIX}{context}")}]}}).to_string())).await{failure=Some(error.to_string());break;}}
@@ -3798,6 +3802,12 @@ mod wire_contract_tests {
             // Consume initial session.update / startup frames from run()
             let _ = tokio::time::timeout(Duration::from_millis(250), ws.next()).await;
 
+            ws.send(WsMessage::Text(
+                json!({"type":"session.updated","session":{}}).to_string(),
+            ))
+            .await
+            .expect("confirm session configuration");
+
             // Stream 3 compact DSL actions split mid-token on Qoder protocol (where TranscriptNormalizer
             // normally matches response.output_text.delta / done and issues `continue;`).
             let chunks = ["move 310,", "220\ncli", "ck 310,220\n", "key super+q\n"];
@@ -4070,6 +4080,7 @@ mod wire_contract_tests {
         let mut resp1_actions: Vec<Value> = Vec::new();
         let mut resp1_first_at_ms: Option<u64> = None;
         let mut resp1_completed_at_ms: Option<u64> = None;
+        let mut received_timings = false;
         let mut normalized_captions = 0usize;
         let mut resp2_actions: Vec<Value> = Vec::new();
         let mut resp2_cancelled_event = false;
@@ -4090,6 +4101,11 @@ mod wire_contract_tests {
             }
             let ev = &msg["params"]["event"];
             match ev["type"].as_str().unwrap_or("") {
+                "started" => {
+                    assert!(ev["connectTimings"]["sdpPostMs"].is_u64());
+                    assert!(ev["connectTimings"]["sidebandConnectMs"].is_u64());
+                    received_timings = true;
+                }
                 "companion.dsl.action" => {
                     let rid = ev["responseId"].as_str().unwrap_or("");
                     if rid == "run-qoder-1" {
@@ -4143,6 +4159,7 @@ mod wire_contract_tests {
         drop(client_write);
         let _ = tokio::time::timeout(Duration::from_secs(2), app_server_task).await;
 
+        assert!(received_timings, "startup must include transport timings");
         assert_eq!(
             resp1_actions.len(),
             3,
