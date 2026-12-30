@@ -110,6 +110,13 @@ impl RealtimePeer {
                             }
                             assert!(bytes.len() < 1024 * 1024);
                         };
+                        if headers.starts_with("HEAD / HTTP/1.1\r\n") {
+                            assert!(!headers.to_lowercase().contains("authorization:"));
+                            let _ = socket
+                                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                                .await;
+                            return;
+                        }
                         assert!(headers
                             .to_lowercase()
                             .contains("authorization: bearer fixture-realtime-secret"));
@@ -921,6 +928,7 @@ async fn realtime_startup_exports_only_bounded_selected_history_before_any_speec
             let update = peer.until(|event| event["type"] == "session.update").await;
             assert_eq!(update["session"]["instructions"], session["instructions"]);
         }
+        realtime_notification(&mut client, |event| event["type"] == "started").await;
         let stopped = request(&mut client, 7, "session/realtimeStop", session_params()).await;
         assert!(stopped.get("error").is_none(), "{stopped}");
         client.close().await;
@@ -1249,6 +1257,7 @@ async fn realtime_stop_accepts_confirmed_session_closure_without_a_close_frame()
     let (mut client, _) = peer.client(&[]).await;
     let started = request(&mut client, 3, "session/realtimeStart", call_params()).await;
     assert!(started.get("error").is_none(), "{started}");
+    realtime_notification(&mut client, |event| event["type"] == "started").await;
     let stopped = request(&mut client, 4, "session/realtimeStop", session_params()).await;
     assert!(stopped.get("error").is_none(), "{stopped}");
     client.close().await;

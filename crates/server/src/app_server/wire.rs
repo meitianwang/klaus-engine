@@ -4592,6 +4592,17 @@ pub struct RealtimeAppendSpeechParams {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RealtimeAppendVideoParams {
+    pub session_id: String,
+    pub request_id: String,
+    pub image_base64: String,
+    pub captured_at_ms: u64,
+    pub stream_id: String,
+    pub seq: u64,
+    pub keyframe: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RealtimeAppendAudioParams {
     pub session_id: String,
     pub request_id: String,

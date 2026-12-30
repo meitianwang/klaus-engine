@@ -14,6 +14,8 @@ use super::{exact_payload, wire, AppServerState, SessionHandle};
 use klaus_agent_core::runtime_values::{runtime_json, RuntimeJson, RuntimeString};
 #[path = "companion_dsl.rs"]
 mod companion_dsl;
+#[path = "realtime_video.rs"]
+mod video;
 #[path = "realtime_wire.rs"]
 mod wire_protocol;
 use klaus_agent_core::config_store;
@@ -125,6 +127,7 @@ struct RealtimeHandle {
     prewarm_source: Provider,
     prewarm_key: PrewarmKey,
     commands: mpsc::Sender<Value>,
+    video: std::sync::OnceLock<watch::Sender<Option<Arc<video::Frame>>>>,
     cancel: watch::Sender<bool>,
     ready: watch::Receiver<Option<Result<wire::RealtimeStartResult, String>>>,
     done: watch::Receiver<Option<Result<(), String>>>,
@@ -146,13 +149,12 @@ impl RealtimeHandle {
     }
 
     fn take_fresh_preframe(&self, max_age: Duration) -> Option<PendingPreframe> {
-        let mut guard = self.pending_preframe.lock().unwrap();
-        let frame = guard.take()?;
-        if frame.captured_at.elapsed() <= max_age {
-            Some(frame)
-        } else {
-            None
-        }
+        // An explicit multi-display overview takes precedence over the single
+        // display lane. Discard it when a newer streamed capture arrives.
+        let explicit = self.pending_preframe.lock().unwrap().take();
+        explicit
+            .filter(|frame| frame.captured_at.elapsed() <= max_age)
+            .or_else(|| self.video.get()?.borrow().as_ref()?.preframe())
     }
 }
 #[derive(Default)]
@@ -400,6 +402,11 @@ pub(super) async fn dispatch(state: Arc<AppServerState>, id: Value, method: Stri
                     }
                     Err(error) => Err(error.to_string()),
                 }
+            }
+            "session/realtimeAppendVideo" => {
+                serde_json::from_value::<wire::RealtimeAppendVideoParams>(params)
+                    .map_err(|error| error.to_string())
+                    .and_then(|frame| append_video(&state, frame))
             }
             "session/realtimeAppendAudio" => {
                 match serde_json::from_value::<wire::RealtimeAppendAudioParams>(params) {
@@ -888,6 +895,9 @@ async fn negotiate(
     core: &Session,
 ) -> Result<wire::RealtimeStartResult, String> {
     if let Some(transport) = &params.transport {
+        if source.protocol == Protocol::Multimodal {
+            return Err("Screen video requires a new socket".into());
+        }
         if transport.r#type != "existingCall" || !valid_identity(&transport.call_id) {
             return Err("invalid existing realtime call".into());
         }
@@ -906,11 +916,10 @@ async fn negotiate(
             call_id: transport.call_id.clone(),
         });
     }
-    if source.protocol == Protocol::Qoder {
-        // The signed voice gateway line is a plain WebSocket; there is no SDP
-        // exchange and the call identity is minted locally.
+    if source.protocol.socket_audio() {
+        // The same socket owns media and control, with no SDP exchange.
         if params.offer_sdp.is_some() {
-            return Err("The Qoder voice line does not use a WebRTC offer".into());
+            return Err("The socket voice line does not use a WebRTC offer".into());
         }
         return Ok(wire::RealtimeStartResult {
             protocol: source.protocol.name().into(),
@@ -1070,6 +1079,11 @@ async fn start(
     let provider_ms = provider_started.elapsed().as_millis() as u64;
     if let Some(protocol) = params.protocol.as_deref() {
         let protocol = Protocol::parse(protocol)?;
+        if (source.protocol == Protocol::Multimodal) != (protocol == Protocol::Multimodal) {
+            return Err(
+                "A multimodal socket must be explicitly configured on the selected source".into(),
+            );
+        }
         if source.protocol == Protocol::Public && protocol != Protocol::Public {
             return Err("The selected source does not declare this wire protocol".into());
         }
@@ -1089,7 +1103,7 @@ async fn start(
         }
     }
     if let Some(voice) = params.voice.as_deref() {
-        if source.protocol != Protocol::Public
+        if !matches!(source.protocol, Protocol::Public | Protocol::Multimodal)
             && !source
                 .protocol
                 .voices()
@@ -1122,6 +1136,7 @@ async fn start(
         done_sender: done_tx.clone(),
         finalization: tokio::sync::Mutex::new(None),
         ownership: Mutex::new(ResponseOwnership::default()),
+        video: std::sync::OnceLock::new(),
         pending_preframe: Mutex::new(None),
         terminal_error_published: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1205,9 +1220,7 @@ fn command(
     if handle.request_id != request_id || *handle.cancel.borrow() {
         return Err("The realtime call generation is no longer active".into());
     }
-    if value["type"] == "response.create"
-        && matches!(handle.protocol, Protocol::Public | Protocol::Qoder)
-    {
+    if value["type"] == "response.create" && handle.protocol.client_tools() {
         value = owned_response(&handle, request_id, value)?;
     }
     handle
@@ -1216,6 +1229,32 @@ fn command(
         .map_err(|_| "The realtime control channel is busy or closed".to_string())?;
     Ok(json!({}))
 }
+fn append_video(
+    state: &AppServerState,
+    params: wire::RealtimeAppendVideoParams,
+) -> Result<Value, String> {
+    let handle = state
+        .realtime
+        .sessions
+        .lock()
+        .unwrap()
+        .get(&params.session_id)
+        .cloned()
+        .ok_or("The realtime call is unavailable")?;
+    if handle.request_id != params.request_id || *handle.cancel.borrow() {
+        return Err("The realtime call generation is no longer active".into());
+    }
+    let tx = handle
+        .video
+        .get()
+        .ok_or("Screen video was not negotiated")?;
+    // Keep only the latest observation. Never put a video backlog ahead of audio or stop.
+    tx.send(Some(Arc::new(video::Frame::parse(params)?)))
+        .map_err(|_| "The video channel is closed")?;
+    handle.pending_preframe.lock().unwrap().take();
+    Ok(json!({}))
+}
+
 /// One encoded microphone frame for an engine-mediated voice line. Only a
 /// transport that carries its own audio accepts frames; a peer-to-peer media
 /// line refuses instead of silently dropping them.
@@ -1236,7 +1275,7 @@ fn append_audio(
     if handle.request_id != request_id || *handle.cancel.borrow() {
         return Err("The realtime call generation is no longer active".into());
     }
-    if handle.protocol != Protocol::Qoder {
+    if !handle.protocol.socket_audio() {
         return Err("The realtime transport does not accept engine audio".into());
     }
     handle
@@ -1598,7 +1637,7 @@ fn realtime_instructions_for_role(
     protocol: Protocol,
     caller_instructions: Option<&str>,
 ) -> String {
-    let delegation = if protocol == Protocol::Public {
+    let delegation = if matches!(protocol, Protocol::Public | Protocol::Multimodal) {
         "Use delegate_task"
     } else {
         "Use task delegation"
@@ -1631,12 +1670,18 @@ fn session_configuration(
         instructions.push_str(CONTEXT_PREFIX);
         instructions.push_str(&context);
     }
-    source.protocol.session(
+    let mut configuration = source.protocol.session(
         &instructions,
         source.model.as_deref(),
         source.voice.as_deref(),
         source.transcription_model.as_deref(),
-    )
+    );
+    if source.protocol == Protocol::Multimodal
+        && core.session_role() == Some(klaus_agent_core::schemas::rollout::SessionRole::Companion)
+    {
+        configuration["video"] = json!({"input":{"codec":video::CODEC,"maxFps":2}});
+    }
+    configuration
 }
 fn interrupt_tasks(
     state: &AppServerState,
@@ -2616,7 +2661,7 @@ fn sideband_request(
                 .map_err(|_| "The realtime account identity is invalid")?,
         );
     }
-    if !matches!(source.protocol, Protocol::Public | Protocol::Qoder) {
+    if !source.protocol.client_tools() {
         request.headers_mut().insert(
             "OpenAI-Alpha",
             if source.protocol == Protocol::V1 {
@@ -2811,7 +2856,7 @@ async fn run(
     let mut failure: Option<String> = None;
     let mut session_update_ms: u64 = 0;
     let configuration = session_configuration(&source, params, &core);
-    if matches!(source.protocol, Protocol::Public | Protocol::Qoder) {
+    if source.protocol.client_tools() {
         let update_started = std::time::Instant::now();
         if let Err(error) = socket
             .send(WsMessage::Text(
@@ -2859,7 +2904,9 @@ async fn run(
         "sdpPostMs": sdp_post_ms,
         "sidebandConnectMs": sideband_connect_ms,
     });
-    let mut started = !matches!(source.protocol, Protocol::Public | Protocol::Qoder);
+    let (video_tx, mut frames) = watch::channel(None);
+    let mut encoder = video::Encoder::default();
+    let mut started = !source.protocol.client_tools();
     let mut normalizer = TranscriptNormalizer::default();
     if started {
         publish(
@@ -2878,7 +2925,7 @@ async fn run(
                 if let Some(cancelled) = dsl_stream.cancel(None, "session_cancelled") {
                     publish(&state, params, cancelled.to_event_json()).await;
                 }
-                if source.protocol == Protocol::Public {
+                if matches!(source.protocol, Protocol::Public | Protocol::Multimodal) {
                     let _ = socket.send(WsMessage::Text(json!({"type":"response.cancel"}).to_string())).await;
                 } else if source.protocol == Protocol::Frameless {
                     let _ = socket.send(WsMessage::Text(json!({"type":"session.close"}).to_string())).await;
@@ -2886,6 +2933,21 @@ async fn run(
                 break;
             }
             _ = session.ps.wait_until_closing() => { stopped = true; break; }
+            Ok(()) = frames.changed(), if started && !stopped && handle.video.get().is_some() => {
+                if *handle.cancel.borrow() { continue; }
+                let frame = frames.borrow_and_update().clone();
+                if let Some(message) = frame.and_then(|frame| encoder.encode(frame)) {
+                    let send = socket.send(WsMessage::Text(message.to_string()));
+                    tokio::select! {
+                        _ = cancellation.changed() => { stopped = true; break; }
+                        result = tokio::time::timeout(Duration::from_secs(2), send) => match result {
+                            Ok(Ok(())) => {},
+                            Ok(Err(error)) => { failure = Some(error.to_string()); break; }
+                            Err(_) => { failure = Some("Realtime video send timed out".into()); break; }
+                        }
+                    }
+                }
+            }
             command = commands.recv(), if !stopped => {
                 match command {
                     Some(command) => {
@@ -2928,7 +2990,7 @@ async fn run(
                         let output = tasks.observe(&handle, &event).map(|(_, output)| output).or_else(|| tasks.context(&event));
                         if let Some(output) = output {
                             let terminal = exact_payload::text(exact_payload::field(exact_payload::field(&output,"item"),"type")).as_deref()==Some("function_call_output");
-                            let outputs = if source.protocol==Protocol::Public { vec![output] } else {
+                            let outputs = if matches!(source.protocol, Protocol::Public | Protocol::Multimodal) { vec![output] } else {
                                 let text = if terminal {
                                     let value = output.pointer("/item/output").and_then(RuntimeJson::as_string).and_then(|text|runtime_json::parse(text).ok()).unwrap_or(RuntimeJson::Null);
                                     value.get("text").and_then(RuntimeJson::as_string).cloned().unwrap_or_else(||runtime_json::stringify(&value))
@@ -2938,7 +3000,7 @@ async fn run(
                             for output in outputs {
                                 if let Err(error)=socket.send(WsMessage::Text(runtime_json::stringify(&output).try_to_utf8().expect("JSON encoder output is scalar"))).await {failure=Some(error.to_string());break;}
                             }
-                            if terminal && matches!(source.protocol, Protocol::Public | Protocol::Qoder) { match owned_response(&handle,&params.request_id,json!({"type":"response.create"})) {Ok(response)=>if let Err(error)=socket.send(WsMessage::Text(response.to_string())).await{failure=Some(error.to_string());break;},Err(error)=>{failure=Some(error);break;}} }
+                            if terminal && source.protocol.client_tools() { match owned_response(&handle,&params.request_id,json!({"type":"response.create"})) {Ok(response)=>if let Err(error)=socket.send(WsMessage::Text(response.to_string())).await{failure=Some(error.to_string());break;},Err(error)=>{failure=Some(error);break;}} }
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => { if !handle.ownership.lock().unwrap().delegations.is_empty() {failure = Some("Realtime task progress fell behind the authoritative session stream".into()); break;} }
@@ -2959,7 +3021,21 @@ async fn run(
                                 if !has_configured_model { source.model = Some(model); }
                             }
                         }
-                        if !started && confirms_start { started = true; publish(&state, params, json!({"type":"started","callId":call.call_id,"model":source.model,"connectTimings":connect_timings})).await; }
+                        if !started && confirms_start {
+                            started = true;
+                            let mut notice = json!({"type":"started","callId":call.call_id,"model":source.model,"connectTimings":connect_timings});
+                            if source.protocol == Protocol::Multimodal && configuration["video"]["input"]["codec"] == video::CODEC {
+                                if event["session"]["video"]["input"]["codec"] != video::CODEC {
+                                    failure = Some("The realtime server did not accept screen video".into()); break;
+                                }
+                                let _ = handle.video.set(video_tx.clone());
+                                notice["videoCodec"] = json!(video::CODEC);
+                            }
+                            publish(&state, params, notice).await;
+                        }
+                        if event["type"] == "input_video_buffer.reset" && handle.video.get().is_some() {
+                            encoder.reset(); continue;
+                        }
                         if started && source.protocol==Protocol::Public && (event["type"]=="input_audio_buffer.committed" || (event["type"]=="conversation.item.created"&&event.pointer("/item/role")==Some(&json!("user"))&&event.pointer("/item/content").and_then(Value::as_array).is_some_and(|content|content.iter().any(|part|part["type"]=="input_text")))) {
                             let context=core.realtime_context_text(MAX_CONTEXT_BYTES-CONTEXT_PREFIX.len());
                             if !context.is_empty(){if let Err(error)=socket.send(WsMessage::Text(json!({"type":"conversation.item.create","item":{"type":"message","role":"system","content":[{"type":"input_text","text":format!("{CONTEXT_PREFIX}{context}")}]}}).to_string())).await{failure=Some(error.to_string());break;}}
@@ -2999,7 +3075,7 @@ async fn run(
                                 Err(error) => { failure=Some(error); break; }
                             }
                         }
-                        if matches!(source.protocol, Protocol::Public | Protocol::Qoder) { match tasks.begin(&session, &handle, params, &event) {
+                        if source.protocol.client_tools() { match tasks.begin(&session, &handle, params, &event) {
                             Ok(outputs) => { for output in outputs { if let Err(error) = socket.send(WsMessage::Text(output.to_string())).await { failure = Some(error.to_string()); break; } match owned_response(&handle,&params.request_id,json!({"type":"response.create"})) {Ok(response)=>if let Err(error)=socket.send(WsMessage::Text(response.to_string())).await{failure=Some(error.to_string());break;},Err(error)=>{failure=Some(error);break;}} } },
                             Err(error) => { failure = Some(error); break; }
                         }
@@ -3027,7 +3103,7 @@ async fn run(
                             continue;
                         }
                         if let Err(error) = transcript.receive(&state, &core, &source, params, &event).await { failure = Some(error); break; }
-                        publish_media(&state, params, event, source.protocol == Protocol::Qoder).await;
+                        publish_media(&state, params, event, source.protocol.socket_audio()).await;
                     }
                     Some(Ok(WsMessage::Ping(value))) => { let _ = socket.send(WsMessage::Pong(value)).await; }
                     Some(Ok(WsMessage::Close(_))) | None => { provider_closed = true; break; }
@@ -3065,8 +3141,7 @@ async fn run(
                             .receive(&state, &core, &source, params, &event)
                             .await?;
                         let closed = event["type"] == "session.closed";
-                        publish_media(&state, params, event, source.protocol == Protocol::Qoder)
-                            .await;
+                        publish_media(&state, params, event, source.protocol.socket_audio()).await;
                         if closed {
                             return Ok(true);
                         }
@@ -3443,6 +3518,7 @@ mod wire_contract_tests {
             done_sender: done_tx,
             finalization: tokio::sync::Mutex::new(None),
             ownership: Mutex::new(ResponseOwnership::default()),
+            video: std::sync::OnceLock::new(),
             pending_preframe: Mutex::new(None),
             terminal_error_published: std::sync::atomic::AtomicBool::new(false),
         });
@@ -3541,6 +3617,7 @@ mod wire_contract_tests {
             done_sender: done_tx,
             finalization: tokio::sync::Mutex::new(None),
             ownership: Mutex::new(ResponseOwnership::default()),
+            video: std::sync::OnceLock::new(),
             pending_preframe: Mutex::new(None),
             terminal_error_published: std::sync::atomic::AtomicBool::new(false),
         };
@@ -3780,6 +3857,23 @@ mod wire_contract_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn realtime_run_loop_streams_companion_dsl_on_non_public_protocol_before_completed_and_cancels(
     ) {
+        run_socket_session(false).await;
+    }
+
+    fn video_sample(value: u8) -> Vec<u8> {
+        let mut bytes = vec![0xff, 0xd8, 0xff, 0xfe, 0, 130];
+        bytes.extend([0; 128]);
+        bytes[90] = value;
+        bytes.extend([0xff, 0xd9]);
+        bytes
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multimodal_socket_carries_incremental_video_duplex_audio_and_cancel() {
+        run_socket_session(true).await;
+    }
+
+    async fn run_socket_session(multimodal: bool) {
         use klaus_agent_core::engine::agent::{Agent, AgentOptions, StartSessionOptions};
         use klaus_agent_core::engine::deps::EngineDepsOverrides;
         use klaus_agent_core::schemas::rollout::SessionRole;
@@ -3799,15 +3893,72 @@ mod wire_contract_tests {
                 .await
                 .expect("accept ws handshake");
 
-            // Consume initial session.update / startup frames from run()
-            let _ = tokio::time::timeout(Duration::from_millis(250), ws.next()).await;
-
+            let update = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let update: Value = serde_json::from_str(update.to_text().unwrap()).unwrap();
+            assert_eq!(update["type"], "session.update");
+            let mut session = json!({});
+            if multimodal {
+                assert_eq!(
+                    update["session"]["video"]["input"]["codec"],
+                    "jpeg-splice-v1"
+                );
+                assert_eq!(update["session"]["audio"]["input"]["format"]["rate"], 16000);
+                session = update["session"].clone();
+            }
             ws.send(WsMessage::Text(
-                json!({"type":"session.updated","session":{}}).to_string(),
+                json!({"type":"session.updated","session":session}).to_string(),
             ))
             .await
-            .expect("confirm session configuration");
-
+            .unwrap();
+            if multimodal {
+                use base64::{engine::general_purpose::STANDARD, Engine};
+                let mut received = Vec::new();
+                let mut audio = false;
+                for _ in 0..3 {
+                    let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                    let event: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                    if event["type"] == "input_audio_buffer.append" {
+                        assert_eq!(event["audio"], "AQI=");
+                        audio = true;
+                    } else {
+                        assert_eq!(event["type"], "input_video_buffer.append");
+                        let delta = STANDARD.decode(event["data"].as_str().unwrap()).unwrap();
+                        if received.is_empty() {
+                            assert_eq!(event["baseSeq"], 0);
+                            assert_eq!(event["seq"], 1);
+                            received = delta;
+                            assert_eq!(received, video_sample(1));
+                            ws.send(WsMessage::Text(
+                                json!({"type":"response.audio.delta","delta":"AwQ="}).to_string(),
+                            ))
+                            .await
+                            .unwrap();
+                        } else {
+                            assert_eq!(event["baseSeq"], 1);
+                            assert_eq!(event["seq"], 2);
+                            let p = event["prefixBytes"].as_u64().unwrap() as usize;
+                            let s = event["suffixBytes"].as_u64().unwrap() as usize;
+                            assert!(delta.len() < received.len() / 4);
+                            eprintln!(
+                                "same socket: keyframe={} patch={} audio={audio}",
+                                received.len(),
+                                delta.len()
+                            );
+                            received.splice(p..received.len() - s, delta);
+                            assert_eq!(received, video_sample(2));
+                        }
+                    }
+                }
+                assert!(audio);
+            }
             // Stream 3 compact DSL actions split mid-token on Qoder protocol (where TranscriptNormalizer
             // normally matches response.output_text.delta / done and issues `continue;`).
             let chunks = ["move 310,", "220\ncli", "ck 310,220\n", "key super+q\n"];
@@ -4021,7 +4172,11 @@ mod wire_contract_tests {
             .expect("realtime core session");
         assert_eq!(core.session_role(), Some(SessionRole::Companion));
 
-        let mut prov = source(Protocol::Qoder);
+        let mut prov = source(if multimodal {
+            Protocol::Multimodal
+        } else {
+            Protocol::Qoder
+        });
         let ws_base = reqwest::Url::parse(&format!("http://{addr}/")).expect("ws base url");
         prov.base_url = ws_base.clone();
         prov.sideband_base_url = ws_base;
@@ -4043,7 +4198,7 @@ mod wire_contract_tests {
         let (ready_tx, ready_rx) = watch::channel(None);
         let (done_tx, done_rx) = watch::channel(None);
         let handle = Arc::new(RealtimeHandle {
-            protocol: Protocol::Qoder,
+            protocol: prov.protocol,
             prewarm_source: prov.clone(),
             prewarm_key: PrewarmKey {
                 auth_mode: None,
@@ -4058,10 +4213,29 @@ mod wire_contract_tests {
             done_sender: done_tx,
             finalization: tokio::sync::Mutex::new(None),
             ownership: Mutex::new(ResponseOwnership::default()),
+            video: std::sync::OnceLock::new(),
             pending_preframe: Mutex::new(None),
             terminal_error_published: std::sync::atomic::AtomicBool::new(false),
         });
 
+        let frame_rpc = |seq: u64| {
+            use base64::{engine::general_purpose::STANDARD, Engine};
+            json!({"id":10+seq,"method":"session/realtimeAppendVideo","params":{
+              "sessionId":session_id,"requestId":"req-run-e2e-1","streamId":"stream-a","seq":seq,"keyframe":seq==1,
+              "capturedAtMs": chrono::Utc::now().timestamp_millis(),"imageBase64":STANDARD.encode(video_sample(seq as u8))
+            }})
+        };
+        if multimodal {
+            state
+                .realtime
+                .sessions
+                .lock()
+                .unwrap()
+                .insert(session_id.clone(), handle.clone());
+            let input = serde_json::from_value(frame_rpc(1)["params"].clone()).unwrap();
+            assert!(append_video(&state, input).is_err());
+        }
+        let mut received_audio = false;
         let run_task = tokio::spawn(run(
             CallContext {
                 state: state.clone(),
@@ -4105,6 +4279,22 @@ mod wire_contract_tests {
                     assert!(ev["connectTimings"]["sdpPostMs"].is_u64());
                     assert!(ev["connectTimings"]["sidebandConnectMs"].is_u64());
                     received_timings = true;
+                    if multimodal {
+                        assert_eq!(ev["videoCodec"], video::CODEC);
+                        let audio = json!({"id":5,"method":"session/realtimeAppendAudio","params":{"sessionId":session_id,"requestId":"req-run-e2e-1","audioBase64":"AQI="}});
+                        client_write
+                            .write_all(format!("{audio}\n{}\n", frame_rpc(1)).as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                }
+                "response.audio.delta" if multimodal => {
+                    assert_eq!(ev["delta"], "AwQ=");
+                    received_audio = true;
+                    client_write
+                        .write_all(format!("{}\n", frame_rpc(2)).as_bytes())
+                        .await
+                        .unwrap();
                 }
                 "companion.dsl.action" => {
                     let rid = ev["responseId"].as_str().unwrap_or("");
@@ -4155,7 +4345,8 @@ mod wire_contract_tests {
         }
 
         let _ = run_task.await;
-        let _ = ws_server.await;
+        ws_server.await.unwrap();
+        assert_eq!(received_audio, multimodal);
         drop(client_write);
         let _ = tokio::time::timeout(Duration::from_secs(2), app_server_task).await;
 
@@ -4189,7 +4380,7 @@ mod wire_contract_tests {
             1,
             "zero actions may leak after companion.dsl.cancel inside run()"
         );
-        let _ = upstream_cancel_rx.try_recv();
+        assert!(upstream_cancel_rx.try_recv().is_ok());
     }
 
     #[test]

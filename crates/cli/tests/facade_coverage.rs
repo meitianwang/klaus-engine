@@ -159,6 +159,7 @@ const COVERAGE: &[(&str, Reach)] = &[
     ("SessionRealtimeStop", Reach::Withheld("The desktop owns negotiated realtime media and its sideband control lifecycle.")),
     ("SessionRealtimeInterrupt", Reach::Withheld("The desktop owns negotiated realtime media and its sideband control lifecycle.")),
     ("SessionRealtimeAppendText", Reach::Withheld("The desktop owns negotiated realtime media and its sideband control lifecycle.")),
+    ("SessionRealtimeAppendVideo", Reach::Withheld("Only the desktop owns a negotiated screen stream and its foreground privacy checks.")),
     ("SessionRealtimeAppendAudio", Reach::Withheld("The desktop owns negotiated realtime media and its sideband control lifecycle.")),
     ("SessionRealtimeAppendSpeech", Reach::Withheld("The desktop owns negotiated realtime media and its sideband control lifecycle.")),
     ("SessionRealtimeUpdate", Reach::Withheld("The desktop owns negotiated realtime media and its sideband control lifecycle.")),

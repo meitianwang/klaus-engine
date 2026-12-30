@@ -253,6 +253,7 @@ facade_methods! {
     SessionRealtimeInterrupt => "session/realtimeInterrupt" (wire::RealtimeSessionParams) -> Empty;
     SessionRealtimeAppendText => "session/realtimeAppendText" (wire::RealtimeAppendTextParams) -> Empty;
     SessionRealtimeAppendSpeech => "session/realtimeAppendSpeech" (wire::RealtimeAppendSpeechParams) -> Empty;
+    SessionRealtimeAppendVideo => "session/realtimeAppendVideo" (wire::RealtimeAppendVideoParams) -> Empty;
     SessionRealtimeAppendAudio => "session/realtimeAppendAudio" (wire::RealtimeAppendAudioParams) -> Empty;
     SessionRealtimeUpdate => "session/realtimeUpdate" (wire::RealtimeUpdateParams) -> Empty;
     SessionRealtimeHandoff => "session/realtimeHandoff" (wire::RealtimeHandoffParams) -> Empty;

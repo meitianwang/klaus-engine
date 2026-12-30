@@ -10,6 +10,7 @@ pub(super) enum Protocol {
     Frameless,
     Glm,
     Qoder,
+    Multimodal,
 }
 impl Protocol {
     pub fn parse(value: &str) -> Result<Self, String> {
@@ -19,6 +20,7 @@ impl Protocol {
             "frameless" => Ok(Self::Frameless),
             "glm" => Ok(Self::Glm),
             "qoder" => Ok(Self::Qoder),
+            "multimodal" => Ok(Self::Multimodal),
             _ => Err("The realtime wire protocol is unsupported".into()),
         }
     }
@@ -29,11 +31,18 @@ impl Protocol {
             Self::Frameless => "frameless",
             Self::Glm => "glm",
             Self::Qoder => "qoder",
+            Self::Multimodal => "multimodal",
         }
+    }
+    pub fn socket_audio(self) -> bool {
+        matches!(self, Self::Qoder | Self::Multimodal)
+    }
+    pub fn client_tools(self) -> bool {
+        self == Self::Public || self.socket_audio()
     }
     pub fn voices(self) -> Vec<String> {
         match self {
-            Self::Public | Self::Glm => Vec::new(),
+            Self::Public | Self::Glm | Self::Multimodal => Vec::new(),
             Self::Qoder => ["longanqian", "loongeva_v3.6", "longanlufeng"]
                 .map(String::from)
                 .to_vec(),
@@ -52,6 +61,13 @@ impl Protocol {
         transcription: Option<&str>,
     ) -> Value {
         let mut value = match self {
+            Self::Multimodal => {
+                let mut media = Self::Public.session(instructions, model, voice, transcription);
+                media["audio"]["input"]["format"] = json!({"type":"audio/pcm","rate":16000});
+                media["audio"]["output"]["format"] = json!({"type":"audio/pcm","rate":24000});
+                media["audio"]["input"]["turn_detection"]["create_response"] = json!(true);
+                return media;
+            }
             Self::Public => {
                 json!({"type":"realtime","audio":{"input":{"turn_detection":{"type":"server_vad","create_response":false,"interrupt_response":true}}},"instructions":instructions,"tools":[{"type":"function","name":"delegate_task","description":"Ask the task agent to carry out the user's request in the current conversation. The task follows normal tool permissions and reports a verified result.","parameters":{"type":"object","properties":{"prompt":{"type":"string","description":"The complete task request, with relevant spoken context."}},"required":["prompt"],"additionalProperties":false}}],"tool_choice":"auto"})
             }
@@ -130,21 +146,23 @@ impl Protocol {
             ])
         };
         match self {
-            Self::Public | Self::Glm | Self::Qoder => vec![if let Some(id) = handoff {
-                exact_payload::object([
-                    ("type", "conversation.item.create".into()),
-                    (
-                        "item",
-                        exact_payload::object([
-                            ("type", "function_call_output".into()),
-                            ("call_id", id.into()),
-                            ("output", text.clone().into()),
-                        ]),
-                    ),
-                ])
-            } else {
-                message("system")
-            }],
+            Self::Public | Self::Glm | Self::Qoder | Self::Multimodal => {
+                vec![if let Some(id) = handoff {
+                    exact_payload::object([
+                        ("type", "conversation.item.create".into()),
+                        (
+                            "item",
+                            exact_payload::object([
+                                ("type", "function_call_output".into()),
+                                ("call_id", id.into()),
+                                ("output", text.clone().into()),
+                            ]),
+                        ),
+                    ])
+                } else {
+                    message("system")
+                }]
+            }
             Self::V1 => vec![if let Some(id) = handoff {
                 let text = if completed {
                     RuntimeString::from("\"Agent Final Message\":\n\n").concat(text)
@@ -193,7 +211,7 @@ impl Protocol {
         }
     }
     pub fn outgoing(self, event: Value) -> Vec<Value> {
-        if matches!(self, Self::Public | Self::Glm | Self::Qoder) {
+        if self.client_tools() || self == Self::Glm {
             return vec![event];
         }
         match event["type"].as_str().unwrap_or("") {
