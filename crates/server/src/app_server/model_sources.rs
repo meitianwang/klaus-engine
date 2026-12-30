@@ -393,21 +393,38 @@ pub(crate) fn provider_decorator(
             return provider;
         };
         let root = root.clone();
+        // A companion turn queries several properties of the same models at
+        // admission. Recheck the account and catalog on every lookup, but
+        // decode an unchanged catalog only once per provider.
+        let projection = (init.session_role
+            == Some(klaus_agent_protocol::types::SessionRole::Companion))
+        .then(|| std::sync::Mutex::new((Vec::<Value>::new(), Vec::new())));
         klaus_agent_core::provider::review_target::with_review_model_catalog(
             provider,
             std::sync::Arc::new(move || {
-                super::codex_catalog::all_models_offline(&root, &account_id)
-                    .into_iter()
+                let entries = super::codex_catalog::all_models_offline(&root, &account_id);
+                let mut cached = projection
+                    .as_ref()
+                    .map(|slot| slot.lock().unwrap_or_else(|err| err.into_inner()));
+                if let Some((_, catalog)) = cached.as_deref().filter(|(rows, _)| rows == &entries) {
+                    return catalog.clone();
+                }
+                let catalog: Vec<_> = entries
+                    .iter()
                     .filter_map(|entry| {
                         let id = entry.get("id").and_then(Value::as_str)?;
                         let value =
-                            codex_capabilities(super::codex_catalog::limits_from_entry(&entry));
+                            codex_capabilities(super::codex_catalog::limits_from_entry(entry));
                         let metadata =
                             runtime_codec::decode_text(&RuntimeString::from(value.to_string()))
                                 .ok()?;
                         Some((RuntimeString::from(id), metadata))
                     })
-                    .collect()
+                    .collect();
+                if let Some(previous) = cached.as_deref_mut() {
+                    *previous = (entries, catalog.clone());
+                }
+                catalog
             }),
         )
     })
@@ -2585,6 +2602,47 @@ pub(super) fn notify_catalog_changed(config_root: PathBuf, source: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn companion_catalog_refreshes_metadata_and_rejects_a_replaced_account() {
+        use klaus_agent_core::provider::openai::{OpenAIProvider, OpenAIProviderOptions};
+        use klaus_agent_core::runtime_values::runtime_codec;
+        use klaus_agent_protocol::types::{ProtocolSessionInit, SessionRole};
+        let root = tempfile::tempdir().unwrap();
+        let account = uuid::Uuid::new_v4().to_string();
+        write_codex_login(root.path(), json!({"accountId": account})).unwrap();
+        let publish = |window| {
+            let catalog = json!({
+                "accountId": account, "clientVersion": codex_client_version(),
+                "schemaVersion": super::super::codex_catalog::NORMALIZED_CATALOG_VERSION,
+                "models": [{"id": "fixture", "contextWindow": window}]
+            });
+            std::fs::write(
+                root.path().join("codex-model-catalog.json"),
+                catalog.to_string(),
+            )
+            .unwrap();
+        };
+        publish(100000);
+        let init = ProtocolSessionInit {
+            session_role: Some(SessionRole::Companion),
+            model_source: Some(
+                runtime_codec::decode_text(&r#"{"source":"codex"}"#.into()).unwrap(),
+            ),
+            ..Default::default()
+        };
+        let provider = provider_decorator(root.path())(
+            std::sync::Arc::new(OpenAIProvider::new(OpenAIProviderOptions::default())),
+            &init,
+        );
+        let window = || provider.offline_model_catalog()[0].1.context_window;
+        assert_eq!(window(), Some(100000));
+        assert_eq!(window(), Some(100000));
+        publish(200000);
+        assert_eq!(window(), Some(200000));
+        write_codex_login(root.path(), json!({"accountId": "replacement"})).unwrap();
+        assert!(provider.offline_model_catalog().is_empty());
+    }
 
     #[test]
     fn official_api_catalog_includes_unassigned_models_and_preserves_required_metadata() {
