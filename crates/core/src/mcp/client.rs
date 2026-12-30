@@ -656,7 +656,9 @@ struct LazyStdioConnection {
     raw_tools: Arc<Mutex<Vec<McpToolDescriptor>>>,
     tool_config: Arc<Mutex<McpServerConfig>>,
     tool_refresh_lock: Arc<Mutex<()>>,
-    tools: Arc<Mutex<Vec<Arc<dyn Tool>>>>,
+    // Catalog wrappers own the lazy connection so captured tools remain
+    // callable after removal. The reverse edge must not keep them alive.
+    tools: std::sync::Weak<Mutex<Vec<Arc<dyn Tool>>>>,
     connect_timeout_ms: u64,
     call_timeout_ms: u64,
     stdio_cache: Option<(StdioCatalogCache, String)>,
@@ -698,7 +700,8 @@ impl LazyStdioConnection {
             ));
         };
 
-        if let Some(live_raw) = live_managed.raw_tools {
+        let catalog = self.tools.upgrade();
+        if let (Some(live_raw), Some(tools)) = (live_managed.raw_tools, &catalog) {
             let relisted = live_raw.lock().unwrap().clone();
             let _refresh_guard = self.tool_refresh_lock.lock().unwrap();
             *self.raw_tools.lock().unwrap() = relisted.clone();
@@ -711,22 +714,24 @@ impl LazyStdioConnection {
                 relisted,
                 &cfg,
             );
-            *self.tools.lock().unwrap() = wrapped;
+            *tools.lock().unwrap() = wrapped;
         }
 
-        let server_name = config_name(&current_config).to_string();
-        install_tools_list_changed_listener(
-            &client,
-            &lease,
-            &self.tools,
-            &self.raw_tools,
-            &self.tool_config,
-            &self.tool_refresh_lock,
-            server_name,
-            self.connect_timeout_ms,
-            self.call_timeout_ms,
-            self.stdio_cache.clone(),
-        );
+        if let Some(tools) = catalog {
+            let server_name = config_name(&current_config).to_string();
+            install_tools_list_changed_listener(
+                &client,
+                &lease,
+                &tools,
+                &self.raw_tools,
+                &self.tool_config,
+                &self.tool_refresh_lock,
+                server_name,
+                self.connect_timeout_ms,
+                self.call_timeout_ms,
+                self.stdio_cache.clone(),
+            );
+        }
 
         *guard = LazyLiveState::Connected {
             client: client.clone(),
@@ -3410,7 +3415,7 @@ async fn connect_mcp_server_inner(
                     raw_tools: raw_tools.clone(),
                     tool_config: tool_config.clone(),
                     tool_refresh_lock: tool_refresh_lock.clone(),
-                    tools: tools_arc.clone(),
+                    tools: Arc::downgrade(&tools_arc),
                     connect_timeout_ms,
                     call_timeout_ms,
                     stdio_cache: stdio_cache.clone(),
@@ -8023,7 +8028,7 @@ mod tests {
         let script_file = dir.join("stdio_server.sh");
         let script = format!(
             r##"#!/bin/sh
-echo "spawn" >> "{}"
+echo "$$" >> "{}"
 while IFS= read -r line; do
   req_id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   if [ -z "$req_id" ]; then
@@ -8114,7 +8119,38 @@ done
             .contains("live-stdio-reply"));
         assert_eq!(count_spawns(), 2);
 
-        // 4. Explicit reconnect bypasses standby cache and dials live.
+        // Removing a server must not stop a captured tool mid-use. Once
+        // its last user leaves, the retired catalog cannot pin the process.
+        let retired = Arc::downgrade(manager.clients()[0].lazy_stdio.as_ref().unwrap());
+        let retired_pid = std::fs::read_to_string(&spawns_file)
+            .unwrap()
+            .lines()
+            .nth(1)
+            .unwrap()
+            .parse::<i32>()
+            .unwrap();
+        assert!(manager.remove("lazy").await);
+        assert!(call_text(&echo, json!({ "msg": "captured" }))
+            .await
+            .contains("live-stdio-reply"));
+        drop(echo);
+        assert!(retired.upgrade().is_none());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // Signal zero only probes for existence, including unreaped children.
+            while unsafe { libc::kill(retired_pid, 0) } == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+        })
+        .await
+        .expect("retired stdio child was not reaped");
+
+        // Explicit reconnect bypasses standby cache and dials live.
+        assert_eq!(manager.upsert(config).await, McpConnectionState::Ready);
+        assert_eq!(count_spawns(), 2);
         assert_eq!(manager.reconnect("lazy").await, McpConnectionState::Ready);
         assert_eq!(count_spawns(), 3);
         manager.shutdown().await;
