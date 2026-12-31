@@ -9,14 +9,19 @@ use klaus_agent_core::runtime_values::{runtime_codec, RuntimeJson};
 use klaus_agent_core::schemas::config::SandboxFeatureConfig;
 use klaus_agent_core::store::session_store::{RolloutMigrationMode, RolloutMigrationRequest};
 use klaus_agent_protocol::server::RolloutMaintenance;
-use tokio::sync::oneshot;
+use std::time::Duration;
+use tokio::sync::{oneshot, Notify};
 use tokio::task::JoinHandle;
 
 use super::wire;
 
+const INDEX_MAINTENANCE_INITIAL_DELAY: Duration = Duration::from_secs(60);
+const INDEX_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(30 * 60);
+
 pub(super) struct Tasks {
     hooks: Option<Arc<RolloutMaintenance>>,
     cancelled: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
     jobs: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -32,6 +37,7 @@ impl Tasks {
         Arc::new(Self {
             hooks,
             cancelled: Arc::new(AtomicBool::new(false)),
+            cancel_notify: Arc::new(Notify::new()),
             jobs: Mutex::new(Vec::new()),
         })
     }
@@ -89,6 +95,40 @@ impl Tasks {
             }
         })
         .unwrap_or_else(|error| log_error("startup", &error));
+
+        if let Some(index_maintenance) = hooks.index_maintenance.clone() {
+            let tasks = self.clone();
+            let hooks = hooks.clone();
+            self.spawn(async move {
+                let mut delay = INDEX_MAINTENANCE_INITIAL_DELAY;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = tasks.cancel_notify.notified() => return,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    if tasks.cancelled.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let _lease = hooks.operation_gate.clone().lock_owned().await;
+                    if tasks.cancelled.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    match std::panic::AssertUnwindSafe(index_maintenance(tasks.cancelled.clone()))
+                        .catch_unwind()
+                        .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => log_error("index_maintenance", &error.to_string()),
+                        Err(_) => {
+                            log_error("index_maintenance", "index maintenance worker panicked")
+                        }
+                    }
+                    delay = INDEX_MAINTENANCE_INTERVAL;
+                }
+            })
+            .unwrap_or_else(|error| log_error("index_maintenance", &error));
+        }
     }
 
     /// A kick is only admission. Repeated kicks share one pending/running pass.
@@ -187,6 +227,7 @@ impl Tasks {
         {
             let _admission = self.jobs.lock().unwrap();
             self.cancelled.store(true, Ordering::SeqCst);
+            self.cancel_notify.notify_waiters();
         }
         loop {
             let jobs = std::mem::take(&mut *self.jobs.lock().unwrap());

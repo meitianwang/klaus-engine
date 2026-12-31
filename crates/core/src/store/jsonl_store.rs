@@ -1390,6 +1390,33 @@ impl SessionStore for JsonlSessionStore {
         cancellation.disarm();
         result.map_err(io::Error::other)?
     }
+    async fn maintain_thread_index(
+        &self,
+        mut policy: crate::store::thread_index::maintenance::IndexMaintenancePolicy,
+        cancelled: Arc<AtomicBool>,
+    ) -> io::Result<crate::store::thread_index::maintenance::IndexMaintenanceReport> {
+        let db_path = PathBuf::from(&self.dir).join("threads-index.sqlite3");
+        if policy.cold_eviction.metadata_db_path.is_none() {
+            policy.cold_eviction.metadata_db_path =
+                Some(PathBuf::from(&self.dir).join("thread-metadata.sqlite3"));
+        }
+        {
+            let active = self.lifecycle_ops.lock().expect("lifecycle operations");
+            policy
+                .cold_eviction
+                .protected_threads
+                .extend(active.iter().cloned());
+        }
+        let mut cancellation = compression::MaintenanceCancellation::new(cancelled.clone());
+        let result = tokio::task::spawn_blocking(move || {
+            crate::store::thread_index::maintenance::run_index_maintenance(
+                &db_path, &policy, &cancelled, None,
+            )
+        })
+        .await;
+        cancellation.disarm();
+        result.map_err(io::Error::other)?
+    }
     async fn migrate_rollouts(
         &self,
         request: crate::store::session_store::RolloutMigrationRequest,

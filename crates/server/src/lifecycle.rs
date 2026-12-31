@@ -365,6 +365,7 @@ pub fn rollout_maintenance(
     store: Arc<dyn SessionStore>,
 ) -> Arc<klaus_agent_protocol::server::RolloutMaintenance> {
     let compression_store = store.clone();
+    let index_store = store.clone();
     Arc::new(klaus_agent_protocol::server::RolloutMaintenance {
         compress: Some(Arc::new(move |cancelled| {
             let store = compression_store.clone();
@@ -384,6 +385,15 @@ pub fn rollout_maintenance(
                 Ok::<_, BoxError>(
                     klaus_agent_core::runtime_values::runtime_codec::encode_value(&report)?,
                 )
+            })
+        })),
+        index_maintenance: Some(Arc::new(move |cancelled| {
+            let store = index_store.clone();
+            Box::pin(async move {
+                let policy =
+                    klaus_agent_core::store::thread_index::maintenance::IndexMaintenancePolicy::default();
+                let _report = store.maintain_thread_index(policy, cancelled).await?;
+                Ok::<_, BoxError>(())
             })
         })),
         ..Default::default()

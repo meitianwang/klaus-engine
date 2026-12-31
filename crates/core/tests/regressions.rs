@@ -137,6 +137,9 @@ mod r20261112_antigravity_catalog_refresh_notification;
 #[path = "regressions/r20261112_antigravity_account_refusal.rs"]
 mod r20261112_antigravity_account_refusal;
 
+#[path = "regressions/r20261231_storage_slimming_phase2.rs"]
+mod r20261231_storage_slimming_phase2;
+
 #[path = "regressions/r20261112_full_access_mcp_confirmation.rs"]
 mod r20261112_full_access_mcp_confirmation;
 

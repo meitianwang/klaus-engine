@@ -790,6 +790,16 @@ pub trait SessionStore: Send + Sync {
         ))
     }
 
+    /// Run bounded thread-index storage maintenance (shadow incremental-vacuum
+    /// migration, cold-session LRU eviction, and idle incremental reclamation).
+    async fn maintain_thread_index(
+        &self,
+        _policy: crate::store::thread_index::maintenance::IndexMaintenancePolicy,
+        _cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::io::Result<crate::store::thread_index::maintenance::IndexMaintenanceReport> {
+        Ok(Default::default())
+    }
+
     /// Engine-owned durable output directory for this thread. Backends without a
     /// filesystem sidecar seam return `None`; recovered records then report
     /// `outputAvailable: false` rather than claiming bytes survived.

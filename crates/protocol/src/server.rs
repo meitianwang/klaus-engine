@@ -788,11 +788,18 @@ pub type MigrateRollouts = Arc<
         + Sync,
 >;
 
+pub type MaintainThreadIndex = Arc<
+    dyn Fn(Arc<AtomicBool>) -> Pin<Box<dyn Future<Output = Result<(), BoxError>> + Send>>
+        + Send
+        + Sync,
+>;
+
 /// Shared by every facade connection belonging to one endpoint.
 #[derive(Default)]
 pub struct RolloutMaintenance {
     pub compress: Option<CompressRollouts>,
     pub migrate: Option<MigrateRollouts>,
+    pub index_maintenance: Option<MaintainThreadIndex>,
     pub operation_gate: Arc<tokio::sync::Mutex<()>>,
     pub startup_claimed: AtomicBool,
     pub compression_pending: AtomicBool,

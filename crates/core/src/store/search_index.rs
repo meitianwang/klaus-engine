@@ -94,7 +94,11 @@ CREATE TRIGGER IF NOT EXISTS search_docs_au AFTER UPDATE ON search_docs BEGIN
     INSERT INTO search_docs_fts(search_docs_fts, rowid, content) VALUES('delete', old.doc_id, old.content);
     INSERT INTO search_docs_fts(rowid, content) VALUES (new.doc_id, new.content);
 END;
+
+INSERT INTO search_docs_fts(search_docs_fts, rank) VALUES('automerge', 8);
 "#;
+
+pub const SEARCH_FTS5_AUTOMERGE: i64 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileIdentity {
@@ -383,8 +387,45 @@ impl SearchIndexDb {
         if core_tables != 3 {
             return Err(corrupt_error("search index missing required tables"));
         }
+        Self::ensure_fts5_automerge(&conn, db_path, holds_lock)?;
         crate::fs::private_permissions::tighten_sqlite_files(db_path, created)?;
         Ok(conn)
+    }
+
+    /// Raise FTS5 `automerge` threshold from the SQLite default (4) to 8 to
+    /// reduce write amplification on incremental indexing without altering
+    /// `user_version` or table schemas.
+    fn ensure_fts5_automerge(
+        conn: &Connection,
+        db_path: &Path,
+        holds_lock: bool,
+    ) -> io::Result<()> {
+        let current: Option<i64> = conn
+            .query_row(
+                "SELECT CAST(v AS INTEGER) FROM search_docs_fts_config WHERE k='automerge'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        if current == Some(SEARCH_FTS5_AUTOMERGE) {
+            return Ok(());
+        }
+        let _lease = if holds_lock {
+            None
+        } else {
+            let lock = Self::open_lock_file(db_path)?;
+            match fs2::FileExt::try_lock_exclusive(&lock) {
+                Ok(()) => Some(ExclusiveLease(lock)),
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(err) => return Err(err),
+            }
+        };
+        let _ = conn.execute(
+            "INSERT INTO search_docs_fts(search_docs_fts, rank) VALUES('automerge', ?1)",
+            params![SEARCH_FTS5_AUTOMERGE],
+        );
+        Ok(())
     }
 
     pub(crate) fn quarantine_corrupt_files(db_path: &Path) -> io::Result<()> {

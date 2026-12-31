@@ -151,6 +151,57 @@ impl ThreadMetadataDb {
         transaction.commit().map_err(sql_error)
     }
 
+    /// Read-only scan of `(thread_id, host_metadata)` entries for background
+    /// maintenance (e.g. protecting pinned threads from cold-session eviction)
+    /// without mutating or creating the database.
+    pub fn list_host_metadata_readonly(path: &Path) -> io::Result<Vec<(String, RuntimeJson)>> {
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let connection = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(sql_error)?;
+        let _ = connection.busy_timeout(Duration::from_millis(500));
+        let mut stmt = match connection.prepare(
+            "SELECT id, host_metadata FROM thread_metadata_v1 WHERE host_metadata IS NOT NULL",
+        ) {
+            Ok(stmt) => stmt,
+            Err(_) => return Ok(Vec::new()),
+        };
+        let mut rows = stmt.query([]).map_err(sql_error)?;
+        let mut entries = Vec::new();
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            let Ok(id_bytes) = row.get::<_, Vec<u8>>(0) else {
+                continue;
+            };
+            let Ok(host_bytes) = row.get::<_, Vec<u8>>(1) else {
+                continue;
+            };
+            let Ok(id_json) = CanonicalRuntimeJsonUtf8::decode(&id_bytes) else {
+                continue;
+            };
+            let Ok(id_str) = runtime_codec::decode_value::<RuntimeString>(&id_json) else {
+                continue;
+            };
+            let Ok(id) = id_str.try_to_utf8() else {
+                continue;
+            };
+            let Ok(host_json) = CanonicalRuntimeJsonUtf8::decode(&host_bytes) else {
+                continue;
+            };
+            let Ok(packed) = runtime_codec::decode_value::<RuntimeJson>(&host_json) else {
+                continue;
+            };
+            let Ok(unpacked) = unpack_host(&packed) else {
+                continue;
+            };
+            entries.push((id, unpacked));
+        }
+        Ok(entries)
+    }
+
     /// Remove the authority row before an identifier is reused. Missing rows
     /// are harmless; rollout deletion and lifecycle coordination are caller-owned.
     pub fn delete(&self, id: &RuntimeString) -> io::Result<()> {

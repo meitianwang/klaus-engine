@@ -1,6 +1,7 @@
 //! Durable, keyed transcript projection. Rollout byte positions are recovery
 //! checkpoints; page readers consume committed turn and item payloads.
 mod load;
+pub mod maintenance;
 mod pipeline;
 mod presentation;
 mod projection;
@@ -159,6 +160,32 @@ pub(super) fn close_pooled_under(dir: &Path) -> io::Result<()> {
     INDEX_POOL.close_under(dir)
 }
 
+pub(crate) fn evict_all_pooled() -> io::Result<super::sqlite::EvictAllReport> {
+    INDEX_POOL.evict_all()
+}
+
+pub(super) fn evict_and_quiesce_pooled(
+    path: &Path,
+    timeout: std::time::Duration,
+) -> io::Result<(
+    super::sqlite::PoolQuiesceGuard<TurnIndexDb>,
+    super::sqlite::EvictAllReport,
+)> {
+    INDEX_POOL.evict_all_and_quiesce(path, timeout)
+}
+
+pub(crate) fn pooled_active_count(path: &Path) -> io::Result<usize> {
+    INDEX_POOL.active_count(path)
+}
+
+pub(crate) fn pooled_idle_count(path: &Path) -> io::Result<usize> {
+    INDEX_POOL.idle_count_for_path(path)
+}
+
+pub(crate) fn pooled_last_activity_ms(path: &Path) -> io::Result<Option<i64>> {
+    INDEX_POOL.last_activity_ms(path)
+}
+
 #[cfg(test)]
 pub(super) fn idle_pooled_under(dir: &Path) -> io::Result<usize> {
     INDEX_POOL.idle_count_under(dir)
@@ -208,15 +235,27 @@ impl TurnIndexDb {
         db_path: &Path,
         holds_exclusive_lock: bool,
     ) -> io::Result<(Connection, Option<IndexFileIdentity>)> {
+        maintenance::recover_interrupted_shadow_if_needed(db_path, holds_exclusive_lock)?;
         if !super::sqlite::has_valid_header(db_path)? {
             return Err(corrupt_index_error(
                 "invalid sqlite database header in thread index",
             ));
         }
+        let is_empty_new = match std::fs::metadata(db_path) {
+            Ok(meta) => meta.len() == 0,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => true,
+            Err(err) => return Err(err),
+        };
         let created = crate::fs::private_permissions::prepare_private_sqlite_file(db_path)?;
         let conn = Connection::open(db_path).map_err(sql_error)?;
         conn.busy_timeout(std::time::Duration::from_millis(3000))
             .map_err(sql_error)?;
+        if is_empty_new {
+            // Enable incremental auto-vacuum before WAL setup initializes page 1
+            // so newly created indexes can reclaim freelist pages without VACUUM.
+            conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")
+                .map_err(sql_error)?;
+        }
         crate::store::sqlite::configure_journal(&conn).map_err(sql_error)?;
         let mut version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -590,6 +629,7 @@ impl TurnIndexDb {
         if !matches!(view, "full" | "summary" | "notLoaded") {
             return Err(invalid_input("unknown itemsView"));
         }
+        maintenance::record_thread_access(&self.path, thread);
         self.with_corruption_recovery(|db| {
             db.import_if_missing(thread, path, len, stamp)?;
             db.backfill_presentations(thread)?;
@@ -651,6 +691,7 @@ impl TurnIndexDb {
         if !matches!(view, "full" | "summary" | "notLoaded") {
             return Err(invalid_input("unknown itemsView"));
         }
+        maintenance::record_thread_access(&self.path, thread);
         self.with_corruption_recovery(|db| {
             db.import_if_missing(thread, path, len, stamp)?;
             db.backfill_presentations(thread)?;
@@ -710,6 +751,7 @@ impl TurnIndexDb {
         turn: &str,
         window: MessageWindow<'_>,
     ) -> io::Result<Option<ThreadPageSnapshot>> {
+        maintenance::record_thread_access(&self.path, thread);
         self.with_corruption_recovery(|db| {
             db.import_if_missing(thread, path, len, stamp)?;
             db.backfill_presentations(thread)?;
@@ -731,6 +773,7 @@ impl TurnIndexDb {
         if before_item_id.trim().is_empty() {
             return Err(invalid_input("beforeItemId must be nonempty"));
         }
+        maintenance::record_thread_access(&self.path, thread);
         self.with_corruption_recovery(|db| {
             db.import_if_missing(thread, path, len, stamp)?;
             db.backfill_presentations(thread)?;
@@ -854,6 +897,7 @@ impl TurnIndexDb {
         len: u64,
         stamp: i64,
     ) -> io::Result<crate::engine::session::SessionFileChanges> {
+        maintenance::record_thread_access(&self.path, thread);
         self.with_corruption_recovery(|db| {
             db.import_if_missing(thread, path, len, stamp)?;
             db.read_snapshot(|db| {
@@ -923,8 +967,14 @@ impl TurnIndexDb {
         }
     }
     pub(crate) fn invalidate_all(&mut self) -> io::Result<()> {
+        maintenance::clear_recent_access_for_db(&self.path);
         self.with_corruption_recovery(|db| {
-            db.conn.execute_batch("BEGIN IMMEDIATE; DELETE FROM history_user_presentations; DELETE FROM history_presentation_backfill; DELETE FROM history_item_chunks; DELETE FROM history_turn_projection; DELETE FROM history_projection_state; DELETE FROM history_rollout_ordinals; DELETE FROM history_control_projection; DELETE FROM history_message_turns; DELETE FROM history_goal_projection; DELETE FROM history_items; DELETE FROM history_legacy_imports; DELETE FROM page_records_v2; DELETE FROM page_turns_v2; DELETE FROM page_threads_v2; DELETE FROM page_epochs_v1; COMMIT;").map_err(sql_error)
+            let before_changes = db.conn.total_changes();
+            db.conn.execute_batch("BEGIN IMMEDIATE; DELETE FROM history_user_presentations; DELETE FROM history_presentation_backfill; DELETE FROM history_item_chunks; DELETE FROM history_turn_projection; DELETE FROM history_projection_state; DELETE FROM history_rollout_ordinals; DELETE FROM history_control_projection; DELETE FROM history_message_turns; DELETE FROM history_goal_projection; DELETE FROM history_items; DELETE FROM history_legacy_imports; DELETE FROM page_records_v2; DELETE FROM page_turns_v2; DELETE FROM page_threads_v2; DELETE FROM page_epochs_v1; COMMIT;").map_err(sql_error)?;
+            if db.conn.total_changes() > before_changes {
+                let _ = maintenance::mark_vacuum_needed_conn(&db.conn);
+            }
+            Ok(())
         })
     }
     fn epoch(&self, thread: &str) -> io::Result<Option<String>> {
@@ -1320,6 +1370,7 @@ impl TurnIndexDb {
         stamp: i64,
         source: &std::fs::File,
     ) -> io::Result<()> {
+        maintenance::record_thread_access(&self.path, thread);
         let stored: Option<(String, i64, i64, bool,i64,i64)> = self
             .conn
             .query_row(

@@ -8,7 +8,7 @@ use crate::runtime_values::{
 use std::collections::BTreeSet;
 use std::io::Write;
 
-const CHUNK_BYTES: usize = 64 * 1024;
+pub(super) const CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
 pub(super) struct RefreshStats {
@@ -565,6 +565,7 @@ impl TurnIndexDb {
             .execute_batch("BEGIN IMMEDIATE")
             .map_err(sql_error)?;
         let result = (|| {
+            let before_changes = self.conn.total_changes();
             self.clear_projection(thread)?;
             self.conn
                 .execute(
@@ -584,6 +585,9 @@ impl TurnIndexDb {
                         params![thread],
                     )
                     .map_err(sql_error)?;
+            }
+            if self.conn.total_changes() > before_changes {
+                super::maintenance::mark_vacuum_needed_conn(&self.conn)?;
             }
             Ok(())
         })();
