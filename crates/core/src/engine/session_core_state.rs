@@ -1986,6 +1986,10 @@ impl Session {
         // Provider transport prewarm: complete the endpoint handshake in the
         // background so the first model request reuses a warm connection.
         session.schedule_transport_prewarm();
+        // Overlap ICU loading with microphone setup and the first utterance.
+        if session.session_role() == Some(crate::schemas::rollout::SessionRole::Companion) {
+            crate::tools::locale_sort::prewarm();
+        }
         Ok(session)
     }
 

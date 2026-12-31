@@ -155,6 +155,16 @@ fn start_worker() -> Result<mpsc::Sender<LocaleSortRequest>, String> {
     Ok(request_tx)
 }
 
+/// Start the same process-wide collator used by the first tool-pool sort.
+/// Synchronous callers outside Tokio still initialize it on demand.
+pub(crate) fn prewarm() {
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn_blocking(|| {
+            let _ = worker();
+        });
+    }
+}
+
 fn worker() -> Result<&'static mpsc::Sender<LocaleSortRequest>, String> {
     static WORKER: OnceLock<Result<mpsc::Sender<LocaleSortRequest>, String>> = OnceLock::new();
     match WORKER.get_or_init(start_worker) {
