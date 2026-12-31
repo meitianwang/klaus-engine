@@ -62,6 +62,8 @@ pub(super) struct ApprovalReviewRuntime {
     pub(super) events: Mutex<Vec<ApprovalReviewEvent>>,
     pub(super) breaker: Mutex<review::DenialCircuitBreaker>,
     manual_revision: AtomicU64,
+    last_persisted_checkpoint_hash: Mutex<Option<[u8; 32]>>,
+    last_persisted_repair_hash: Mutex<Option<[u8; 32]>>,
     assistant_orders: Mutex<std::collections::HashMap<RuntimeString, u64>>,
     completed_evidence: Mutex<Vec<CompletedReviewEvidence>>,
     skills: Mutex<
@@ -198,6 +200,8 @@ impl ApprovalReviewRuntime {
             events: Mutex::new(initial_reviews.unwrap_or_default()),
             breaker: Mutex::new(Default::default()),
             manual_revision: AtomicU64::new(0),
+            last_persisted_checkpoint_hash: Mutex::new(None),
+            last_persisted_repair_hash: Mutex::new(None),
         })
     }
 }
@@ -466,7 +470,7 @@ impl Session {
                     return;
                 }
             };
-            if let Some(payload) = self.review_parent_checkpoint_payload() {
+            if let Some(payload) = self.review_parent_checkpoint_payload_if_changed(true) {
                 let event = crate::engine::approval_capture::APPROVAL_PARENT_HISTORY_EVENT.into();
                 prepared.commit(crate::schemas::rollout::RolloutItem::Event(
                     crate::schemas::rollout::EventItem {
@@ -477,6 +481,104 @@ impl Session {
                 ));
             }
         }
+    }
+
+    pub(crate) fn clear_persisted_checkpoint_hash(&self) {
+        *self
+            .approval_review
+            .last_persisted_checkpoint_hash
+            .lock_recover() = None;
+        *self
+            .approval_review
+            .last_persisted_repair_hash
+            .lock_recover() = None;
+    }
+
+    fn should_persist_approval_parent_history(&self) -> bool {
+        if self.runtime_policy_state().approvals_reviewer
+            == Some(crate::types::permission::ApprovalsReviewer::Automatic)
+        {
+            return true;
+        }
+        if self.approval_review.manual_revision.load(Ordering::Relaxed) > 0 {
+            return true;
+        }
+        if !self.approval_review.events.lock_recover().is_empty()
+            || !self
+                .approval_review
+                .completed_evidence
+                .lock_recover()
+                .is_empty()
+        {
+            return true;
+        }
+        self.approval_review
+            .history
+            .lock_recover()
+            .has_manual_or_inherited_evidence()
+    }
+
+    /// Encode the review parent checkpoint only when review evidence is active
+    /// (or explicitly forced for inherited child/fork startup) and the
+    /// serialized payload hash changed since the last persisted checkpoint.
+    pub(crate) fn review_parent_checkpoint_payload_if_changed(
+        &self,
+        force: bool,
+    ) -> Option<RuntimeJson> {
+        if !force && !self.should_persist_approval_parent_history() {
+            return None;
+        }
+        let payload = self.review_parent_checkpoint_payload()?;
+        let hash = sha256_runtime_json(&payload);
+        let mut last_hash = self
+            .approval_review
+            .last_persisted_checkpoint_hash
+            .lock_recover();
+        if *last_hash == Some(hash) {
+            return None;
+        }
+        *last_hash = Some(hash);
+        Some(payload)
+    }
+
+    /// Deduplicate consecutive identical non-retiring history repair snapshots.
+    pub(crate) fn should_skip_duplicate_repair(
+        &self,
+        source_message_ids: &[RuntimeString],
+        replacement_history: &[Message],
+    ) -> bool {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        for id in source_message_ids {
+            hasher.update(id.to_node_utf8());
+            hasher.update([0u8]);
+        }
+        hasher.update([1u8]);
+        for message in replacement_history {
+            if let Ok(encoded) = runtime_codec::encode_value(message) {
+                hasher.update(
+                    crate::runtime_values::runtime_json::stringify(&encoded).to_node_utf8(),
+                );
+                hasher.update([0u8]);
+            }
+        }
+        let hash: [u8; 32] = hasher.finalize().into();
+        let mut slot = self
+            .approval_review
+            .last_persisted_repair_hash
+            .lock_recover();
+        if *slot == Some(hash) {
+            return true;
+        }
+        *slot = Some(hash);
+        false
+    }
+
+    pub(crate) fn clear_last_repair_hash(&self) {
+        *self
+            .approval_review
+            .last_persisted_repair_hash
+            .lock_recover() = None;
     }
 
     pub(crate) fn review_parent_checkpoint_payload(&self) -> Option<RuntimeJson> {
@@ -503,19 +605,9 @@ impl Session {
                     return;
                 }
             };
-            record.approval_parent_history = match self
-                .approval_review
-                .history
-                .lock_recover()
-                .checkpoint()
-                .to_runtime_value()
-            {
-                Ok(payload) => Some(payload),
-                Err(error) => {
-                    tracing::warn!(error = %error.to_node_utf8_string(), "Review compaction checkpoint could not be encoded");
-                    None
-                }
-            };
+            self.clear_last_repair_hash();
+            record.approval_parent_history =
+                self.review_parent_checkpoint_payload_if_changed(false);
             prepared.commit(crate::schemas::rollout::RolloutItem::Compacted(
                 crate::schemas::rollout::CompactedItem {
                     summary: record.summary,
@@ -1863,4 +1955,11 @@ impl NodeText for RuntimeString {
     fn to_node_utf8_string(&self) -> String {
         String::from_utf8(self.to_node_utf8()).expect("Node projection is UTF-8")
     }
+}
+
+fn sha256_runtime_json(value: &RuntimeJson) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(crate::runtime_values::runtime_json::stringify(value).to_node_utf8());
+    hasher.finalize().into()
 }

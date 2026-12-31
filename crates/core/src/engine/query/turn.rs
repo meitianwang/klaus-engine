@@ -675,6 +675,7 @@ async fn run_turn(
         return;
     };
     let mut messages: Vec<Message> = shared.params.messages.clone();
+    let mut pending_repair_source_ids: Option<Vec<RuntimeString>> = None;
     if messages.iter().any(is_workspace_instruction_projection) {
         let source_message_ids = messages
             .iter()
@@ -685,19 +686,29 @@ async fn run_turn(
         // Old responses measured the duplicated prefix; those anchors no longer
         // describe this request. Keep the repaired snapshot durable on resume.
         invalidate_context_usage(&mut messages);
-        persist_history_repair(&shared.params, &messages, source_message_ids).await;
+        pending_repair_source_ids = Some(source_message_ids);
     }
     if let Some(state) = &shared.params.context_hint_state {
         let model = shared.turn_context.lock_recover().model.clone();
-        if state.bind_model(&model) && !messages.is_empty() {
-            let source_ids = messages
-                .iter()
-                .map(super::query_message_uuid)
-                .cloned()
-                .collect();
-            invalidate_context_usage(&mut messages);
-            persist_history_repair(&shared.params, &messages, source_ids).await;
+        if state.bind_model(&model)
+            && !messages.is_empty()
+            && crate::context::tokens::invalidate_context_usage_changed(&mut messages)
+            && pending_repair_source_ids.is_none()
+        {
+            pending_repair_source_ids = Some(
+                messages
+                    .iter()
+                    .map(super::query_message_uuid)
+                    .cloned()
+                    .collect(),
+            );
         }
+    }
+    if let Some(source_ids) = pending_repair_source_ids {
+        persist_history_repair(&shared.params, &messages, source_ids).await;
+    }
+    if let Some(state) = &shared.params.context_hint_state {
+        let model = shared.turn_context.lock_recover().model.clone();
         // Always consume the one-shot cold-cache arm so a mid-session config
         // flip cannot fire a stale reclaim on a warm turn.
         let cold_armed = state.take_cold_reclaim_arm();
@@ -1157,13 +1168,14 @@ async fn run_turn(
             }
         };
         if let Some(state) = &shared.params.context_hint_state {
-            if state.bind_model(&turn_override.model) {
+            if state.bind_model(&turn_override.model)
+                && crate::context::tokens::invalidate_context_usage_changed(&mut messages)
+            {
                 let source_ids = messages
                     .iter()
                     .map(super::query_message_uuid)
                     .cloned()
                     .collect();
-                invalidate_context_usage(&mut messages);
                 persist_history_repair(&shared.params, &messages, source_ids).await;
             }
         }

@@ -11434,6 +11434,7 @@ mod tests {
                     mime_type: "application/pdf".into(),
                     base64: "QQ==".into(),
                     filename: Some("d.pdf".into()),
+                    source_path: None,
                 })]),
             }),
             Message::CompactBoundary(CompactBoundaryMessage {
@@ -11800,6 +11801,7 @@ mod tests {
                     mime_type: "application/pdf".into(),
                     base64: "JVBERi0xLjcK".into(),
                     filename: Some("report.pdf".into()),
+                    source_path: None,
                 }),
                 text_block("after"),
             ],
@@ -13948,6 +13950,7 @@ mod tests {
                 base64: "UklGRg==".into(),
                 mime_type: "audio/x-m4a".into(),
                 filename: Some("clip.m4a".into()),
+                source_path: None,
             }),
         ];
         assert_eq!(
@@ -13973,6 +13976,7 @@ mod tests {
                 base64: "UklGRg==".into(),
                 mime_type: "audio/wav".into(),
                 filename: Some("voice.wav".into()),
+                source_path: None,
             })],
             is_meta: None,
         })];

@@ -935,16 +935,72 @@ pub(crate) fn extract_item_segments(
     segments
 }
 
+/// Incremental state machine for extracting post-rollback searchable segments
+/// from rollout lines in a single streaming pass.
+pub(crate) struct RolloutSegmentAccumulator {
+    tracker: RolloutTurnBoundaryTracker,
+    retained: Vec<Vec<ExtractedSegment>>,
+    current_turn_id: Option<String>,
+    current_turn_started_at: Option<i64>,
+}
+
+impl RolloutSegmentAccumulator {
+    pub(crate) fn new() -> Self {
+        Self {
+            tracker: RolloutTurnBoundaryTracker::new(),
+            retained: Vec::new(),
+            current_turn_id: None,
+            current_turn_started_at: None,
+        }
+    }
+
+    pub(crate) fn push_item(&mut self, item: &RolloutItem, allowed_roles: &HashSet<&str>) {
+        if let Some(cut) = self.tracker.observe(item, self.retained.len()) {
+            self.retained.truncate(cut);
+            self.current_turn_id = self
+                .retained
+                .iter()
+                .rev()
+                .flatten()
+                .find_map(|seg| seg.turn_id.clone());
+            self.current_turn_started_at = self
+                .retained
+                .iter()
+                .rev()
+                .flatten()
+                .find_map(|seg| seg.matched_at);
+            return;
+        }
+        if let RolloutItem::TurnContext { ctx } = item {
+            self.current_turn_id = ctx
+                .turn_id
+                .as_ref()
+                .and_then(|v| v.try_to_utf8().ok())
+                .filter(|v| !v.is_empty());
+            self.current_turn_started_at = ctx.started_at_ms;
+            self.retained.push(Vec::new());
+            return;
+        }
+        let segs = extract_item_segments(
+            item,
+            self.current_turn_id.as_deref(),
+            self.current_turn_started_at,
+            allowed_roles,
+        );
+        self.retained.push(segs);
+    }
+
+    pub(crate) fn finish(self) -> Vec<ExtractedSegment> {
+        self.retained.into_iter().flatten().collect()
+    }
+}
+
 /// Parse a rollout string into retained (post-rollback) searchable segments.
 pub(crate) fn extract_rollout_segments_from_str(
     content: &str,
     allowed_roles: &HashSet<&str>,
 ) -> Vec<ExtractedSegment> {
-    let mut tracker = RolloutTurnBoundaryTracker::new();
-    let mut retained: Vec<Vec<ExtractedSegment>> = Vec::new();
-    let mut current_turn_id: Option<String> = None;
-    let mut current_turn_started_at: Option<i64> = None;
-
+    let mut acc = RolloutSegmentAccumulator::new();
     for line in content.split('\n') {
         if line.is_empty() || line.len() > MAX_SEARCH_LINE_BYTES {
             continue;
@@ -952,40 +1008,9 @@ pub(crate) fn extract_rollout_segments_from_str(
         let Some(item) = parse_rollout_line(line) else {
             continue;
         };
-        if let Some(cut) = tracker.observe(&item, retained.len()) {
-            retained.truncate(cut);
-            current_turn_id = retained
-                .iter()
-                .rev()
-                .flatten()
-                .find_map(|seg| seg.turn_id.clone());
-            current_turn_started_at = retained
-                .iter()
-                .rev()
-                .flatten()
-                .find_map(|seg| seg.matched_at);
-            continue;
-        }
-        if let RolloutItem::TurnContext { ctx } = &item {
-            current_turn_id = ctx
-                .turn_id
-                .as_ref()
-                .and_then(|v| v.try_to_utf8().ok())
-                .filter(|v| !v.is_empty());
-            current_turn_started_at = ctx.started_at_ms;
-            retained.push(Vec::new());
-            continue;
-        }
-        let segs = extract_item_segments(
-            &item,
-            current_turn_id.as_deref(),
-            current_turn_started_at,
-            allowed_roles,
-        );
-        retained.push(segs);
+        acc.push_item(&item, allowed_roles);
     }
-
-    retained.into_iter().flatten().collect()
+    acc.finish()
 }
 
 /// Whether a raw-content prefilter is sound for this query: JSONL string

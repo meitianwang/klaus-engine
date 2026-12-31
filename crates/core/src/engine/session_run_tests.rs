@@ -5813,6 +5813,7 @@ async fn direct_pdf_input_becomes_native_document() {
                 mime_type: "application/pdf".into(),
                 base64: "JVBERi0xLjcK".into(),
                 filename: Some("é.pdf".into()),
+                source_path: None
             }),
         ]
     );
@@ -6246,6 +6247,7 @@ async fn direct_pdf_steer_uses_active_model_and_never_queues_rejected_input() {
                 mime_type: "application/pdf".into(),
                 base64: "JVBERi0xLjcK".into(),
                 filename: Some("steer.pdf".into()),
+                source_path: None
             }
         )])
     );
@@ -6722,6 +6724,7 @@ async fn direct_pdf_steer_reaches_the_next_model_request_as_native_media() {
             mime_type: "application/pdf".into(),
             base64: "JVBERi0xLjcK".into(),
             filename: Some("steer.pdf".into()),
+            source_path: None
         })])
     );
 }

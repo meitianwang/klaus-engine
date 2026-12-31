@@ -263,6 +263,7 @@ async fn read_images(wire: Wire, mixed_output: bool) -> (Value, Vec<String>) {
                             mime_type: "application/pdf".into(),
                             base64: "JVBERi0xLjQKJSVFT0Y=".into(),
                             filename: Some("fixture.pdf".into()),
+                            source_path: None,
                         }),
                     ]);
                 }

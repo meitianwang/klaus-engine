@@ -228,7 +228,11 @@ fn prepare(
                     && message.is_meta != Some(true)
                     && message.question_answer.is_none()
             });
-            field(source, offset, len, &["message"], cancelled)?
+            let extracted = field(source, offset, len, &["message"], cancelled)?;
+            maybe_bound_large_message_file(
+                extracted,
+                header.message.as_ref().and_then(|m| m.kind.as_deref()),
+            )?
         } else {
             match load::record_raw(source, offset, len) {
                 Ok(bytes) => {
@@ -282,7 +286,9 @@ fn prepare(
                         }
                         _ => {}
                     }
-                    let json = runtime_codec::encode_value(message).map_err(io::Error::other)?;
+                    let mut json =
+                        runtime_codec::encode_value(message).map_err(io::Error::other)?;
+                    crate::store::thread_history::bound_message_for_index_storage(&mut json);
                     temp_bytes(
                         runtime_json::stringify(&json)
                             .try_to_utf8()
@@ -296,7 +302,11 @@ fn prepare(
                             && message.is_meta != Some(true)
                             && message.question_answer.is_none()
                     });
-                    field(source, offset, len, &["message"], cancelled)?
+                    let extracted = field(source, offset, len, &["message"], cancelled)?;
+                    maybe_bound_large_message_file(
+                        extracted,
+                        header.message.as_ref().and_then(|m| m.kind.as_deref()),
+                    )?
                 }
                 Err(error) => return Err(error),
             }
@@ -336,13 +346,8 @@ fn prepare(
             }
         }
     } else if header.event.as_deref() == Some("tool_result_output") {
-        step.payload = Some(field(
-            source,
-            offset,
-            len,
-            &["payload", "output"],
-            cancelled,
-        )?);
+        let extracted = field(source, offset, len, &["payload", "output"], cancelled)?;
+        step.payload = Some(bound_tool_output_file(extracted)?);
     } else if header.kind == "turn_context"
         || matches!(
             header.event.as_deref(),
@@ -497,4 +502,139 @@ pub(super) fn producer(
             let _ = sender.send(ProjectionMessage::Failed(error));
         }
     }
+}
+
+/// Cap on in-memory materialization while bounding oversized rollout records
+/// prior to SQLite chunking.
+const INDEX_BOUND_MATERIALIZATION_BYTES: u64 = 24 * 1024 * 1024;
+/// Tool outputs below this threshold cannot exceed display text or media pooling
+/// limits, so they skip redundant JSON round-tripping.
+const TOOL_OUTPUT_BOUND_FAST_SKIP_BYTES: u64 = 16 * 1024;
+
+fn payload_len(payload: &Payload) -> io::Result<u64> {
+    match payload {
+        Payload::Inline(cursor) => Ok(cursor.get_ref().len() as u64),
+        Payload::Staged(file) => Ok(file.metadata()?.len()),
+    }
+}
+
+fn payload_contains_needle(payload: &mut Payload, needle: &[u8]) -> io::Result<bool> {
+    if needle.is_empty() {
+        return Ok(true);
+    }
+    if let Payload::Inline(cursor) = payload {
+        return Ok(cursor.get_ref().windows(needle.len()).any(|w| w == needle));
+    }
+    payload.seek(SeekFrom::Start(0))?;
+    let mut buf = vec![0u8; 64 * 1024];
+    let overlap = needle.len().saturating_sub(1);
+    let mut carry: Vec<u8> = Vec::with_capacity(overlap);
+    loop {
+        let read = payload.read(&mut buf)?;
+        if read == 0 {
+            break;
+        }
+        let chunk = &buf[..read];
+        if carry.is_empty() {
+            if chunk.windows(needle.len()).any(|w| w == needle) {
+                payload.seek(SeekFrom::Start(0))?;
+                return Ok(true);
+            }
+        } else {
+            let mut combined = Vec::with_capacity(carry.len() + chunk.len());
+            combined.extend_from_slice(&carry);
+            combined.extend_from_slice(chunk);
+            if combined.windows(needle.len()).any(|w| w == needle) {
+                payload.seek(SeekFrom::Start(0))?;
+                return Ok(true);
+            }
+        }
+        carry.clear();
+        if overlap > 0 {
+            let tail_start = chunk.len().saturating_sub(overlap);
+            carry.extend_from_slice(&chunk[tail_start..]);
+        }
+    }
+    payload.seek(SeekFrom::Start(0))?;
+    Ok(false)
+}
+
+fn maybe_bound_large_message_file(
+    mut payload: Payload,
+    message_kind: Option<&str>,
+) -> io::Result<Payload> {
+    let len = payload_len(&payload)?;
+    if len > INDEX_BOUND_MATERIALIZATION_BYTES {
+        payload.seek(SeekFrom::Start(0))?;
+        return Ok(payload);
+    }
+    let needs_bound = matches!(message_kind, Some("assistant" | "tool_result"))
+        || payload_contains_needle(&mut payload, b"\"base64\"")?;
+    if !needs_bound {
+        payload.seek(SeekFrom::Start(0))?;
+        return Ok(payload);
+    }
+    payload.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::with_capacity(len as usize);
+    payload.read_to_end(&mut bytes)?;
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        payload.seek(SeekFrom::Start(0))?;
+        return Ok(payload);
+    };
+    let Ok(mut json) = runtime_json::parse(&text.into()) else {
+        payload.seek(SeekFrom::Start(0))?;
+        return Ok(payload);
+    };
+    crate::store::thread_history::bound_message_for_index_storage(&mut json);
+    let encoded = runtime_json::stringify(&json)
+        .try_to_utf8()
+        .map_err(io::Error::other)?;
+    temp_bytes(encoded.as_bytes())
+}
+
+fn bound_tool_output_file(mut payload: Payload) -> io::Result<Payload> {
+    let len = payload_len(&payload)?;
+    if len <= TOOL_OUTPUT_BOUND_FAST_SKIP_BYTES {
+        payload.seek(SeekFrom::Start(0))?;
+        return Ok(payload);
+    }
+    if len > INDEX_BOUND_MATERIALIZATION_BYTES {
+        payload.seek(SeekFrom::Start(0))?;
+        let mut head =
+            vec![0u8; crate::store::thread_history::MAX_DISPLAY_TOOL_INPUT_PREVIEW_BYTES];
+        let mut filled = 0usize;
+        while filled < head.len() {
+            let n = payload.read(&mut head[filled..])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        head.truncate(filled);
+        let preview = String::from_utf8_lossy(&head);
+        let placeholder = crate::store::thread_history::truncated_output_placeholder(
+            &preview,
+            len.min(usize::MAX as u64) as usize,
+        );
+        let encoded = runtime_json::stringify(&placeholder)
+            .try_to_utf8()
+            .map_err(io::Error::other)?;
+        return temp_bytes(encoded.as_bytes());
+    }
+    payload.seek(SeekFrom::Start(0))?;
+    let mut bytes = Vec::with_capacity(len as usize);
+    payload.read_to_end(&mut bytes)?;
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        payload.seek(SeekFrom::Start(0))?;
+        return Ok(payload);
+    };
+    let Ok(mut json) = runtime_json::parse(&text.into()) else {
+        payload.seek(SeekFrom::Start(0))?;
+        return Ok(payload);
+    };
+    crate::store::thread_history::bound_tool_output_for_display(&mut json);
+    let encoded = runtime_json::stringify(&json)
+        .try_to_utf8()
+        .map_err(io::Error::other)?;
+    temp_bytes(encoded.as_bytes())
 }

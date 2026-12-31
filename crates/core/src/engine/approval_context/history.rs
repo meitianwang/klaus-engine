@@ -18,7 +18,10 @@ use std::io::Write;
 use std::sync::Arc;
 
 use crate::engine::approval_context::model::ContentItem;
+use crate::engine::approval_context::model::FunctionCallOutputContentItem;
+use crate::engine::approval_context::model::ImageReference;
 use crate::engine::approval_context::model::ResponseItem;
+use crate::engine::approval_context::model::ToolOutputBody;
 
 use crate::engine::approval_context::history_types::ResponseItemEnvelope;
 use crate::engine::approval_context::history_types::RetainedInputSource;
@@ -29,6 +32,90 @@ const MAX_ITEMS_PER_KIND: usize = 128;
 // Encoded payloads (including omitted reasoning) plus the fixed ResponseItem size.
 // Each kind gets half the storage budget; tool traffic cannot evict user messages.
 const MAX_BYTES_PER_KIND: usize = 4 * 1024 * 1024;
+// Never store large inline base64 data URLs inside review history checkpoints.
+const MAX_INLINE_IMAGE_URL_BYTES: usize =
+    crate::store::thread_history::MIN_POOLED_INLINE_IMAGE_BASE64_BYTES;
+
+fn compact_inline_image(image: &mut ImageReference) {
+    if let ImageReference::Inline { image_url } = image {
+        if image_url.len() > MAX_INLINE_IMAGE_URL_BYTES {
+            let len = image_url.len();
+            *image = ImageReference::File {
+                file_id: format!("image:omitted-{len}b"),
+            };
+        }
+    }
+}
+
+fn has_oversized_inline_image_in_body(body: &ToolOutputBody) -> bool {
+    match body {
+        ToolOutputBody::Text(_) => false,
+        ToolOutputBody::Content(items) => items.iter().any(|item| {
+            matches!(
+                item,
+                FunctionCallOutputContentItem::InputImage {
+                    image: ImageReference::Inline { image_url },
+                    ..
+                } if image_url.len() > MAX_INLINE_IMAGE_URL_BYTES
+            )
+        }),
+        ToolOutputBody::Native { body, .. } => has_oversized_inline_image_in_body(body),
+    }
+}
+
+fn compact_oversized_inline_images_in_body(body: &mut ToolOutputBody) {
+    match body {
+        ToolOutputBody::Text(_) => {}
+        ToolOutputBody::Content(items) => {
+            for item in items {
+                if let FunctionCallOutputContentItem::InputImage { image, .. } = item {
+                    compact_inline_image(image);
+                }
+            }
+        }
+        ToolOutputBody::Native { body, .. } => compact_oversized_inline_images_in_body(body),
+    }
+}
+
+fn compact_oversized_inline_images(
+    envelope: &ResponseItemEnvelope,
+) -> Option<ResponseItemEnvelope> {
+    let needs_compaction = match &envelope.item {
+        ResponseItem::Message { content, .. } => content.iter().any(|item| {
+            matches!(
+                item,
+                ContentItem::InputImage {
+                    image: ImageReference::Inline { image_url },
+                    ..
+                } if image_url.len() > MAX_INLINE_IMAGE_URL_BYTES
+            )
+        }),
+        ResponseItem::FunctionCallOutput { output, .. }
+        | ResponseItem::CustomToolCallOutput { output, .. } => {
+            has_oversized_inline_image_in_body(&output.body)
+        }
+        _ => false,
+    };
+    if !needs_compaction {
+        return None;
+    }
+    let mut compacted = envelope.clone();
+    match &mut compacted.item {
+        ResponseItem::Message { content, .. } => {
+            for item in content {
+                if let ContentItem::InputImage { image, .. } = item {
+                    compact_inline_image(image);
+                }
+            }
+        }
+        ResponseItem::FunctionCallOutput { output, .. }
+        | ResponseItem::CustomToolCallOutput { output, .. } => {
+            compact_oversized_inline_images_in_body(&mut output.body);
+        }
+        _ => {}
+    }
+    Some(compacted)
+}
 
 /// Thread-owned review history with shared payloads and bounded storage.
 #[derive(Clone, Default)]
@@ -60,6 +147,8 @@ impl TranscriptHistory {
     /// Non-user overflow removes at least half the existing entries; byte limits may need more.
     /// Oversized user images fall back to bounded text; other oversized items are skipped.
     pub fn record(&mut self, envelope: &ResponseItemEnvelope) {
+        let compacted = compact_oversized_inline_images(envelope);
+        let envelope = compacted.as_ref().unwrap_or(envelope);
         let item = &envelope.item;
         if envelope
             .metadata

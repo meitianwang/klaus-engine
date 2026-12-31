@@ -902,6 +902,7 @@ async fn tool_result_and_deferred_document_coordinates_preserve_unrejected_media
                 mime_type: "application/pdf".into(),
                 base64: "JVBERi0xLjQ=".into(),
                 filename: Some("fixture.pdf".into()),
+                source_path: None,
             })]),
         }),
     ];

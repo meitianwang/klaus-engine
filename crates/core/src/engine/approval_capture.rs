@@ -252,6 +252,24 @@ pub struct ReviewParentHistory {
 }
 
 impl ReviewParentHistory {
+    /// Whether this history carries any manual approval evidence or inherited
+    /// parent review context that cannot be reconstructed solely from this
+    /// session's ordinary message stream.
+    pub(crate) fn has_manual_or_inherited_evidence(&self) -> bool {
+        self.retained.ordered_entries().any(|(order, entry)| {
+            matches!(
+                order,
+                crate::engine::approval_context::history_types::RetainedContextOrder::Inherited(_)
+            ) || matches!(entry, RetainedContextEntry::VerifiedAnswer(_))
+        }) || self.transcript.envelopes().any(|env| {
+            is_inherited_manual_approval(env)
+                || matches!(
+                    RetainedInputSource::from(env.metadata.as_ref()),
+                    RetainedInputSource::Inherited
+                )
+        })
+    }
+
     /// Reserve at admission, before asynchronous persistence or stream rendering.
     /// An abandoned reservation contains no authorization evidence.
     pub fn reserve_order(&mut self) -> u64 {
@@ -791,9 +809,23 @@ impl ReviewParentHistory {
                 if let Some(id) =
                     message_id(message).filter(|id| requested_ids.contains(id.as_str()))
                 {
-                    let key = (id, fingerprint(message)?);
+                    let key = (id.clone(), fingerprint(message)?);
                     if admission_keys.contains(&key) {
                         originals.entry(key).or_insert(message);
+                    } else if crate::store::media_pool::message_has_pooled_media(message) {
+                        let mut hydrated = message.clone();
+                        if crate::store::media_pool::hydrate_message_media(&mut hydrated) {
+                            let hydrated_key = (id.clone(), fingerprint(&hydrated)?);
+                            if admission_keys.contains(&hydrated_key) {
+                                originals.entry(hydrated_key).or_insert(message);
+                            } else {
+                                crate::store::media_pool::clear_media_source_paths(&mut hydrated);
+                                let stripped_key = (id, fingerprint(&hydrated)?);
+                                if admission_keys.contains(&stripped_key) {
+                                    originals.entry(stripped_key).or_insert(message);
+                                }
+                            }
+                        }
                     }
                 }
             }

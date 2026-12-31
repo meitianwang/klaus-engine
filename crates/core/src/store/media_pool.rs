@@ -5,12 +5,20 @@
 //! so paged history reads pass compact file references instead of repeating
 //! multi-megabyte base64 strings across IPC frames.
 
+use crate::runtime_values::RuntimeString;
+use crate::schemas::content::{ContentBlock, DocumentBlock, ImageBlock, MediaBlock, OutputBlock};
+use crate::schemas::message::Message;
+use crate::schemas::rollout::RolloutItem;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+
+/// Minimum inline base64 payload size (64 KiB) before write-time media pooling
+/// extracts the decoded bytes into `<config_home>/media/<sha256-16hex>.<ext>`.
+pub const WRITE_POOL_MIN_BASE64_BYTES: usize = 64 * 1024;
 
 /// A pooled image file stored in the shared content-addressed media directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,6 +331,338 @@ fn ensure_pool_dir(dir: &Path) -> std::io::Result<()> {
         builder.mode(0o700);
     }
     builder.create(dir)
+}
+
+fn surviving_source_path(source_path: &Option<RuntimeString>) -> bool {
+    source_path
+        .as_ref()
+        .and_then(|path| path.try_to_utf8().ok())
+        .filter(|path| !path.is_empty())
+        .is_some_and(|path| Path::new(&path).is_file())
+}
+
+fn pool_image_block_in(block: &mut ImageBlock, pool_dir: &Path) -> bool {
+    if block.base64.len_utf16() <= WRITE_POOL_MIN_BASE64_BYTES {
+        return false;
+    }
+    if surviving_source_path(&block.source_path) {
+        block.base64 = RuntimeString::default();
+        return true;
+    }
+    let Ok(encoded) = block.base64.try_to_utf8() else {
+        return false;
+    };
+    let mime = block.mime_type.try_to_utf8().ok();
+    let Some(pooled) = pool_base64_image_in(pool_dir, &encoded, mime.as_deref()) else {
+        return false;
+    };
+    block.source_path = Some(pooled.path.into());
+    block.base64 = RuntimeString::default();
+    true
+}
+
+fn pool_document_block_in(block: &mut DocumentBlock, pool_dir: &Path) -> bool {
+    if block.base64.len_utf16() <= WRITE_POOL_MIN_BASE64_BYTES {
+        return false;
+    }
+    if surviving_source_path(&block.source_path) {
+        block.base64 = RuntimeString::default();
+        return true;
+    }
+    let Ok(encoded) = block.base64.try_to_utf8() else {
+        return false;
+    };
+    let mime = block.mime_type.try_to_utf8().ok();
+    let Some(pooled) = pool_base64_document_in(pool_dir, &encoded, mime.as_deref()) else {
+        return false;
+    };
+    block.source_path = Some(pooled.path.into());
+    block.base64 = RuntimeString::default();
+    true
+}
+
+fn pool_media_block_in(block: &mut MediaBlock, pool_dir: &Path) -> bool {
+    if block.base64.len_utf16() <= WRITE_POOL_MIN_BASE64_BYTES {
+        return false;
+    }
+    if surviving_source_path(&block.source_path) {
+        block.base64 = RuntimeString::default();
+        return true;
+    }
+    let Ok(encoded) = block.base64.try_to_utf8() else {
+        return false;
+    };
+    let mime = block.mime_type.try_to_utf8().ok();
+    let Some(pooled) = pool_base64_native_media_in(pool_dir, &encoded, mime.as_deref()) else {
+        return false;
+    };
+    block.source_path = Some(pooled.path.into());
+    block.base64 = RuntimeString::default();
+    true
+}
+
+fn content_blocks_have_poolable_media(blocks: &[ContentBlock]) -> bool {
+    blocks.iter().any(|block| match block {
+        ContentBlock::Image(img) => img.base64.len_utf16() > WRITE_POOL_MIN_BASE64_BYTES,
+        ContentBlock::Document(doc) => doc.base64.len_utf16() > WRITE_POOL_MIN_BASE64_BYTES,
+        ContentBlock::Media(media) => media.base64.len_utf16() > WRITE_POOL_MIN_BASE64_BYTES,
+        _ => false,
+    })
+}
+
+fn output_blocks_have_poolable_media(blocks: &[OutputBlock]) -> bool {
+    blocks.iter().any(|block| match block {
+        OutputBlock::Image(img) => img.base64.len_utf16() > WRITE_POOL_MIN_BASE64_BYTES,
+        _ => false,
+    })
+}
+
+fn message_has_poolable_media(message: &Message) -> bool {
+    match message {
+        Message::User(user) => content_blocks_have_poolable_media(&user.content),
+        Message::Assistant(assistant) => content_blocks_have_poolable_media(&assistant.content),
+        Message::ToolResult(result) => {
+            output_blocks_have_poolable_media(&result.content)
+                || result
+                    .extra_user_blocks
+                    .as_deref()
+                    .is_some_and(content_blocks_have_poolable_media)
+        }
+        Message::System(_) | Message::CompactBoundary(_) => false,
+    }
+}
+
+fn pool_content_blocks_in(blocks: &mut [ContentBlock], pool_dir: &Path) -> bool {
+    let mut changed = false;
+    for block in blocks {
+        changed |= match block {
+            ContentBlock::Image(img) => pool_image_block_in(img, pool_dir),
+            ContentBlock::Document(doc) => pool_document_block_in(doc, pool_dir),
+            ContentBlock::Media(media) => pool_media_block_in(media, pool_dir),
+            _ => false,
+        };
+    }
+    changed
+}
+
+fn pool_output_blocks_in(blocks: &mut [OutputBlock], pool_dir: &Path) -> bool {
+    let mut changed = false;
+    for block in blocks {
+        if let OutputBlock::Image(img) = block {
+            changed |= pool_image_block_in(img, pool_dir);
+        }
+    }
+    changed
+}
+
+/// Extract oversized inline media blocks (`> 64 KiB` base64) in `message` into
+/// `pool_dir`, replacing inline `base64` with a surviving `source_path`.
+pub fn pool_message_media_in(message: &mut Message, pool_dir: &Path) -> bool {
+    match message {
+        Message::User(user) => pool_content_blocks_in(&mut user.content, pool_dir),
+        Message::Assistant(assistant) => pool_content_blocks_in(&mut assistant.content, pool_dir),
+        Message::ToolResult(result) => {
+            let mut changed = pool_output_blocks_in(&mut result.content, pool_dir);
+            if let Some(extra) = result.extra_user_blocks.as_deref_mut() {
+                changed |= pool_content_blocks_in(extra, pool_dir);
+            }
+            changed
+        }
+        Message::System(_) | Message::CompactBoundary(_) => false,
+    }
+}
+
+/// Pool oversized inline media across a slice of messages in the default media pool.
+pub fn pool_messages_media(messages: &mut [Message]) -> bool {
+    if !messages.iter().any(message_has_poolable_media) {
+        return false;
+    }
+    let dir = crate::fs::paths::media_pool_dir();
+    let pool_dir = Path::new(&dir);
+    let mut changed = false;
+    for message in messages {
+        changed |= pool_message_media_in(message, pool_dir);
+    }
+    changed
+}
+
+/// Clone and pool oversized inline media inside rollout `Message` or
+/// `Compacted.replacement_history` records prior to persistence. Returns `None`
+/// when nothing needs pooling so normal records incur zero allocations.
+pub fn pool_rollout_item_if_needed(item: &RolloutItem) -> Option<RolloutItem> {
+    let needs_pool = match item {
+        RolloutItem::Message { message } => message_has_poolable_media(message),
+        RolloutItem::Compacted(compacted) => compacted
+            .replacement_history
+            .as_deref()
+            .is_some_and(|history| history.iter().any(message_has_poolable_media)),
+        _ => false,
+    };
+    if !needs_pool {
+        return None;
+    }
+    let mut cloned = item.clone();
+    let dir = crate::fs::paths::media_pool_dir();
+    let pool_dir = Path::new(&dir);
+    let changed = match &mut cloned {
+        RolloutItem::Message { message } => pool_message_media_in(message, pool_dir),
+        RolloutItem::Compacted(compacted) => {
+            let mut any = false;
+            if let Some(history) = compacted.replacement_history.as_deref_mut() {
+                for message in history {
+                    any |= pool_message_media_in(message, pool_dir);
+                }
+            }
+            any
+        }
+        _ => false,
+    };
+    changed.then_some(cloned)
+}
+
+fn read_source_path_as_base64(source_path: &Option<RuntimeString>) -> Option<RuntimeString> {
+    let path = source_path
+        .as_ref()
+        .and_then(|p| p.try_to_utf8().ok())
+        .filter(|p| !p.is_empty())?;
+    let bytes = fs::read(Path::new(&path)).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(STANDARD.encode(&bytes).into())
+}
+
+fn hydrate_content_blocks(blocks: &mut [ContentBlock]) -> bool {
+    let mut changed = false;
+    for block in blocks {
+        match block {
+            ContentBlock::Image(img) if img.base64.is_empty() => {
+                if let Some(encoded) = read_source_path_as_base64(&img.source_path) {
+                    img.base64 = encoded;
+                    changed = true;
+                }
+            }
+            ContentBlock::Document(doc) if doc.base64.is_empty() => {
+                if let Some(encoded) = read_source_path_as_base64(&doc.source_path) {
+                    doc.base64 = encoded;
+                    changed = true;
+                }
+            }
+            ContentBlock::Media(media) if media.base64.is_empty() => {
+                if let Some(encoded) = read_source_path_as_base64(&media.source_path) {
+                    media.base64 = encoded;
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+fn hydrate_output_blocks(blocks: &mut [OutputBlock]) -> bool {
+    let mut changed = false;
+    for block in blocks {
+        if let OutputBlock::Image(img) = block {
+            if img.base64.is_empty() {
+                if let Some(encoded) = read_source_path_as_base64(&img.source_path) {
+                    img.base64 = encoded;
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Whether `message` contains any media block whose inline `base64` was pooled
+/// out to a `source_path` file reference.
+pub fn message_has_pooled_media(message: &Message) -> bool {
+    let has_content = |blocks: &[ContentBlock]| {
+        blocks.iter().any(|block| match block {
+            ContentBlock::Image(img) => img.base64.is_empty() && img.source_path.is_some(),
+            ContentBlock::Document(doc) => doc.base64.is_empty() && doc.source_path.is_some(),
+            ContentBlock::Media(media) => media.base64.is_empty() && media.source_path.is_some(),
+            _ => false,
+        })
+    };
+    let has_output = |blocks: &[OutputBlock]| {
+        blocks.iter().any(|block| match block {
+            OutputBlock::Image(img) => img.base64.is_empty() && img.source_path.is_some(),
+            _ => false,
+        })
+    };
+    match message {
+        Message::User(user) => has_content(&user.content),
+        Message::Assistant(assistant) => has_content(&assistant.content),
+        Message::ToolResult(result) => {
+            has_output(&result.content)
+                || result.extra_user_blocks.as_deref().is_some_and(has_content)
+        }
+        Message::System(_) | Message::CompactBoundary(_) => false,
+    }
+}
+
+/// Re-hydrate pooled media blocks (`base64 == ""` with `source_path`) from disk
+/// before constructing model requests or replaying original fingerprints.
+pub fn hydrate_message_media(message: &mut Message) -> bool {
+    match message {
+        Message::User(user) => hydrate_content_blocks(&mut user.content),
+        Message::Assistant(assistant) => hydrate_content_blocks(&mut assistant.content),
+        Message::ToolResult(result) => {
+            let mut changed = hydrate_output_blocks(&mut result.content);
+            if let Some(extra) = result.extra_user_blocks.as_deref_mut() {
+                changed |= hydrate_content_blocks(extra);
+            }
+            changed
+        }
+        Message::System(_) | Message::CompactBoundary(_) => false,
+    }
+}
+
+/// Re-hydrate pooled media blocks across a slice of messages.
+pub fn hydrate_messages_media(messages: &mut [Message]) -> bool {
+    let mut changed = false;
+    for message in messages {
+        if message_has_pooled_media(message) {
+            changed |= hydrate_message_media(message);
+        }
+    }
+    changed
+}
+
+/// Clear `source_path` on media blocks (used only as a replay fallback to match
+/// pre-pooling fingerprints computed before write-time media pooling assigned a
+/// pool path).
+pub fn clear_media_source_paths(message: &mut Message) {
+    let clear_content = |blocks: &mut [ContentBlock]| {
+        for block in blocks {
+            match block {
+                ContentBlock::Image(img) => img.source_path = None,
+                ContentBlock::Document(doc) => doc.source_path = None,
+                ContentBlock::Media(media) => media.source_path = None,
+                _ => {}
+            }
+        }
+    };
+    let clear_output = |blocks: &mut [OutputBlock]| {
+        for block in blocks {
+            if let OutputBlock::Image(img) = block {
+                img.source_path = None;
+            }
+        }
+    };
+    match message {
+        Message::User(user) => clear_content(&mut user.content),
+        Message::Assistant(assistant) => clear_content(&mut assistant.content),
+        Message::ToolResult(result) => {
+            clear_output(&mut result.content);
+            if let Some(extra) = result.extra_user_blocks.as_deref_mut() {
+                clear_content(extra);
+            }
+        }
+        Message::System(_) | Message::CompactBoundary(_) => {}
+    }
 }
 
 #[cfg(test)]

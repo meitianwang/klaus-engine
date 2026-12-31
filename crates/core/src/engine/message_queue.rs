@@ -4085,6 +4085,7 @@ mod tests {
                 mime_type: "application/pdf".into(),
                 base64: "JVBERi0xLjcK".into(),
                 filename: Some("report.pdf".into()),
+                source_path: None,
             }),
         ]);
 

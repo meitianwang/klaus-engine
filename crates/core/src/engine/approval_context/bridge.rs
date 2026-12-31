@@ -68,20 +68,38 @@ fn utf8(text: &RuntimeString) -> Result<String, RuntimeString> {
 fn content_image(
     image: &crate::schemas::content::ImageBlock,
 ) -> Result<ContentItem, RuntimeString> {
+    let mime = utf8(&image.mime_type)?;
+    let detail = image.detail.map(|detail| match detail {
+        crate::schemas::content::ImageDetail::Auto => super::model::ImageDetail::Auto,
+        crate::schemas::content::ImageDetail::Low => super::model::ImageDetail::Low,
+        crate::schemas::content::ImageDetail::High => super::model::ImageDetail::High,
+        crate::schemas::content::ImageDetail::Original => super::model::ImageDetail::Original,
+    });
+    // Avoid copying multi-kilobyte base64 image payloads into review history
+    // checkpoints; keep a compact reference/summary instead.
+    let base64_len = image.base64.len_utf16();
+    if base64_len == 0
+        || base64_len > crate::store::thread_history::MIN_POOLED_INLINE_IMAGE_BASE64_BYTES
+    {
+        let file_id = match image
+            .source_path
+            .as_ref()
+            .and_then(|path| utf8(path).ok())
+            .filter(|path| !path.is_empty())
+        {
+            Some(path) => format!("image:{mime}:{path}"),
+            None => format!("image:{mime}:omitted-{base64_len}b"),
+        };
+        return Ok(ContentItem::InputImage {
+            image: ImageReference::File { file_id },
+            detail,
+        });
+    }
     Ok(ContentItem::InputImage {
         image: ImageReference::Inline {
-            image_url: format!(
-                "data:{};base64,{}",
-                utf8(&image.mime_type)?,
-                utf8(&image.base64)?
-            ),
+            image_url: format!("data:{mime};base64,{}", utf8(&image.base64)?),
         },
-        detail: image.detail.map(|detail| match detail {
-            crate::schemas::content::ImageDetail::Auto => super::model::ImageDetail::Auto,
-            crate::schemas::content::ImageDetail::Low => super::model::ImageDetail::Low,
-            crate::schemas::content::ImageDetail::High => super::model::ImageDetail::High,
-            crate::schemas::content::ImageDetail::Original => super::model::ImageDetail::Original,
-        }),
+        detail,
     })
 }
 

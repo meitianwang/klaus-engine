@@ -8683,6 +8683,7 @@ async fn native_pdf_run_and_steer_use_protocol_document_input() {
                 mime_type: "application/pdf".into(),
                 base64: "JVBERi0xLjcK".into(),
                 filename: Some("report.pdf".into()),
+                source_path: None
             }
         )]
     );
@@ -8703,6 +8704,7 @@ async fn native_pdf_run_and_steer_use_protocol_document_input() {
                     mime_type: "application/pdf".into(),
                     base64: "JVBERi0xLjcK".into(),
                     filename: Some("steer.pdf".into()),
+                    source_path: None
                 }
             )
         ])
@@ -8872,6 +8874,7 @@ async fn checked_pdf_steer_resolves_only_after_real_tool_continuation_delivery()
                     mime_type: "application/pdf".into(),
                     base64: "JVBERi0xLjcK".into(),
                     filename: Some("steer.pdf".into()),
+                    source_path: None
                 }
             )
         ])

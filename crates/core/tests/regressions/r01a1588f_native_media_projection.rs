@@ -61,6 +61,7 @@ fn document(index: usize, length: usize) -> ContentBlock {
         mime_type: "application/pdf".into(),
         base64: "A".repeat(length).into(),
         filename: Some(format!("document-{index}.pdf").into()),
+        source_path: None,
     })
 }
 

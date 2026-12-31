@@ -1151,6 +1151,7 @@ pub(crate) fn to_content_blocks(input: &Input) -> Vec<ContentBlock> {
                     mime_type: mime_type.clone(),
                     base64: base64.clone(),
                     filename: filename.clone(),
+                    source_path: None,
                 }),
                 UserContentPart::Media {
                     base64,
@@ -1160,6 +1161,7 @@ pub(crate) fn to_content_blocks(input: &Input) -> Vec<ContentBlock> {
                     mime_type: mime_type.clone(),
                     base64: base64.clone(),
                     filename: filename.clone(),
+                    source_path: None,
                 }),
             })
             .collect(),

@@ -487,6 +487,7 @@ impl Session {
                         );
                     *self.approval_review.history.lock_recover() = rebuild.approval_history;
                     *self.approval_review.events.lock_recover() = rebuild.approval_reviews;
+                    self.clear_persisted_checkpoint_hash();
                     self.approval_async.reset();
                     if let Some(restored_idx) = rebuild.restored_turn_index {
                         let mut live_idx = self.turn_index.lock_recover();
@@ -643,7 +644,7 @@ impl Session {
                     payload: Some(crate::context::window_usage::encode(&window)),
                 },
             ));
-            if let Some(payload) = self.review_parent_checkpoint_payload() {
+            if let Some(payload) = self.review_parent_checkpoint_payload_if_changed(false) {
                 records.push(crate::schemas::rollout::RolloutItem::Event(
                     crate::schemas::rollout::EventItem {
                         event: crate::engine::approval_capture::APPROVAL_PARENT_HISTORY_EVENT

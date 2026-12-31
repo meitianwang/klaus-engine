@@ -565,6 +565,7 @@ impl Tool for ReadTool {
                         mime_type: RuntimeString::from("application/pdf"),
                         base64: data.base64,
                         filename: Some(basename_runtime(&abs).into_runtime_string()),
+                        source_path: None,
                     })];
                     return Ok(pdf_result(
                         read_output(

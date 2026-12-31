@@ -103,6 +103,7 @@ mod tests {
                 mime_type: "application/pdf".into(),
                 base64: data.into(),
                 filename: None,
+                source_path: None,
             })
         };
         let items = prepare(vec![document("JVBERi0xLjQK"), document("!")]).await;

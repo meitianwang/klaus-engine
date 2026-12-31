@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
@@ -20,12 +20,12 @@ use crate::schemas::rollout::{RolloutItem, SessionMeta, SessionRole};
 use crate::store::compression;
 use crate::store::rollout::parse_rollout_line;
 use crate::store::search::{
-    decode_search_cursor, encode_search_cursor, extract_item_segments,
-    extract_rollout_segments_from_str, parse_search_query, resolve_enabled_roles,
-    sanitize_visible_text, snippet_with_terms_spans, workdir_matches_roots, ExtractedSegment,
-    SessionSearchHit, SessionSearchIndexStatus, SessionSearchOptions, SessionSearchPage,
-    DEFAULT_MAX_HITS_PER_SESSION, DEFAULT_SEARCH_BUDGET_MS, DEFAULT_SEARCH_LIMIT,
-    MAX_HITS_PER_SESSION, MAX_SEARCH_BUDGET_MS, MAX_SEARCH_LIMIT, MAX_SEARCH_LINE_BYTES,
+    decode_search_cursor, encode_search_cursor, extract_item_segments, parse_search_query,
+    resolve_enabled_roles, sanitize_visible_text, snippet_with_terms_spans, workdir_matches_roots,
+    ExtractedSegment, SessionSearchHit, SessionSearchIndexStatus, SessionSearchOptions,
+    SessionSearchPage, DEFAULT_MAX_HITS_PER_SESSION, DEFAULT_SEARCH_BUDGET_MS,
+    DEFAULT_SEARCH_LIMIT, MAX_HITS_PER_SESSION, MAX_SEARCH_BUDGET_MS, MAX_SEARCH_LIMIT,
+    MAX_SEARCH_LINE_BYTES,
 };
 use crate::store::session_store::ThreadSummary;
 use crate::store::thread_metadata::ThreadMetadataDb;
@@ -1437,8 +1437,89 @@ enum PreparedMode {
     },
 }
 
-/// Read an entire rollout file (`.jsonl` or `.jsonl.zst` via streaming zstd) into a UTF-8 String.
-fn read_rollout_text(path: &Path) -> io::Result<String> {
+/// Buffer size for streaming rollout readers in `search_index`.
+const SEARCH_STREAM_BUF_BYTES: usize = 64 * 1024;
+
+/// Read the next `\n`-delimited line from `reader` into `buf` without
+/// allocating beyond `max_bytes`.
+///
+/// Returns:
+/// - `Ok(None)` at EOF (0 bytes consumed),
+/// - `Ok(Some(false))` when the line exceeded `max_bytes` (the remainder up to
+///   `\n` has been drained and `buf` is empty),
+/// - `Ok(Some(true))` when a line of length `<= max_bytes` is placed in `buf`.
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<Option<bool>> {
+    buf.clear();
+    let mut any_bytes = false;
+    let mut exceeded = false;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(slice) => slice,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            if !any_bytes {
+                return Ok(None);
+            }
+            return Ok(Some(!exceeded));
+        }
+        any_bytes = true;
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            if !exceeded {
+                if buf.len().saturating_add(nl) > max_bytes {
+                    exceeded = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(&available[..nl]);
+                }
+            }
+            reader.consume(nl + 1);
+            return Ok(Some(!exceeded));
+        }
+        let chunk_len = available.len();
+        if !exceeded {
+            if buf.len().saturating_add(chunk_len) > max_bytes {
+                exceeded = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(chunk_len);
+    }
+}
+
+/// Stream a `BufRead` line-by-line enforcing `MAX_SEARCH_LINE_BYTES`, invoking
+/// `on_line` for each non-empty UTF-8 line until EOF or `ControlFlow::Break`.
+fn for_each_bounded_line<R: BufRead, F>(reader: &mut R, mut on_line: F) -> io::Result<()>
+where
+    F: FnMut(&str) -> std::ops::ControlFlow<()>,
+{
+    let mut buf = Vec::with_capacity(4096);
+    while let Some(within_limit) = read_bounded_line(reader, &mut buf, MAX_SEARCH_LINE_BYTES)? {
+        if !within_limit || buf.is_empty() {
+            continue;
+        }
+        let line = std::str::from_utf8(&buf)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        if on_line(line).is_break() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Stream a rollout file (`.jsonl` or `.jsonl.zst`) line-by-line without
+/// loading the entire file into memory.
+fn for_each_rollout_line<F>(path: &Path, on_line: F) -> io::Result<()>
+where
+    F: FnMut(&str) -> std::ops::ControlFlow<()>,
+{
     let resolved = compression::resolve(path).unwrap_or_else(|_| path.to_path_buf());
     let file = File::open(&resolved)?;
     let is_zst = resolved
@@ -1446,28 +1527,26 @@ fn read_rollout_text(path: &Path) -> io::Result<String> {
         .and_then(|n| n.to_str())
         .map(|n| n.ends_with(".zst"))
         .unwrap_or(false);
-    let mut out = String::new();
     if is_zst {
         let decoder = zstd::stream::read::Decoder::new(file)?;
-        let mut reader = BufReader::new(decoder);
-        reader.read_to_string(&mut out)?;
+        let mut reader = BufReader::with_capacity(SEARCH_STREAM_BUF_BYTES, decoder);
+        for_each_bounded_line(&mut reader, on_line)
     } else {
-        let mut reader = BufReader::new(file);
-        reader.read_to_string(&mut out)?;
+        let mut reader = BufReader::with_capacity(SEARCH_STREAM_BUF_BYTES, file);
+        for_each_bounded_line(&mut reader, on_line)
     }
-    Ok(out)
 }
 
-fn parse_first_meta_from_str(content: &str) -> Option<SessionMeta> {
-    for line in content.split('\n') {
-        if line.is_empty() || line.len() > MAX_SEARCH_LINE_BYTES {
-            continue;
-        }
+fn read_first_meta_streaming(path: &Path) -> io::Result<Option<SessionMeta>> {
+    let mut found = None;
+    for_each_rollout_line(path, |line| {
         if let Some(RolloutItem::SessionMeta { meta, .. }) = parse_rollout_line(line) {
-            return Some(meta);
+            found = Some(meta);
+            return std::ops::ControlFlow::Break(());
         }
-    }
-    None
+        std::ops::ControlFlow::Continue(())
+    })?;
+    Ok(found)
 }
 
 fn prepare_file_update(
@@ -1496,7 +1575,7 @@ fn prepare_file_update(
 
     let allowed_roles = base_indexable_roles();
 
-    // Fast path: incremental tail append on uncompressed `.jsonl`.
+    // Fast path: incremental tail append on uncompressed `.jsonl` via streaming BufRead.
     if !force_full && !is_zst {
         if let Some(p) = prev {
             if p.doc_count > 0
@@ -1506,22 +1585,18 @@ fn prepare_file_update(
             {
                 let mut f = File::open(&file.rollout_path)?;
                 f.seek(SeekFrom::Start(p.parsed_offset as u64))?;
-                let mut tail = String::new();
-                f.read_to_string(&mut tail)?;
+                let mut reader = BufReader::with_capacity(SEARCH_STREAM_BUF_BYTES, f);
                 let mut has_rollback = false;
                 let mut current_turn_id: Option<String> = None;
                 let mut current_turn_started_at: Option<i64> = None;
                 let mut new_segments = Vec::new();
-                for line in tail.split('\n') {
-                    if line.is_empty() || line.len() > MAX_SEARCH_LINE_BYTES {
-                        continue;
-                    }
+                for_each_bounded_line(&mut reader, |line| {
                     let Some(item) = parse_rollout_line(line) else {
-                        continue;
+                        return std::ops::ControlFlow::Continue(());
                     };
                     if matches!(item, RolloutItem::Rollback(_)) {
                         has_rollback = true;
-                        break;
+                        return std::ops::ControlFlow::Break(());
                     }
                     if let RolloutItem::TurnContext { ctx } = &item {
                         current_turn_id = ctx
@@ -1530,7 +1605,7 @@ fn prepare_file_update(
                             .and_then(|v| v.try_to_utf8().ok())
                             .filter(|v| !v.is_empty());
                         current_turn_started_at = ctx.started_at_ms;
-                        continue;
+                        return std::ops::ControlFlow::Continue(());
                     }
                     new_segments.extend(extract_item_segments(
                         &item,
@@ -1538,7 +1613,8 @@ fn prepare_file_update(
                         current_turn_started_at,
                         &allowed_roles,
                     ));
-                }
+                    std::ops::ControlFlow::Continue(())
+                })?;
                 if file.subagent_id.is_some() {
                     for seg in &mut new_segments {
                         seg.role = "subagent";
@@ -1579,9 +1655,37 @@ fn prepare_file_update(
         }
     }
 
-    // Full parse path (first-time index, `.jsonl.zst`, rollback, or shrunk file).
-    let content = read_rollout_text(&file.rollout_path)?;
-    let mut meta = parse_first_meta_from_str(&content);
+    // Full parse path (first-time index, `.jsonl.zst`, rollback, or shrunk file)
+    // using a single streaming pass over bounded lines.
+    let auth_meta = meta_db
+        .and_then(|db| db.get(&RuntimeString::from(file.thread_id.clone())).ok())
+        .flatten();
+    if auth_meta
+        .as_ref()
+        .and_then(|m| m.role)
+        .is_some_and(|r| r == SessionRole::Companion)
+    {
+        return Ok(None);
+    }
+
+    let mut meta: Option<SessionMeta> = None;
+    let mut acc = crate::store::search::RolloutSegmentAccumulator::new();
+    for_each_rollout_line(&file.rollout_path, |line| {
+        let Some(item) = parse_rollout_line(line) else {
+            return std::ops::ControlFlow::Continue(());
+        };
+        if meta.is_none() {
+            if let RolloutItem::SessionMeta { meta: ref m, .. } = item {
+                meta = Some(m.clone());
+                if auth_meta.is_none() && m.role == Some(SessionRole::Companion) {
+                    return std::ops::ControlFlow::Break(());
+                }
+            }
+        }
+        acc.push_item(&item, &allowed_roles);
+        std::ops::ControlFlow::Continue(())
+    })?;
+
     if meta.is_none() && file.subagent_id.is_some() {
         // Subagent rollouts live at `<dir>/<stem>/subagents/agent-<id>.jsonl`;
         // inherit parent session metadata from sibling `<dir>/<stem>.jsonl[.zst]`.
@@ -1589,18 +1693,16 @@ fn prepare_file_update(
             for ext in [".jsonl", ".jsonl.zst"] {
                 let candidate = PathBuf::from(format!("{}{ext}", stem_dir.display()));
                 if candidate.is_file() {
-                    if let Ok(parent_text) = read_rollout_text(&candidate) {
-                        meta = parse_first_meta_from_str(&parent_text);
+                    if let Ok(parent_meta) = read_first_meta_streaming(&candidate) {
+                        meta = parent_meta;
                         break;
                     }
                 }
             }
         }
     }
-    if let Some(db) = meta_db {
-        if let Ok(Some(auth)) = db.get(&RuntimeString::from(file.thread_id.clone())) {
-            meta = Some(auth);
-        }
+    if let Some(auth) = auth_meta {
+        meta = Some(auth);
     }
     let session_role = meta
         .as_ref()
@@ -1623,7 +1725,7 @@ fn prepare_file_update(
         .as_ref()
         .map(|m| m.created_at)
         .unwrap_or(file.file_mtime_ms);
-    let mut segments = extract_rollout_segments_from_str(&content, &allowed_roles);
+    let mut segments = acc.finish();
     if file.subagent_id.is_some() {
         for seg in &mut segments {
             seg.role = "subagent";

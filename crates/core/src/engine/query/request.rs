@@ -509,13 +509,16 @@ pub(super) fn prepare_with_inference(
     } else {
         (params.cache_key.clone(), params.cache_domain.clone())
     };
+    let mut normalized_messages =
+        crate::engine::resume_repair::normalize_tool_history_owned(request_messages);
+    crate::store::media_pool::hydrate_messages_media(&mut normalized_messages);
     let mut request = ModelRequest {
         model,
         image_limits: None,
         max_media_blocks: None,
         supports_image_detail_original: false,
         system,
-        messages: crate::engine::resume_repair::normalize_tool_history_owned(request_messages),
+        messages: normalized_messages,
         tools,
         // Native deferred-loading lists are bound per-request inside
         // `Shared::prepare`, which owns the exposure/surfaced state.

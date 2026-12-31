@@ -53,6 +53,7 @@ fn unanchored_text_rounds_utf8_bytes_and_native_media_has_a_fixed_cost() {
                 mime_type: "application/pdf".into(),
                 base64: "A".repeat(size).into(),
                 filename: None,
+                source_path: None,
             }),
         ]);
         assert_eq!(estimate_message_tokens(&message), 4_000);

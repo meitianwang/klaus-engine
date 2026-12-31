@@ -435,6 +435,7 @@ async fn direct_cloud_account_refresh_catalog_native_media_and_mixed_models() {
                                 mime_type: "audio/wav".into(),
                                 base64: "UklGRg==".into(),
                                 filename: Some("fixture.wav".into()),
+                                source_path: None,
                             },
                         )],
                     },

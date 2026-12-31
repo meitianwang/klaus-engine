@@ -3432,6 +3432,7 @@ fn blind_request_projection_omits_all_image_shapes_but_keeps_canonical_history()
         mime_type: "application/pdf".into(),
         base64: "opaque-pdf".into(),
         filename: None,
+        source_path: None,
     };
     let history = vec![
         Message::User(UserMessage {
@@ -10265,6 +10266,7 @@ async fn model_fallback_revalidates_native_pdf_before_provider_call() {
                     mime_type: "application/pdf".into(),
                     base64: "JVBERi0xLjcK".into(),
                     filename: Some("report.pdf".into()),
+                    source_path: None,
                 },
             )],
             is_meta: None,

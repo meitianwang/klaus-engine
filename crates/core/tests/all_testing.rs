@@ -46,3 +46,6 @@ mod tool_schema_trace;
 
 #[path = "workflow_trace.rs"]
 mod workflow_trace;
+
+#[path = "regressions/r20261231_storage_slimming_phase1.rs"]
+mod r20261231_storage_slimming_phase1;

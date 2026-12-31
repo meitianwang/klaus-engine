@@ -968,12 +968,38 @@ pub(crate) fn load(
     thread_id: &str,
     cancelled: &AtomicBool,
 ) -> io::Result<RuntimeResumeResult> {
+    let (result, _model_start, _evidence_start) = load_with_anchors(file, thread_id, cancelled)?;
+    Ok(result)
+}
+
+#[cfg(any(test, feature = "testing"))]
+/// Return `(RuntimeResumeResult, model_start, evidence_start)` so tests can
+/// assert the exact fast-forward anchor row selected during runtime resume.
+pub fn load_with_anchors_for_test(
+    file: &str,
+    thread_id: &str,
+    cancelled: &AtomicBool,
+) -> io::Result<(RuntimeResumeResult, usize, usize)> {
+    load_with_anchors(file, thread_id, cancelled)
+}
+
+fn load_with_anchors(
+    file: &str,
+    thread_id: &str,
+    cancelled: &AtomicBool,
+) -> io::Result<(RuntimeResumeResult, usize, usize)> {
     let mut source =
         crate::store::compression::open_seekable_cancelled(std::path::Path::new(file), cancelled)?;
     let rows = rows(&source, cancelled)?;
     let has_rollback = rows
         .iter()
         .any(|row| row.kind == "rollback" || row.kind.is_empty());
+    let has_approval_events = rows.iter().any(|row| {
+        matches!(
+            row.event.as_deref(),
+            Some("approval_message_admitted" | "approval_manual_action" | "approval_review")
+        )
+    });
     let mut approval_start = None;
     let mut model_start = None;
     let mut cached_rows: HashMap<usize, Option<RolloutItem>> = HashMap::new();
@@ -991,7 +1017,7 @@ pub(crate) fn load(
                 approval_start = Some(index);
             }
         }
-        if model_start.is_none() && row.kind == "compacted" && row.replacement && row.approval {
+        if model_start.is_none() && row.kind == "compacted" && row.replacement {
             if let std::collections::hash_map::Entry::Vacant(entry) = cached_rows.entry(index) {
                 let decoded = read_row(&mut source, row, cancelled)?;
                 entry.insert(decoded);
@@ -999,16 +1025,18 @@ pub(crate) fn load(
             if let Some(RolloutItem::Compacted(compacted)) =
                 cached_rows.get(&index).and_then(Option::as_ref)
             {
-                if let Some(checkpoint) = &compacted.approval_parent_history {
-                    crate::engine::approval_capture::ReviewParentCheckpoint::from_runtime_value(
-                        checkpoint,
-                    )
-                    .map_err(|error| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            String::from_utf16_lossy(error.as_utf16()),
+                if compacted.replacement_history.is_some() {
+                    if let Some(checkpoint) = &compacted.approval_parent_history {
+                        crate::engine::approval_capture::ReviewParentCheckpoint::from_runtime_value(
+                            checkpoint,
                         )
-                    })?;
+                        .map_err(|error| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                String::from_utf16_lossy(error.as_utf16()),
+                            )
+                        })?;
+                    }
                     model_start = Some(index);
                 }
             }
@@ -1022,10 +1050,17 @@ pub(crate) fn load(
     }
     // An approval rollback resolves against the complete pre-rollback model
     // projection, even when the newest checkpoint is much later in the file.
+    // When no approval checkpoint or approval evidence events exist, align the
+    // evidence anchor with the latest compacted replacement so pre-anchor rows
+    // can still be fast-skimmed.
     let evidence_start = if has_rollback {
         0
+    } else if let Some(start) = approval_start {
+        start
+    } else if !has_approval_events {
+        model_start.unwrap_or(0)
     } else {
-        approval_start.unwrap_or(0)
+        0
     };
     let model_start = model_start.unwrap_or(0);
     let mut state = RolloutMetadataAccumulator::default();
@@ -1203,7 +1238,8 @@ pub(crate) fn load(
             }
         }
     }
-    let messages = project_for_prompt(&model_items);
+    let mut messages = project_for_prompt(&model_items);
+    crate::store::media_pool::hydrate_messages_media(&mut messages);
     let is_side_task = meta.role == Some(crate::schemas::rollout::SessionRole::SideTask);
     let repl_used = pre_window_repl_used
         || crate::tools::builtins::repl::rollout_used_repl(&recovery_items, is_side_task)
@@ -1231,20 +1267,24 @@ pub(crate) fn load(
         boundary
     })
     .collect();
-    Ok(RuntimeResumeResult {
-        checkpoint_entries,
-        user_turn_boundaries,
-        meta,
-        messages,
-        recovery_items,
-        last_turn_context,
-        turn_index,
-        file_changes,
-        persisted_user_uuids: users,
-        hidden_context_message_ids,
-        usage,
-        repl_used,
-    })
+    Ok((
+        RuntimeResumeResult {
+            checkpoint_entries,
+            user_turn_boundaries,
+            meta,
+            messages,
+            recovery_items,
+            last_turn_context,
+            turn_index,
+            file_changes,
+            persisted_user_uuids: users,
+            hidden_context_message_ids,
+            usage,
+            repl_used,
+        },
+        model_start,
+        evidence_start,
+    ))
 }
 
 struct QuestionSlot {

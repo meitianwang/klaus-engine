@@ -3623,6 +3623,7 @@ mod tests {
                 mime_type: "application/pdf".into(),
                 base64: "JVBERi0xLjcK".into(),
                 filename: Some("report.pdf".into()),
+                source_path: None,
             })],
             is_meta: None,
         })]);
@@ -3719,6 +3720,7 @@ mod tests {
                     mime_type: "application/pdf".into(),
                     base64: "JVBERi0xLjcK".into(),
                     filename: Some("fixture.pdf".into()),
+                    source_path: None,
                 }),
             ]);
             let events = collect(&provider, request).await;
@@ -3773,11 +3775,13 @@ mod tests {
                     mime_type: "audio/wav".into(),
                     base64: "UklGRg==".into(),
                     filename: Some("voice.wav".into()),
+                    source_path: None,
                 }),
                 ContentBlock::Media(MediaBlock {
                     mime_type: "video/mp4".into(),
                     base64: "AAAAHGZ0eXA=".into(),
                     filename: None,
+                    source_path: None,
                 }),
             ],
         })];

@@ -214,6 +214,7 @@ fn queue_tool_result_projection_retains_native_media_as_user_content() {
         mime_type: "audio/webm;codecs=opus".into(),
         base64: "UklGRg==".into(),
         filename: None,
+        source_path: None,
     });
     let queued = QueuedValue::Blocks(vec![media.clone()]);
     assert!(queued_value_has_model_content(&queued));

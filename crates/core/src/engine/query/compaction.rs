@@ -92,7 +92,9 @@ pub(super) async fn persist_history_repair(
     snapshot: &[Message],
     source_message_ids: Vec<RuntimeString>,
 ) {
-    persist_checkpoint(params, snapshot, source_message_ids, false, 0).await;
+    let mut pooled = snapshot.to_vec();
+    crate::store::media_pool::pool_messages_media(&mut pooled);
+    persist_checkpoint(params, &pooled, source_message_ids, false, 0).await;
 }
 
 async fn persist_checkpoint(

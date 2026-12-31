@@ -2021,17 +2021,28 @@ impl Session {
                         this.persistence.store().is_none(),
                     );
                     this.turn.last_completed_wire_request.lock_recover().take();
-                    let mut compacted = to_store_compaction(&rec);
-                    compacted.approval_parent_history = this.review_parent_checkpoint_payload();
-                    records.push(crate::schemas::rollout::RolloutItem::Compacted(
-                        crate::schemas::rollout::CompactedItem {
-                            summary: compacted.summary,
-                            replaced_range: compacted.replaced_range,
-                            replacement_history: compacted.replacement_history,
-                            source_message_ids: compacted.source_message_ids,
-                            approval_parent_history: compacted.approval_parent_history,
-                        },
-                    ));
+                    if rec.retires_context {
+                        this.clear_last_repair_hash();
+                    }
+                    let skip_duplicate_repair = !rec.retires_context
+                        && this.should_skip_duplicate_repair(
+                            &rec.source_message_ids,
+                            &rec.replacement_history,
+                        );
+                    if !skip_duplicate_repair {
+                        let mut compacted = to_store_compaction(&rec);
+                        compacted.approval_parent_history =
+                            this.review_parent_checkpoint_payload_if_changed(false);
+                        records.push(crate::schemas::rollout::RolloutItem::Compacted(
+                            crate::schemas::rollout::CompactedItem {
+                                summary: compacted.summary,
+                                replaced_range: compacted.replaced_range,
+                                replacement_history: compacted.replacement_history,
+                                source_message_ids: compacted.source_message_ids,
+                                approval_parent_history: compacted.approval_parent_history,
+                            },
+                        ));
+                    }
                     if new_summary {
                         let mut window = this.turn.context_window_usage.lock_recover();
                         window.active_tokens = Some(estimate_context_tokens_with_prefix(

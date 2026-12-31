@@ -146,14 +146,17 @@ pub fn substitute_image_sources(row: &mut RuntimeJson) {
         .collect::<Vec<_>>();
     let mut saved_index = 0;
     for block in content {
-        if block
+        let kind = block
             .get("type")
             .and_then(RuntimeJson::as_string)
-            .is_none_or(|kind| kind != "image")
-        {
+            .and_then(|kind| kind.try_to_utf8().ok());
+        let Some(kind) = kind.as_deref() else {
+            continue;
+        };
+        if !matches!(kind, "image" | "document" | "media") {
             continue;
         }
-        if block.get("sourcePath").is_none() {
+        if kind == "image" && block.get("sourcePath").is_none() {
             while saved_index < saved.len() {
                 let candidate = &saved[saved_index];
                 saved_index += 1;
@@ -180,12 +183,56 @@ pub fn substitute_image_sources(row: &mut RuntimeJson) {
             continue;
         }
         let mut reference = crate::runtime_values::RuntimeObject::new();
-        reference.insert("type", RuntimeJson::String("image".into()));
+        reference.insert("type", RuntimeJson::String(kind.into()));
         reference.insert("path", RuntimeJson::String(path.into()));
         if let Some(mime) = block.get("mimeType").filter(|mime| !mime.is_null()) {
             reference.insert("mimeType", mime.clone());
         }
+        if matches!(kind, "document" | "media") {
+            if let Some(filename) = block.get("filename").filter(|name| !name.is_null()) {
+                reference.insert("filename", filename.clone());
+            }
+        }
         *block = RuntimeJson::Object(reference);
+    }
+    if let Some(extra) = row
+        .get_mut("extraUserBlocks")
+        .and_then(RuntimeJson::as_array_mut)
+    {
+        for block in extra {
+            let kind = block
+                .get("type")
+                .and_then(RuntimeJson::as_string)
+                .and_then(|kind| kind.try_to_utf8().ok());
+            let Some(kind) = kind.as_deref() else {
+                continue;
+            };
+            if !matches!(kind, "image" | "document" | "media") {
+                continue;
+            }
+            let Some(path) = block
+                .get("sourcePath")
+                .and_then(RuntimeJson::as_string)
+                .and_then(|path| path.try_to_utf8().ok())
+            else {
+                continue;
+            };
+            if !std::path::Path::new(&path).is_file() {
+                continue;
+            }
+            let mut reference = crate::runtime_values::RuntimeObject::new();
+            reference.insert("type", RuntimeJson::String(kind.into()));
+            reference.insert("path", RuntimeJson::String(path.into()));
+            if let Some(mime) = block.get("mimeType").filter(|mime| !mime.is_null()) {
+                reference.insert("mimeType", mime.clone());
+            }
+            if matches!(kind, "document" | "media") {
+                if let Some(filename) = block.get("filename").filter(|name| !name.is_null()) {
+                    reference.insert("filename", filename.clone());
+                }
+            }
+            *block = RuntimeJson::Object(reference);
+        }
     }
 }
 
@@ -213,6 +260,215 @@ pub fn bound_history_row_for_display_in(row: &mut RuntimeJson, media_dir: &Path)
     match row_type.as_deref() {
         Some("assistant") => bound_assistant_tool_inputs(row),
         Some("tool_result") => bound_tool_result_display(row, media_dir),
+        _ => {}
+    }
+}
+
+/// Bound a standalone `tool_result_output` JSON payload before writing it into
+/// `thread_index` chunks or returning it for display.
+pub fn bound_tool_output_for_display(output: &mut RuntimeJson) {
+    let media_dir = crate::fs::paths::media_pool_dir();
+    bound_tool_output_for_display_in(output, Path::new(&media_dir));
+}
+
+/// Bound a standalone `tool_result_output` JSON payload using an explicit media pool directory.
+pub fn bound_tool_output_for_display_in(output: &mut RuntimeJson, media_dir: &Path) {
+    pool_tool_output_images(output, media_dir);
+    truncate_oversized_output_strings(output, 0);
+    bound_orchestrated_stage_items(output);
+    bound_oversized_tool_output(output);
+}
+
+/// Build a compact truncated placeholder for a streaming `tool_result_output`
+/// payload that exceeded the in-memory materialization cap.
+pub fn truncated_output_placeholder(preview_utf8: &str, original_bytes: usize) -> RuntimeJson {
+    let preview_end = floor_char_boundary_idx(preview_utf8, MAX_DISPLAY_TOOL_INPUT_PREVIEW_BYTES);
+    let mut obj = RuntimeObject::new();
+    obj.insert("_truncated", RuntimeJson::Bool(true));
+    obj.insert("_originalBytes", RuntimeJson::from(original_bytes as u64));
+    obj.insert(
+        "preview",
+        RuntimeJson::String(preview_utf8[..preview_end].into()),
+    );
+    RuntimeJson::Object(obj)
+}
+
+/// Bound a serialized `Message` JSON row before chunking it into `thread_index`
+/// (`history_item_chunks`), keeping the row schema-compatible with `Message`
+/// decoding (`base64: ""` + `sourcePath`) and Schema v10 readers.
+pub fn bound_message_for_index_storage(row: &mut RuntimeJson) {
+    let media_dir = crate::fs::paths::media_pool_dir();
+    bound_message_for_index_storage_in(row, Path::new(&media_dir));
+}
+
+/// Bound a serialized `Message` JSON row for `thread_index` chunk storage using
+/// an explicit media pool directory.
+pub fn bound_message_for_index_storage_in(row: &mut RuntimeJson, media_dir: &Path) {
+    pool_message_media_preserving_wire_shape(row, media_dir);
+
+    let row_type = row
+        .get("type")
+        .and_then(RuntimeJson::as_string)
+        .and_then(|kind| kind.try_to_utf8().ok());
+    match row_type.as_deref() {
+        Some("assistant") => bound_assistant_tool_inputs(row),
+        Some("tool_result") => {
+            bound_tool_result_display(row, media_dir);
+            bound_tool_result_content_text_for_index(row);
+        }
+        _ => {}
+    }
+}
+
+fn pool_message_media_preserving_wire_shape(row: &mut RuntimeJson, media_dir: &Path) {
+    if let Some(content) = row.get_mut("content").and_then(RuntimeJson::as_array_mut) {
+        let saved = content
+            .iter()
+            .filter(|block| {
+                block
+                    .get("type")
+                    .and_then(RuntimeJson::as_string)
+                    .is_some_and(|kind| kind == "text")
+            })
+            .filter_map(|block| block.get("text").and_then(RuntimeJson::as_string))
+            .filter_map(|text| text.try_to_utf8().ok())
+            .flat_map(|text| saved_path_references(&text))
+            .collect::<Vec<_>>();
+        let mut saved_index = 0;
+        for block in content.iter_mut() {
+            let is_image = block
+                .get("type")
+                .and_then(RuntimeJson::as_string)
+                .is_some_and(|kind| kind == "image");
+            if is_image && block.get("sourcePath").is_none() {
+                while saved_index < saved.len() {
+                    let candidate = &saved[saved_index];
+                    saved_index += 1;
+                    let exists = Path::new(&candidate.path).is_file();
+                    if exists || candidate.exact || saved.len() == 1 {
+                        if let Some(fields) = block.as_object_mut() {
+                            fields.insert(
+                                "sourcePath",
+                                RuntimeJson::String(candidate.path.clone().into()),
+                            );
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        pool_media_blocks_preserving_wire_shape(content, media_dir);
+    }
+    if let Some(extra) = row
+        .get_mut("extraUserBlocks")
+        .and_then(RuntimeJson::as_array_mut)
+    {
+        pool_media_blocks_preserving_wire_shape(extra, media_dir);
+    }
+}
+
+fn pool_media_blocks_preserving_wire_shape(blocks: &mut [RuntimeJson], media_dir: &Path) {
+    for block in blocks {
+        let kind = block
+            .get("type")
+            .and_then(RuntimeJson::as_string)
+            .and_then(|value| value.try_to_utf8().ok());
+        let Some(kind) = kind.as_deref() else {
+            continue;
+        };
+        if !matches!(kind, "image" | "document" | "media") {
+            continue;
+        }
+        let has_surviving_source = block
+            .get("sourcePath")
+            .and_then(RuntimeJson::as_string)
+            .and_then(|path| path.try_to_utf8().ok())
+            .filter(|path| !path.is_empty())
+            .is_some_and(|path| Path::new(&path).is_file());
+        if has_surviving_source {
+            if let Some(fields) = block.as_object_mut() {
+                if fields
+                    .get("base64")
+                    .and_then(RuntimeJson::as_string)
+                    .is_some_and(|b64| !b64.is_empty())
+                {
+                    fields.insert("base64", RuntimeJson::String(RuntimeString::default()));
+                }
+            }
+            continue;
+        }
+        let Some(base64) = block
+            .get("base64")
+            .and_then(RuntimeJson::as_string)
+            .and_then(|encoded| encoded.try_to_utf8().ok())
+        else {
+            continue;
+        };
+        if base64.len() <= MIN_POOLED_INLINE_IMAGE_BASE64_BYTES {
+            continue;
+        }
+        let declared_mime = block
+            .get("mimeType")
+            .or_else(|| block.get("mime_type"))
+            .and_then(RuntimeJson::as_string)
+            .and_then(|mime| mime.try_to_utf8().ok());
+        let pooled: Option<(String, String)> = match kind {
+            "image" => {
+                media_pool::pool_base64_image_in(media_dir, &base64, declared_mime.as_deref())
+                    .map(|p| (p.path, p.mime_type.to_string()))
+            }
+            "document" => {
+                media_pool::pool_base64_document_in(media_dir, &base64, declared_mime.as_deref())
+                    .map(|p| (p.path, p.mime_type.to_string()))
+            }
+            "media" => media_pool::pool_base64_native_media_in(
+                media_dir,
+                &base64,
+                declared_mime.as_deref(),
+            )
+            .map(|p| (p.path, p.mime_type.to_string())),
+            _ => None,
+        };
+        let Some((pooled_path, pooled_mime)) = pooled else {
+            continue;
+        };
+        if let Some(fields) = block.as_object_mut() {
+            fields.insert("sourcePath", RuntimeJson::String(pooled_path.into()));
+            fields.insert("base64", RuntimeJson::String(RuntimeString::default()));
+            fields.insert("mimeType", RuntimeJson::String(pooled_mime.into()));
+        }
+    }
+}
+
+fn bound_tool_result_content_text_for_index(row: &mut RuntimeJson) {
+    let Some(content) = row.get_mut("content") else {
+        return;
+    };
+    match content {
+        RuntimeJson::String(text) => {
+            let utf8 = runtime_string_utf8_lossy(text);
+            if let Some(truncated) = truncate_utf8_head_tail(&utf8, MAX_DISPLAY_TOOL_INPUT_BYTES) {
+                *text = truncated.into();
+            }
+        }
+        RuntimeJson::Array(blocks) => {
+            for block in blocks {
+                if block
+                    .get("type")
+                    .and_then(RuntimeJson::as_string)
+                    .is_some_and(|kind| kind == "text")
+                {
+                    if let Some(RuntimeJson::String(text)) = block.get_mut("text") {
+                        let utf8 = runtime_string_utf8_lossy(text);
+                        if let Some(truncated) =
+                            truncate_utf8_head_tail(&utf8, MAX_DISPLAY_TOOL_INPUT_BYTES)
+                        {
+                            *text = truncated.into();
+                        }
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -494,10 +750,7 @@ fn bound_tool_result_display(row: &mut RuntimeJson, media_dir: &Path) {
         }
     }
     if let Some(output) = row.get_mut("output") {
-        pool_tool_output_images(output, media_dir);
-        truncate_oversized_output_strings(output, 0);
-        bound_orchestrated_stage_items(output);
-        bound_oversized_tool_output(output);
+        bound_tool_output_for_display_in(output, media_dir);
     }
 }
 

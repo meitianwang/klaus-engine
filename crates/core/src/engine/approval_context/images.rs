@@ -67,7 +67,10 @@ impl TranscriptImages {
         let mut include_image = |image: &ImageReference, detail: Option<ImageDetail>| {
             let reference_bytes = match image {
                 ImageReference::Inline { image_url } => image_url.len(),
-                ImageReference::File { file_id } => file_id.len(),
+                ImageReference::File { file_id } => {
+                    omitted_bytes = omitted_bytes.saturating_add(file_id.len());
+                    return;
+                }
             };
             if reference_bytes > MAX_TRANSCRIPT_IMAGE_BYTES {
                 omitted_bytes = omitted_bytes.saturating_add(reference_bytes);

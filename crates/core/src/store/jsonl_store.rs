@@ -3606,10 +3606,11 @@ impl SessionStore for JsonlSessionStore {
         let child = agent_file_path(&dir, agent_id);
         self.recover_pending_path(&child).await?;
         let items = load_items_if_exists(&child).await?;
-        let messages = match &items {
+        let mut messages = match &items {
             Some(items) => project_for_prompt(items),
             None => Vec::new(),
         };
+        crate::store::media_pool::hydrate_messages_media(&mut messages);
         let meta = read_sub_agent_meta(&agent_meta_path(&dir, agent_id)).await;
         let surfaced_tools = match &items {
             Some(items) => surfaced_tools_from_items(items),
@@ -3745,8 +3746,10 @@ impl WriteBatch {
         let barrier = rollback
             || matches!(item, RolloutItem::Compacted(_))
             || matches!(item, RolloutItem::Event(event) if event.event == TURN_LIFECYCLE_EVENT);
+        let pooled = crate::store::media_pool::pool_rollout_item_if_needed(item);
+        let effective = pooled.as_ref().unwrap_or(item);
         Self {
-            data: format!("{}\n", serialize_rollout_item(item)),
+            data: format!("{}\n", serialize_rollout_item(effective)),
             barrier,
             rollback,
         }
@@ -4938,7 +4941,8 @@ fn resume_result_from_items(thread_id: &str, items: Vec<RolloutItem>) -> io::Res
             String::from_utf16_lossy(meta.id.as_utf16())
         )));
     }
-    let messages = project_for_prompt(&items);
+    let mut messages = project_for_prompt(&items);
+    crate::store::media_pool::hydrate_messages_media(&mut messages);
     Ok(ResumeResult {
         meta,
         messages,

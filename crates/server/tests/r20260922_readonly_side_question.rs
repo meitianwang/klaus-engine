@@ -218,6 +218,7 @@ async fn readonly_side_question_named_facade_accepts_fifty_mib_binary_payload() 
                     mime_type: "application/pdf".into(),
                     base64: encoded.as_str().into(),
                     filename: None,
+                    source_path: None,
                 })
             })
             .collect(),

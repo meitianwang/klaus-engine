@@ -244,6 +244,7 @@ fn document(id: usize) -> ContentBlock {
         mime_type: "application/pdf".into(),
         base64: format!("{id:04}").into(),
         filename: Some(format!("fixture-{id}.pdf").into()),
+        source_path: None,
     })
 }
 
@@ -687,6 +688,7 @@ async fn public_send_trims_byte_heavy_documents_oldest_first_and_caches_the_mark
             mime_type: "application/pdf".into(),
             base64: "A".repeat(OTHER_MEDIA_BASE64_BYTES + 4).into(),
             filename: Some("old.pdf".into()),
+            source_path: None,
         })]),
         assistant(),
         user(vec![ContentBlock::Image(image(7))]),

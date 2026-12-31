@@ -224,6 +224,9 @@ pub struct DocumentBlock {
     pub mime_type: RuntimeString,
     pub base64: RuntimeString,
     pub filename: Option<RuntimeString>,
+    /// Optional local file path holding the raw document bytes when pooled on
+    /// disk instead of stored inline in rollout history.
+    pub source_path: Option<RuntimeString>,
 }
 
 /// Native audio or video input. The selected model must explicitly advertise
@@ -233,6 +236,9 @@ pub struct MediaBlock {
     pub mime_type: RuntimeString,
     pub base64: RuntimeString,
     pub filename: Option<RuntimeString>,
+    /// Optional local file path holding the raw media bytes when pooled on disk
+    /// instead of stored inline in rollout history.
+    pub source_path: Option<RuntimeString>,
 }
 
 /// A model-issued tool call.
@@ -599,6 +605,9 @@ impl DocumentBlock {
         if let Some(value) = &self.filename {
             object.field("filename", value)?;
         }
+        if let Some(value) = &self.source_path {
+            object.field("sourcePath", value)?;
+        }
         Ok(object.finish())
     }
 
@@ -607,6 +616,7 @@ impl DocumentBlock {
             mime_type: object.required("mimeType", &[])?,
             base64: object.required("base64", &[])?,
             filename: object.optional("filename", &[])?,
+            source_path: object.optional("sourcePath", &[])?,
         })
     }
 }
@@ -621,6 +631,9 @@ impl MediaBlock {
         if let Some(filename) = &self.filename {
             object.field("filename", filename)?;
         }
+        if let Some(value) = &self.source_path {
+            object.field("sourcePath", value)?;
+        }
         Ok(object.finish())
     }
 
@@ -629,6 +642,7 @@ impl MediaBlock {
             mime_type: object.required("mimeType", &[])?,
             base64: object.required("base64", &[])?,
             filename: object.optional("filename", &[])?,
+            source_path: object.optional("sourcePath", &[])?,
         })
     }
 }

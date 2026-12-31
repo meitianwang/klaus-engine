@@ -231,6 +231,7 @@ impl Tool for EvidenceTool {
                 mime_type: "audio/wav".into(),
                 base64: "UklGRg==".into(),
                 filename: Some("current-evidence.wav".into()),
+                source_path: None,
             })]);
             return Ok(result);
         }
