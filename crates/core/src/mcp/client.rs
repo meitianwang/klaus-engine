@@ -79,6 +79,9 @@ const DEFAULT_OAUTH_REDIRECT_URI: &str = "http://127.0.0.1:33418/callback";
 const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 30_000;
 /// Default per-call timeout for `call_tool`.
 const DEFAULT_CALL_TIMEOUT_MS: u64 = 60_000;
+/// Default idle timeout (12 minutes) before a woken lazy `stdio` subprocess is
+/// gracefully closed and returned to `Standby`.
+pub const DEFAULT_LAZY_STDIO_IDLE_TIMEOUT_MS: u64 = 12 * 60_000;
 /// Allow cancellation replies to reach a responsive peer before dropping its request tasks.
 const SERVER_REQUEST_CLOSE_GRACE: Duration = Duration::from_secs(1);
 /// Hard ceiling for a `call_tool` that keeps reporting progress. Every
@@ -179,6 +182,11 @@ pub struct ConnectMcpOptions {
     /// When `Some(true)`, warm `stdio` servers load their cached catalog and
     /// defer spawning the child process until a tool/resource/prompt is called.
     pub lazy_stdio_startup: Option<bool>,
+    /// Idle timeout (ms) before a woken lazy `stdio` subprocess is gracefully
+    /// closed and returned to `Standby`. `None` uses
+    /// [`DEFAULT_LAZY_STDIO_IDLE_TIMEOUT_MS`] (12 minutes); `Some(0)` disables
+    /// idle reaping.
+    pub lazy_stdio_idle_timeout_ms: Option<u64>,
     /// Optional explicit directory for the `stdio` catalog cache file.
     pub tool_catalog_cache_dir: Option<String>,
     /// Bypass the `stdio` catalog cache and dial live (used on explicit reconnect).
@@ -202,6 +210,7 @@ impl ConnectMcpOptions {
             oauth_fetch: None,
             mcp_elicitation_router: None,
             lazy_stdio_startup: None,
+            lazy_stdio_idle_timeout_ms: None,
             tool_catalog_cache_dir: None,
             skip_tool_catalog_cache: None,
         }
@@ -644,15 +653,46 @@ fn make_recoverable_tool_call(remote: Arc<RecoverableRemoteConnection>) -> McpTo
 enum LazyLiveState {
     Standby,
     Connected {
+        generation: u64,
         client: Client,
         lease: Arc<ClientLease>,
     },
     Closed,
 }
 
+struct LazyIdleState {
+    generation: u64,
+    timer_token: u64,
+    in_flight: usize,
+    idle_since: Option<tokio::time::Instant>,
+    timer: Option<tokio::task::JoinHandle<()>>,
+    closed: bool,
+}
+
+#[cfg(test)]
+struct LazyReapPause {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+struct LazyClientGuard {
+    lazy: Arc<LazyStdioConnection>,
+    generation: u64,
+    client: Client,
+    _lease: Arc<ClientLease>,
+}
+
+impl Drop for LazyClientGuard {
+    fn drop(&mut self) {
+        self.lazy.release_use(self.generation);
+    }
+}
+
 struct LazyStdioConnection {
     opts: ConnectMcpOptions,
     live: tokio::sync::Mutex<LazyLiveState>,
+    idle: Mutex<LazyIdleState>,
+    idle_timeout: Duration,
     raw_tools: Arc<Mutex<Vec<McpToolDescriptor>>>,
     tool_config: Arc<Mutex<McpServerConfig>>,
     tool_refresh_lock: Arc<Mutex<()>>,
@@ -662,24 +702,118 @@ struct LazyStdioConnection {
     connect_timeout_ms: u64,
     call_timeout_ms: u64,
     stdio_cache: Option<(StdioCatalogCache, String)>,
+    #[cfg(test)]
+    reap_pause: Mutex<Option<LazyReapPause>>,
 }
 
 impl LazyStdioConnection {
-    async fn ensure_client(
+    fn lock_idle(&self) -> std::sync::MutexGuard<'_, LazyIdleState> {
+        self.idle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn arm_idle_timer_locked(
+        self: &Arc<Self>,
+        idle: &mut LazyIdleState,
+        generation: u64,
+        delay: Duration,
+    ) {
+        if let Some(prev) = idle.timer.take() {
+            prev.abort();
+        }
+        if idle.closed || self.idle_timeout.is_zero() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        idle.timer_token = idle.timer_token.wrapping_add(1);
+        let token = idle.timer_token;
+        let weak = Arc::downgrade(self);
+        idle.timer = Some(handle.spawn(async move {
+            tokio::time::sleep(delay).await;
+            let Some(lazy) = weak.upgrade() else {
+                return;
+            };
+            lazy.reap_if_idle(generation, token).await;
+        }));
+    }
+
+    fn release_use(self: &Arc<Self>, guard_generation: u64) {
+        let mut idle = self.lock_idle();
+        if idle.closed || idle.generation != guard_generation {
+            return;
+        }
+        idle.in_flight = idle.in_flight.saturating_sub(1);
+        if idle.in_flight == 0 {
+            idle.idle_since = Some(tokio::time::Instant::now());
+            self.arm_idle_timer_locked(&mut idle, guard_generation, self.idle_timeout);
+        }
+    }
+
+    async fn acquire_client(
         self: &Arc<Self>,
         call_signal: Option<AbortSignal>,
-    ) -> Result<(Client, Arc<ClientLease>), RuntimeString> {
-        let mut guard = self.live.lock().await;
-        match &*guard {
-            LazyLiveState::Connected { client, lease } => {
-                return Ok((client.clone(), lease.clone()));
+    ) -> Result<LazyClientGuard, RuntimeString> {
+        let mut guard = if let Some(ref sig) = call_signal {
+            tokio::select! {
+                biased;
+                _ = sig.cancelled() => {
+                    return Err(RuntimeString::from("The operation was aborted"));
+                }
+                guard = self.live.lock() => guard,
+            }
+        } else {
+            self.live.lock().await
+        };
+
+        let stale_closed_client = match &*guard {
+            LazyLiveState::Connected {
+                generation,
+                client,
+                lease,
+            } if !client.is_closed() => {
+                let mut idle = self.lock_idle();
+                idle.in_flight += 1;
+                idle.idle_since = None;
+                idle.timer_token = idle.timer_token.wrapping_add(1);
+                if let Some(timer) = idle.timer.take() {
+                    timer.abort();
+                }
+                return Ok(LazyClientGuard {
+                    lazy: Arc::clone(self),
+                    generation: *generation,
+                    client: client.clone(),
+                    _lease: lease.clone(),
+                });
+            }
+            LazyLiveState::Connected { .. } => {
+                let mut idle = self.lock_idle();
+                idle.generation = idle.generation.wrapping_add(1);
+                idle.timer_token = idle.timer_token.wrapping_add(1);
+                idle.in_flight = 0;
+                idle.idle_since = None;
+                if let Some(timer) = idle.timer.take() {
+                    timer.abort();
+                }
+                drop(idle);
+                match std::mem::replace(&mut *guard, LazyLiveState::Standby) {
+                    LazyLiveState::Connected { client, lease, .. } => Some((client, lease)),
+                    _ => None,
+                }
             }
             LazyLiveState::Closed => {
                 return Err(RuntimeString::from(
                     "mcp_server_closed: connection was closed",
                 ));
             }
-            LazyLiveState::Standby => {}
+            LazyLiveState::Standby => None,
+        };
+
+        if let Some((old_client, old_lease)) = stale_closed_client {
+            safe_close_client(&old_client).await;
+            drop(old_lease);
         }
 
         let current_config = self.tool_config.lock().unwrap().clone();
@@ -730,23 +864,166 @@ impl LazyStdioConnection {
                 self.connect_timeout_ms,
                 self.call_timeout_ms,
                 self.stdio_cache.clone(),
+                Some(Arc::downgrade(self)),
             );
         }
 
+        let generation = {
+            let mut idle = self.lock_idle();
+            idle.generation = idle.generation.wrapping_add(1);
+            idle.timer_token = idle.timer_token.wrapping_add(1);
+            idle.in_flight = 1;
+            idle.idle_since = None;
+            if let Some(timer) = idle.timer.take() {
+                timer.abort();
+            }
+            idle.generation
+        };
         *guard = LazyLiveState::Connected {
+            generation,
             client: client.clone(),
             lease: lease.clone(),
         };
-        Ok((client, lease))
+        Ok(LazyClientGuard {
+            lazy: Arc::clone(self),
+            generation,
+            client,
+            _lease: lease,
+        })
+    }
+
+    async fn try_acquire_connected_for_notification(
+        self: &Arc<Self>,
+        expected_client: &Client,
+    ) -> Option<LazyClientGuard> {
+        let guard = self.live.lock().await;
+        match &*guard {
+            LazyLiveState::Connected {
+                generation,
+                client,
+                lease,
+            } if Arc::ptr_eq(&client.inner, &expected_client.inner) && !client.is_closed() => {
+                let mut idle = self.lock_idle();
+                idle.in_flight += 1;
+                idle.idle_since = None;
+                idle.timer_token = idle.timer_token.wrapping_add(1);
+                if let Some(timer) = idle.timer.take() {
+                    timer.abort();
+                }
+                Some(LazyClientGuard {
+                    lazy: Arc::clone(self),
+                    generation: *generation,
+                    client: client.clone(),
+                    _lease: lease.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    async fn reap_if_idle(self: &Arc<Self>, expected_generation: u64, expected_token: u64) {
+        let mut guard = self.live.lock().await;
+        let reap_client = {
+            let mut idle = self.lock_idle();
+            if idle.closed
+                || idle.generation != expected_generation
+                || idle.timer_token != expected_token
+                || idle.in_flight > 0
+            {
+                return;
+            }
+            let LazyLiveState::Connected { generation, .. } = &*guard else {
+                return;
+            };
+            if *generation != expected_generation {
+                return;
+            }
+            let Some(since) = idle.idle_since else {
+                return;
+            };
+            let elapsed = tokio::time::Instant::now().saturating_duration_since(since);
+            if elapsed < self.idle_timeout {
+                let remaining = self.idle_timeout.saturating_sub(elapsed);
+                self.arm_idle_timer_locked(&mut idle, expected_generation, remaining);
+                return;
+            }
+            idle.generation = idle.generation.wrapping_add(1);
+            idle.timer_token = idle.timer_token.wrapping_add(1);
+            idle.idle_since = None;
+            idle.timer = None;
+            match std::mem::replace(&mut *guard, LazyLiveState::Standby) {
+                LazyLiveState::Connected { client, lease, .. } => Some((client, lease)),
+                _ => None,
+            }
+        };
+
+        #[cfg(test)]
+        {
+            let pause = self
+                .reap_pause
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            if let Some(pause) = pause {
+                pause.entered.notify_one();
+                pause.release.notified().await;
+            }
+        }
+
+        if let Some((client, lease)) = reap_client {
+            safe_close_client(&client).await;
+            drop(lease);
+        }
     }
 
     async fn close(&self) {
         let prev = {
             let mut guard = self.live.lock().await;
+            let mut idle = self.lock_idle();
+            idle.closed = true;
+            idle.generation = idle.generation.wrapping_add(1);
+            idle.timer_token = idle.timer_token.wrapping_add(1);
+            idle.idle_since = None;
+            if let Some(timer) = idle.timer.take() {
+                timer.abort();
+            }
+            drop(idle);
             std::mem::replace(&mut *guard, LazyLiveState::Closed)
         };
         if let LazyLiveState::Connected { client, .. } = prev {
             safe_close_client(&client).await;
+        }
+    }
+
+    #[cfg(test)]
+    fn has_active_idle_timer(&self) -> bool {
+        self.lock_idle()
+            .timer
+            .as_ref()
+            .is_some_and(|handle| !handle.is_finished())
+    }
+
+    #[cfg(test)]
+    fn install_reap_pause(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *self
+            .reap_pause
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(LazyReapPause {
+            entered: entered.clone(),
+            release: release.clone(),
+        });
+        (entered, release)
+    }
+}
+
+impl Drop for LazyStdioConnection {
+    fn drop(&mut self) {
+        let mut idle = self.lock_idle();
+        idle.closed = true;
+        if let Some(timer) = idle.timer.take() {
+            timer.abort();
         }
     }
 }
@@ -1151,11 +1428,12 @@ impl ManagedClient {
             if !force && matches!(*lazy.live.lock().await, LazyLiveState::Standby) {
                 return Err(McpError::new("mcp_server_standby: refresh requires force"));
             }
-            let (client, _lease) = lazy
-                .ensure_client(signal.clone())
+            let guard = lazy
+                .acquire_client(signal.clone())
                 .await
                 .map_err(McpError::new)?;
-            return client
+            return guard
+                .client
                 .list_tools(RequestOptions {
                     timeout_ms: self.call_timeout_ms,
                     signal,
@@ -1231,8 +1509,8 @@ impl ManagedClient {
             return read_resource_safe(c, uri, self.call_timeout_ms).await;
         }
         if let Some(lazy) = &self.lazy_stdio {
-            if let Ok((c, _lease)) = lazy.ensure_client(None).await {
-                return read_resource_safe(&c, uri, self.call_timeout_ms).await;
+            if let Ok(guard) = lazy.acquire_client(None).await {
+                return read_resource_safe(&guard.client, uri, self.call_timeout_ms).await;
             }
         }
         Vec::new()
@@ -1264,8 +1542,9 @@ impl ManagedClient {
                 .map_err(|e| e.message);
         }
         if let Some(lazy) = &self.lazy_stdio {
-            let (c, _lease) = lazy.ensure_client(signal.clone()).await?;
-            return c
+            let guard = lazy.acquire_client(signal.clone()).await?;
+            return guard
+                .client
                 .call_tool(tool, args, self.call_timeout_ms, None, signal)
                 .await
                 .map_err(|e| e.message);
@@ -1296,8 +1575,8 @@ impl ManagedClient {
             return get_prompt_safe(c, name, args, self.call_timeout_ms).await;
         }
         if let Some(lazy) = &self.lazy_stdio {
-            if let Ok((c, _lease)) = lazy.ensure_client(None).await {
-                return get_prompt_safe(&c, name, args, self.call_timeout_ms).await;
+            if let Ok(guard) = lazy.acquire_client(None).await {
+                return get_prompt_safe(&guard.client, name, args, self.call_timeout_ms).await;
             }
         }
         RuntimeString::default()
@@ -3328,9 +3607,22 @@ fn build_standby_stdio_managed_client(
     standby_opts.lazy_stdio_startup = Some(false);
     standby_opts.skip_tool_catalog_cache = Some(true);
 
+    let idle_timeout_ms = opts
+        .lazy_stdio_idle_timeout_ms
+        .unwrap_or(DEFAULT_LAZY_STDIO_IDLE_TIMEOUT_MS);
+
     let lazy = Arc::new(LazyStdioConnection {
         opts: standby_opts,
         live: tokio::sync::Mutex::new(LazyLiveState::Standby),
+        idle: Mutex::new(LazyIdleState {
+            generation: 0,
+            timer_token: 0,
+            in_flight: 0,
+            idle_since: None,
+            timer: None,
+            closed: false,
+        }),
+        idle_timeout: Duration::from_millis(idle_timeout_ms),
         raw_tools: raw_tools.clone(),
         tool_config: tool_config.clone(),
         tool_refresh_lock: tool_refresh_lock.clone(),
@@ -3338,6 +3630,8 @@ fn build_standby_stdio_managed_client(
         connect_timeout_ms,
         call_timeout_ms,
         stdio_cache,
+        #[cfg(test)]
+        reap_pause: Mutex::new(None),
     });
     let wrapped = wrap_listed_with_call(
         make_lazy_tool_call(lazy.clone(), call_timeout_ms),
@@ -3799,6 +4093,7 @@ async fn connect_mcp_server_inner(
             connect_timeout_ms,
             call_timeout_ms,
             stdio_cache,
+            None,
         );
     }
 
@@ -3817,13 +4112,14 @@ fn install_tools_list_changed_listener(
     connect_timeout_ms: u64,
     call_timeout_ms: u64,
     stdio_cache: Option<(StdioCatalogCache, String)>,
+    lazy_stdio: Option<std::sync::Weak<LazyStdioConnection>>,
 ) {
     // The handler is installed regardless of the advertised `listChanged`
     // capability: a server that pushes anyway gets its catalog refreshed
     // immediately instead of waiting for a reconnect, and a server that never
     // pushes still converges through the periodic pull refresh.
     let gen = Arc::new(AtomicI64::new(0));
-    let handler_client = client.clone();
+    let weak_inner = Arc::downgrade(&client.inner);
     let config_for_relist = tool_config.clone();
     let raw_for_relist = raw_tools.clone();
     let weak_lease = Arc::downgrade(lease);
@@ -3833,7 +4129,7 @@ fn install_tools_list_changed_listener(
         "notifications/tools/list_changed",
         Arc::new(move |_params| {
             let gen = gen.clone();
-            let client = handler_client.clone();
+            let weak_inner = weak_inner.clone();
             let weak_tools = weak_tools.clone();
             let server_name = server_name.clone();
             let config_for_relist = config_for_relist.clone();
@@ -3841,7 +4137,23 @@ fn install_tools_list_changed_listener(
             let weak_lease = weak_lease.clone();
             let refresh_lock = refresh_lock.clone();
             let stdio_cache = stdio_cache.clone();
+            let lazy_stdio = lazy_stdio.clone();
             Box::pin(async move {
+                let Some(inner) = weak_inner.upgrade() else {
+                    return;
+                };
+                let client = Client { inner };
+                let _lazy_guard = if let Some(ref weak_lazy) = lazy_stdio {
+                    let Some(lazy) = weak_lazy.upgrade() else {
+                        return;
+                    };
+                    match lazy.try_acquire_connected_for_notification(&client).await {
+                        Some(guard) => Some(guard),
+                        None => return,
+                    }
+                } else {
+                    None
+                };
                 let g = gen.fetch_add(1, Ordering::SeqCst) + 1;
                 if let Ok(relisted) = client
                     .list_tools(RequestOptions {
@@ -3855,22 +4167,31 @@ fn install_tools_list_changed_listener(
                             let _guard = refresh_lock.lock().unwrap();
                             if g != gen.load(Ordering::SeqCst) {
                                 None
-                            } else if let (Some(lease), Some(tools_arc)) =
-                                (weak_lease.upgrade(), weak_tools.upgrade())
-                            {
-                                *raw_for_relist.lock().unwrap() = relisted.clone();
-                                let config = config_for_relist.lock().unwrap().clone();
-                                let wrapped = wrap_listed(
-                                    &client,
-                                    &server_name,
-                                    call_timeout_ms,
-                                    config_always_load(&config),
-                                    relisted.clone(),
-                                    &config,
-                                    lease,
-                                );
-                                *tools_arc.lock().unwrap() = wrapped;
-                                Some(relisted)
+                            } else if let Some(tools_arc) = weak_tools.upgrade() {
+                                let make_call = if let Some(ref weak_lazy) = lazy_stdio {
+                                    weak_lazy
+                                        .upgrade()
+                                        .map(|lazy| make_lazy_tool_call(lazy, call_timeout_ms))
+                                } else {
+                                    weak_lease.upgrade().map(|lease| {
+                                        make_tool_call(client.clone(), call_timeout_ms, lease)
+                                    })
+                                };
+                                if let Some(make_call) = make_call {
+                                    *raw_for_relist.lock().unwrap() = relisted.clone();
+                                    let config = config_for_relist.lock().unwrap().clone();
+                                    let wrapped = wrap_listed_with_call(
+                                        make_call,
+                                        &server_name,
+                                        config_always_load(&config),
+                                        relisted.clone(),
+                                        &config,
+                                    );
+                                    *tools_arc.lock().unwrap() = wrapped;
+                                    Some(relisted)
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             }
@@ -4032,12 +4353,12 @@ fn make_lazy_tool_call(lazy: Arc<LazyStdioConnection>, call_timeout_ms: u64) -> 
               signal: AbortSignal| {
             let lazy = lazy.clone();
             Box::pin(async move {
-                let (client, lease) = lazy
-                    .ensure_client(Some(signal.clone()))
+                let guard = lazy
+                    .acquire_client(Some(signal.clone()))
                     .await
                     .map_err(ToolError::new)?;
-                let _lease = lease;
-                client
+                guard
+                    .client
                     .call_tool(
                         &name,
                         Value::Object(args),
@@ -8314,6 +8635,370 @@ done
 
         cold.close().await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    fn write_mock_lazy_idle_server(
+        dir: &std::path::Path,
+        call_sleep_sec: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf) {
+        let spawns_file = dir.join("spawns.log");
+        let script_file = dir.join("mock_lazy_idle.sh");
+        let sleep_line = if call_sleep_sec.is_empty() {
+            String::new()
+        } else {
+            format!("sleep {call_sleep_sec}\n      ")
+        };
+        let script = format!(
+            r#"#!/bin/sh
+echo "$$" >> "{spawns}"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2025-11-25","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"lazy","version":"1.0"}},"instructions":"Idle cached."}}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[{{"name":"echo","description":"Echo tool","inputSchema":{{"type":"object","properties":{{}}}}}}]}}}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      {sleep_line}printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"pid=%s"}}]}}}}\n' "$id" "$$"
+      ;;
+    *)
+      if [ -n "$id" ]; then
+        printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32601,"message":"Method not found"}}}}\n' "$id"
+      fi
+      ;;
+  esac
+done
+"#,
+            spawns = spawns_file.display(),
+            sleep_line = sleep_line,
+        );
+        std::fs::write(&script_file, script).unwrap();
+        (spawns_file, script_file)
+    }
+
+    #[cfg(unix)]
+    async fn wait_pid_gone(pid: i32, context: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while unsafe { libc::kill(pid, 0) } == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH),
+                "{context}"
+            );
+        })
+        .await
+        .expect(context);
+    }
+
+    #[cfg(unix)]
+    fn read_spawn_pids(spawns_file: &std::path::Path) -> Vec<i32> {
+        std::fs::read_to_string(spawns_file)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.trim().parse::<i32>().ok())
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lazy_stdio_idle_timeout_reaps_to_standby_and_seamlessly_respawns_on_next_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let (spawns_file, script_file) = write_mock_lazy_idle_server(&dir, "");
+
+        let config = McpServerConfig::Stdio {
+            name: "lazy".into(),
+            command: "/bin/sh".into(),
+            args: Some(vec![script_file.to_string_lossy().into_owned()]),
+            env: None,
+            options: McpServerOptions::default(),
+        };
+
+        // Default option uses DEFAULT_LAZY_STDIO_IDLE_TIMEOUT_MS (12 minutes).
+        let default_opts = ConnectMcpOptions {
+            cwd: Some(RuntimePath::from(dir.to_string_lossy().into_owned())),
+            lazy_stdio_startup: Some(true),
+            tool_catalog_cache_dir: Some(dir.to_string_lossy().into_owned()),
+            ..test_connect_options()
+        };
+        let default_client = connect_mcp_server(&config, &default_opts).await;
+        assert_eq!(
+            default_client.lazy_stdio.as_ref().unwrap().idle_timeout,
+            Duration::from_millis(DEFAULT_LAZY_STDIO_IDLE_TIMEOUT_MS)
+        );
+        default_client.close().await;
+
+        // Warm client with short injected idle timeout (120ms).
+        let opts = ConnectMcpOptions {
+            lazy_stdio_idle_timeout_ms: Some(120),
+            ..default_opts
+        };
+        let managed = connect_mcp_server(&config, &opts).await;
+        assert_eq!(managed.state, McpConnectionState::Ready);
+        let lazy = managed.lazy_stdio.as_ref().unwrap().clone();
+        assert!(matches!(*lazy.live.lock().await, LazyLiveState::Standby));
+        let spawns_before_call = read_spawn_pids(&spawns_file).len();
+
+        // First call wakes a live subprocess on demand.
+        let echo = managed
+            .tools()
+            .into_iter()
+            .find(|t| t.name() == "mcp__lazy__echo")
+            .expect("echo tool present");
+        let reply1 = call_text(&echo, json!({})).await;
+        let pids_after_call1 = read_spawn_pids(&spawns_file);
+        assert_eq!(pids_after_call1.len(), spawns_before_call + 1);
+        let pid1 = *pids_after_call1.last().unwrap();
+        assert!(
+            reply1.contains(&format!("pid={pid1}")),
+            "expected pid={pid1} in {reply1:?}"
+        );
+        assert!(lazy.has_active_idle_timer());
+
+        // Wait past the 120ms idle TTL -> gracefully closed back to Standby.
+        wait_pid_gone(pid1, "idle lazy stdio subprocess should be reaped").await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !matches!(*lazy.live.lock().await, LazyLiveState::Standby) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("lazy stdio connection should transition back to Standby");
+        assert!(
+            !lazy.has_active_idle_timer(),
+            "idle timer handle must be cleared once reaped"
+        );
+
+        // Opportunistic refresh while Standby must not wake the subprocess.
+        let refresh = managed.refresh_tools(false, None).await.unwrap();
+        assert!(!refresh.changed);
+        assert_eq!(read_spawn_pids(&spawns_file).len(), spawns_before_call + 1);
+
+        // Next call seamlessly cold-starts a fresh subprocess with consistent tools.
+        let reply2 = call_text(&echo, json!({})).await;
+        let pids_after_call2 = read_spawn_pids(&spawns_file);
+        assert_eq!(pids_after_call2.len(), spawns_before_call + 2);
+        let pid2 = *pids_after_call2.last().unwrap();
+        assert_ne!(pid1, pid2);
+        assert!(
+            reply2.contains(&format!("pid={pid2}")),
+            "expected pid={pid2} in {reply2:?}"
+        );
+        assert_eq!(managed.tools().len(), 1);
+        assert_eq!(managed.tools()[0].name(), "mcp__lazy__echo");
+
+        // Explicit close immediately cancels the armed timer and exits the subprocess.
+        managed.close().await;
+        assert!(!lazy.has_active_idle_timer());
+        wait_pid_gone(pid2, "closed lazy stdio subprocess should exit").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lazy_stdio_in_flight_call_blocks_idle_reap_until_completion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        // Each tools/call sleeps 250ms — well beyond the 80ms idle TTL.
+        let (spawns_file, script_file) = write_mock_lazy_idle_server(&dir, "0.25");
+
+        let config = McpServerConfig::Stdio {
+            name: "lazy".into(),
+            command: "/bin/sh".into(),
+            args: Some(vec![script_file.to_string_lossy().into_owned()]),
+            env: None,
+            options: McpServerOptions::default(),
+        };
+        let opts = ConnectMcpOptions {
+            cwd: Some(RuntimePath::from(dir.to_string_lossy().into_owned())),
+            lazy_stdio_startup: Some(true),
+            lazy_stdio_idle_timeout_ms: Some(80),
+            tool_catalog_cache_dir: Some(dir.to_string_lossy().into_owned()),
+            ..test_connect_options()
+        };
+
+        let managed = connect_mcp_server(&config, &opts).await;
+        let lazy = managed.lazy_stdio.as_ref().unwrap().clone();
+        let echo = managed.tools()[0].clone();
+
+        // Warm call runs for 250ms (> 80ms idle timeout) and must NOT be killed mid-flight.
+        let reply1 = call_text(&echo, json!({})).await;
+        let pids = read_spawn_pids(&spawns_file);
+        assert_eq!(pids.len(), 2); // 1 probe + 1 live
+        let live_pid = pids[1];
+        assert!(
+            reply1.contains(&format!("pid={live_pid}")),
+            "expected pid={live_pid} in {reply1:?}"
+        );
+
+        // Immediately start a second long call before the 80ms timer expires: must reuse same PID.
+        let reply2 = call_text(&echo, json!({})).await;
+        assert!(
+            reply2.contains(&format!("pid={live_pid}")),
+            "expected pid={live_pid} in {reply2:?}"
+        );
+        assert_eq!(read_spawn_pids(&spawns_file).len(), 2);
+
+        // Now go idle -> after 80ms it reaps cleanly back to Standby.
+        wait_pid_gone(
+            live_pid,
+            "lazy stdio subprocess should reap once in-flight call finishes and idle TTL elapses",
+        )
+        .await;
+        assert!(matches!(*lazy.live.lock().await, LazyLiveState::Standby));
+        managed.close().await;
+
+        // Setting lazy_stdio_idle_timeout_ms = Some(0) disables idle reaping.
+        let disabled_opts = ConnectMcpOptions {
+            lazy_stdio_idle_timeout_ms: Some(0),
+            ..opts
+        };
+        let disabled = connect_mcp_server(&config, &disabled_opts).await;
+        let disabled_lazy = disabled.lazy_stdio.as_ref().unwrap().clone();
+        let echo2 = disabled.tools()[0].clone();
+        let _ = call_text(&echo2, json!({})).await;
+        assert!(!disabled_lazy.has_active_idle_timer());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(matches!(
+            *disabled_lazy.live.lock().await,
+            LazyLiveState::Connected { .. }
+        ));
+        disabled.close().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lazy_stdio_concurrent_call_during_reap_waits_and_respawns_without_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let (spawns_file, script_file) = write_mock_lazy_idle_server(&dir, "");
+
+        let config = McpServerConfig::Stdio {
+            name: "lazy".into(),
+            command: "/bin/sh".into(),
+            args: Some(vec![script_file.to_string_lossy().into_owned()]),
+            env: None,
+            options: McpServerOptions::default(),
+        };
+        let opts = ConnectMcpOptions {
+            cwd: Some(RuntimePath::from(dir.to_string_lossy().into_owned())),
+            lazy_stdio_startup: Some(true),
+            lazy_stdio_idle_timeout_ms: Some(60),
+            tool_catalog_cache_dir: Some(dir.to_string_lossy().into_owned()),
+            ..test_connect_options()
+        };
+
+        let managed = connect_mcp_server(&config, &opts).await;
+        let lazy = managed.lazy_stdio.as_ref().unwrap().clone();
+        let echo = managed.tools()[0].clone();
+
+        // Install a deterministic pause inside reap_if_idle before the first call completes.
+        let (reap_entered, reap_release) = lazy.install_reap_pause();
+        let reply1 = call_text(&echo, json!({})).await;
+        let pid1 = *read_spawn_pids(&spawns_file).last().unwrap();
+        assert!(
+            reply1.contains(&format!("pid={pid1}")),
+            "expected pid={pid1} in {reply1:?}"
+        );
+
+        // Wait until the idle reaper has entered its critical section (Standby transition
+        // done, holding `live` lock, about to close `pid1`).
+        tokio::time::timeout(Duration::from_secs(3), reap_entered.notified())
+            .await
+            .expect("idle reaper should fire after 60ms");
+
+        // Launch two concurrent tool calls RIGHT during the reap window.
+        let echo_a = echo.clone();
+        let echo_b = echo.clone();
+        let call_a = tokio::spawn(async move { call_text(&echo_a, json!({})).await });
+        let call_b = tokio::spawn(async move { call_text(&echo_b, json!({})).await });
+        tokio::task::yield_now().await;
+
+        // Release the reaper so shutdown completes and the waiting calls re-dial cleanly.
+        reap_release.notify_one();
+
+        let (res_a, res_b) = tokio::join!(call_a, call_b);
+        let out_a = res_a.expect("concurrent call A must not panic");
+        let out_b = res_b.expect("concurrent call B must not panic");
+
+        // Old subprocess exited; both concurrent calls succeeded on ONE fresh subprocess.
+        wait_pid_gone(pid1, "reaped subprocess must exit completely").await;
+        let pids = read_spawn_pids(&spawns_file);
+        assert_eq!(pids.len(), 3, "probe + first live + single respawn");
+        let pid2 = pids[2];
+        assert_ne!(pid1, pid2);
+        assert!(
+            out_a.contains(&format!("pid={pid2}")),
+            "expected pid={pid2} in {out_a:?}"
+        );
+        assert!(
+            out_b.contains(&format!("pid={pid2}")),
+            "expected pid={pid2} in {out_b:?}"
+        );
+
+        managed.close().await;
+        wait_pid_gone(pid2, "respawned subprocess should exit on close").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lazy_stdio_drop_and_close_clean_up_idle_timer_without_leaking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let (spawns_file, script_file) = write_mock_lazy_idle_server(&dir, "");
+
+        let config = McpServerConfig::Stdio {
+            name: "lazy".into(),
+            command: "/bin/sh".into(),
+            args: Some(vec![script_file.to_string_lossy().into_owned()]),
+            env: None,
+            options: McpServerOptions::default(),
+        };
+        let opts = ConnectMcpOptions {
+            cwd: Some(RuntimePath::from(dir.to_string_lossy().into_owned())),
+            lazy_stdio_startup: Some(true),
+            // Long timer so it is guaranteed pending when the connection is dropped.
+            lazy_stdio_idle_timeout_ms: Some(60_000),
+            tool_catalog_cache_dir: Some(dir.to_string_lossy().into_owned()),
+            ..test_connect_options()
+        };
+
+        let mut manager = McpConnectionManager::new(
+            crate::runtime_process::test_runtime_process_context(),
+            McpConnectionManagerOptions {
+                connect_options: Some(opts),
+                ..Default::default()
+            },
+        );
+        manager.connect_all(vec![config]).await;
+        let echo = manager
+            .get_tools()
+            .into_iter()
+            .find(|t| t.name() == "mcp__lazy__echo")
+            .expect("echo tool exposed");
+        let _ = call_text(&echo, json!({})).await;
+
+        let lazy_ref = manager.clients()[0].lazy_stdio.as_ref().unwrap().clone();
+        assert!(lazy_ref.has_active_idle_timer());
+        let timer_handle_weak = Arc::downgrade(&lazy_ref);
+        drop(lazy_ref);
+
+        let pid = *read_spawn_pids(&spawns_file).last().unwrap();
+        assert!(manager.remove("lazy").await);
+        drop(echo);
+
+        // Armed idle timer holds only Weak, so LazyStdioConnection drops immediately
+        // and Drop aborts the timer + reaps the subprocess.
+        assert!(
+            timer_handle_weak.upgrade().is_none(),
+            "idle timer must not retain a strong Arc to LazyStdioConnection"
+        );
+        wait_pid_gone(pid, "dropped lazy stdio subprocess should be reaped").await;
+        manager.shutdown().await;
     }
 
     #[test]

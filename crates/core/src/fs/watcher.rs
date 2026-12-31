@@ -8,10 +8,12 @@
 //! platforms report.
 
 use notify::{recommended_watcher, Event, RecommendedWatcher, RecursiveMode, Watcher};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -265,6 +267,418 @@ fn join(a: &str, b: &str) -> String {
     }
 }
 
+/// Callback receiving POSIX-relative changed paths under a shared watch root.
+pub(crate) type SharedBatchCallback = Arc<dyn Fn(&[String]) + Send + Sync>;
+
+/// Normalize a watch root string into a platform-appropriate deduplication key.
+///
+/// On POSIX this collapses redundant slashes and strips trailing slashes while
+/// preserving `"/"`. On Windows it additionally strips `\\?\` verbatim prefixes,
+/// unifies separators to `\`, preserves drive roots (`c:\`), and folds ASCII/Unicode
+/// case so equivalent paths share one underlying watcher.
+pub(crate) fn normalize_watch_key_for_platform(raw: &str, windows: bool) -> String {
+    if !windows {
+        let mut out = String::with_capacity(raw.len());
+        let mut prev_slash = false;
+        for ch in raw.chars() {
+            if ch == '/' {
+                if !prev_slash {
+                    out.push('/');
+                    prev_slash = true;
+                }
+            } else {
+                out.push(ch);
+                prev_slash = false;
+            }
+        }
+        while out.len() > 1 && out.ends_with('/') {
+            out.pop();
+        }
+        return out;
+    }
+
+    let stripped = if let Some(rest) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    };
+
+    let unified = stripped.replace('/', "\\");
+    let is_unc = unified.starts_with(r"\\");
+    let body = if is_unc { &unified[2..] } else { &unified[..] };
+
+    let mut collapsed = String::with_capacity(unified.len());
+    if is_unc {
+        collapsed.push_str(r"\\");
+    }
+    let mut prev_sep = false;
+    for ch in body.chars() {
+        if ch == '\\' {
+            if !prev_sep {
+                collapsed.push('\\');
+                prev_sep = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_sep = false;
+        }
+    }
+
+    if is_unc {
+        while collapsed.len() > 2 && collapsed.ends_with('\\') {
+            collapsed.pop();
+        }
+    } else {
+        let is_drive_root = |s: &str| {
+            let bytes = s.as_bytes();
+            bytes.len() == 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'\\'
+        };
+        while collapsed.len() > 1 && collapsed.ends_with('\\') && !is_drive_root(&collapsed) {
+            collapsed.pop();
+        }
+    }
+
+    collapsed.to_lowercase()
+}
+
+/// Resolve a requested root path to `(dedup_key, watch_root)`.
+///
+/// Prefers `canonicalize` (without Windows verbatim prefixes) so symlink aliases
+/// and macOS `/var` vs `/private/var` share one OS watcher; falls back safely to
+/// the requested root when `canonicalize` fails.
+pub(crate) async fn resolve_shared_watch_root(root: &str) -> (String, String) {
+    let resolved = tokio::fs::canonicalize(root)
+        .await
+        .map(crate::fs::node_path::simplify_host)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| root.to_string());
+    let key = normalize_watch_key_for_platform(&resolved, cfg!(windows));
+    (key, resolved)
+}
+
+struct SharedSubscriber {
+    active: Arc<AtomicBool>,
+    on_rel_batch: SharedBatchCallback,
+}
+
+struct SharedWatchEntry {
+    key: String,
+    #[cfg(test)]
+    watch_root: String,
+    watcher: DirectoryWatcher,
+    subscribers: Arc<Mutex<HashMap<u64, SharedSubscriber>>>,
+    #[cfg(test)]
+    dispatch_batch: Arc<dyn Fn(Vec<String>) + Send + Sync>,
+}
+
+/// Reference-counted pool sharing one [`DirectoryWatcher`] per canonical
+/// `realpath(root)` across multiple consumers (e.g. concurrent [`FileIndex`]
+/// instances). When the last subscriber for a root drops or closes, the
+/// underlying OS watcher is immediately stopped and reclaimed.
+pub(crate) struct SharedDirectoryWatcherPool {
+    entries: Mutex<HashMap<String, Arc<SharedWatchEntry>>>,
+    init_locks: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
+    next_subscriber_id: AtomicU64,
+    #[cfg(test)]
+    total_watcher_starts: AtomicUsize,
+}
+
+/// Subscription lease returned by [`SharedDirectoryWatcherPool::subscribe`].
+/// Dropping or closing it removes the subscriber and tears down the underlying
+/// [`DirectoryWatcher`] as soon as the final subscriber leaves.
+pub(crate) struct SharedWatchHandle {
+    pool: Arc<SharedDirectoryWatcherPool>,
+    entry: Arc<SharedWatchEntry>,
+    subscriber_id: u64,
+    active: Arc<AtomicBool>,
+}
+
+impl SharedWatchHandle {
+    /// Stop receiving events and release this subscription. Idempotent.
+    pub(crate) fn close(&self) {
+        if !self.active.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        self.pool.unsubscribe(&self.entry, self.subscriber_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn key(&self) -> &str {
+        &self.entry.key
+    }
+}
+
+impl Drop for SharedWatchHandle {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl SharedDirectoryWatcherPool {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            init_locks: Mutex::new(HashMap::new()),
+            next_subscriber_id: AtomicU64::new(1),
+            #[cfg(test)]
+            total_watcher_starts: AtomicUsize::new(0),
+        }
+    }
+
+    fn init_lock_for(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .init_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = locks.get(key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        if locks.len() > 64 {
+            locks.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let created = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(key.to_string(), Arc::downgrade(&created));
+        created
+    }
+
+    fn try_attach(
+        &self,
+        key: &str,
+        subscriber_id: u64,
+        subscriber: &SharedSubscriber,
+    ) -> Option<Arc<SharedWatchEntry>> {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = entries.get(key)?.clone();
+        if !entry.watcher.is_healthy() {
+            entries.remove(key);
+            return None;
+        }
+        {
+            let mut subs = entry
+                .subscribers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            subs.insert(
+                subscriber_id,
+                SharedSubscriber {
+                    active: subscriber.active.clone(),
+                    on_rel_batch: subscriber.on_rel_batch.clone(),
+                },
+            );
+        }
+        Some(entry)
+    }
+
+    /// Subscribe to recursive change batches under `root`, sharing one
+    /// underlying [`DirectoryWatcher`] per normalized `realpath(root)`.
+    pub(crate) async fn subscribe(
+        self: &Arc<Self>,
+        root: String,
+        early_ignore: Option<WatchIgnore>,
+        debounce_ms: Option<u64>,
+        on_rel_batch: SharedBatchCallback,
+    ) -> notify::Result<SharedWatchHandle> {
+        let (key, watch_root) = resolve_shared_watch_root(&root).await;
+        let subscriber_id = self.next_subscriber_id.fetch_add(1, Ordering::Relaxed);
+        let active = Arc::new(AtomicBool::new(true));
+        let subscriber = SharedSubscriber {
+            active: active.clone(),
+            on_rel_batch,
+        };
+
+        if let Some(entry) = self.try_attach(&key, subscriber_id, &subscriber) {
+            return Ok(SharedWatchHandle {
+                pool: Arc::clone(self),
+                entry,
+                subscriber_id,
+                active,
+            });
+        }
+
+        // Single-flight cold start per normalized root so concurrent subscribers
+        // never create duplicate OS watchers for the same directory.
+        let key_lock = self.init_lock_for(&key);
+        let _init_guard = key_lock.lock().await;
+
+        if let Some(entry) = self.try_attach(&key, subscriber_id, &subscriber) {
+            return Ok(SharedWatchHandle {
+                pool: Arc::clone(self),
+                entry,
+                subscriber_id,
+                active,
+            });
+        }
+
+        let subscribers: Arc<Mutex<HashMap<u64, SharedSubscriber>>> =
+            Arc::new(Mutex::new(HashMap::from([(subscriber_id, subscriber)])));
+        let fanout_subs = subscribers.clone();
+        let fanout_root = watch_root.clone();
+        let dispatch_batch: Arc<dyn Fn(Vec<String>) + Send + Sync> = Arc::new(move |paths| {
+            let rels: Vec<String> = paths
+                .iter()
+                .filter_map(|p| compute_rel(p, &fanout_root, &fanout_root))
+                .collect();
+            if rels.is_empty() {
+                return;
+            }
+            let callbacks: Vec<SharedBatchCallback> = {
+                let subs = fanout_subs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                subs.values()
+                    .filter(|s| s.active.load(Ordering::Acquire))
+                    .map(|s| s.on_rel_batch.clone())
+                    .collect()
+            };
+            for callback in callbacks {
+                callback(&rels);
+            }
+        });
+        let watcher_dispatch = dispatch_batch.clone();
+        let on_batch: Box<dyn Fn(Vec<String>) + Send> = Box::new(move |paths| {
+            watcher_dispatch(paths);
+        });
+
+        let watcher = DirectoryWatcher::start(DirectoryWatcherOptions {
+            root: watch_root.clone(),
+            ignore: early_ignore,
+            debounce_ms,
+            max_watchers: None,
+            mode: None,
+            on_batch,
+        })
+        .await?;
+
+        #[cfg(test)]
+        self.total_watcher_starts.fetch_add(1, Ordering::SeqCst);
+
+        let entry = Arc::new(SharedWatchEntry {
+            key: key.clone(),
+            #[cfg(test)]
+            watch_root,
+            watcher,
+            subscribers,
+            #[cfg(test)]
+            dispatch_batch,
+        });
+        {
+            let mut entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            entries.insert(key, entry.clone());
+        }
+
+        Ok(SharedWatchHandle {
+            pool: Arc::clone(self),
+            entry,
+            subscriber_id,
+            active,
+        })
+    }
+
+    fn unsubscribe(&self, entry: &Arc<SharedWatchEntry>, subscriber_id: u64) {
+        let should_close = {
+            let mut entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut subs = entry
+                .subscribers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            subs.remove(&subscriber_id);
+            let empty = subs.is_empty();
+            drop(subs);
+            if empty
+                && entries
+                    .get(&entry.key)
+                    .is_some_and(|current| Arc::ptr_eq(current, entry))
+            {
+                entries.remove(&entry.key);
+            }
+            empty
+        };
+        if should_close {
+            entry.watcher.close();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_watcher_count(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn subscriber_count_for_key(&self, key: &str) -> usize {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries
+            .get(key)
+            .map(|entry| {
+                entry
+                    .subscribers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .len()
+            })
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn watcher_count_for_key(&self, key: &str) -> usize {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries
+            .get(key)
+            .map(|entry| entry.watcher.watcher_count())
+            .unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn total_watcher_starts(&self) -> usize {
+        self.total_watcher_starts.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dispatch_rel_batch_for_test(&self, key: &str, rel_paths: &[&str]) -> bool {
+        let entry = {
+            let entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            entries.get(key).cloned()
+        };
+        let Some(entry) = entry else {
+            return false;
+        };
+        let abs_paths: Vec<String> = rel_paths
+            .iter()
+            .map(|rel| join(&entry.watch_root, rel))
+            .collect();
+        (entry.dispatch_batch)(abs_paths);
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,6 +764,174 @@ mod tests {
         watcher.close();
         assert_eq!(watcher.watcher_count(), 0);
         watcher.close(); // second close is a no-op
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn normalize_watch_key_handles_posix_and_windows_variants() {
+        assert_eq!(
+            normalize_watch_key_for_platform("/private/var/folders/a/repo/", false),
+            "/private/var/folders/a/repo"
+        );
+        assert_eq!(
+            normalize_watch_key_for_platform("/private/var//folders///a/repo///", false),
+            "/private/var/folders/a/repo"
+        );
+        assert_eq!(normalize_watch_key_for_platform("/", false), "/");
+
+        assert_eq!(
+            normalize_watch_key_for_platform(r"C:\Users\Alice\Repo\", true),
+            r"c:\users\alice\repo"
+        );
+        assert_eq!(
+            normalize_watch_key_for_platform("c:/Users/Alice/Repo", true),
+            r"c:\users\alice\repo"
+        );
+        assert_eq!(
+            normalize_watch_key_for_platform(r"\\?\C:\Users\Alice\Repo\", true),
+            r"c:\users\alice\repo"
+        );
+        assert_eq!(normalize_watch_key_for_platform(r"C:\", true), r"c:\");
+        assert_eq!(normalize_watch_key_for_platform("c:/", true), r"c:\");
+        assert_eq!(
+            normalize_watch_key_for_platform(r"\\?\UNC\Server\Share\Dir\", true),
+            r"\\server\share\dir"
+        );
+        assert_eq!(
+            normalize_watch_key_for_platform("//server/share/dir/", true),
+            r"\\server\share\dir"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_shared_watch_root_falls_back_safely_when_canonicalize_fails() {
+        let missing = "/tmp/klaus-nonexistent-shared-watch-root-999999/";
+        let (key, watch_root) = resolve_shared_watch_root(missing).await;
+        assert_eq!(watch_root, missing);
+        assert_eq!(
+            key,
+            normalize_watch_key_for_platform(missing, cfg!(windows))
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_watcher_pool_dedups_concurrent_subscribers_and_reclaims_on_last_drop() {
+        let dir = temp_dir();
+        let dir_str = dir.to_string_lossy().into_owned();
+        let slash_alias = format!("{dir_str}/");
+        #[cfg(unix)]
+        let symlink_dir = {
+            let link = dir.parent().unwrap().join(format!(
+                "{}-link",
+                dir.file_name().unwrap().to_string_lossy()
+            ));
+            std::os::unix::fs::symlink(&dir, &link).unwrap();
+            link
+        };
+        #[cfg(unix)]
+        let alias_str = symlink_dir.to_string_lossy().into_owned();
+        #[cfg(not(unix))]
+        let alias_str = slash_alias.clone();
+
+        let pool = Arc::new(SharedDirectoryWatcherPool::new());
+        let seen: Vec<Arc<Mutex<Vec<String>>>> =
+            (0..4).map(|_| Arc::new(Mutex::new(Vec::new()))).collect();
+
+        let roots = vec![
+            dir_str.clone(),
+            slash_alias,
+            alias_str.clone(),
+            dir_str.clone(),
+        ];
+
+        // Subscribe all 4 concurrently (mixing realpath, trailing slash, and symlink).
+        let futs = roots
+            .into_iter()
+            .zip(seen.iter().cloned())
+            .map(|(root, sink)| {
+                let pool = pool.clone();
+                async move {
+                    let cb: SharedBatchCallback = Arc::new(move |rels: &[String]| {
+                        sink.lock().unwrap().extend(rels.iter().cloned());
+                    });
+                    pool.subscribe(root, None, Some(25), cb).await.unwrap()
+                }
+            });
+        let mut handles = futures::future::join_all(futs).await;
+
+        let shared_key = handles[0].key().to_string();
+        for h in &handles {
+            assert_eq!(h.key(), shared_key);
+        }
+        assert_eq!(pool.active_watcher_count(), 1);
+        assert_eq!(pool.total_watcher_starts(), 1);
+        assert_eq!(pool.subscriber_count_for_key(&shared_key), 4);
+        assert_eq!(pool.watcher_count_for_key(&shared_key), 1);
+
+        // One batch fans out to every subscriber sharing the canonical root.
+        std::fs::write(dir.join("alpha.txt"), "1").unwrap();
+        assert!(pool.dispatch_rel_batch_for_test(&shared_key, &["alpha.txt"]));
+        assert!(
+            seen.iter()
+                .all(|s| s.lock().unwrap().iter().any(|p| p == "alpha.txt")),
+            "all 4 shared subscribers should receive alpha.txt"
+        );
+
+        // Closing/dropping 3 subscribers leaves the remaining subscriber active on the same watcher.
+        handles[0].close();
+        handles[0].close(); // idempotent
+        drop(handles.remove(0));
+        drop(handles.remove(0));
+        drop(handles.remove(0));
+        assert_eq!(pool.active_watcher_count(), 1);
+        assert_eq!(pool.subscriber_count_for_key(&shared_key), 1);
+        assert_eq!(pool.watcher_count_for_key(&shared_key), 1);
+
+        std::fs::write(dir.join("beta.txt"), "2").unwrap();
+        assert!(pool.dispatch_rel_batch_for_test(&shared_key, &["beta.txt"]));
+        assert!(seen[3].lock().unwrap().iter().any(|p| p == "beta.txt"));
+        for removed in &seen[..3] {
+            assert!(
+                !removed.lock().unwrap().iter().any(|p| p == "beta.txt"),
+                "released subscribers must not receive subsequent batches"
+            );
+        }
+
+        // Dropping the final subscriber immediately destroys the underlying watcher.
+        handles.clear();
+        assert_eq!(pool.active_watcher_count(), 0);
+        assert_eq!(pool.subscriber_count_for_key(&shared_key), 0);
+        assert_eq!(pool.watcher_count_for_key(&shared_key), 0);
+        assert!(!pool.dispatch_rel_batch_for_test(&shared_key, &["orphan.txt"]));
+
+        // Re-subscribing after full teardown cleanly starts a fresh watcher (reload safe).
+        let reloaded_seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = reloaded_seen.clone();
+        let reloaded = pool
+            .subscribe(
+                alias_str,
+                None,
+                Some(25),
+                Arc::new(move |rels: &[String]| {
+                    sink.lock().unwrap().extend(rels.iter().cloned());
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pool.active_watcher_count(), 1);
+        assert_eq!(pool.total_watcher_starts(), 2);
+        std::fs::write(dir.join("gamma.txt"), "3").unwrap();
+        assert!(pool.dispatch_rel_batch_for_test(&shared_key, &["gamma.txt"]));
+        assert!(reloaded_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p == "gamma.txt"));
+
+        drop(reloaded);
+        assert_eq!(pool.active_watcher_count(), 0);
+        #[cfg(unix)]
+        std::fs::remove_file(&symlink_dir).ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 }

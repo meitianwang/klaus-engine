@@ -33,7 +33,9 @@ use crate::fs::node_path::{
     runtime_string_from_native,
 };
 use crate::fs::slow_network_fs::{is_runtime_path_slow_network_fs, DEFAULT_SEARCH_TIMEOUT};
-use crate::fs::watcher::{DirectoryWatcher, DirectoryWatcherOptions, WatchIgnore};
+use crate::fs::watcher::{
+    SharedBatchCallback, SharedDirectoryWatcherPool, SharedWatchHandle, WatchIgnore,
+};
 use crate::runtime_process::{
     RuntimeCompletedProcessRequest, RuntimeCompletedProcessSurface, RuntimeProcessContext,
 };
@@ -45,7 +47,7 @@ use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Default upper bound on indexed entries (files + directories) per root to
@@ -151,10 +153,16 @@ struct FileIndexInner {
     state: Mutex<State>,
 }
 
+fn shared_file_index_watcher_pool() -> Arc<SharedDirectoryWatcherPool> {
+    static POOL: OnceLock<Arc<SharedDirectoryWatcherPool>> = OnceLock::new();
+    POOL.get_or_init(|| Arc::new(SharedDirectoryWatcherPool::new()))
+        .clone()
+}
+
 /// An incremental, gitignore-aware file index with fuzzy search.
 pub struct FileIndex {
     shared: Arc<FileIndexInner>,
-    watcher: Mutex<Option<DirectoryWatcher>>,
+    watcher: Mutex<Option<SharedWatchHandle>>,
 }
 
 impl FileIndex {
@@ -282,30 +290,41 @@ impl FileIndex {
         });
 
         let watcher = if opts.watch {
-            let shared_cb = shared.clone();
-            let on_batch: Box<dyn Fn(Vec<String>) + Send> = Box::new(move |paths| {
-                let s = shared_cb.clone();
+            let weak_shared = Arc::downgrade(&shared);
+            let on_rel_batch: SharedBatchCallback = Arc::new(move |rels: &[String]| {
+                let Some(s) = weak_shared.upgrade() else {
+                    return;
+                };
+                let rebased: Vec<RuntimePath> = rels
+                    .iter()
+                    .filter_map(|rel| {
+                        let rt_rel = RuntimeString::from(rel.as_str());
+                        if ignore_matches(&s.ignore, &rt_rel, false)
+                            && ignore_matches(&s.ignore, &rt_rel, true)
+                        {
+                            return None;
+                        }
+                        Some(join(&s.root, &rt_rel))
+                    })
+                    .collect();
+                if rebased.is_empty() {
+                    return;
+                }
                 tokio::spawn(async move {
-                    s.reconcile(paths.into_iter().map(RuntimePath::from).collect())
-                        .await;
+                    s.reconcile(rebased).await;
                 });
             });
             // Watching is an optimization; the index still works as a snapshot.
-            let exact_ignore = ignore.clone();
-            let watch_ignore: WatchIgnore = Arc::new(move |rel: &str, is_dir: bool| {
-                exact_ignore(&RuntimeString::from(rel), is_dir)
-            });
+            // Share one underlying DirectoryWatcher per normalized realpath(root),
+            // applying only the universal built-in skip set in the OS callback so
+            // per-subscriber exclude/ignore predicates stay isolated.
+            let early_ignore: WatchIgnore =
+                Arc::new(|rel: &str, _is_dir: bool| is_default_ignored(&RuntimeString::from(rel)));
             match watcher_root_string(&opts.root) {
-                Some(root) => DirectoryWatcher::start(DirectoryWatcherOptions {
-                    root,
-                    ignore: Some(watch_ignore),
-                    debounce_ms: opts.debounce_ms,
-                    max_watchers: None,
-                    mode: None,
-                    on_batch,
-                })
-                .await
-                .ok(),
+                Some(root) => shared_file_index_watcher_pool()
+                    .subscribe(root, Some(early_ignore), opts.debounce_ms, on_rel_batch)
+                    .await
+                    .ok(),
                 None => None,
             }
         } else {
@@ -457,6 +476,15 @@ impl FileIndex {
         if let Some(w) = self.watcher.lock().unwrap().take() {
             w.close();
         }
+    }
+
+    #[cfg(test)]
+    fn shared_watch_key(&self) -> Option<String> {
+        self.watcher
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|handle| handle.key().to_string())
     }
 }
 
@@ -2011,6 +2039,135 @@ mod tests {
         assert!(timed.timed_out());
         assert!(timed.truncated());
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn shared_file_index_watchers_dedup_symlinks_broadcast_and_reclaim_on_last_close() {
+        let dir = temp_dir("fidxshare");
+        std::fs::write(dir.join("seed.rs"), "fn main() {}").unwrap();
+
+        #[cfg(unix)]
+        let symlink_dir = {
+            let link = dir.parent().unwrap().join(format!(
+                "{}-symlink",
+                dir.file_name().unwrap().to_string_lossy()
+            ));
+            std::os::unix::fs::symlink(&dir, &link).unwrap();
+            link
+        };
+        #[cfg(unix)]
+        let alias_root = runtime_path_from_native(&symlink_dir);
+        #[cfg(not(unix))]
+        let alias_root = RuntimePath::from(format!("{}/", dir.to_string_lossy()));
+
+        let real_root = runtime_path_from_native(&dir);
+        let ctx = crate::runtime_process::test_runtime_process_context();
+
+        let idx_real = FileIndex::create(
+            ctx.clone(),
+            FileIndexOptions {
+                root: real_root.clone(),
+                watch: true,
+                debounce_ms: Some(25),
+                ..Default::default()
+            },
+        )
+        .await;
+        let idx_link = FileIndex::create(
+            ctx.clone(),
+            FileIndexOptions {
+                root: alias_root.clone(),
+                watch: true,
+                debounce_ms: Some(25),
+                ..Default::default()
+            },
+        )
+        .await;
+        let idx_filtered = FileIndex::create(
+            ctx,
+            FileIndexOptions {
+                root: alias_root,
+                watch: true,
+                debounce_ms: Some(25),
+                exclude: Some(vec![r("*.ignored")]),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let key = idx_real.shared_watch_key().expect("idx_real watching");
+        assert_eq!(idx_link.shared_watch_key().as_deref(), Some(key.as_str()));
+        assert_eq!(
+            idx_filtered.shared_watch_key().as_deref(),
+            Some(key.as_str())
+        );
+
+        let pool = shared_file_index_watcher_pool();
+        assert_eq!(pool.watcher_count_for_key(&key), 1);
+        assert_eq!(pool.subscriber_count_for_key(&key), 3);
+
+        // Broadcast to all subscribers while isolating per-subscriber exclude rules.
+        std::fs::write(dir.join("shared_one.rs"), "pub fn one() {}").unwrap();
+        std::fs::write(dir.join("secret.ignored"), "skip me").unwrap();
+        assert!(pool.dispatch_rel_batch_for_test(&key, &["shared_one.rs", "secret.ignored"]));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !(idx_real.has(&r("shared_one.rs"))
+                && idx_real.has(&r("secret.ignored"))
+                && idx_link.has(&r("shared_one.rs"))
+                && idx_link.has(&r("secret.ignored"))
+                && idx_filtered.has(&r("shared_one.rs")))
+            {
+                sleep(15).await;
+            }
+        })
+        .await
+        .expect("all shared FileIndex instances should receive shared_one.rs");
+        assert!(
+            !idx_filtered.has(&r("secret.ignored")),
+            "per-subscriber exclude pattern must still filter events"
+        );
+
+        // Closing one subscriber does not disrupt the others.
+        idx_filtered.close();
+        idx_filtered.close(); // idempotent
+        assert_eq!(pool.subscriber_count_for_key(&key), 2);
+        assert_eq!(pool.watcher_count_for_key(&key), 1);
+
+        std::fs::write(dir.join("shared_two.rs"), "pub fn two() {}").unwrap();
+        assert!(pool.dispatch_rel_batch_for_test(&key, &["shared_two.rs"]));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !(idx_real.has(&r("shared_two.rs")) && idx_link.has(&r("shared_two.rs"))) {
+                sleep(15).await;
+            }
+        })
+        .await
+        .expect("remaining subscribers should receive shared_two.rs");
+        assert!(!idx_filtered.has(&r("shared_two.rs")));
+
+        // Dropping the second subscriber leaves the last subscriber alive.
+        drop(idx_real);
+        assert_eq!(pool.subscriber_count_for_key(&key), 1);
+        assert_eq!(pool.watcher_count_for_key(&key), 1);
+
+        std::fs::write(dir.join("shared_three.rs"), "pub fn three() {}").unwrap();
+        assert!(pool.dispatch_rel_batch_for_test(&key, &["shared_three.rs"]));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !idx_link.has(&r("shared_three.rs")) {
+                sleep(15).await;
+            }
+        })
+        .await
+        .expect("final subscriber should still receive shared_three.rs");
+
+        // Dropping the last subscriber immediately destroys the shared watcher.
+        drop(idx_link);
+        assert_eq!(pool.subscriber_count_for_key(&key), 0);
+        assert_eq!(pool.watcher_count_for_key(&key), 0);
+        assert!(!pool.dispatch_rel_batch_for_test(&key, &["after_drop.rs"]));
+
+        #[cfg(unix)]
+        std::fs::remove_file(&symlink_dir).ok();
         std::fs::remove_dir_all(&dir).ok();
     }
 }
