@@ -59,6 +59,7 @@ fn is_retryable_kind(kind: ProviderErrorKind) -> bool {
         kind,
         ProviderErrorKind::RateLimit
             | ProviderErrorKind::Overloaded
+            | ProviderErrorKind::BadGateway
             | ProviderErrorKind::Network
             | ProviderErrorKind::Timeout
     )
@@ -378,7 +379,9 @@ where
                 // retryable kind stays attempt-bounded.
                 let congestion = matches!(
                     classified.kind,
-                    ProviderErrorKind::RateLimit | ProviderErrorKind::Overloaded
+                    ProviderErrorKind::RateLimit
+                        | ProviderErrorKind::Overloaded
+                        | ProviderErrorKind::BadGateway
                 );
                 let hold_active = congestion && started.elapsed() < congestion_hold;
                 // A lost network recovers on its own clock: connection failures keep
@@ -1026,6 +1029,58 @@ mod tests {
         assert_eq!(out.unwrap(), 9);
         // 4 congested failures + 1 success, beyond the cap of 2.
         assert_eq!(calls.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    async fn bad_gateway_keeps_congestion_hold_and_reports_distinct_kind_transitions() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let c = calls.clone();
+        let seen: Arc<Mutex<Vec<(u32, ProviderErrorKind, Option<u16>)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let seen_cb = seen.clone();
+        let opts = RetryOptions {
+            max_attempts: Some(2),
+            sleep: Some(instant_sleep()),
+            random: Some(Arc::new(|| 0.0)),
+            congestion_hold_ms: Some(60_000),
+            on_retry: Some(Arc::new(move |info| {
+                seen_cb
+                    .lock()
+                    .unwrap()
+                    .push((info.attempt, info.error.kind, info.error.status));
+            })),
+            ..RetryOptions::default()
+        };
+        let out: Result<u32, RetryError> = with_retry(opts, AbortSignal::new(), move |i| {
+            let c = c.clone();
+            async move {
+                c.fetch_add(1, Ordering::SeqCst);
+                match i {
+                    0 => Err(RawProviderError {
+                        status: Some(502),
+                        code: Some("antigravity_service_unavailable".into()),
+                        message: "antigravity_service_unavailable: upstream 502".into(),
+                        ..RawProviderError::default()
+                    }),
+                    1 => Err(raw_status(429)),
+                    2 => Err(raw_status(503)),
+                    3 => Err(raw_status(502)),
+                    _ => Ok(11),
+                }
+            }
+        })
+        .await;
+        assert_eq!(out.unwrap(), 11);
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (1, ProviderErrorKind::BadGateway, Some(502)),
+                (2, ProviderErrorKind::RateLimit, Some(429)),
+                (3, ProviderErrorKind::Overloaded, Some(503)),
+                (4, ProviderErrorKind::BadGateway, Some(502)),
+            ]
+        );
     }
 
     #[tokio::test]

@@ -114,7 +114,9 @@ impl SessionErrorInfo {
         match kind {
             ProviderErrorKind::RateLimit => Self::RateLimitExceeded,
             ProviderErrorKind::Overloaded => Self::ServerOverloaded,
-            ProviderErrorKind::Network => Self::HttpConnectionFailed { http_status_code },
+            ProviderErrorKind::BadGateway | ProviderErrorKind::Network => {
+                Self::HttpConnectionFailed { http_status_code }
+            }
             ProviderErrorKind::Auth => Self::Unauthorized,
             ProviderErrorKind::PromptTooLong | ProviderErrorKind::RequestTooLarge => {
                 Self::ContextWindowExceeded

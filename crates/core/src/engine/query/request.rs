@@ -55,6 +55,7 @@ pub(super) fn is_retryable(error: &ProviderError) -> bool {
         error.kind,
         ProviderErrorKind::RateLimit
             | ProviderErrorKind::Overloaded
+            | ProviderErrorKind::BadGateway
             | ProviderErrorKind::Network
             | ProviderErrorKind::Timeout
     )

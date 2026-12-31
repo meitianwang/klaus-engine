@@ -414,6 +414,7 @@ pub fn classify_provider_refusal(error: &ProviderError) -> ProviderRefusalCatego
         ProviderErrorKind::Auth => ProviderRefusalCategory::Auth,
         ProviderErrorKind::RateLimit => ProviderRefusalCategory::RateLimit,
         ProviderErrorKind::Overloaded => ProviderRefusalCategory::Capacity,
+        ProviderErrorKind::BadGateway => ProviderRefusalCategory::Network,
         ProviderErrorKind::PromptTooLong => ProviderRefusalCategory::PromptTooLong,
         ProviderErrorKind::Quota => ProviderRefusalCategory::Quota,
         ProviderErrorKind::MaxOutput => ProviderRefusalCategory::MaxOutput,
@@ -643,6 +644,23 @@ mod tests {
         assert_eq!(
             classify_provider_refusal(&overloaded),
             ProviderRefusalCategory::Capacity
+        );
+        let bad_gateway = error(ProviderErrorKind::BadGateway, "upstream 502", Some(502));
+        assert_eq!(
+            classify_provider_refusal(&bad_gateway),
+            ProviderRefusalCategory::Network
+        );
+        let retry_502 =
+            retry_scheduled(&metadata(), 1, 3, RetryPhase::Connection, 500, &bad_gateway);
+        assert_eq!(
+            retry_502.debug.error_kind,
+            Some(ProviderErrorKind::BadGateway)
+        );
+        assert_eq!(retry_502.debug.status, Some(502));
+        assert_eq!(retry_502.debug.retryable, Some(true));
+        assert_eq!(
+            retry_502.debug.refusal_category,
+            Some(ProviderRefusalCategory::Network)
         );
     }
 

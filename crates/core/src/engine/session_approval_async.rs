@@ -920,6 +920,7 @@ fn classifier_error_has_retryable_category(error: &crate::types::errors::Provide
         ProviderErrorKind::Network
             | ProviderErrorKind::Timeout
             | ProviderErrorKind::Overloaded
+            | ProviderErrorKind::BadGateway
             | ProviderErrorKind::RateLimit
             | ProviderErrorKind::Withheld
     )

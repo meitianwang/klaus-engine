@@ -99,7 +99,7 @@ pub fn classify_error(err: &RawProviderError) -> ProviderError {
     {
         Some(ProviderErrorKind::RequestTooLarge)
     } else {
-        first_specific_kind(&signals)
+        first_specific_kind(&signals, status)
     }
     .or_else(|| {
         if (status.is_none() || status == Some(400)) && is_prompt_too_long(&message) {
@@ -347,8 +347,8 @@ fn extract_request_id(err: &RawProviderError) -> Option<String> {
 
 /// First signal that maps to a SPECIFIC kind (the coarse invalid_request_* are
 /// excluded).
-fn first_specific_kind(signals: &[Option<&str>]) -> Option<ProviderErrorKind> {
-    signals.iter().find_map(|s| specific_kind(*s))
+fn first_specific_kind(signals: &[Option<&str>], status: Option<u16>) -> Option<ProviderErrorKind> {
+    signals.iter().find_map(|s| specific_kind(*s, status))
 }
 
 /// Map a machine `code` or error `type` to a SPECIFIC kind. The vocabularies are
@@ -358,7 +358,11 @@ fn first_specific_kind(signals: &[Option<&str>]) -> Option<ProviderErrorKind> {
 /// (handled by [`has_invalid_request_signal`] as a low-priority fallback).
 /// Returns `None` for an unrecognized signal (including the `error` envelope
 /// discriminant).
-fn specific_kind(signal: Option<&str>) -> Option<ProviderErrorKind> {
+fn specific_kind(signal: Option<&str>, status: Option<u16>) -> Option<ProviderErrorKind> {
+    let bad_gateway_or_overloaded = || match status {
+        Some(502) => ProviderErrorKind::BadGateway,
+        _ => ProviderErrorKind::Overloaded,
+    };
     match signal {
         Some(
             "antigravity_model_access_denied"
@@ -382,7 +386,7 @@ fn specific_kind(signal: Option<&str>) -> Option<ProviderErrorKind> {
         }
         Some("antigravity_quota_exhausted") => Some(ProviderErrorKind::Quota),
         Some("antigravity_rate_limited") => Some(ProviderErrorKind::RateLimit),
-        Some("antigravity_service_unavailable") => Some(ProviderErrorKind::Overloaded),
+        Some("antigravity_service_unavailable") => Some(bad_gateway_or_overloaded()),
         Some("rate_limit_exceeded")
         | Some("rate_limit_error")
         | Some("ThrottlingException")
@@ -439,11 +443,10 @@ fn specific_kind(signal: Option<&str>) -> Option<ProviderErrorKind> {
         Some("QuotaExceeded") | Some("AccountOverdueError") => Some(ProviderErrorKind::Quota),
         // Server overload / transient signals across providers are treated as a
         // retryable `overloaded`, matching the resilient 529 handling.
-        Some("server_is_overloaded")
-        | Some("slow_down")
-        | Some("server_error")
-        | Some("overloaded_error")
-        | Some("api_error") => Some(ProviderErrorKind::Overloaded),
+        Some("server_is_overloaded") | Some("slow_down") | Some("overloaded_error") => {
+            Some(ProviderErrorKind::Overloaded)
+        }
+        Some("server_error") | Some("api_error") => Some(bad_gateway_or_overloaded()),
         Some("authentication_error") | Some("permission_error") | Some("invalid_api_key") => {
             Some(ProviderErrorKind::Auth)
         }
@@ -488,6 +491,9 @@ fn kind_from_status(status: Option<u16>) -> Option<ProviderErrorKind> {
     }
     if status == 429 {
         return Some(ProviderErrorKind::RateLimit);
+    }
+    if status == 502 {
+        return Some(ProviderErrorKind::BadGateway);
     }
     if status >= 500 {
         return Some(ProviderErrorKind::Overloaded);
@@ -700,6 +706,7 @@ mod tests {
             (403, ProviderErrorKind::Auth),
             (429, ProviderErrorKind::RateLimit),
             (500, ProviderErrorKind::Overloaded),
+            (502, ProviderErrorKind::BadGateway),
             (503, ProviderErrorKind::Overloaded),
             (400, ProviderErrorKind::InvalidRequest),
         ] {
@@ -1222,6 +1229,11 @@ mod tests {
                 ProviderErrorKind::RateLimit,
             ),
             (
+                502,
+                "antigravity_service_unavailable",
+                ProviderErrorKind::BadGateway,
+            ),
+            (
                 503,
                 "antigravity_service_unavailable",
                 ProviderErrorKind::Overloaded,
@@ -1235,6 +1247,30 @@ mod tests {
             assert_eq!(e.kind, kind);
             assert_eq!(e.status, Some(status));
         }
+        // Generic provider envelopes wrapping HTTP 502 must stay BadGateway
+        // rather than collapsing into Overloaded, while explicit overload codes
+        // and HTTP 503/529 continue to classify as Overloaded.
+        for code in [
+            "api_error",
+            "server_error",
+            "antigravity_service_unavailable",
+        ] {
+            let e = classify_error(&RawProviderError {
+                status: Some(502),
+                code: Some(code.into()),
+                ..raw()
+            });
+            assert_eq!(e.kind, ProviderErrorKind::BadGateway, "code={code}");
+        }
+        assert_eq!(
+            classify_error(&RawProviderError {
+                status: Some(502),
+                error_type: Some("overloaded_error".into()),
+                ..raw()
+            })
+            .kind,
+            ProviderErrorKind::Overloaded
+        );
         assert_eq!(
             classify_error(&RawProviderError {
                 status: Some(403),

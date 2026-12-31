@@ -43,6 +43,8 @@ pub enum ProviderErrorKind {
     RateLimit,
     /// 5xx — backoff.
     Overloaded,
+    /// 502 Bad Gateway — transient upstream gateway failure, backoff.
+    BadGateway,
     /// The input exceeds the model's token context window.
     PromptTooLong,
     /// The serialized request or media payload exceeds the service's byte limit.
@@ -70,6 +72,7 @@ impl RuntimeEncode for ProviderErrorKind {
             Self::Auth => "auth",
             Self::RateLimit => "rate_limit",
             Self::Overloaded => "overloaded",
+            Self::BadGateway => "bad_gateway",
             Self::PromptTooLong => "prompt_too_long",
             Self::RequestTooLarge => "request_too_large",
             Self::Quota => "quota",
@@ -92,6 +95,7 @@ impl RuntimeDecode for ProviderErrorKind {
                 RuntimeEnumVariant::new("auth", &[]),
                 RuntimeEnumVariant::new("rate_limit", &[]),
                 RuntimeEnumVariant::new("overloaded", &[]),
+                RuntimeEnumVariant::new("bad_gateway", &[]),
                 RuntimeEnumVariant::new("prompt_too_long", &[]),
                 RuntimeEnumVariant::new("request_too_large", &[]),
                 RuntimeEnumVariant::new("quota", &[]),
@@ -106,6 +110,7 @@ impl RuntimeDecode for ProviderErrorKind {
                 Self::Auth,
                 Self::RateLimit,
                 Self::Overloaded,
+                Self::BadGateway,
                 Self::PromptTooLong,
                 Self::RequestTooLarge,
                 Self::Quota,
@@ -127,6 +132,7 @@ impl ProviderErrorKind {
             ProviderErrorKind::Auth => "auth",
             ProviderErrorKind::RateLimit => "rate_limit",
             ProviderErrorKind::Overloaded => "overloaded",
+            ProviderErrorKind::BadGateway => "bad_gateway",
             ProviderErrorKind::PromptTooLong => "prompt_too_long",
             ProviderErrorKind::RequestTooLarge => "request_too_large",
             ProviderErrorKind::Quota => "quota",

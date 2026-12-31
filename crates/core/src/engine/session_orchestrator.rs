@@ -149,7 +149,10 @@ pub(crate) fn classify_fallback_reason(
     if matches!(
         provider_kind,
         Some(
-            ProviderErrorKind::Network | ProviderErrorKind::Timeout | ProviderErrorKind::Overloaded
+            ProviderErrorKind::Network
+                | ProviderErrorKind::Timeout
+                | ProviderErrorKind::Overloaded
+                | ProviderErrorKind::BadGateway
         )
     ) {
         return "unavailable";

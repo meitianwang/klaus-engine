@@ -157,7 +157,10 @@ impl ServiceError {
             "trae_auth_required" => ProviderErrorKind::Auth,
             "trae_quota_exhausted" => ProviderErrorKind::Quota,
             "trae_rate_limited" => ProviderErrorKind::RateLimit,
-            "trae_service_unavailable" => ProviderErrorKind::Overloaded,
+            "trae_service_unavailable" => match self.status {
+                Some(502) => ProviderErrorKind::BadGateway,
+                _ => ProviderErrorKind::Overloaded,
+            },
             "context_length_exceeded" => ProviderErrorKind::PromptTooLong,
             "request_too_large" => ProviderErrorKind::RequestTooLarge,
             _ => ProviderErrorKind::InvalidRequest,

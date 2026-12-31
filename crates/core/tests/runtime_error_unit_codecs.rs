@@ -53,6 +53,7 @@ fn error_unit_runtime_codecs_cover_the_complete_family() {
         ProviderErrorKind::Auth => "auth",
         ProviderErrorKind::RateLimit => "rate_limit",
         ProviderErrorKind::Overloaded => "overloaded",
+        ProviderErrorKind::BadGateway => "bad_gateway",
         ProviderErrorKind::PromptTooLong => "prompt_too_long",
         ProviderErrorKind::RequestTooLarge => "request_too_large",
         ProviderErrorKind::Quota => "quota",

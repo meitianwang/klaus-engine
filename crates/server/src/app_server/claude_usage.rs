@@ -451,7 +451,9 @@ fn transport_error_message(error: &ProviderError) -> String {
 fn refresh_error_message(error: ProviderError) -> String {
     match error.kind {
         ProviderErrorKind::Network | ProviderErrorKind::Timeout => transport_error_message(&error),
-        ProviderErrorKind::RateLimit | ProviderErrorKind::Overloaded => match error.status {
+        ProviderErrorKind::RateLimit
+        | ProviderErrorKind::Overloaded
+        | ProviderErrorKind::BadGateway => match error.status {
             Some(status) => format!("Usage request failed (HTTP {status})"),
             None => "Usage request failed".to_string(),
         },

@@ -13634,6 +13634,14 @@
         "rustDefault": false
       },
       {
+        "rustName": "BadGateway",
+        "shape": "unit",
+        "wireSerialize": "bad_gateway",
+        "wireDeserialize": "bad_gateway",
+        "other": false,
+        "rustDefault": false
+      },
+      {
         "rustName": "PromptTooLong",
         "shape": "unit",
         "wireSerialize": "prompt_too_long",
@@ -14790,6 +14798,14 @@
         "shape": "unit",
         "wireSerialize": "refusal",
         "wireDeserialize": "refusal",
+        "other": false,
+        "rustDefault": false
+      },
+      {
+        "rustName": "SchemaEnforcementFailed",
+        "shape": "unit",
+        "wireSerialize": "schema_enforcement_failed",
+        "wireDeserialize": "schema_enforcement_failed",
         "other": false,
         "rustDefault": false
       }

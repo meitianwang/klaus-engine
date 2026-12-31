@@ -155,6 +155,7 @@ impl GoalStopReason {
                 ProviderErrorKind::Network
                     | ProviderErrorKind::Timeout
                     | ProviderErrorKind::Overloaded
+                    | ProviderErrorKind::BadGateway
                     | ProviderErrorKind::RateLimit
             )
         ) {

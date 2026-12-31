@@ -1339,6 +1339,7 @@ fn managed_review_recovery_failure(error: ProviderError) -> ManagedReviewCredent
         ProviderErrorKind::Network
             | ProviderErrorKind::Timeout
             | ProviderErrorKind::Overloaded
+            | ProviderErrorKind::BadGateway
             | ProviderErrorKind::RateLimit
     ) {
         ManagedReviewCredentialRecovery::TransientFailure(error.to_string())

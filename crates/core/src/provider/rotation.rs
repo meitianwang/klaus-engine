@@ -161,7 +161,7 @@ pub fn rotation_error_priority(error: &ProviderError) -> Option<u8> {
     match error.kind {
         ProviderErrorKind::Quota => Some(4),
         ProviderErrorKind::RateLimit => Some(3),
-        ProviderErrorKind::Overloaded => Some(2),
+        ProviderErrorKind::Overloaded | ProviderErrorKind::BadGateway => Some(2),
         ProviderErrorKind::Auth => Some(1),
         _ => None,
     }

@@ -124,7 +124,10 @@ pub fn classify_model_fallback_error(error: &ProviderError) -> Option<ModelFallb
     // Capacity shedding — the model exists and is permitted, it's just busy.
     // Retried first by the caller; eligible as a last resort once retries are
     // spent.
-    if error.kind == ProviderErrorKind::Overloaded {
+    if matches!(
+        error.kind,
+        ProviderErrorKind::Overloaded | ProviderErrorKind::BadGateway
+    ) {
         return Some(ModelFallbackKind::Overloaded);
     }
 

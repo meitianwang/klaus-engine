@@ -3366,6 +3366,7 @@ impl Session {
                                     crate::types::errors::ProviderErrorKind::RateLimit
                                         | crate::types::errors::ProviderErrorKind::Quota
                                         | crate::types::errors::ProviderErrorKind::Overloaded
+                                        | crate::types::errors::ProviderErrorKind::BadGateway
                                         | crate::types::errors::ProviderErrorKind::PromptTooLong
                                         | crate::types::errors::ProviderErrorKind::RequestTooLarge
                                 )
