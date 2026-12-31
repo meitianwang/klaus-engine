@@ -34,7 +34,7 @@ pub use codec::{EncodedFrame, FramedReader, FramedWriter, MAX_FRAME_BYTES};
 pub use error::HandshakeRejectReason;
 pub use message::{
     ClientHello, ClientHelloError, ClientToHost, DelegateRequest, DelegateResponse, HostHello,
-    HostRequest, HostResponse, HostToClient, WireResult,
+    HostRequest, HostResponse, HostToClient, WireError, WireResult,
 };
 pub use payload::{
     WireCellId, WireContentItem, WireExecuteRequest, WireImageDetail, WireNestedToolCall,

@@ -24,7 +24,7 @@ use crate::engine::code_mode::host::{
     CapabilitySet, ClientToHost, DelegateRequest, DelegateRequestId, DelegateResponse,
     EncodedFrame, FramedReader, FramedWriter, HandshakeRejectReason, HostHello, HostRequest,
     HostResponse, HostToClient, ProtocolVersion, RequestId, SessionId, SupportedProtocolVersions,
-    WireReplEvalRequest, WireReplOutcome, WireResult, WireRuntimeResponse,
+    WireError, WireReplEvalRequest, WireReplOutcome, WireResult, WireRuntimeResponse,
     MAX_PENDING_DELEGATE_CALLS,
 };
 use crate::engine::code_mode::protocol::{CellId, CodeModeNestedToolCall, CodeModeToolKind};
@@ -133,7 +133,7 @@ where
                 ClientToHost::Request { id, request } => state.spawn_request(id, request)?,
                 ClientToHost::CancelRequest { id } => state.cancel_request(id),
                 ClientToHost::DelegateResponse { id, result } => {
-                    peer.complete(id, result.into_result()).await;
+                    peer.complete(id, result.into_wire_result()).await;
                 }
             }
         }
@@ -840,7 +840,7 @@ struct HostPeer {
 }
 
 struct PendingDelegate {
-    response_tx: oneshot::Sender<Result<DelegateResponse, RuntimeString>>,
+    response_tx: oneshot::Sender<Result<DelegateResponse, WireError>>,
     dispatched: bool,
     _permit: OwnedSemaphorePermit,
 }
@@ -926,6 +926,8 @@ impl HostPeer {
                     message: RuntimeString::from(format!(
                         "code-mode host response exceeds the frame limit: {error:?}"
                     )),
+                    kind: None,
+                    detail: None,
                 },
             });
         }
@@ -942,6 +944,8 @@ impl HostPeer {
                     message: RuntimeString::from(format!(
                         "code-mode initial response exceeds the frame limit: {error:?}"
                     )),
+                    kind: None,
+                    detail: None,
                 },
             });
         }
@@ -954,12 +958,12 @@ impl HostPeer {
         session_id: SessionId,
         request: DelegateRequest,
         cancellation_token: CancellationToken,
-    ) -> Result<DelegateResponse, RuntimeString> {
+    ) -> Result<DelegateResponse, WireError> {
         if self.disconnected.is_cancelled() {
-            return Err(RuntimeString::from("code-mode client connection closed"));
+            return Err(WireError::plain("code-mode client connection closed"));
         }
         let Ok(permit) = Arc::clone(&self.delegate_permits).try_acquire_owned() else {
-            return Err(RuntimeString::from(
+            return Err(WireError::plain(
                 "code-mode host has too many pending delegate calls",
             ));
         };
@@ -989,30 +993,30 @@ impl HostPeer {
         ) {
             self.pending.lock().await.remove(&id);
             pending.disarm();
-            return Err(error);
+            return Err(WireError::plain(error));
         }
 
         let dispatched = tokio::select! {
             dispatched = dispatched_rx => dispatched.map_err(|_| {
-                RuntimeString::from("code-mode cell route closed before dispatching delegate request")
+                WireError::plain("code-mode cell route closed before dispatching delegate request")
             })?,
             _ = self.disconnected.cancelled() => {
                 self.pending.lock().await.remove(&id);
                 pending.disarm();
-                return Err(RuntimeString::from("code-mode client connection closed"));
+                return Err(WireError::plain("code-mode client connection closed"));
             }
         };
         if let Err(error) = dispatched {
             self.pending.lock().await.remove(&id);
             pending.disarm();
-            return Err(error);
+            return Err(WireError::plain(error));
         }
 
         tokio::select! {
             response = response_rx => {
                 pending.disarm();
                 response.map_err(|_| {
-                    RuntimeString::from("code-mode client closed before returning delegate output")
+                    WireError::plain("code-mode client closed before returning delegate output")
                 })?
             }
             _ = cancellation_token.cancelled() => {
@@ -1020,21 +1024,23 @@ impl HostPeer {
                     let _ = self.send(HostToClient::CancelDelegateRequest { id });
                 }
                 pending.disarm();
-                Err(RuntimeString::from("code mode delegate request cancelled"))
+                Err(WireError {
+                    message: RuntimeString::from("code mode delegate request cancelled"),
+                    kind: Some(RuntimeString::from(
+                        crate::types::errors::CodeModeRejectionKind::Cancelled.as_str(),
+                    )),
+                    detail: None,
+                })
             }
             _ = self.disconnected.cancelled() => {
                 self.pending.lock().await.remove(&id);
                 pending.disarm();
-                Err(RuntimeString::from("code-mode client connection closed"))
+                Err(WireError::plain("code-mode client connection closed"))
             }
         }
     }
 
-    async fn complete(
-        &self,
-        id: DelegateRequestId,
-        response: Result<DelegateResponse, RuntimeString>,
-    ) {
+    async fn complete(&self, id: DelegateRequestId, response: Result<DelegateResponse, WireError>) {
         if let Some(pending) = self.remove_pending(id).await {
             let _ = pending.response_tx.send(response);
         }
@@ -1408,7 +1414,7 @@ impl CodeModeSessionDelegate for RemoteDelegate {
                     cancellation_token,
                 )
                 .await
-                .map_err(CodeModeToolRejection::plain)?;
+                .map_err(WireError::into_rejection)?;
             match response {
                 DelegateResponse::ToolResult { result } => Ok(result),
                 DelegateResponse::NotificationDelivered => Err(CodeModeToolRejection::plain(
@@ -1437,7 +1443,8 @@ impl CodeModeSessionDelegate for RemoteDelegate {
                     },
                     cancellation_token,
                 )
-                .await?
+                .await
+                .map_err(|err| err.message)?
             {
                 DelegateResponse::NotificationDelivered => Ok(()),
                 DelegateResponse::ToolResult { .. } => Err(RuntimeString::from(
@@ -1534,7 +1541,7 @@ fn build_repl_invoke(
                     CancellationToken::new(),
                 )
                 .await
-                .map_err(CodeModeToolRejection::plain)?;
+                .map_err(WireError::into_rejection)?;
             match response {
                 DelegateResponse::ToolResult { result } => Ok(result),
                 DelegateResponse::NotificationDelivered => Err(CodeModeToolRejection::plain(

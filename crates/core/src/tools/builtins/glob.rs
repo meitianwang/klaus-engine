@@ -466,6 +466,7 @@ impl Tool for GlobTool {
                         .expect("a ripgrep result resolves exactly under its search root")
                 }
             })
+            .filter(|path| !crate::fs::host_credentials::is_protected_host_credential_path(path))
             .collect();
         let capped = absolute_paths.len() > self.max_results;
         let truncated = capped || timed_out;

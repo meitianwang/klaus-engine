@@ -498,10 +498,42 @@ const INVOKED_SKILLS_CLASS_PREFIX: &str =
 
 const INVOKED_SKILLS_PREAMBLE: &str = "Previously loaded skill instructions remain active after context compaction — follow them directly without calling the skill tool again unless deeper sections are needed:\n";
 
+const INVOKED_SKILLS_REMINDER_ONLY_PREAMBLE: &str = "Previously loaded skill instructions remain active after context compaction — full bodies were omitted due to context budget or missing files; re-read if needed:\n";
+
+const INVOKED_SKILLS_OMITTED_HEADER: &str =
+    "Additional previously loaded skills omitted from full restoration (re-read if needed):";
+
 const MIN_RESTORATION_WINDOW_TOKENS: u64 = 16_000;
 const MAX_RESTORED_SKILLS: usize = 3;
 const MAX_SKILL_TOKENS_EACH: usize = 2_500;
 const MAX_SKILL_TOKENS_TOTAL: usize = 6_000;
+const MAX_OMITTED_SKILL_REMINDERS: usize = 16;
+
+fn skill_display_name(path: &str) -> String {
+    let p = std::path::Path::new(path);
+    if let Some(file_name) = p.file_name().and_then(|n| n.to_str()) {
+        if file_name.eq_ignore_ascii_case("SKILL.md") {
+            if let Some(parent_name) = p
+                .parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|n| n.to_str())
+            {
+                if !parent_name.is_empty() {
+                    return parent_name.to_string();
+                }
+            }
+        }
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+            if !stem.is_empty() {
+                return stem.to_string();
+            }
+        }
+        if !file_name.is_empty() {
+            return file_name.to_string();
+        }
+    }
+    path.to_string()
+}
 
 fn estimate_str_tokens(text: &str) -> usize {
     text.len().div_ceil(4)
@@ -584,50 +616,57 @@ impl InvokedSkillsSection {
         history: &[Message],
         usable_window_tokens: u64,
     ) -> Self {
-        if skills.is_empty() || usable_window_tokens < MIN_RESTORATION_WINDOW_TOKENS {
+        if skills.is_empty() {
             return Self {
                 text: None,
                 payload: None,
             };
         }
+        let body_restoration_allowed = usable_window_tokens >= MIN_RESTORATION_WINDOW_TOKENS;
         let total_cap = usize::try_from(
             (usable_window_tokens / 20).clamp(1_024, MAX_SKILL_TOKENS_TOTAL as u64),
         )
         .unwrap_or(MAX_SKILL_TOKENS_TOTAL);
         let mut seen = HashSet::new();
         let mut selected = Vec::new();
+        let mut omitted: Vec<(String, String)> = Vec::new();
         for entry in skills.iter().rev() {
             let Ok(path) = entry.path.try_to_utf8() else {
                 continue;
             };
-            let Ok(content) = entry.content.try_to_utf8() else {
+            if path.is_empty() || !seen.insert(path.clone()) {
                 continue;
-            };
+            }
+            let content = entry.content.try_to_utf8().unwrap_or_default();
             let trimmed = content.trim();
-            if path.is_empty() || trimmed.is_empty() || !seen.insert(path.clone()) {
+            if !trimmed.is_empty() && history_already_carries_non_meta_text(history, trimmed) {
                 continue;
             }
-            if history_already_carries_non_meta_text(history, trimmed) {
-                continue;
-            }
-            selected.push((path, trimmed.to_string()));
-            if selected.len() >= MAX_RESTORED_SKILLS {
-                break;
+            if body_restoration_allowed
+                && !trimmed.is_empty()
+                && selected.len() < MAX_RESTORED_SKILLS
+            {
+                selected.push((path, trimmed.to_string()));
+            } else {
+                omitted.push((skill_display_name(&path), path));
             }
         }
-        if selected.is_empty() {
+        if selected.is_empty() && omitted.is_empty() {
             return Self {
                 text: None,
                 payload: None,
             };
         }
         selected.reverse();
+        omitted.reverse();
 
         let mut remaining = total_cap;
         let mut blocks = Vec::new();
+        let mut budget_omitted: Vec<(String, String)> = Vec::new();
         for (path, content) in selected {
             if remaining < 128 {
-                break;
+                budget_omitted.push((skill_display_name(&path), path));
+                continue;
             }
             let allowance = remaining.min(MAX_SKILL_TOKENS_EACH);
             let excerpt = truncate_utf8_to_tokens(
@@ -641,18 +680,42 @@ impl InvokedSkillsSection {
                 "### Skill ({path})\n{excerpt}"
             )));
         }
-        if blocks.is_empty() {
+        omitted.extend(budget_omitted);
+        if omitted.len() > MAX_OMITTED_SKILL_REMINDERS {
+            let keep_from = omitted.len() - MAX_OMITTED_SKILL_REMINDERS;
+            omitted.drain(..keep_from);
+        }
+
+        let reminder_lines: Vec<String> = omitted
+            .iter()
+            .map(|(name, path)| format!("- `{name}`: {path}"))
+            .collect();
+
+        let text = if !blocks.is_empty() {
+            let separator = RuntimeString::from("\n\n");
+            let mut body = blocks[0].clone();
+            for block in &blocks[1..] {
+                body = body.concat(&separator).concat(block);
+            }
+            if !reminder_lines.is_empty() {
+                let reminder_block = RuntimeString::from(format!(
+                    "{INVOKED_SKILLS_OMITTED_HEADER}\n{}",
+                    reminder_lines.join("\n")
+                ));
+                body = body.concat(&separator).concat(&reminder_block);
+            }
+            RuntimeString::from(INVOKED_SKILLS_PREAMBLE).concat(&body)
+        } else if !reminder_lines.is_empty() {
+            RuntimeString::from(format!(
+                "{INVOKED_SKILLS_REMINDER_ONLY_PREAMBLE}{}",
+                reminder_lines.join("\n")
+            ))
+        } else {
             return Self {
                 text: None,
                 payload: None,
             };
-        }
-        let separator = RuntimeString::from("\n\n");
-        let mut body = blocks[0].clone();
-        for block in &blocks[1..] {
-            body = body.concat(&separator).concat(block);
-        }
-        let text = RuntimeString::from(INVOKED_SKILLS_PREAMBLE).concat(&body);
+        };
         let payload = text.try_to_utf8().ok();
         Self {
             text: Some(text),
@@ -1434,6 +1497,96 @@ mod tests {
         );
         assert!(skill_blocks[0].contains("push-code/SKILL.md"));
         assert!(skill_blocks[0].contains("engine-test/SKILL.md"));
+    }
+
+    #[test]
+    fn invoked_skills_section_keeps_lightweight_reminders_for_evicted_and_small_window_skills() {
+        // 4 invoked skills -> newest 3 restore full bodies, oldest gets a
+        // lightweight name + path re-read reminder.
+        let skills = vec![
+            InvokedSkillContent {
+                path: RuntimeString::from("/skills/oldest-guide/SKILL.md"),
+                content: RuntimeString::from("Oldest body that gets evicted by count limit."),
+            },
+            InvokedSkillContent {
+                path: RuntimeString::from("/skills/second-skill/SKILL.md"),
+                content: RuntimeString::from("Second body restored in full."),
+            },
+            InvokedSkillContent {
+                path: RuntimeString::from("/skills/third-skill/SKILL.md"),
+                content: RuntimeString::from("Third body restored in full."),
+            },
+            InvokedSkillContent {
+                path: RuntimeString::from("/skills/newest-skill/SKILL.md"),
+                content: RuntimeString::from("Newest body restored in full."),
+            },
+        ];
+        let messages = vec![boundary()];
+        let section = InvokedSkillsSection::new(&skills, &messages, 200_000);
+        let rendered = section.render_current().expect("section should render");
+        let text = String::from_utf8(rendered.text.to_node_utf8()).unwrap();
+        assert!(text.contains("### Skill (/skills/second-skill/SKILL.md)"));
+        assert!(text.contains("### Skill (/skills/third-skill/SKILL.md)"));
+        assert!(text.contains("### Skill (/skills/newest-skill/SKILL.md)"));
+        assert!(
+            !text.contains("Oldest body that gets evicted"),
+            "evicted skill body should not be inline: {text}"
+        );
+        assert!(
+            text.contains("`oldest-guide`: /skills/oldest-guide/SKILL.md"),
+            "evicted skill must retain lightweight name + path reminder: {text}"
+        );
+
+        // Window below 16,000 tokens -> omit full bodies, retain lightweight
+        // name + path reminders for all invoked skills, and stay idempotent.
+        let mut small_messages = vec![boundary()];
+        let small = InvokedSkillsSection::new(&skills, &small_messages, 12_000);
+        let small_text = String::from_utf8(
+            small
+                .render_current()
+                .expect("small window should still emit lightweight reminders")
+                .text
+                .to_node_utf8(),
+        )
+        .unwrap();
+        assert!(!small_text.contains("Newest body restored in full."));
+        assert!(small_text.contains("`oldest-guide`: /skills/oldest-guide/SKILL.md"));
+        assert!(small_text.contains("`newest-skill`: /skills/newest-skill/SKILL.md"));
+        assert!(reinject_retained_fragments(
+            &mut small_messages,
+            &[&small],
+            &|| "small-1".to_string(),
+            &test_profile("fake-model"),
+        ));
+        assert!(!reinject_retained_fragments(
+            &mut small_messages,
+            &[&small],
+            &|| "small-2".to_string(),
+            &test_profile("fake-model"),
+        ));
+
+        // Budget-evicted skill (usable_window = 20_480 -> total_cap = 1_024 tokens):
+        // first large skill consumes the budget, subsequent selected skill falls
+        // back to the lightweight reminder instead of vanishing silently.
+        let large_body = "x".repeat(4_800);
+        let budget_skills = vec![
+            InvokedSkillContent {
+                path: RuntimeString::from("/skills/big-one/SKILL.md"),
+                content: RuntimeString::from(large_body),
+            },
+            InvokedSkillContent {
+                path: RuntimeString::from("/skills/squeezed-out/SKILL.md"),
+                content: RuntimeString::from("Needs re-read when budget is exhausted."),
+            },
+        ];
+        let tight = InvokedSkillsSection::new(&budget_skills, &messages, 20_480);
+        let tight_text =
+            String::from_utf8(tight.render_current().unwrap().text.to_node_utf8()).unwrap();
+        assert!(tight_text.contains("### Skill (/skills/big-one/SKILL.md)"));
+        assert!(
+            tight_text.contains("`squeezed-out`: /skills/squeezed-out/SKILL.md"),
+            "budget-evicted skill must fall back to lightweight reminder: {tight_text}"
+        );
     }
 
     #[test]

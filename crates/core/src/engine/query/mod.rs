@@ -1075,6 +1075,17 @@ enum Outcome {
 pub(crate) struct DispatchedToolCall {
     pub message: ToolResultMessage,
     pub post_result_notices: Vec<RuntimeString>,
+    pub failure_kind: Option<crate::types::errors::ToolFailureKind>,
+}
+
+impl DispatchedToolCall {
+    pub(crate) fn with_failure_kind(
+        mut self,
+        failure_kind: Option<crate::types::errors::ToolFailureKind>,
+    ) -> Self {
+        self.failure_kind = failure_kind;
+        self
+    }
 }
 
 impl From<ToolResultMessage> for DispatchedToolCall {
@@ -1082,6 +1093,7 @@ impl From<ToolResultMessage> for DispatchedToolCall {
         Self {
             message,
             post_result_notices: Vec::new(),
+            failure_kind: None,
         }
     }
 }

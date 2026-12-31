@@ -43,12 +43,35 @@ fn default_posture() -> SandboxPolicy {
 }
 
 #[test]
-fn the_default_posture_denies_no_credential_path() {
+fn the_default_posture_denies_only_host_credentials_not_user_ssh_or_aws() {
     let denies = compute_read_denies(&default_posture(), &home_env());
     assert!(
-        denies.is_empty(),
-        "the engine must not invent read denials: {denies:?}"
+        denies
+            .iter()
+            .any(|p| p.ends_with("/.klaus/antigravity-auth.json")),
+        "host OAuth credential files must be denied by default: {denies:?}"
     );
+    assert!(
+        denies.iter().any(|p| p.ends_with("/.klaus/cred.key")),
+        "host credential key files must be denied by default: {denies:?}"
+    );
+    assert!(
+        denies.iter().any(|p| p.ends_with("/.klaus/exec.token")),
+        "remote-control exec token must be denied by default: {denies:?}"
+    );
+    for allowed_fragment in [
+        ".ssh",
+        ".aws",
+        ".git-credentials",
+        "/.klaus/skills",
+        "/.klaus/memory",
+        "config.toml",
+    ] {
+        assert!(
+            !denies.iter().any(|p| p.contains(allowed_fragment)),
+            "the default posture must never deny {allowed_fragment}: {denies:?}"
+        );
+    }
 }
 
 #[test]
@@ -59,34 +82,37 @@ fn the_generated_profile_leaves_ssh_readable() {
         &home_env(),
     );
 
-    // The read grant is global, exactly as the upstream seatbelt design has it.
+    // The read grant stays global, while only Klaus's own credential files are
+    // carved out as read denies.
     assert!(
         profile.contains("(allow file-read*)"),
         "reads must be granted filesystem-wide"
     );
-    // Nothing may re-deny a read on top of that grant by default. This is the
-    // assertion that fails on the pre-fix engine, where eleven `~/.<cred>` paths
-    // were emitted as last-wins `(deny file-read*)` rules.
-    assert!(
-        !profile.contains("deny file-read*"),
-        "no read denials in the default posture: {profile:?}"
-    );
     for (key, value) in &params {
-        assert!(
-            !key.starts_with("DENY_READ_"),
-            "no deny-read parameter may be defined: {key:?}={value:?}"
-        );
         assert!(
             !value.contains(".ssh"),
             "no parameter may point at the user's ssh directory: {key:?}={value:?}"
         );
+        assert!(
+            !value.contains(".aws"),
+            "no parameter may point at the user's aws directory: {key:?}={value:?}"
+        );
+        assert!(
+            !value.contains(".git-credentials"),
+            "no parameter may point at git credentials: {key:?}={value:?}"
+        );
     }
+    assert!(
+        params.iter().any(|(key, value)| {
+            key.starts_with("DENY_READ_") && value.ends_with("/.klaus/antigravity-auth.json")
+        }),
+        "host credential files must be read-denied in the profile: {params:?}"
+    );
 }
 
 #[test]
 fn a_caller_can_still_deny_reads_explicitly() {
-    // Removing the built-in list must not remove the mechanism: a caller that
-    // wants a path unreadable can still say so, and it still lands in the profile.
+    // Caller-supplied denials remain intact alongside host credential denies.
     let policy = SandboxPolicy {
         deny_read_subpaths: Some(vec![RuntimeString::from("/work/project/secrets")]),
         ..default_posture()
@@ -94,8 +120,8 @@ fn a_caller_can_still_deny_reads_explicitly() {
 
     let denies = compute_read_denies(&policy, &home_env());
     assert_eq!(
-        denies,
-        vec![RuntimeString::from("/work/project/secrets")],
+        denies.first(),
+        Some(&RuntimeString::from("/work/project/secrets")),
         "an explicit denial is the caller's own instruction and must survive"
     );
 

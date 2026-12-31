@@ -322,6 +322,10 @@ pub use crate::engine::session_config::{
 };
 #[path = "session_context_restoration.rs"]
 mod session_context_restoration_part;
+#[cfg(test)]
+pub(crate) use session_context_restoration_part::{
+    invoked_skill_paths_from_rollout, INVOKED_SKILL_ROLLOUT_EVENT,
+};
 #[path = "session_controllers.rs"]
 mod session_controllers_part;
 #[allow(unused_imports)]

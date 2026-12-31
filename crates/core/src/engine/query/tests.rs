@@ -7,6 +7,8 @@ mod blocking_question_sibling_tests;
 mod compaction_steer_tests;
 #[path = "subagent_mailbox_tests.rs"]
 mod subagent_mailbox_tests;
+#[path = "tool_failure_kind_tests.rs"]
+mod tool_failure_kind_tests;
 
 fn immediate_message_observer(
     observer: impl Fn(Message) + Send + Sync + 'static,

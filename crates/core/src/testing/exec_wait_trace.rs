@@ -269,6 +269,7 @@ fn make_trace_ctx(
             });
             Ok(InvokeToolResult {
                 is_error: false,
+                failure_kind: None,
                 output: None,
                 content: vec![OutputBlock::Text(TextBlock {
                     text: crate::runtime_values::runtime_json::stringify(&nested_output),

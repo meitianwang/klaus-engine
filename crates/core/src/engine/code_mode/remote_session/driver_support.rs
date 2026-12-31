@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::engine::code_mode::host::{
-    DelegateRequestId, DelegateResponse, HostToClient, RequestId, SessionId, WireCellId,
+    DelegateRequestId, DelegateResponse, HostToClient, RequestId, SessionId, WireCellId, WireError,
     WireReplEvalRequest, WireReplOutcome, WireRuntimeResponse, WireWaitOutcome, WireWaitRequest,
 };
 use crate::engine::code_mode::protocol::{
@@ -465,7 +465,7 @@ pub(super) enum DriverEvent {
     HostMessage(HostToClient),
     DelegateCompleted {
         id: DelegateRequestId,
-        result: Result<DelegateResponse, RuntimeString>,
+        result: Result<DelegateResponse, WireError>,
     },
     RequestCancelled(RequestId),
     Failed(RuntimeString),

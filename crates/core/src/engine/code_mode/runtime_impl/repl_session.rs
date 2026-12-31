@@ -1115,6 +1115,21 @@ fn resolve_pending(
                 ) {
                     let _ = object.set(scope, key.into(), name.into());
                 }
+                if let Some(kind) = rejection.kind_str() {
+                    if let (Some(key), Some(value)) =
+                        (v8::String::new(scope, "kind"), v8::String::new(scope, kind))
+                    {
+                        let _ = object.set(scope, key.into(), value.into());
+                    }
+                }
+                if let Some(detail) = rejection.detail_str() {
+                    if let (Some(key), Some(value)) = (
+                        v8::String::new(scope, "detail"),
+                        runtime_string_to_v8(scope, detail),
+                    ) {
+                        let _ = object.set(scope, key.into(), value.into());
+                    }
+                }
             }
             let _ = resolver.reject(scope, error);
         }
@@ -1563,7 +1578,21 @@ pub(crate) fn project_invoke_result(
         } else {
             text
         };
-        return Err(CodeModeToolRejection::plain(message));
+        let kind = result
+            .failure_kind
+            .map(crate::types::errors::CodeModeRejectionKind::from)
+            .or_else(|| {
+                name.starts_with("mcp__")
+                    .then_some(crate::types::errors::CodeModeRejectionKind::McpBusiness)
+            });
+        return match kind {
+            Some(kind) => Err(CodeModeToolRejection::classified(
+                kind,
+                message.clone(),
+                Some(message),
+            )),
+            None => Err(CodeModeToolRejection::plain(message)),
+        };
     }
     Ok(runtime_json::parse(&text).unwrap_or(RuntimeJson::String(text)))
 }
@@ -1714,7 +1743,11 @@ async fn run_exec_loop(
                         if terminate_reason.is_some() {
                             let _ = actor.command_tx.send(ReplCommand::ToolError {
                                 id,
-                                rejection: CodeModeToolRejection::plain(INTERRUPTED_MESSAGE),
+                                rejection: CodeModeToolRejection::classified(
+                                    crate::types::errors::CodeModeRejectionKind::Cancelled,
+                                    INTERRUPTED_MESSAGE,
+                                    None,
+                                ),
                             });
                             continue;
                         }

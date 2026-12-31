@@ -3774,6 +3774,7 @@ mod tests {
                         },
                     )],
                     is_error: false,
+                    failure_kind: None,
                     output: Some(rjson!({"answers": {}})),
                     extra_user_blocks: Some(vec![attachment]),
                 })

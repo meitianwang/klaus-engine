@@ -3868,6 +3868,7 @@ impl Agent {
                     approval_slice,
                     resumed.meta.role == Some(SessionRole::SideTask),
                 ));
+        let has_history = !history.is_empty();
         sopts.initial_history = Some(history);
         sopts.hidden_context_message_ids = None;
         sopts.session_role = Some(SessionRole::Main);
@@ -3880,6 +3881,12 @@ impl Agent {
         sopts.initial_setup_lifecycle = Some(SetupLifecycleSnapshot::default());
         sopts.initial_agent_memory_snapshot_decisions = Some(Vec::new());
         let session = self.open_session(store, sopts).await?;
+        if has_history {
+            session.restore_invoked_skills_from_rollout(
+                approval_slice,
+                resumed.meta.role == Some(SessionRole::SideTask),
+            );
+        }
         if repl_used {
             session.seed_repl_reset_notice(
                 crate::tools::builtins::repl::ReplResetNotice::ForkedContext,
@@ -4200,6 +4207,10 @@ impl Agent {
         session.context_hint_state.restore_rollout(&raw_items);
         session.restore_context_usage_checkpoint(&raw_items);
         session.restore_resumed_context_downshift(&raw_items);
+        session.restore_invoked_skills_from_rollout(
+            &raw_items,
+            meta.role == Some(SessionRole::SideTask),
+        );
         // Which turn each message belongs to, and how each turn ENDED. The rollout
         // records it (`turn_lifecycle`), the replay rebuilds it, and dropping it
         // here made every resumed turn look like a normal completed one — a turn
@@ -12408,6 +12419,117 @@ mod tests {
             event("tools_surfaced", None),
         ];
         assert_eq!(surfaced_tools_from_rollout(&items), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn invoked_skill_paths_from_rollout_dedups_recency_and_respects_rollback() {
+        use crate::engine::session::{
+            invoked_skill_paths_from_rollout, INVOKED_SKILL_ROLLOUT_EVENT,
+        };
+        let items = vec![
+            event(
+                INVOKED_SKILL_ROLLOUT_EVENT,
+                Some(exact_json!({"path": "/skills/a/SKILL.md"})),
+            ),
+            event(
+                INVOKED_SKILL_ROLLOUT_EVENT,
+                Some(exact_json!({"path": "/skills/b/SKILL.md"})),
+            ),
+            event(
+                INVOKED_SKILL_ROLLOUT_EVENT,
+                Some(exact_json!({"path": "/skills/a/SKILL.md"})),
+            ),
+            event(INVOKED_SKILL_ROLLOUT_EVENT, Some(exact_json!([1, 2, 3]))),
+            event(INVOKED_SKILL_ROLLOUT_EVENT, None),
+        ];
+        assert_eq!(
+            invoked_skill_paths_from_rollout(&items, false),
+            vec![
+                RuntimeString::from("/skills/b/SKILL.md"),
+                RuntimeString::from("/skills/a/SKILL.md"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn resume_session_restores_invoked_skills_for_post_compaction_retention() {
+        use crate::context::retained_fragments::{InvokedSkillsSection, RetainedFragmentSection};
+        let dir = temp_dir();
+        let store = Arc::new(store_at(&dir));
+        let skill_dir = dir.join("skills");
+        let kept_dir = skill_dir.join("kept-skill");
+        let deleted_dir = skill_dir.join("removed-skill");
+        std::fs::create_dir_all(&kept_dir).unwrap();
+        std::fs::create_dir_all(&deleted_dir).unwrap();
+        let kept_path = kept_dir.join("SKILL.md");
+        let deleted_path = deleted_dir.join("SKILL.md");
+        std::fs::write(&kept_path, "Always verify remote state after pushing.").unwrap();
+        std::fs::write(&deleted_path, "Transient instructions before file removal.").unwrap();
+
+        let agent = test_agent();
+        let session = agent
+            .open_session(store.clone(), StartSessionOptions::default())
+            .await
+            .unwrap();
+        let thread_id = session.id.try_to_utf8().unwrap();
+
+        let kept_rt = RuntimeString::from(kept_path.to_str().unwrap());
+        let deleted_rt = RuntimeString::from(deleted_path.to_str().unwrap());
+        session.record_invoked_skill_content(
+            None,
+            &deleted_rt,
+            &RuntimeString::from("Transient instructions before file removal."),
+        );
+        session.record_invoked_skill_content(
+            None,
+            &kept_rt,
+            &RuntimeString::from("Always verify remote state after pushing."),
+        );
+        // Yield so spawned rollout append_event tasks enqueue before shutdown.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        session.shutdown_and_wait().await.unwrap();
+
+        // Simulate one skill file being removed before session restart.
+        std::fs::remove_file(&deleted_path).unwrap();
+
+        let resumed = agent
+            .resume_session(store, &thread_id, StartSessionOptions::default())
+            .await
+            .unwrap();
+        let restored = resumed.invoked_skills_snapshot(None);
+        assert_eq!(
+            restored.len(),
+            2,
+            "both invoked skills must survive restart: {restored:?}"
+        );
+        assert_eq!(restored[0].path, deleted_rt);
+        assert!(
+            restored[0].content.is_empty(),
+            "missing file should restore empty content for lightweight reminder"
+        );
+        assert_eq!(restored[1].path, kept_rt);
+        assert!(
+            restored[1]
+                .content
+                .contains("Always verify remote state after pushing."),
+            "existing skill file should re-hydrate full body after restart"
+        );
+
+        let section = InvokedSkillsSection::new(&restored, &[], 200_000);
+        let rendered = String::from_utf8(
+            section
+                .render_current()
+                .expect("restored skills must render after compaction")
+                .text
+                .to_node_utf8(),
+        )
+        .unwrap();
+        assert!(rendered.contains("Always verify remote state after pushing."));
+        assert!(rendered.contains("`removed-skill`:"));
+        assert!(rendered.contains(deleted_path.to_str().unwrap()));
+
+        resumed.shutdown_and_wait().await.unwrap();
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

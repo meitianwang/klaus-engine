@@ -152,6 +152,48 @@ pub(crate) const PREDICTION_SOURCE_ROLLOUT_EVENT: &str = "prediction_source";
 /// Output ceiling for a lean composer suggestion request.
 const PREDICTION_MAX_OUTPUT_TOKENS: u64 = 512;
 
+struct ReadonlyQueryFailure {
+    message: String,
+    error_kind: Option<crate::types::errors::ProviderErrorKind>,
+}
+
+impl ReadonlyQueryFailure {
+    fn plain(message: String) -> Self {
+        Self {
+            message,
+            error_kind: None,
+        }
+    }
+}
+
+fn should_fallback_title_failure(failure: &ReadonlyQueryFailure) -> bool {
+    use crate::types::errors::ProviderErrorKind;
+    if matches!(
+        failure.error_kind,
+        Some(
+            ProviderErrorKind::RateLimit
+                | ProviderErrorKind::Timeout
+                | ProviderErrorKind::Overloaded
+                | ProviderErrorKind::BadGateway
+                | ProviderErrorKind::Network
+        )
+    ) {
+        return true;
+    }
+    let lower = failure.message.to_ascii_lowercase();
+    lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+        || lower.contains("429")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("deadline")
+        || lower.contains("overloaded")
+        || lower.contains("capacity")
+        || lower.contains("bad gateway")
+        || lower.contains("bad_gateway")
+}
+
 impl Session {
     /// Current authoritative background-process state for this Session.
     pub fn background_process_snapshot(&self) -> BackgroundProcessSnapshot {
@@ -4094,56 +4136,76 @@ impl Session {
                 usage: None,
             });
         }
-        let title_bundle = title_inference
-            .bundle
+        let primary_bundle = title_inference.bundle.clone();
+        let title_bundle = primary_bundle
             .for_feature(FeatureSlot::Title)
-            .unwrap_or_else(|_| title_inference.bundle.clone());
-        let title_metadata = title_bundle
-            .provider
-            .model_metadata(&title_bundle.config.model);
-        let title_fragments = crate::prompt_catalog::ModelFragments::for_route(
-            &title_bundle.config.model,
-            title_bundle
-                .config
-                .model_source
-                .as_ref()
-                .and_then(|source| source.source.as_deref()),
-            title_metadata.model_messages.as_ref(),
-        );
-        let title_instructions = title_fragments.title_instructions();
-        let system_append = match instructions.and_then(nonempty_trimmed) {
-            Some(extra) => title_instructions
-                .concat(&RuntimeString::from("\n\nAdditional title guidance:\n"))
-                .concat(&RuntimeString::from(extra)),
-            None => title_instructions,
+            .unwrap_or_else(|_| primary_bundle.clone());
+        let extra_instructions = instructions.and_then(nonempty_trimmed);
+        let build_title_system_append = |bundle: &super::InferenceBundle| -> RuntimeString {
+            let metadata = bundle.provider.model_metadata(&bundle.config.model);
+            let fragments = crate::prompt_catalog::ModelFragments::for_route(
+                &bundle.config.model,
+                bundle
+                    .config
+                    .model_source
+                    .as_ref()
+                    .and_then(|source| source.source.as_deref()),
+                metadata.model_messages.as_ref(),
+            );
+            let title_instructions = fragments.title_instructions();
+            match extra_instructions.as_deref() {
+                Some(extra) => title_instructions
+                    .concat(&RuntimeString::from("\n\nAdditional title guidance:\n"))
+                    .concat(&RuntimeString::from(extra)),
+                None => title_instructions,
+            }
         };
         let framed_input = RuntimeString::from("<conversation>\n")
             .concat(&description)
             .concat(&RuntimeString::from("\n</conversation>"));
-        let outcome = self
-            .run_readonly_query(ReadonlyQueryOptions {
-                input: Input::Text(framed_input),
-                system_append: Some(system_append),
-                output_schema: Some(title_output_schema()),
-                // The budget must leave room for reasoning on thinking
-                // models; a starved budget returns no title text at all.
-                max_output_tokens: Some(2048),
-                // Titles ride their configured feature target; an unset or
-                // unavailable target follows the session's main model.
-                model_tier: None,
-                feature: Some(FeatureSlot::Title),
-                // The host prompt already carries the capped seed text; the
-                // raw transcript would only add latency and reasoning spend.
-                include_history: false,
-                exclude_hidden_history: false,
-                bare_system_prompt: true,
-                inherit_session_reasoning: false,
-                effort: None,
-                sync_memory: false,
-                signal: signal.clone(),
-                cancelled_error: "title generation cancelled",
-            })
-            .await?;
+        let make_title_opts = |bundle: &super::InferenceBundle| ReadonlyQueryOptions {
+            input: Input::Text(framed_input.clone()),
+            system_append: Some(build_title_system_append(bundle)),
+            output_schema: Some(title_output_schema()),
+            // The budget must leave room for reasoning on thinking
+            // models; a starved budget returns no title text at all.
+            max_output_tokens: Some(2048),
+            // Titles ride their configured feature target; an unset or
+            // unavailable target follows the session's main model.
+            model_tier: None,
+            feature: Some(FeatureSlot::Title),
+            // The host prompt already carries the capped seed text; the
+            // raw transcript would only add latency and reasoning spend.
+            include_history: false,
+            exclude_hidden_history: false,
+            bare_system_prompt: true,
+            inherit_session_reasoning: false,
+            effort: None,
+            sync_memory: false,
+            signal: signal.clone(),
+            cancelled_error: "title generation cancelled",
+        };
+        let outcome = match self
+            .run_readonly_query_detailed(make_title_opts(&title_bundle), Some(title_bundle.clone()))
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(failure) if !signal.is_cancelled() && should_fallback_title_failure(&failure) => {
+                if let Some(fallback_bundle) =
+                    self.resolve_title_fallback_bundle(&primary_bundle, &title_bundle)
+                {
+                    self.run_readonly_query_detailed(
+                        make_title_opts(&fallback_bundle),
+                        Some(fallback_bundle),
+                    )
+                    .await
+                    .map_err(|fallback_failure| fallback_failure.message)?
+                } else {
+                    return Err(failure.message);
+                }
+            }
+            Err(failure) => return Err(failure.message),
+        };
         let title = parse_generated_title(&outcome.final_text);
         let mut persisted = false;
         if persist {
@@ -4442,20 +4504,100 @@ impl Session {
         self: &Arc<Self>,
         opts: ReadonlyQueryOptions,
     ) -> Result<ReadonlyQueryOutcome, String> {
-        let capture = self.capture_inference(&opts.signal).await?;
-        let bundle = match opts.feature {
-            Some(slot) => capture.bundle.for_feature(slot)?,
-            None => match opts.model_tier {
-                Some(tier) => capture.bundle.for_tier(tier)?,
-                None => capture.bundle.clone(),
+        self.run_readonly_query_detailed(opts, None)
+            .await
+            .map_err(|failure| failure.message)
+    }
+
+    /// Select a single fallback inference bundle for title generation when the
+    /// primary title target fails due to rate limiting, timeout, or transient
+    /// overload. Prefers the session's main model (when the failed target was a
+    /// dedicated auxiliary model and the main endpoint does not collide with an
+    /// active single-slot local turn), then configured `fallback_models`, then
+    /// ready alternate tiers.
+    fn resolve_title_fallback_bundle(
+        &self,
+        primary_bundle: &Arc<super::InferenceBundle>,
+        failed_bundle: &Arc<super::InferenceBundle>,
+    ) -> Option<Arc<super::InferenceBundle>> {
+        let same_target = |a: &super::InferenceBundle, b: &super::InferenceBundle| {
+            a.config.model == b.config.model
+                && a.provider.info().name == b.provider.info().name
+                && a.provider.info().base_url == b.provider.info().base_url
+        };
+        let main_is_local = primary_bundle
+            .provider
+            .info()
+            .base_url
+            .as_ref()
+            .and_then(|value| value.try_to_utf8().ok())
+            .is_some_and(|url| {
+                crate::provider::proxy_routing::is_local_or_private_endpoint_url(Some(&url))
+            });
+        let active_turn = !self.turn.active_stack.lock_recover().is_empty();
+        let main_busy_local = main_is_local && active_turn;
+        if !same_target(primary_bundle, failed_bundle) && !main_busy_local {
+            return Some(primary_bundle.clone());
+        }
+        for candidate in &primary_bundle.config.fallback_models {
+            if *candidate == failed_bundle.config.model {
+                continue;
+            }
+            if let Ok(snapshot) = primary_bundle.select(Some(candidate)) {
+                let bundle = primary_bundle.bundle_for_target(snapshot, None);
+                if !same_target(&bundle, failed_bundle) {
+                    return Some(bundle);
+                }
+            }
+        }
+        for tier in [
+            crate::schemas::config::ModelTier::Low,
+            crate::schemas::config::ModelTier::Medium,
+        ] {
+            if let Ok(bundle) = primary_bundle.for_tier(tier) {
+                if !same_target(&bundle, failed_bundle) {
+                    return Some(bundle);
+                }
+            }
+        }
+        None
+    }
+
+    async fn run_readonly_query_detailed(
+        self: &Arc<Self>,
+        opts: ReadonlyQueryOptions,
+        bundle_override: Option<Arc<super::InferenceBundle>>,
+    ) -> Result<ReadonlyQueryOutcome, ReadonlyQueryFailure> {
+        let capture = self
+            .capture_inference(&opts.signal)
+            .await
+            .map_err(ReadonlyQueryFailure::plain)?;
+        let bundle = match bundle_override {
+            Some(bundle) => bundle,
+            None => match opts.feature {
+                Some(slot) => capture
+                    .bundle
+                    .for_feature(slot)
+                    .map_err(ReadonlyQueryFailure::plain)?,
+                None => match opts.model_tier {
+                    Some(tier) => capture
+                        .bundle
+                        .for_tier(tier)
+                        .map_err(ReadonlyQueryFailure::plain)?,
+                    None => capture.bundle.clone(),
+                },
             },
         };
         let capture = capture.with_bundle(bundle.clone());
         if self.is_disposed() {
-            return Err("cannot run a readonly query on a disposed session".to_string());
+            return Err(ReadonlyQueryFailure::plain(
+                "cannot run a readonly query on a disposed session".to_string(),
+            ));
         }
         if opts.signal.is_cancelled() {
-            return Err(opts.cancelled_error.to_string());
+            return Err(ReadonlyQueryFailure::plain(
+                opts.cancelled_error.to_string(),
+            ));
         }
         let model = if opts.inherit_session_reasoning {
             bundle.config.model.clone()
@@ -4480,9 +4622,11 @@ impl Session {
         for input in inputs {
             let validated = self
                 .validate_input_for_bundle(input, &model, &bundle)
-                .map_err(|error| error.message)?;
+                .map_err(|error| ReadonlyQueryFailure::plain(error.message))?;
             if validated.has_images && !bundle.provider.capabilities(&model).vision {
-                return Err("The selected model cannot read image attachments. Select a vision-capable model for this side question.".to_string());
+                return Err(ReadonlyQueryFailure::plain(
+                    "The selected model cannot read image attachments. Select a vision-capable model for this side question.".to_string(),
+                ));
             }
             input_pdf_bytes += validated.pdf_bytes;
             input_pdf_documents += validated.pdf_documents;
@@ -4700,7 +4844,7 @@ impl Session {
             let ev = tokio::select! {
                 biased;
                 _ = abort.cancelled() => {
-                    return Err(opts.cancelled_error.to_string());
+                    return Err(ReadonlyQueryFailure::plain(opts.cancelled_error.to_string()));
                 }
                 ev = events.next() => ev,
             };
@@ -4721,7 +4865,10 @@ impl Session {
                     stop_reason = reason;
                 }
                 EngineEvent::TurnFailed { error, .. } => {
-                    return Err(runtime_error_message_to_public_host(&error.message));
+                    return Err(ReadonlyQueryFailure {
+                        message: runtime_error_message_to_public_host(&error.message),
+                        error_kind: error.provider_kind,
+                    });
                 }
                 _ => {}
             }

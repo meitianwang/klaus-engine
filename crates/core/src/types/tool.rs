@@ -1278,6 +1278,7 @@ pub struct RunHookResult {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct InvokeToolResult {
     pub is_error: bool,
+    pub failure_kind: Option<crate::types::errors::ToolFailureKind>,
     pub output: Option<Json>,
     pub content: Vec<OutputBlock>,
     pub extra_user_blocks: Option<Vec<ContentBlock>>,

@@ -6,6 +6,7 @@ pub(crate) mod exclusive_lock;
 pub mod file_index;
 pub mod flexible_edit_match;
 pub mod fuzzy;
+pub mod host_credentials;
 pub mod lockfile;
 pub(crate) mod node_path;
 pub mod path_safety;

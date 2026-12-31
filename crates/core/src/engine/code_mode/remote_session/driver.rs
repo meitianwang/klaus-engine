@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::engine::code_mode::host::{
     ClientToHost, DelegateRequest, DelegateRequestId, DelegateResponse, EncodedFrame, HostRequest,
-    HostResponse, HostToClient, RequestId, SessionId, WireCellId, WireReplEvalRequest,
+    HostResponse, HostToClient, RequestId, SessionId, WireCellId, WireError, WireReplEvalRequest,
     WireReplOutcome, WireResult, WireRuntimeResponse, WireWaitRequest, MAX_PENDING_DELEGATE_CALLS,
 };
 use crate::engine::code_mode::protocol::{
@@ -277,7 +277,7 @@ enum DelegateStartError {
 }
 
 struct DelegateEffects {
-    response: Option<(DelegateRequestId, Result<DelegateResponse, RuntimeString>)>,
+    response: Option<(DelegateRequestId, Result<DelegateResponse, WireError>)>,
     closed_cells: Vec<CellOwner>,
 }
 
@@ -349,7 +349,7 @@ impl DelegateRuntime {
                     .invoke_tool(invocation, task_cancellation)
                     .await
                     .map(|result| DelegateResponse::ToolResult { result })
-                    .map_err(|rejection| rejection.message),
+                    .map_err(WireError::from_rejection),
                 DelegateTask::Notify {
                     call_id,
                     cell_id,
@@ -357,7 +357,8 @@ impl DelegateRuntime {
                 } => delegate
                     .notify(call_id, cell_id, text, task_cancellation)
                     .await
-                    .map(|()| DelegateResponse::NotificationDelivered),
+                    .map(|()| DelegateResponse::NotificationDelivered)
+                    .map_err(WireError::plain),
             }
         });
         let completion_stop = CancellationToken::new();
@@ -379,7 +380,7 @@ impl DelegateRuntime {
                 _ = completion_stop.cancelled() => return,
                 result = delegate_task => match result {
                     Ok(result) => result,
-                    Err(err) => Err(RuntimeString::from(format!(
+                    Err(err) => Err(WireError::plain(format!(
                         "code-mode delegate task failed: {err}"
                     ))),
                 },
@@ -402,7 +403,7 @@ impl DelegateRuntime {
     fn complete(
         &mut self,
         id: DelegateRequestId,
-        result: Result<DelegateResponse, RuntimeString>,
+        result: Result<DelegateResponse, WireError>,
     ) -> DelegateEffects {
         if self.calls.remove(&id).is_none() {
             return DelegateEffects::empty();
@@ -1331,7 +1332,7 @@ impl ConnectionDriver {
             }
             Err(DelegateStartError::CapacityExceeded) => self.send_delegate_response(
                 id,
-                Err(RuntimeString::from(format!(
+                Err(WireError::plain(format!(
                     "code-mode host exceeded the limit of {MAX_PENDING_DELEGATE_CALLS} pending delegate calls"
                 ))),
             ),
@@ -1341,7 +1342,7 @@ impl ConnectionDriver {
     fn complete_delegate(
         &mut self,
         id: DelegateRequestId,
-        result: Result<DelegateResponse, RuntimeString>,
+        result: Result<DelegateResponse, WireError>,
     ) -> bool {
         let effects = self.delegates.complete(id, result);
         self.apply_delegate_effects(effects)
@@ -1350,11 +1351,11 @@ impl ConnectionDriver {
     fn send_delegate_response(
         &mut self,
         id: DelegateRequestId,
-        result: Result<DelegateResponse, RuntimeString>,
+        result: Result<DelegateResponse, WireError>,
     ) -> bool {
         let message = ClientToHost::DelegateResponse {
             id,
-            result: WireResult::from_result(result),
+            result: WireResult::from_wire_result(result),
         };
         let frame = match EncodedFrame::encode(&message) {
             Ok(frame) => frame,
@@ -1367,6 +1368,8 @@ impl ConnectionDriver {
                         message: RuntimeString::from(format!(
                             "code-mode delegate response exceeds the host frame limit: {err}"
                         )),
+                        kind: None,
+                        detail: None,
                     },
                 };
                 match EncodedFrame::encode(&fallback) {

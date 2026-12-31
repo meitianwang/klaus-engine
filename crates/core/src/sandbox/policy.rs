@@ -179,20 +179,41 @@ pub fn protected_metadata_names(policy: &SandboxPolicy) -> Vec<RuntimeString> {
     })
 }
 
-/// Read denies come only from the caller. There is no built-in credential
-/// deny-list: a broad read grant is broad, and subtracting `~/.ssh` from it
-/// broke every command that authenticates as the user (`git push`, `ssh`)
-/// while stopping no real exfiltration — the agent reads files through its own
-/// tools, which do not go through this sandbox at all. Callers that genuinely
-/// want a narrower read surface should name `readable_roots`, which is an
-/// allow-list, instead of poking holes in a global allow.
-pub fn compute_read_denies(policy: &SandboxPolicy, _env: &RuntimeEnv) -> Vec<RuntimeString> {
+/// Read denies combine caller-supplied `deny_read_subpaths` with the narrow
+/// host credential file deny-list inside `$KLAUS_CONFIG_DIR` / `~/.klaus`.
+/// User third-party credentials (`~/.ssh`, `~/.aws`, `~/.git-credentials`) and
+/// ordinary Klaus directories (`skills/`, `memory/`, `agents/`, `config.toml`)
+/// are deliberately never denied here so commands like `git push` and `ssh`
+/// keep working inside the sandbox.
+pub fn compute_read_denies(policy: &SandboxPolicy, env: &RuntimeEnv) -> Vec<RuntimeString> {
     let mut output = Vec::new();
     let mut seen = HashSet::new();
     for path in policy.deny_read_subpaths.iter().flatten() {
-        push_unique_absolute(&mut output, &mut seen, path);
+        push_unique_read_deny(&mut output, &mut seen, path);
+    }
+    for path in crate::fs::host_credentials::collect_host_credential_deny_paths(env) {
+        push_unique_read_deny(&mut output, &mut seen, &path);
     }
     output
+}
+
+fn push_unique_read_deny(
+    output: &mut Vec<RuntimeString>,
+    seen: &mut HashSet<RuntimeString>,
+    path: &RuntimeString,
+) {
+    if path.is_empty() {
+        return;
+    }
+    let logical = RuntimePath::from(path.clone());
+    if path_is_absolute(NodePathDialect::Posix, &logical) {
+        push_unique_absolute(output, seen, path);
+    } else if path_is_absolute(NodePathDialect::Win32, &logical) {
+        let normalized = path_normalize(NodePathDialect::Win32, &logical).into_runtime_string();
+        if !normalized.is_empty() && seen.insert(normalized.clone()) {
+            output.push(normalized);
+        }
+    }
 }
 
 pub fn compute_writable_roots(
@@ -362,18 +383,33 @@ mod tests {
         assert!(protected_metadata_names(&policy).is_empty());
     }
 
-    /// A broad read grant stays broad. The engine once subtracted a built-in
-    /// `~/.ssh`-style deny-list here, which denied the user's own git/ssh
-    /// credentials and made `git push` fail inside the sandbox.
+    /// User third-party credentials (`~/.ssh`, `~/.aws`, `~/.git-credentials`)
+    /// stay readable, while Klaus's own OAuth and remote-control credential
+    /// files under `~/.klaus` are unconditionally denied and merged with
+    /// caller-supplied `deny_read_subpaths`.
     #[test]
-    fn read_denies_come_only_from_the_caller() {
+    fn read_denies_protect_host_credentials_without_blocking_user_ssh() {
         let policy = SandboxPolicy {
             network_allowed: false,
             ..SandboxPolicy::default()
         };
         assert!(
-            compute_read_denies(&policy, &environment(&[("HOME", "/home/test")])).is_empty(),
-            "a default policy must not invent read denials"
+            compute_read_denies(&policy, &RuntimeEnv::new()).is_empty(),
+            "without HOME or KLAUS_CONFIG_DIR no implicit read denies are emitted"
+        );
+        let default_denies = compute_read_denies(&policy, &environment(&[("HOME", "/home/test")]));
+        assert!(default_denies.contains(&RuntimeString::from(
+            "/home/test/.klaus/antigravity-auth.json"
+        )));
+        assert!(default_denies.contains(&RuntimeString::from("/home/test/.klaus/cred.key")));
+        assert!(default_denies.contains(&RuntimeString::from("/home/test/.klaus/exec.token")));
+        assert!(
+            !default_denies.iter().any(|p| p.contains(".ssh")),
+            "user ~/.ssh must never be denied: {default_denies:?}"
+        );
+        assert!(
+            !default_denies.iter().any(|p| p.contains("/skills")),
+            "~/.klaus/skills must never be denied: {default_denies:?}"
         );
 
         let explicit = SandboxPolicy {
@@ -384,10 +420,18 @@ mod tests {
             network_allowed: false,
             ..SandboxPolicy::default()
         };
+        let explicit_denies =
+            compute_read_denies(&explicit, &environment(&[("HOME", "/home/test")]));
         assert_eq!(
-            compute_read_denies(&explicit, &environment(&[("HOME", "/home/test")])),
-            vec![RuntimeString::from("/home/test/secrets")],
-            "caller-supplied denials are kept; relative paths are dropped"
+            explicit_denies.first(),
+            Some(&RuntimeString::from("/home/test/secrets")),
+            "caller-supplied absolute denials are kept first; relative paths are dropped"
+        );
+        assert!(
+            !explicit_denies
+                .iter()
+                .any(|p| p.contains("relative/ignored")),
+            "relative paths must be dropped"
         );
     }
 }

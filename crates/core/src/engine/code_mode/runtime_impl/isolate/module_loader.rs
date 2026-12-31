@@ -107,6 +107,9 @@ pub(super) fn resolve_tool_response(
             if let Some(kind) = rejection.kind_str() {
                 set_error_property(&tc, error, "kind", kind)?;
             }
+            if let Some(detail) = rejection.detail_str() {
+                set_error_runtime_property(&tc, error, "detail", detail)?;
+            }
             resolver.reject(&tc, error.into());
         }
     }
@@ -125,9 +128,18 @@ fn set_error_property(
     name: &str,
     value: &str,
 ) -> Result<(), RuntimeString> {
+    set_error_runtime_property(scope, error, name, &RuntimeString::from(value))
+}
+
+fn set_error_runtime_property(
+    scope: &v8::PinScope<'_, '_>,
+    error: v8::Local<'_, v8::Object>,
+    name: &str,
+    value: &RuntimeString,
+) -> Result<(), RuntimeString> {
     let key = v8::String::new(scope, name)
         .ok_or_else(|| RuntimeString::from(format!("failed to allocate tool error {name} key")))?;
-    let value = runtime_string_to_v8(scope, &RuntimeString::from(value)).ok_or_else(|| {
+    let value = runtime_string_to_v8(scope, value).ok_or_else(|| {
         RuntimeString::from(format!("failed to allocate tool error {name} value"))
     })?;
     error

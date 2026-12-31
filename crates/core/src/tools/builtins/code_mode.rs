@@ -149,7 +149,11 @@ impl CodeModeSessionDelegate for EngineCodeModeDelegate {
             let result = tokio::select! {
                 biased;
                 _ = cancellation_token.cancelled() => {
-                    return Err(CodeModeToolRejection::plain("cancelled"))
+                    return Err(CodeModeToolRejection::classified(
+                        crate::types::errors::CodeModeRejectionKind::Cancelled,
+                        "cancelled",
+                        None,
+                    ))
                 },
                 result = invoke_tool(tool_name.clone(), tool_input) => result,
             }
@@ -184,14 +188,28 @@ fn invoke_tool_result_to_json(
 ) -> Result<RuntimeJson, CodeModeToolRejection> {
     let text = text_content(&result.content);
     if result.is_error {
-        if text.is_empty() {
-            Err(CodeModeToolRejection::plain(
-                RuntimeString::from("tool ")
-                    .concat(tool_name)
-                    .concat(&RuntimeString::from(" failed")),
-            ))
+        let message = if text.is_empty() {
+            RuntimeString::from("tool ")
+                .concat(tool_name)
+                .concat(&RuntimeString::from(" failed"))
         } else {
-            Err(CodeModeToolRejection::plain(text))
+            text
+        };
+        let kind = result
+            .failure_kind
+            .map(crate::types::errors::CodeModeRejectionKind::from)
+            .or_else(|| {
+                tool_name
+                    .starts_with("mcp__")
+                    .then_some(crate::types::errors::CodeModeRejectionKind::McpBusiness)
+            });
+        match kind {
+            Some(kind) => Err(CodeModeToolRejection::classified(
+                kind,
+                message.clone(),
+                Some(message),
+            )),
+            None => Err(CodeModeToolRejection::plain(message)),
         }
     } else if result
         .content
@@ -428,7 +446,10 @@ const EXEC_DESCRIPTION: &str = concat!(
     "Every other tool is available as an async function on the global `tools` object, e.g.\n",
     "`const r = await tools.read({ path: \"a.ts\" })`. Each call runs through the same permission,\n",
     "hook, and sandbox checks as a normal tool call. A tool returns a parsed object when its output\n",
-    "is JSON, otherwise a string; a failing tool rejects (use try/catch).\n\n",
+    "is JSON, otherwise a string; a failing tool rejects with structured `error.kind` and `error.detail`\n",
+    "(e.g. `user-rejected`, `permission-denied`, `timeout`, `cancelled`, `mcp_business`).\n",
+    "Never retry a call whose `error.kind === 'user-rejected'` — stop and respect the user's decision.\n",
+    "Use `try/catch` only for recoverable errors; never treat a caught failure as a succeeded action.\n\n",
     "A tool with images returns {content, structuredContent}. Forward its media in order: ",
     "for (const block of r.content) { if (block.type === 'text') text(block.text); ",
     "else if (block.type === 'image') image(block); }. Saved paths remain model-visible text.\n\n",
@@ -2116,6 +2137,7 @@ yield_control();"#
             Box::pin(async move {
                 Ok(InvokeToolResult {
                     is_error: false,
+                    failure_kind: None,
                     output: None,
                     content: vec![OutputBlock::Text(TextBlock {
                         text: nested_tool_result_text(Some(true), None, &name, &input),
@@ -2173,6 +2195,7 @@ yield_control();"#
             Box::pin(async move {
                 Ok(InvokeToolResult {
                     is_error: false,
+                    failure_kind: None,
                     output: None,
                     content: vec![OutputBlock::Text(TextBlock {
                         text: crate::runtime_values::runtime_json::stringify(&input),
@@ -2409,6 +2432,7 @@ yield_control();"#
                 Box::pin(async move {
                     Ok(InvokeToolResult {
                         is_error: true,
+                        failure_kind: None,
                         output: None,
                         content: vec![OutputBlock::Text(TextBlock {
                             text: rejection_message,
@@ -2460,6 +2484,7 @@ yield_control();"#
                 Box::pin(async move {
                     Ok(InvokeToolResult {
                         is_error: true,
+                        failure_kind: None,
                         output: None,
                         content: vec![OutputBlock::Text(TextBlock {
                             text: RuntimeString::from("normal failure"),
@@ -2527,6 +2552,7 @@ yield_control();"#
             Box::pin(async move {
                 Ok(InvokeToolResult {
                     is_error: false,
+                    failure_kind: None,
                     output: None,
                     content: vec![OutputBlock::Text(TextBlock {
                         text: nested_tool_result_text(None, Some("A"), &name, &input),
@@ -2551,6 +2577,7 @@ yield_control();"#
             Box::pin(async move {
                 Ok(InvokeToolResult {
                     is_error: false,
+                    failure_kind: None,
                     output: None,
                     content: vec![OutputBlock::Text(TextBlock {
                         text: nested_tool_result_text(None, Some("B"), &name, &input),
@@ -2727,5 +2754,117 @@ text("ok");"#
         );
         assert_eq!(tool_set.wait.name(), "wait");
         assert!(tool_set.wait.input_schema().get("properties").is_some());
+    }
+
+    #[tokio::test]
+    async fn code_mode_surfaces_structured_rejection_kinds_and_details() {
+        use crate::types::errors::ToolFailureKind;
+
+        let extra = vec![
+            Arc::new(MockTool {
+                name: "approve_action".to_string(),
+                description: "requires approval".to_string(),
+                input_kind: ToolInputKind::JsonSchema,
+                input_schema: JsonSchema::new(),
+            }) as Arc<dyn Tool>,
+            Arc::new(MockTool {
+                name: "mcp__srv__op".to_string(),
+                description: "mcp op".to_string(),
+                input_kind: ToolInputKind::JsonSchema,
+                input_schema: JsonSchema::new(),
+            }) as Arc<dyn Tool>,
+        ];
+        let tool_set = setup_tools(extra.clone());
+        let desc = tool_set.exec.description();
+        assert!(desc.contains("user-rejected"));
+        assert!(desc.contains("Never retry"));
+        assert!(desc.contains("never treat a caught failure as a succeeded action"));
+
+        let mut ctx = ctx_with_catalog(&extra);
+        ctx.invoke_tool = Some(Arc::new(move |name: RuntimeString, input: RuntimeJson| {
+            Box::pin(async move {
+                let mode = input
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .map(|s| String::from_utf8_lossy(&s.to_node_utf8()).into_owned())
+                    .unwrap_or_default();
+                let (failure_kind, text) = if name == "mcp__srv__op" {
+                    (
+                        Some(ToolFailureKind::McpBusiness),
+                        "upstream validation failed",
+                    )
+                } else {
+                    match mode.as_str() {
+                        "deny" => (Some(ToolFailureKind::UserRejected), "Denied by user."),
+                        "timeout" => (
+                            Some(ToolFailureKind::Timeout),
+                            "Approval timed out; denied.",
+                        ),
+                        "cancel" => (Some(ToolFailureKind::Cancelled), "Approval was cancelled."),
+                        _ => (None, "plain error"),
+                    }
+                };
+                Ok(InvokeToolResult {
+                    is_error: true,
+                    failure_kind,
+                    output: None,
+                    content: vec![OutputBlock::Text(TextBlock {
+                        text: RuntimeString::from(text),
+                        citations: None,
+                        harness_envelope: None,
+                        message_id: None,
+                        phase: None,
+                    })],
+                    extra_user_blocks: None,
+                })
+            })
+        }));
+
+        let result = tool_set
+            .exec
+            .call(
+                runtime_source(
+                    r#"
+async function capture(fn) {
+  try {
+    await fn();
+    return null;
+  } catch (e) {
+    return { name: e.name, kind: e.kind ?? null, detail: e.detail ?? null, message: e.message };
+  }
+}
+text(JSON.stringify({
+  deny: await capture(() => tools.approve_action({ mode: "deny" })),
+  timeout: await capture(() => tools.approve_action({ mode: "timeout" })),
+  cancel: await capture(() => tools.approve_action({ mode: "cancel" })),
+  mcp: await capture(() => tools.mcp__srv__op({})),
+}));
+"#
+                    .to_string(),
+                ),
+                &ctx,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let RuntimeResponse::Result { content_items, .. } = text_response(&result) else {
+            panic!("expected result response");
+        };
+        let [OutputContentItem::InputText { text }] = content_items.as_slice() else {
+            panic!("expected one text item");
+        };
+        let parsed = crate::runtime_values::runtime_json::parse(text).unwrap();
+        assert_eq!(
+            parsed,
+            exact_json(
+                r#"{
+                    "deny": {"name": "UserRejectedError", "kind": "user-rejected", "detail": "Denied by user.", "message": "Denied by user."},
+                    "timeout": {"name": "TimeoutError", "kind": "timeout", "detail": "Approval timed out; denied.", "message": "Approval timed out; denied."},
+                    "cancel": {"name": "CancelledError", "kind": "cancelled", "detail": "Approval was cancelled.", "message": "Approval was cancelled."},
+                    "mcp": {"name": "McpToolError", "kind": "mcp_business", "detail": "upstream validation failed", "message": "upstream validation failed"}
+                }"#
+            )
+        );
     }
 }

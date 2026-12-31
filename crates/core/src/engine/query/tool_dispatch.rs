@@ -1410,6 +1410,7 @@ fn execute_tool_call_body(
                             match execute_tool_call(Arc::clone(&s), inner_call).await {
                                 Ok(res) => Ok(InvokeToolResult {
                                     is_error: res.message.is_error,
+                                    failure_kind: res.failure_kind,
                                     output: res.message.output,
                                     content: res.message.content,
                                     extra_user_blocks: res.message.extra_user_blocks,
@@ -1541,11 +1542,12 @@ fn execute_tool_call_body(
         match decision {
             PermissionDecision::Fatal { error } => return Err(error),
             PermissionDecision::Deny { message, .. } => {
-                return Ok(
-                    error_result(&call, &shared, permission_denial_message(&message), &[])
-                        .await
-                        .into(),
-                );
+                return Ok(DispatchedToolCall::from(
+                    error_result(&call, &shared, permission_denial_message(&message), &[]).await,
+                )
+                .with_failure_kind(Some(
+                    crate::types::errors::ToolFailureKind::PermissionDenied,
+                )));
             }
             PermissionDecision::Ask {
                 message,
@@ -1580,7 +1582,12 @@ fn execute_tool_call_body(
                             permission_stamp = approved_input.policy;
                             call.replace_effective_input(approved_input.input);
                         }
-                        Err(msg) => return Ok(error_result(&call, &shared, msg, &[]).await.into()),
+                        Err(err) => {
+                            return Ok(DispatchedToolCall::from(
+                                error_result(&call, &shared, err.message, &[]).await,
+                            )
+                            .with_failure_kind(err.kind));
+                        }
                     }
                 }
             }
@@ -1597,7 +1604,12 @@ fn execute_tool_call_body(
                             permission_stamp = approved_input.policy;
                             call.replace_effective_input(approved_input.input);
                         }
-                        Err(m) => return Ok(error_result(&call, &shared, m, &[]).await.into()),
+                        Err(err) => {
+                            return Ok(DispatchedToolCall::from(
+                                error_result(&call, &shared, err.message, &[]).await,
+                            )
+                            .with_failure_kind(err.kind));
+                        }
                     }
                 } else {
                     call.replace_effective_input(allowed_input);
@@ -1616,11 +1628,12 @@ fn execute_tool_call_body(
         {
             Ok(input) => call.replace_effective_input(input),
             Err(PermissionDecision::Deny { message, .. }) => {
-                return Ok(
-                    error_result(&call, &shared, permission_denial_message(&message), &[])
-                        .await
-                        .into(),
+                return Ok(DispatchedToolCall::from(
+                    error_result(&call, &shared, permission_denial_message(&message), &[]).await,
                 )
+                .with_failure_kind(Some(
+                    crate::types::errors::ToolFailureKind::PermissionDenied,
+                )));
             }
             Err(PermissionDecision::Fatal { error }) => return Err(error),
             Err(_) => unreachable!("planning effects never request approval"),
@@ -1989,6 +2002,11 @@ fn execute_tool_call_body(
                     .extra_user_blocks
                     .clone()
                     .filter(|b| !b.is_empty());
+                let tool_reported_error = result.serializable.is_error.unwrap_or(false);
+                let is_mcp_tool =
+                    tool.mcp_server().is_some() || call.internal_name.starts_with("mcp__");
+                let failure_kind = (is_error && tool_reported_error && is_mcp_tool)
+                    .then_some(crate::types::errors::ToolFailureKind::McpBusiness);
                 Ok(DispatchedToolCall {
                     message: ToolResultMessage {
                         uuid: (shared.deps.uuid)().into(),
@@ -2002,6 +2020,7 @@ fn execute_tool_call_body(
                         extra_user_blocks,
                     },
                     post_result_notices,
+                    failure_kind,
                 })
             }
             Err(err) => {
@@ -2354,6 +2373,48 @@ async fn record_tool_lifecycle_progress(
     Ok(())
 }
 
+struct ApprovalError {
+    message: RuntimeString,
+    kind: Option<crate::types::errors::ToolFailureKind>,
+}
+
+impl ApprovalError {
+    fn user_rejected(message: impl Into<RuntimeString>) -> Self {
+        Self {
+            message: message.into(),
+            kind: Some(crate::types::errors::ToolFailureKind::UserRejected),
+        }
+    }
+
+    fn permission_denied(message: impl Into<RuntimeString>) -> Self {
+        Self {
+            message: message.into(),
+            kind: Some(crate::types::errors::ToolFailureKind::PermissionDenied),
+        }
+    }
+
+    fn timeout(message: impl Into<RuntimeString>) -> Self {
+        Self {
+            message: message.into(),
+            kind: Some(crate::types::errors::ToolFailureKind::Timeout),
+        }
+    }
+
+    fn cancelled(message: impl Into<RuntimeString>) -> Self {
+        Self {
+            message: message.into(),
+            kind: Some(crate::types::errors::ToolFailureKind::Cancelled),
+        }
+    }
+
+    fn other(message: impl Into<RuntimeString>) -> Self {
+        Self {
+            message: message.into(),
+            kind: None,
+        }
+    }
+}
+
 async fn request_approval(
     shared: &Arc<Shared>,
     message: RuntimeString,
@@ -2361,7 +2422,7 @@ async fn request_approval(
     call: &ResolvedToolCall,
     suggestions: Option<Vec<PermissionUpdate>>,
     automatic_eligible: bool,
-) -> Result<ApprovedToolInput, RuntimeString> {
+) -> Result<ApprovedToolInput, ApprovalError> {
     let mut policy = RuntimePermissionStamp::capture(
         &(shared.params.tool_context_base)(),
         shared.params.permission_engine.as_ref(),
@@ -2387,9 +2448,9 @@ async fn request_approval(
 
     let resp = resolve_approval_request(shared, request, automatic_eligible).await?;
     match resp {
-        ApprovalResponse::Deny { message } => {
-            Err(message.unwrap_or_else(|| "Denied by user.".into()))
-        }
+        ApprovalResponse::Deny { message } => Err(ApprovalError::user_rejected(
+            message.unwrap_or_else(|| "Denied by user.".into()),
+        )),
         ApprovalResponse::Allow {
             updated_input,
             updated_permissions,
@@ -2419,7 +2480,9 @@ async fn request_approval(
                 if !updates.is_empty() {
                     if let Some(cb) = &shared.params.on_permission_update {
                         cb(updates.clone());
-                        policy.apply_owned_updates(&updates)?;
+                        policy
+                            .apply_owned_updates(&updates)
+                            .map_err(ApprovalError::other)?;
                     }
                     for update in &updates {
                         let destination = match update {
@@ -2448,7 +2511,7 @@ async fn request_approval(
             .await
             .map_err(|error| {
                 report_tool_persistence_failure(shared, &error);
-                error.message
+                ApprovalError::other(error.message)
             })?;
             if policy
                 != RuntimePermissionStamp::capture(
@@ -2456,7 +2519,7 @@ async fn request_approval(
                     shared.params.permission_engine.as_ref(),
                 )
             {
-                return Err("Permissions changed before the approval could be applied; retry this action under the current policy.".into());
+                return Err(ApprovalError::other("Permissions changed before the approval could be applied; retry this action under the current policy."));
             }
             Ok(ApprovedToolInput {
                 input: approved_input,
@@ -2523,7 +2586,10 @@ async fn request_network_access(
             }
         }
     }
-    match resolve_approval_request(shared, request, true).await? {
+    match resolve_approval_request(shared, request, true)
+        .await
+        .map_err(|err| err.message)?
+    {
         ApprovalResponse::Allow { .. } => {
             record_tool_lifecycle_approval(shared, call, ApprovalKind::Network, request_input)
                 .await
@@ -2543,9 +2609,9 @@ async fn resolve_approval_request(
     shared: &Arc<Shared>,
     request: ApprovalRequest,
     automatic_eligible: bool,
-) -> Result<ApprovalResponse, RuntimeString> {
+) -> Result<ApprovalResponse, ApprovalError> {
     if shared.params.signal.is_cancelled() {
-        return Err("Approval was cancelled.".into());
+        return Err(ApprovalError::cancelled("Approval was cancelled."));
     }
     let context = (shared.params.tool_context_base)();
     if let Some(reviewer) = &shared.params.approval_reviewer {
@@ -2579,9 +2645,9 @@ async fn resolve_approval_request(
                 updated_permissions: None,
             });
         }
-        return Err(
-            "This action requires approval, but the current approval policy is never.".into(),
-        );
+        return Err(ApprovalError::permission_denied(
+            "This action requires approval, but the current approval policy is never.",
+        ));
     }
     let strict_review = shared
         .params
@@ -2605,7 +2671,7 @@ async fn resolve_approval_request(
     )
     .await?;
     if shared.params.signal.is_cancelled() {
-        return Err("Approval was cancelled.".into());
+        return Err(ApprovalError::cancelled("Approval was cancelled."));
     }
     if permission_stamp
         != RuntimePermissionStamp::capture(
@@ -2613,7 +2679,7 @@ async fn resolve_approval_request(
             shared.params.permission_engine.as_ref(),
         )
     {
-        return Err("Permissions changed during approval review; retry this action under the current policy.".into());
+        return Err(ApprovalError::other("Permissions changed during approval review; retry this action under the current policy."));
     }
     if let Some(message) = review_notice {
         notify(&shared.q, NotificationLevel::Info, message);
@@ -2628,7 +2694,11 @@ async fn resolve_approval_request(
 
     let handler = match &shared.params.approval_handler {
         Some(h) => h,
-        None => return Err("No approval handler available; denied by default.".into()),
+        None => {
+            return Err(ApprovalError::other(
+                "No approval handler available; denied by default.",
+            ))
+        }
     };
     let resp = match shared.config().approval_timeout_ms {
         None => Some(handler.approve(request, shared.params.signal.clone()).await),
@@ -2640,7 +2710,7 @@ async fn resolve_approval_request(
         .ok(),
     };
     if shared.params.signal.is_cancelled() {
-        return Err("Approval was cancelled.".into());
+        return Err(ApprovalError::cancelled("Approval was cancelled."));
     }
     if permission_stamp
         != RuntimePermissionStamp::capture(
@@ -2648,9 +2718,9 @@ async fn resolve_approval_request(
             shared.params.permission_engine.as_ref(),
         )
     {
-        return Err("Permissions changed while awaiting approval; retry this action under the current policy.".into());
+        return Err(ApprovalError::other("Permissions changed while awaiting approval; retry this action under the current policy."));
     }
-    resp.ok_or_else(|| "Approval timed out; denied.".into())
+    resp.ok_or_else(|| ApprovalError::timeout("Approval timed out; denied."))
 }
 
 #[cfg(test)]
@@ -2663,6 +2733,7 @@ pub(super) async fn review_approval_before_prompt(
     review_approval_request(reviewer, request, signal, timeout_ms, true)
         .await
         .map(|_| ())
+        .map_err(|err| err.message)
 }
 
 async fn invoke_approval_reviewer(
@@ -2671,7 +2742,7 @@ async fn invoke_approval_reviewer(
     signal: crate::types::abort::AbortSignal,
     timeout_ms: Option<u64>,
     automatic: bool,
-) -> Result<ApprovalReviewResponse, RuntimeString> {
+) -> Result<ApprovalReviewResponse, ApprovalError> {
     let review = std::panic::AssertUnwindSafe(async {
         if automatic {
             reviewer.review(request, signal.clone()).await
@@ -2684,10 +2755,14 @@ async fn invoke_approval_reviewer(
         match if automatic { None } else { timeout_ms } {
             None => review
                 .await
-                .map_err(|_| "Approval reviewer failed; denied."),
+                .map_err(|_| ApprovalError::other("Approval reviewer failed; denied.")),
             Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), review).await {
-                Ok(result) => result.map_err(|_| "Approval reviewer failed; denied."),
-                Err(_) => Err("Approval reviewer timed out; denied."),
+                Ok(result) => {
+                    result.map_err(|_| ApprovalError::other("Approval reviewer failed; denied."))
+                }
+                Err(_) => Err(ApprovalError::timeout(
+                    "Approval reviewer timed out; denied.",
+                )),
             },
         }
     };
@@ -2698,14 +2773,11 @@ async fn invoke_approval_reviewer(
     } else {
         tokio::select! {
             biased;
-            _ = signal.cancelled() => return Err("Approval was cancelled.".into()),
+            _ = signal.cancelled() => return Err(ApprovalError::cancelled("Approval was cancelled.")),
             result = bounded => result,
         }
     };
-    match result {
-        Ok(response) => Ok(response),
-        Err(message) => Err(message.into()),
-    }
+    result
 }
 
 async fn review_approval_request(
@@ -2714,7 +2786,7 @@ async fn review_approval_request(
     signal: crate::types::abort::AbortSignal,
     timeout_ms: Option<u64>,
     automatic: bool,
-) -> Result<(Option<ApprovalResponse>, Option<RuntimeString>), RuntimeString> {
+) -> Result<(Option<ApprovalResponse>, Option<RuntimeString>), ApprovalError> {
     let Some(reviewer) = reviewer else {
         return Ok((None, None));
     };
@@ -2726,13 +2798,19 @@ async fn review_approval_request(
         ApprovalReviewResponse::Allow | ApprovalReviewResponse::Approved { .. } => {}
         ApprovalReviewResponse::AskUser { message } => return Ok((None, message)),
         ApprovalReviewResponse::Deny { message } => {
-            return Err(message.unwrap_or_else(|| "Denied by approval reviewer.".into()))
+            return Err(ApprovalError::permission_denied(
+                message.unwrap_or_else(|| "Denied by approval reviewer.".into()),
+            ))
         }
         ApprovalReviewResponse::Unavailable { message } => {
-            return Err(message.unwrap_or_else(|| "Approval reviewer unavailable; denied.".into()))
+            return Err(ApprovalError::other(message.unwrap_or_else(|| {
+                "Approval reviewer unavailable; denied.".into()
+            })))
         }
         ApprovalReviewResponse::Error { message } => {
-            return Err(message.unwrap_or_else(|| "Approval reviewer failed; denied.".into()))
+            return Err(ApprovalError::other(
+                message.unwrap_or_else(|| "Approval reviewer failed; denied.".into()),
+            ))
         }
     }
     if !automatic || !reviewer.is_automatic() {
@@ -2751,13 +2829,15 @@ async fn review_approval_request(
             None,
             Some(message.unwrap_or_else(|| "Automatic approval needs user review.".into())),
         )),
-        ApprovalReviewResponse::Deny { message } => {
-            Err(message.unwrap_or_else(|| "Denied by approval reviewer.".into()))
-        }
+        ApprovalReviewResponse::Deny { message } => Err(ApprovalError::permission_denied(
+            message.unwrap_or_else(|| "Denied by approval reviewer.".into()),
+        )),
         ApprovalReviewResponse::Unavailable { message }
-        | ApprovalReviewResponse::Error { message } => Err(message.unwrap_or_else(|| {
-            "Automatic approval review failed; the action was not executed.".into()
-        })),
+        | ApprovalReviewResponse::Error { message } => {
+            Err(ApprovalError::other(message.unwrap_or_else(|| {
+                "Automatic approval review failed; the action was not executed.".into()
+            })))
+        }
     }
 }
 

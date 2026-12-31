@@ -69,6 +69,8 @@ Nested tool calls return their text content. When that text is valid JSON, it is
 
 Batch independent operations in one REPL call when useful. Keep dependent steps sequential, inspect their results, and adapt before continuing. A declared MCP namespace that is still connecting can be called as `mcp__server.tool(args)`; only that namespace's call waits for its real tool definition, at most one minute. Unknown or failed namespaces remain errors. Tools execute through the ordinary permission and hook pipeline.
 
+Rejected nested tool calls include structured `error.kind` (`user-rejected`, `permission-denied`, `timeout`, `cancelled`, `mcp_business`) and `error.detail`. Never retry a call whose `error.kind === 'user-rejected'` — stop immediately and respect the user's decision. Only catch recoverable errors, and never treat a caught failure as a successful result.
+
 ## Available Tools
 
 All tools work as async functions: `read`, `write`, `edit`, `glob`, `grep`, `bash`, etc. MCP tools are callable by their full name (e.g. `await mcp__slack__slack_send_message({...})`).
@@ -773,6 +775,7 @@ mod tests {
                 if name == "boom" {
                     return Ok(InvokeToolResult {
                         is_error: true,
+                        failure_kind: None,
                         output: None,
                         content: vec![OutputBlock::Text(crate::schemas::content::TextBlock {
                             text: rs("nested tool exploded"),
@@ -789,6 +792,7 @@ mod tests {
                 output.insert("arg", arg);
                 Ok(InvokeToolResult {
                     is_error: false,
+                    failure_kind: None,
                     output: None,
                     content: vec![OutputBlock::Text(crate::schemas::content::TextBlock {
                         text: runtime_json::stringify(&RuntimeJson::Object(output)),
@@ -879,6 +883,7 @@ mod tests {
                 output.insert("structuredContent", rjson!({"ignored": true}));
                 Ok(InvokeToolResult {
                     is_error: false,
+                    failure_kind: None,
                     output: Some(RuntimeJson::Object(output)),
                     content: vec![
                         block("Wall time: 0.0142 seconds\nOutput:"),
@@ -1621,6 +1626,7 @@ mod tests {
             Box::pin(async move {
                 Ok(InvokeToolResult {
                     is_error: false,
+                    failure_kind: None,
                     output: None,
                     content: vec![
                         OutputBlock::Text(crate::schemas::content::TextBlock {
@@ -1703,6 +1709,7 @@ mod tests {
                 };
                 Ok(InvokeToolResult {
                     is_error: false,
+                    failure_kind: None,
                     output: None,
                     content: vec![OutputBlock::Text(crate::schemas::content::TextBlock {
                         text,
@@ -2121,6 +2128,7 @@ mod tests {
                 output.insert("tool", RuntimeJson::String(name));
                 Ok(InvokeToolResult {
                     is_error: false,
+                    failure_kind: None,
                     output: None,
                     content: vec![OutputBlock::Text(crate::schemas::content::TextBlock {
                         text: runtime_json::stringify(&RuntimeJson::Object(output)),
@@ -2653,5 +2661,121 @@ mod tests {
             String::from_utf8(text_of(&c_isolated_after).to_node_utf8()).unwrap(),
             "child-worktree"
         );
+    }
+
+    #[tokio::test]
+    async fn repl_preserves_structured_rejection_kinds_and_details() {
+        use crate::types::errors::ToolFailureKind;
+
+        let tool = create_repl_tool(Arc::new(
+            crate::engine::code_mode::runtime::InProcessCodeModeSessionProvider,
+        ));
+        let desc = tool.description();
+        assert!(desc.contains("user-rejected"));
+        assert!(desc.contains("Never retry"));
+        assert!(desc.contains("never treat a caught failure as a successful result"));
+
+        let mut ctx = repl_ctx(Default::default());
+        ctx.tool_catalog = Some(Box::new(|| {
+            vec![
+                crate::types::tool::ToolCatalogEntry {
+                    name: rs("deny_me"),
+                    description: rs("requires approval"),
+                    exposure: crate::types::tool::ToolExposure::Direct,
+                    search_hint: None,
+                    spec: None,
+                },
+                crate::types::tool::ToolCatalogEntry {
+                    name: rs("timeout_me"),
+                    description: rs("times out"),
+                    exposure: crate::types::tool::ToolExposure::Direct,
+                    search_hint: None,
+                    spec: None,
+                },
+                crate::types::tool::ToolCatalogEntry {
+                    name: rs("cancel_me"),
+                    description: rs("cancelled"),
+                    exposure: crate::types::tool::ToolExposure::Direct,
+                    search_hint: None,
+                    spec: None,
+                },
+                crate::types::tool::ToolCatalogEntry {
+                    name: rs("mcp__demo__create_issue"),
+                    description: rs("mcp tool"),
+                    exposure: crate::types::tool::ToolExposure::Direct,
+                    search_hint: None,
+                    spec: None,
+                },
+            ]
+        }));
+        ctx.invoke_tool = Some(Arc::new(move |name: RuntimeString, _arg: RuntimeJson| {
+            Box::pin(async move {
+                let (kind, msg) = if name == "deny_me" {
+                    (Some(ToolFailureKind::UserRejected), "Denied by user.")
+                } else if name == "timeout_me" {
+                    (
+                        Some(ToolFailureKind::Timeout),
+                        "Approval timed out; denied.",
+                    )
+                } else if name == "cancel_me" {
+                    (Some(ToolFailureKind::Cancelled), "Approval was cancelled.")
+                } else if name == "mcp__demo__create_issue" {
+                    (
+                        Some(ToolFailureKind::McpBusiness),
+                        "quota exceeded on remote",
+                    )
+                } else {
+                    (None, "plain failure")
+                };
+                Ok(InvokeToolResult {
+                    is_error: true,
+                    failure_kind: kind,
+                    output: None,
+                    content: vec![OutputBlock::Text(crate::schemas::content::TextBlock {
+                        text: rs(msg),
+                        citations: None,
+                        harness_envelope: None,
+                        message_id: None,
+                        phase: None,
+                    })],
+                    extra_user_blocks: None,
+                })
+            }) as BoxFuture<'static, Result<InvokeToolResult, ToolError>>
+        }));
+
+        let code = r#"
+async function probe(fn) {
+  try {
+    await fn();
+    return null;
+  } catch (e) {
+    return { name: e.name, kind: e.kind ?? null, detail: e.detail ?? null, message: e.message };
+  }
+}
+({
+  userRejected: await probe(() => deny_me({})),
+  timeout: await probe(() => timeout_me({})),
+  cancelled: await probe(() => cancel_me({})),
+  mcp: await probe(() => mcp__demo__create_issue({})),
+})
+"#;
+        let mut input_obj = crate::runtime_values::RuntimeObject::new();
+        input_obj.insert("code", RuntimeJson::String(rs(code)));
+        let res = tool
+            .call(RuntimeJson::Object(input_obj), &ctx, None)
+            .await
+            .unwrap();
+        assert_eq!(res.serializable.is_error, Some(false));
+        let text = String::from_utf8(text_of(&res).to_node_utf8()).unwrap();
+        assert!(text.contains("UserRejectedError"), "{text}");
+        assert!(text.contains("user-rejected"), "{text}");
+        assert!(text.contains("Denied by user."), "{text}");
+        assert!(text.contains("TimeoutError"), "{text}");
+        assert!(text.contains("timeout"), "{text}");
+        assert!(text.contains("CancelledError"), "{text}");
+        assert!(text.contains("cancelled"), "{text}");
+        assert!(text.contains("McpToolError"), "{text}");
+        assert!(text.contains("mcp_business"), "{text}");
+        assert!(text.contains("quota exceeded on remote"), "{text}");
     }
 }

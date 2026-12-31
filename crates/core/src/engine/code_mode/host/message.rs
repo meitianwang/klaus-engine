@@ -555,26 +555,106 @@ impl RuntimeDecode for DelegateResponse {
     }
 }
 
+/// Structured error payload carried by [`WireResult::Err`]. Optional `kind` and
+/// `detail` preserve nested tool rejection metadata across the host boundary
+/// while staying wire-compatible with older frames that omit them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireError {
+    pub message: RuntimeString,
+    pub kind: Option<RuntimeString>,
+    pub detail: Option<RuntimeString>,
+}
+
+impl WireError {
+    pub fn plain(message: impl Into<RuntimeString>) -> Self {
+        Self {
+            message: message.into(),
+            kind: None,
+            detail: None,
+        }
+    }
+
+    pub fn from_rejection(rejection: crate::types::errors::CodeModeToolRejection) -> Self {
+        Self {
+            message: rejection.message,
+            kind: rejection
+                .kind
+                .map(|kind| RuntimeString::from(kind.as_str())),
+            detail: rejection.detail,
+        }
+    }
+
+    pub fn into_rejection(self) -> crate::types::errors::CodeModeToolRejection {
+        crate::types::errors::CodeModeToolRejection::from_wire_error(
+            self.message,
+            self.kind,
+            self.detail,
+        )
+    }
+}
+
+impl From<RuntimeString> for WireError {
+    fn from(message: RuntimeString) -> Self {
+        Self::plain(message)
+    }
+}
+
 /// A response that may have failed: transported as data so one failed operation
 /// never tears down the connection.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WireResult<T> {
-    Ok { value: T },
-    Err { message: RuntimeString },
+    Ok {
+        value: T,
+    },
+    Err {
+        message: RuntimeString,
+        kind: Option<RuntimeString>,
+        detail: Option<RuntimeString>,
+    },
 }
 
 impl<T> WireResult<T> {
     pub fn from_result(result: Result<T, RuntimeString>) -> Self {
         match result {
             Ok(value) => Self::Ok { value },
-            Err(message) => Self::Err { message },
+            Err(message) => Self::Err {
+                message,
+                kind: None,
+                detail: None,
+            },
+        }
+    }
+
+    pub fn from_wire_result(result: Result<T, WireError>) -> Self {
+        match result {
+            Ok(value) => Self::Ok { value },
+            Err(error) => Self::Err {
+                message: error.message,
+                kind: error.kind,
+                detail: error.detail,
+            },
         }
     }
 
     pub fn into_result(self) -> Result<T, RuntimeString> {
         match self {
             Self::Ok { value } => Ok(value),
-            Self::Err { message } => Err(message),
+            Self::Err { message, .. } => Err(message),
+        }
+    }
+
+    pub fn into_wire_result(self) -> Result<T, WireError> {
+        match self {
+            Self::Ok { value } => Ok(value),
+            Self::Err {
+                message,
+                kind,
+                detail,
+            } => Err(WireError {
+                message,
+                kind,
+                detail,
+            }),
         }
     }
 }
@@ -587,8 +667,18 @@ impl<T: RuntimeEncode> RuntimeEncode for WireResult<T> {
                 object.field("value", value)?;
                 runtime_codec::encode_internal(out, "status", &[], "ok", &object.finish())
             }
-            Self::Err { message } => {
+            Self::Err {
+                message,
+                kind,
+                detail,
+            } => {
                 object.field("message", message)?;
+                if let Some(kind) = kind {
+                    object.field("kind", kind)?;
+                }
+                if let Some(detail) = detail {
+                    object.field("detail", detail)?;
+                }
                 runtime_codec::encode_internal(out, "status", &[], "error", &object.finish())
             }
         }
@@ -612,6 +702,8 @@ impl<T: RuntimeDecode> RuntimeDecode for WireResult<T> {
                 }),
                 _ => Ok(Self::Err {
                     message: object.required("message", &[])?,
+                    kind: object.optional("kind", &[])?,
+                    detail: object.optional("detail", &[])?,
                 }),
             },
         )

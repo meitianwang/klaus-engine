@@ -489,6 +489,19 @@ impl StaticPermissionEngine {
             for p in &allow {
                 deny_ask.extend(get_paths_for_permission_check(p).await);
             }
+            // Unconditionally deny access to host OAuth and remote-control
+            // credential files under the Klaus config directory (even under
+            // DangerFullAccess, explicit allow rules, or symlink redirection).
+            if deny_ask
+                .iter()
+                .chain(allow.iter())
+                .any(crate::fs::host_credentials::is_protected_host_credential_path)
+            {
+                return PermissionDecision::Deny {
+                    message: crate::fs::host_credentials::HOST_CREDENTIAL_DENIED_MESSAGE.into(),
+                    reason: PermissionReason::SafetyCheck,
+                };
+            }
             file_paths = Some(FilePaths { deny_ask, allow });
         }
 

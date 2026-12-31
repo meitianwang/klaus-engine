@@ -158,6 +158,9 @@ mod r20261111_partial_view_memory_baseline;
 #[path = "regressions/r20261102_managed_browser_approval.rs"]
 mod r20261102_managed_browser_approval;
 
+#[path = "regressions/r20261231_host_credential_read_protection.rs"]
+mod r20261231_host_credential_read_protection;
+
 #[path = "regressions/r20261104_antigravity_catalog_local_first.rs"]
 mod r20261104_antigravity_catalog_local_first;
 

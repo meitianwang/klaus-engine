@@ -75,7 +75,7 @@ impl SandboxBackend for LinuxSandbox {
         if self.use_legacy_landlock {
             return SpawnSpec {
                 file: executable.into_runtime_string(),
-                args: legacy_arguments(request, policy),
+                args: legacy_arguments(request, policy, &environment),
                 cwd: request.cwd.clone(),
                 env: environment,
             };
@@ -145,16 +145,23 @@ pub fn dispatch() {
 
 // Full filesystem access cannot carry a read or write narrowing entry. The
 // in-process legacy branch has no filesystem namespace to enforce one.
-fn legacy_full_filesystem_write(policy: &SandboxPolicy) -> bool {
+fn legacy_full_filesystem_write(
+    policy: &SandboxPolicy,
+    environment: &crate::runtime_process::RuntimeEnv,
+) -> bool {
     super::policy::has_unconfined_writes(policy)
         && !policy.filesystem_read_only
         && !policy.planning_read_only
         && policy.readable_roots.is_none()
         && policy.read_only_subpaths.as_ref().is_none_or(Vec::is_empty)
-        && policy.deny_read_subpaths.as_ref().is_none_or(Vec::is_empty)
+        && super::policy::compute_read_denies(policy, environment).is_empty()
 }
 
-fn legacy_arguments(request: &ExecRequest, policy: &SandboxPolicy) -> Vec<RuntimeString> {
+fn legacy_arguments(
+    request: &ExecRequest,
+    policy: &SandboxPolicy,
+    environment: &crate::runtime_process::RuntimeEnv,
+) -> Vec<RuntimeString> {
     let mut arguments = vec![
         RuntimeString::from(HELPER),
         RuntimeString::from(if policy.network_allowed {
@@ -164,7 +171,7 @@ fn legacy_arguments(request: &ExecRequest, policy: &SandboxPolicy) -> Vec<Runtim
         }),
         RuntimeString::from("--use-legacy-landlock"),
     ];
-    if legacy_full_filesystem_write(policy) {
+    if legacy_full_filesystem_write(policy, environment) {
         arguments.push(RuntimeString::from("--full-filesystem-write"));
     }
     if policy
@@ -184,11 +191,23 @@ mod tests {
     use super::*;
     #[test]
     fn legacy_filesystem_guard_preserves_genuine_read_and_write_ceilings() {
+        let empty_env = crate::runtime_process::RuntimeEnv::new();
         let full = SandboxPolicy {
             unconfined_writes: Some(true),
             ..Default::default()
         };
-        assert!(legacy_full_filesystem_write(&full));
+        assert!(legacy_full_filesystem_write(&full, &empty_env));
+
+        let mut home_env = crate::runtime_process::RuntimeEnv::new();
+        home_env.insert(
+            RuntimeString::from("HOME"),
+            RuntimeString::from("/Users/tester"),
+        );
+        assert!(
+            !legacy_full_filesystem_write(&full, &home_env),
+            "host credential read denies under HOME must prevent unconfined legacy write bypass"
+        );
+
         for restricted in [
             SandboxPolicy::default(),
             SandboxPolicy {
@@ -208,7 +227,7 @@ mod tests {
                 ..full
             },
         ] {
-            assert!(!legacy_full_filesystem_write(&restricted));
+            assert!(!legacy_full_filesystem_write(&restricted, &empty_env));
         }
     }
     #[test]
@@ -226,6 +245,7 @@ mod tests {
                 network_allowed: false,
                 ..Default::default()
             },
+            &crate::runtime_process::RuntimeEnv::new(),
         );
         assert_eq!(args[0], RuntimeString::from(HELPER));
         assert!(args.iter().any(|arg| arg == "--use-legacy-landlock"));

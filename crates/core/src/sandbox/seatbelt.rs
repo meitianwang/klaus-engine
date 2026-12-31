@@ -973,9 +973,20 @@ mod tests {
         assert!(profile.contains("(allow file-write*"));
         assert!(!profile.contains("deny file-write*"));
         assert!(!profile.contains(".git"));
+        // Even with unconfined writes, host OAuth and remote-control credential
+        // files under HOME/.klaus stay read-denied while ~/.ssh remains readable.
         assert!(
-            !profile.contains("deny file-read*"),
-            "reads stay broadly allowed unless the caller names deny_read_subpaths"
+            profile.contains("deny file-read*"),
+            "host credential files under HOME/.klaus must remain read-denied"
+        );
+        assert!(
+            params.iter().any(|(k, v)| k.starts_with("DENY_READ_")
+                && v.ends_with("/.klaus/antigravity-auth.json")),
+            "host credential files should be wired into DENY_READ params: {params:?}"
+        );
+        assert!(
+            !params.iter().any(|(_, v)| v.contains(".ssh")),
+            "user ~/.ssh must never be read-denied: {params:?}"
         );
         let writable: Vec<&RuntimeString> = params
             .iter()

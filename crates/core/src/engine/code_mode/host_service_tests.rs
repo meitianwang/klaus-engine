@@ -711,3 +711,70 @@ text("second");"#,
 
     client.shutdown().await.expect("the host exits cleanly");
 }
+
+#[tokio::test]
+async fn wire_delegate_rejection_preserves_kind_and_detail_across_host_boundary() {
+    let mut client = ScriptedClient::connect().await;
+    let session = client.open_session("s-wire-kind").await;
+
+    let request_id = client
+        .request(HostRequest::Execute {
+            session_id: session,
+            request: WireExecuteRequest {
+                enabled_tools: vec![crate::engine::code_mode::host::WireToolDefinition {
+                    name: rs("guarded"),
+                    tool_name: rs("guarded"),
+                    description: rs("guarded tool"),
+                    kind: crate::engine::code_mode::host::WireToolKind::Function,
+                    input_schema: None,
+                    output_schema: None,
+                }],
+                ..execute(
+                    r#"
+try {
+  await tools.guarded({});
+} catch (err) {
+  text(JSON.stringify({ name: err.name, kind: err.kind ?? null, detail: err.detail ?? null, message: err.message }));
+}
+"#,
+                )
+            },
+        })
+        .await;
+    let _ = client.response_for(request_id).await.expect("cell starts");
+
+    let delegate_id = loop {
+        match client.next().await {
+            HostToClient::DelegateRequest { id, .. } => break id,
+            _ => continue,
+        }
+    };
+    client
+        .send(ClientToHost::DelegateResponse {
+            id: delegate_id,
+            result: WireResult::Err {
+                message: rs("Denied by user."),
+                kind: Some(rs("user-rejected")),
+                detail: Some(rs("User clicked reject on guarded")),
+            },
+        })
+        .await;
+
+    let texts = loop {
+        match client.next().await {
+            HostToClient::InitialResponse { id, result } if id == request_id => {
+                break response_texts(&result.expect_ok());
+            }
+            _ => continue,
+        }
+    };
+    assert_eq!(texts.len(), 1);
+    let parsed = crate::runtime_values::runtime_json::parse(&texts[0]).unwrap();
+    let expected = crate::runtime_values::runtime_json::parse(&rs(
+        r#"{"name":"UserRejectedError","kind":"user-rejected","detail":"User clicked reject on guarded","message":"Denied by user."}"#,
+    ))
+    .unwrap();
+    assert_eq!(parsed, expected);
+
+    client.shutdown().await.expect("the host exits cleanly");
+}

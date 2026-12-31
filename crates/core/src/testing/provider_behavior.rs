@@ -3661,8 +3661,10 @@ const PREV_ADAPTIVE_REPL_SHA256: &str =
     "0eea5b801a7a0f5ed6a88e37676e3a097066a8659d89220fe1f69ad86ca0e016";
 const PRE_PENDING_REPL_SHA256: &str =
     "2798dc855fc9c1b70575ab2d1e9921a1703659e4086e07622cd1b242e20e3f24";
-const ADAPTIVE_REPL_SHA256: &str =
+const PRE_REJECTION_REPL_SHA256: &str =
     "1642eef2e235cf3947c1b49fd5012a6977188afb8615e236af2f29213cd3ed18";
+const ADAPTIVE_REPL_SHA256: &str =
+    "b875c199230fb3e9f3212c9a9ac00f96cd915dacb0ddca0383c65a867c626e59";
 
 /// Migrate the approved batching and persistence guidance after whole-catalog
 /// source checks. All complete contracts are pinned; only the approved
@@ -3703,7 +3705,10 @@ fn migrate_baseline_repl_raw_spec(
     }
     if !matches!(
         source_sha.as_str(),
-        PRE_ADAPTIVE_REPL_SHA256 | PREV_ADAPTIVE_REPL_SHA256 | PRE_PENDING_REPL_SHA256
+        PRE_ADAPTIVE_REPL_SHA256
+            | PREV_ADAPTIVE_REPL_SHA256
+            | PRE_PENDING_REPL_SHA256
+            | PRE_REJECTION_REPL_SHA256
     ) {
         return Err(format!("{context} REPL predecessor raw contract drifted"));
     }

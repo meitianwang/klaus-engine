@@ -60,6 +60,7 @@ async fn browser_batch_partial_failure_keeps_completed_results_and_error_status(
                     output: Some(output),
                     content: vec![],
                     extra_user_blocks: None,
+                    failure_kind: None,
                 })
             })
         }));
@@ -127,6 +128,7 @@ async fn browser_batch_unstructured_or_incomplete_error_keeps_the_existing_error
                     output: Some(output),
                     content: vec![],
                     extra_user_blocks: None,
+                    failure_kind: None,
                 })
             })
         }));

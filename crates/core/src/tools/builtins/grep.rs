@@ -986,6 +986,106 @@ pub fn relativize_content_line(line: &RuntimeString, cwd: &RuntimePath) -> Runti
     }
 }
 
+fn line_matches_protected_host_credential(
+    line: &RuntimeString,
+    mode: &Json,
+    cwd: &RuntimePath,
+) -> bool {
+    let check_candidate = |raw: RuntimeString| -> bool {
+        if raw.is_empty() {
+            return false;
+        }
+        let path = RuntimePath::from(raw);
+        let resolved = if crate::fs::node_path::is_absolute_runtime(&path) {
+            path
+        } else {
+            match crate::fs::node_path::resolve_runtime(cwd, &[path]) {
+                Ok(abs) => abs,
+                Err(_) => return false,
+            }
+        };
+        crate::fs::host_credentials::is_protected_host_credential_path(&resolved)
+    };
+
+    if js_string_is(mode, "files_with_matches") {
+        return check_candidate(line.clone());
+    }
+    if js_string_is(mode, "count") {
+        if let Some(index) = line
+            .as_utf16()
+            .iter()
+            .rposition(|unit| *unit == u16::from(b':'))
+        {
+            if index > 0 {
+                return check_candidate(line.slice_utf16(..index));
+            }
+        }
+        return false;
+    }
+
+    // Content mode: lines are `path:lineno:text`, `path:text`, or context lines
+    // `path-lineno-text` / `path-text`.
+    let units = line.as_utf16();
+    let start = if units.len() >= 2
+        && ((u16::from(b'A')..=u16::from(b'Z')).contains(&units[0])
+            || (u16::from(b'a')..=u16::from(b'z')).contains(&units[0]))
+        && units[1] == u16::from(b':')
+    {
+        2
+    } else {
+        0
+    };
+    if let Some(relative) = units[start..]
+        .iter()
+        .position(|unit| *unit == u16::from(b':'))
+    {
+        if start + relative > 0 && check_candidate(line.slice_utf16(..start + relative)) {
+            return true;
+        }
+    }
+    // Context lines use `-` between path and line number / content (e.g.
+    // `/path/to/antigravity-auth.json-12-foo`). Scan `-` positions after start.
+    for (offset, unit) in units[start..].iter().enumerate() {
+        if *unit == u16::from(b'-')
+            && start + offset > 0
+            && check_candidate(line.slice_utf16(..start + offset))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn filter_protected_host_credential_lines(
+    lines: Vec<RuntimeString>,
+    mode: &Json,
+    cwd: &RuntimePath,
+) -> Vec<RuntimeString> {
+    if !js_string_is(mode, "content") {
+        return lines
+            .into_iter()
+            .filter(|line| !line_matches_protected_host_credential(line, mode, cwd))
+            .collect();
+    }
+    let sep = RuntimeString::from("--");
+    let mut out: Vec<RuntimeString> = Vec::with_capacity(lines.len());
+    for line in lines {
+        if line == sep {
+            if !out.is_empty() && out.last() != Some(&sep) {
+                out.push(line);
+            }
+            continue;
+        }
+        if !line_matches_protected_host_credential(&line, mode, cwd) {
+            out.push(line);
+        }
+    }
+    while out.last() == Some(&sep) {
+        out.pop();
+    }
+    out
+}
+
 /// Split a `glob` parameter into individual ripgrep `--glob` patterns:
 /// space-separated; a token containing both `{` and `}` is kept atomic,
 /// otherwise it is further split on commas. Empty tokens are dropped.
@@ -1425,6 +1525,16 @@ impl Tool for GrepTool {
 
         let projected_search_path = project_runtime_path(&absolute_path, "path")
             .map_err(|error| ToolError::new(ui_string(error.message())))?;
+        if path_explicit
+            && (crate::fs::host_credentials::is_protected_host_credential_path(&absolute_path)
+                || crate::fs::host_credentials::is_protected_host_credential_os_path(
+                    &projected_search_path,
+                ))
+        {
+            return Err(ToolError::new(
+                crate::fs::host_credentials::HOST_CREDENTIAL_DENIED_MESSAGE,
+            ));
+        }
         let pinned_search =
             match &ctx.permission.pinned_memory_root {
                 Some(root) => Some(root.snapshot_search(&projected_search_path).map_err(
@@ -1443,6 +1553,15 @@ impl Tool for GrepTool {
         };
         if pinned_search.is_none() {
             args.extend(macos_container_exclude_args(&rg_targets));
+            if rg_targets
+                .iter()
+                .any(crate::fs::host_credentials::path_overlaps_host_config_dir)
+            {
+                for exclude in crate::fs::host_credentials::HOST_CREDENTIAL_RG_EXCLUDE_GLOBS {
+                    args.push(RuntimeString::from("--glob"));
+                    args.push(RuntimeString::from(*exclude));
+                }
+            }
         }
         let rg_output = match run_task_ripgrep(ctx, &args, &rg_targets).await {
             Ok(r) => r,
@@ -1472,7 +1591,7 @@ impl Tool for GrepTool {
         let timed_out = rg_output.timed_out;
         let elapsed = rg_output.elapsed;
         let slow_network_fs = rg_output.slow_network_fs;
-        let results = match &pinned_search {
+        let results: Vec<RuntimeString> = match &pinned_search {
             Some(snapshot) => rg_output
                 .lines
                 .into_iter()
@@ -1480,6 +1599,7 @@ impl Tool for GrepTool {
                 .collect(),
             None => rg_output.lines,
         };
+        let results = filter_protected_host_credential_lines(results, &output_mode, &ctx.cwd);
         let attach_timeout_meta = |mut value: Json, text: RuntimeString| -> (Json, RuntimeString) {
             if !timed_out {
                 return (value, text);

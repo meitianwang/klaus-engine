@@ -217,6 +217,14 @@ impl Tool for ReadTool {
         let os_abs = project_runtime_path(&abs, "path")
             .map_err(|error| ToolError::new(runtime_to_host_summary(error.message())))?;
 
+        if crate::fs::host_credentials::is_protected_host_credential_path(&abs)
+            || crate::fs::host_credentials::is_protected_host_credential_os_path(&os_abs)
+        {
+            return Err(ToolError::new(
+                crate::fs::host_credentials::HOST_CREDENTIAL_DENIED_MESSAGE,
+            ));
+        }
+
         // Touching this path may activate a conditional skill whose `paths` glob
         // matches.
         if let Some(activate) = &ctx.activate_skill_paths {

@@ -17719,6 +17719,125 @@ async fn title_generation_runs_on_the_low_tier_model() {
     assert_eq!(requests[1].model, "title-model");
 }
 
+#[tokio::test]
+async fn title_generation_falls_back_to_main_model_on_rate_limit_and_timeout() {
+    use super::{FeatureTargets, InferenceTarget, InferenceTargetState};
+    use crate::types::errors::{ProviderError, ProviderErrorKind};
+
+    struct FailingTitleTargetProvider {
+        base: crate::testing::FakeProvider,
+        requests: Arc<Mutex<Vec<ModelRequest>>>,
+        kind: ProviderErrorKind,
+        message: &'static str,
+    }
+    impl crate::types::provider::ModelProvider for FailingTitleTargetProvider {
+        fn info(&self) -> &crate::types::provider::ProviderInfo {
+            self.base.info()
+        }
+        fn capabilities(
+            &self,
+            model: &RuntimeString,
+        ) -> crate::types::provider::ProviderCapabilities {
+            self.base.capabilities(model)
+        }
+        fn stream(&self, req: ModelRequest, _signal: AbortSignal) -> ModelStream {
+            self.requests.lock().unwrap().push(req);
+            Box::pin(futures::stream::iter(vec![
+                crate::types::provider::ModelStreamEvent::Error {
+                    error: ProviderError {
+                        kind: self.kind,
+                        message: self.message.into(),
+                        status: (self.kind == ProviderErrorKind::RateLimit).then_some(429),
+                        code: None,
+                        error_type: None,
+                        retry_after_ms: None,
+                        request_id: None,
+                        media_origins: None,
+                        media_repair_complete: false,
+                        credential_recovery: None,
+                    },
+                },
+            ]))
+        }
+        fn estimate_tokens(&self, req: &ModelRequest) -> Option<u64> {
+            self.base.estimate_tokens(req)
+        }
+    }
+
+    for (kind, msg, expected_title) in [
+        (
+            ProviderErrorKind::RateLimit,
+            "429 Too Many Requests from auxiliary title model",
+            "Fallback after rate limit",
+        ),
+        (
+            ProviderErrorKind::Timeout,
+            "Request timed out waiting for auxiliary title model",
+            "Fallback after timeout",
+        ),
+        (
+            ProviderErrorKind::BadGateway,
+            "502 Bad Gateway from auxiliary title model",
+            "Fallback after bad gateway",
+        ),
+    ] {
+        let requests: Arc<Mutex<Vec<ModelRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut config = default_config();
+        config.model = "main-model".into();
+        config.max_retries = 0;
+        config.agent_memory = false;
+        let reply = format!(r#"{{"title":"{expected_title}"}}"#);
+        let session = mk_session_with_provider_memory_and_store(
+            Arc::new(fake_provider()),
+            recording_deps(requests.clone(), vec![text_turn(&reply)]),
+            config,
+            Vec::new(),
+            None,
+            None,
+            None,
+            Some(vec![Message::User(UserMessage {
+                question_answer: None,
+                uuid: "title-fallback-input".into(),
+                content: vec![ContentBlock::Text(TextBlock {
+                    text: "investigate connection pool leak".into(),
+                    citations: None,
+                    harness_envelope: None,
+                    message_id: None,
+                    phase: None,
+                })],
+                is_meta: None,
+            })]),
+        );
+
+        session
+            .install_feature_targets(FeatureTargets {
+                title: Some(InferenceTargetState::Ready(InferenceTarget {
+                    source: "custom".into(),
+                    model_id: "title-entry".into(),
+                    model: "title-aux-model".into(),
+                    provider: Arc::new(FailingTitleTargetProvider {
+                        base: fake_provider(),
+                        requests: requests.clone(),
+                        kind,
+                        message: msg,
+                    }),
+                    pricing: Vec::new(),
+                    review_requirements: None,
+                })),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let result = session.generate_title(None, None, false).await.unwrap();
+        assert_eq!(result.title, Some(RuntimeString::from(expected_title)));
+
+        let captured = requests.lock().unwrap();
+        assert_eq!(captured.len(), 2, "expected aux failure + main fallback");
+        assert_eq!(captured[0].model, "title-aux-model");
+        assert_eq!(captured[1].model, "main-model");
+    }
+}
+
 /// The memory-maintenance fork (extraction / consolidation / dream) is pure
 /// background work: it runs on the LOW tier.
 /// The memory model setting's default (no configured target) keeps maintenance

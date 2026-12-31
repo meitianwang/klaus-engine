@@ -4072,6 +4072,7 @@ mod tests {
                     );
                     Ok(crate::types::tool::InvokeToolResult {
                         is_error: false,
+                        failure_kind: None,
                         output: Some(parse_runtime_json(
                             r#"{"ok":true,"response":{"url":"https://example.com/","title":"Example"}}"#,
                         )),

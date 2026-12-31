@@ -215,7 +215,11 @@ impl CodeModeSessionDelegate for ReplBridgeDelegate {
             let result = tokio::select! {
                 result = invoke_tool(tool_name.clone(), tool_input) => result,
                 _ = cancellation_token.cancelled() => {
-                    return Err(CodeModeToolRejection::plain("cancelled"))
+                    return Err(CodeModeToolRejection::classified(
+                        crate::types::errors::CodeModeRejectionKind::Cancelled,
+                        "cancelled",
+                        None,
+                    ))
                 }
             };
             project_invoke_result(&tool_name, result)

@@ -444,13 +444,98 @@ impl Session {
         path: &RuntimeString,
         content: &RuntimeString,
     ) {
+        let should_persist = {
+            let mut cache = self.memory_roots.invoked_skill_content.lock_recover();
+            let entries = cache.entry(agent.clone()).or_default();
+            let already_latest = entries.last().is_some_and(|entry| entry.path == *path);
+            entries.retain(|entry| entry.path != *path);
+            entries.push(InvokedSkillContent {
+                path: path.clone(),
+                content: content.clone(),
+            });
+            if entries.len() > 32 {
+                entries.drain(..entries.len() - 32);
+            }
+            agent.is_none() && !path.is_empty() && !already_latest
+        };
+        if should_persist {
+            if let Some(rollout) = self.persistence.rollout().cloned() {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let mut payload = crate::runtime_values::RuntimeObject::new();
+                    payload.insert(
+                        "path",
+                        crate::runtime_values::RuntimeJson::String(path.clone()),
+                    );
+                    handle.spawn(async move {
+                        rollout
+                            .append_event(
+                                INVOKED_SKILL_ROLLOUT_EVENT.into(),
+                                Some(crate::store::session_store::AppendEventOptions {
+                                    turn_id: None,
+                                    payload: Some(crate::runtime_values::RuntimeJson::Object(
+                                        payload,
+                                    )),
+                                }),
+                            )
+                            .await;
+                    });
+                }
+            }
+        }
+    }
+
+    /// Restore previously invoked skill paths from the session rollout after a
+    /// restart or fork. Re-hydrates file contents from disk when the skill file
+    /// still exists (respecting host credential read protection), and keeps the
+    /// path with empty content when the file is missing so post-compaction
+    /// restoration still emits a lightweight re-read reminder.
+    pub(crate) fn restore_invoked_skills_from_rollout(
+        &self,
+        raw_items: &[crate::schemas::rollout::RolloutItem],
+        is_side_task: bool,
+    ) {
+        if is_side_task {
+            return;
+        }
+        let paths = invoked_skill_paths_from_rollout(raw_items, is_side_task);
+        if paths.is_empty() {
+            return;
+        }
+        const MAX_RESTORED_SKILL_FILE_BYTES: u64 = 256 * 1024;
+        let restored: Vec<InvokedSkillContent> = paths
+            .into_iter()
+            .filter(|path| {
+                !crate::fs::host_credentials::is_protected_host_credential_path(
+                    &crate::runtime_values::RuntimePath::from(path.clone()),
+                )
+            })
+            .map(|path| {
+                let content = crate::fs::node_path::project_runtime_path(
+                    &crate::runtime_values::RuntimePath::from(path.clone()),
+                    "skill path",
+                )
+                .ok()
+                .and_then(|os_path| {
+                    let meta = std::fs::metadata(&os_path).ok()?;
+                    if !meta.is_file() || meta.len() > MAX_RESTORED_SKILL_FILE_BYTES {
+                        return None;
+                    }
+                    std::fs::read_to_string(&os_path).ok()
+                })
+                .map(RuntimeString::from)
+                .unwrap_or_default();
+                InvokedSkillContent { path, content }
+            })
+            .collect();
+        if restored.is_empty() {
+            return;
+        }
         let mut cache = self.memory_roots.invoked_skill_content.lock_recover();
-        let entries = cache.entry(agent).or_default();
-        entries.retain(|entry| entry.path != *path);
-        entries.push(InvokedSkillContent {
-            path: path.clone(),
-            content: content.clone(),
-        });
+        let entries = cache.entry(None).or_default();
+        for entry in restored {
+            entries.retain(|existing| existing.path != entry.path);
+            entries.push(entry);
+        }
         if entries.len() > 32 {
             entries.drain(..entries.len() - 32);
         }
@@ -470,4 +555,36 @@ impl Session {
         let cache = self.memory_roots.invoked_skill_content.lock_recover();
         cache.get(&agent).cloned().unwrap_or_default()
     }
+}
+
+pub(crate) const INVOKED_SKILL_ROLLOUT_EVENT: &str = "skill_invoked";
+
+/// Recover deduplicated invoked skill paths (most-recently-invoked last, capped
+/// at 32) from retained rollout events after folding any `Rollback` rewinds.
+pub(crate) fn invoked_skill_paths_from_rollout(
+    raw_items: &[crate::schemas::rollout::RolloutItem],
+    is_side_task: bool,
+) -> Vec<RuntimeString> {
+    let mut out: Vec<RuntimeString> = Vec::new();
+    for (_, item) in crate::engine::agent::fold_retained_rollout_items(raw_items, is_side_task) {
+        let crate::schemas::rollout::RolloutItem::Event(ev) = item else {
+            continue;
+        };
+        if ev.event != INVOKED_SKILL_ROLLOUT_EVENT {
+            continue;
+        }
+        let Some(obj) = ev.payload.as_ref().and_then(|p| p.as_object()) else {
+            continue;
+        };
+        if let Some(crate::runtime_values::RuntimeJson::String(path)) = obj.get("path") {
+            if !path.is_empty() {
+                out.retain(|existing| existing != path);
+                out.push(path.clone());
+            }
+        }
+    }
+    if out.len() > 32 {
+        out.drain(..out.len() - 32);
+    }
+    out
 }

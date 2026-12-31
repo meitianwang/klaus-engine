@@ -271,8 +271,12 @@ mod imp {
         );
         let metadata_write_allow = metadata_write_overrides(policy, &writable, &deny_write);
 
+        let mut combined_env = host_env.clone();
+        for (key, value) in &inner_env {
+            combined_env.insert(key.clone(), value.clone());
+        }
         let mut deny_read = absolute_paths(
-            policy.deny_read_subpaths.as_deref().unwrap_or_default(),
+            &crate::sandbox::policy::compute_read_denies(policy, &combined_env),
             "Windows deny-read path",
         );
         deny_write.sort();

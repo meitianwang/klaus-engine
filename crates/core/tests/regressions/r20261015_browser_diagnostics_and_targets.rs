@@ -68,6 +68,7 @@ async fn browser_diagnostics_preserve_host_payloads_in_typed_and_model_results()
                     output: Some(response),
                     content: vec![],
                     extra_user_blocks: None,
+                    failure_kind: None,
                 })
             })
         }));
@@ -161,6 +162,7 @@ async fn named_browser_tools_forward_typed_element_criteria_and_reference_aliase
                     output: Some(response),
                     content: vec![],
                     extra_user_blocks: None,
+                    failure_kind: None,
                 })
             })
         }));

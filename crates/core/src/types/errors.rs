@@ -366,14 +366,129 @@ impl fmt::Display for ToolError {
 
 impl std::error::Error for ToolError {}
 
-/// A JavaScript rejection produced by a nested code-mode tool call. Keeping
-/// this structured until the VM boundary preserves the fixed runtime's
-/// `ToolError` name/kind while ordinary `isError` results remain plain Errors.
+/// Structured failure category for a tool call that ended with `is_error`.
+/// Preserved across nested `invoke_tool` boundaries so code-mode / REPL scripts
+/// can distinguish user rejection from policy denial, timeouts, cancellation,
+/// and MCP business errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolFailureKind {
+    /// The user explicitly declined an approval prompt (`ApprovalResponse::Deny`).
+    /// Must never be retried automatically.
+    UserRejected,
+    /// A permission rule, safety check, or mode policy denied the tool call.
+    PermissionDenied,
+    /// Approval or tool execution timed out before completion.
+    Timeout,
+    /// Approval or tool execution was cancelled or interrupted.
+    Cancelled,
+    /// An MCP tool ran and returned a business-level error (`isError: true`).
+    McpBusiness,
+}
+
+impl ToolFailureKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UserRejected => "user-rejected",
+            Self::PermissionDenied => "permission-denied",
+            Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
+            Self::McpBusiness => "mcp_business",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "user-rejected" => Some(Self::UserRejected),
+            "permission-denied" => Some(Self::PermissionDenied),
+            "timeout" => Some(Self::Timeout),
+            "cancelled" => Some(Self::Cancelled),
+            "mcp_business" => Some(Self::McpBusiness),
+            _ => None,
+        }
+    }
+}
+
+/// Structured rejection kind exposed as `error.kind` in code-mode and REPL VMs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeModeRejectionKind {
+    Model,
+    Fatal,
+    UserRejected,
+    PermissionDenied,
+    Timeout,
+    Cancelled,
+    McpBusiness,
+}
+
+impl CodeModeRejectionKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Fatal => "fatal",
+            Self::UserRejected => "user-rejected",
+            Self::PermissionDenied => "permission-denied",
+            Self::Timeout => "timeout",
+            Self::Cancelled => "cancelled",
+            Self::McpBusiness => "mcp_business",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "model" => Some(Self::Model),
+            "fatal" => Some(Self::Fatal),
+            "user-rejected" => Some(Self::UserRejected),
+            "permission-denied" => Some(Self::PermissionDenied),
+            "timeout" => Some(Self::Timeout),
+            "cancelled" => Some(Self::Cancelled),
+            "mcp_business" => Some(Self::McpBusiness),
+            _ => None,
+        }
+    }
+
+    pub const fn default_error_name(self) -> &'static str {
+        match self {
+            Self::Model | Self::Fatal => "ToolError",
+            Self::UserRejected => "UserRejectedError",
+            Self::PermissionDenied => "PermissionDeniedError",
+            Self::Timeout => "TimeoutError",
+            Self::Cancelled => "CancelledError",
+            Self::McpBusiness => "McpToolError",
+        }
+    }
+}
+
+impl From<ToolErrorKind> for CodeModeRejectionKind {
+    fn from(kind: ToolErrorKind) -> Self {
+        match kind {
+            ToolErrorKind::Model => Self::Model,
+            ToolErrorKind::Fatal => Self::Fatal,
+        }
+    }
+}
+
+impl From<ToolFailureKind> for CodeModeRejectionKind {
+    fn from(kind: ToolFailureKind) -> Self {
+        match kind {
+            ToolFailureKind::UserRejected => Self::UserRejected,
+            ToolFailureKind::PermissionDenied => Self::PermissionDenied,
+            ToolFailureKind::Timeout => Self::Timeout,
+            ToolFailureKind::Cancelled => Self::Cancelled,
+            ToolFailureKind::McpBusiness => Self::McpBusiness,
+        }
+    }
+}
+
+/// A JavaScript rejection produced by a nested code-mode or REPL tool call.
+/// Keeping this structured until the VM boundary preserves `name`, `kind`, and
+/// `detail` for classified failures while unclassified `isError` results remain
+/// plain `Error` objects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodeModeToolRejection {
     pub name: &'static str,
-    pub kind: Option<ToolErrorKind>,
+    pub kind: Option<CodeModeRejectionKind>,
     pub message: RuntimeString,
+    pub detail: Option<RuntimeString>,
 }
 
 impl CodeModeToolRejection {
@@ -382,23 +497,61 @@ impl CodeModeToolRejection {
             name: "Error",
             kind: None,
             message: message.into(),
+            detail: None,
         }
     }
 
     pub fn tool(error: ToolError) -> Self {
+        let detail = Some(error.message.clone());
         Self {
             name: "ToolError",
-            kind: Some(error.kind),
+            kind: Some(error.kind.into()),
             message: error.message,
+            detail,
+        }
+    }
+
+    pub fn classified(
+        kind: CodeModeRejectionKind,
+        message: impl Into<RuntimeString>,
+        detail: Option<RuntimeString>,
+    ) -> Self {
+        let message = message.into();
+        let detail = detail.or_else(|| Some(message.clone()));
+        Self {
+            name: kind.default_error_name(),
+            kind: Some(kind),
+            message,
+            detail,
+        }
+    }
+
+    pub fn from_wire_error(
+        message: RuntimeString,
+        kind: Option<RuntimeString>,
+        detail: Option<RuntimeString>,
+    ) -> Self {
+        let parsed_kind = kind
+            .as_ref()
+            .and_then(|raw| String::from_utf8(raw.to_node_utf8()).ok())
+            .and_then(|raw| CodeModeRejectionKind::parse(&raw));
+        match parsed_kind {
+            Some(kind) => Self::classified(kind, message, detail),
+            None => Self {
+                name: "Error",
+                kind: None,
+                message,
+                detail,
+            },
         }
     }
 
     pub fn kind_str(&self) -> Option<&'static str> {
-        match self.kind {
-            Some(ToolErrorKind::Model) => Some("model"),
-            Some(ToolErrorKind::Fatal) => Some("fatal"),
-            None => None,
-        }
+        self.kind.map(CodeModeRejectionKind::as_str)
+    }
+
+    pub fn detail_str(&self) -> Option<&RuntimeString> {
+        self.detail.as_ref()
     }
 }
 
