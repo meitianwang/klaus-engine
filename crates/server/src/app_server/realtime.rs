@@ -1059,6 +1059,96 @@ async fn wait_value<T: Clone>(
             .map_err(|_| "The realtime lifecycle ended without a receipt".to_string())?;
     }
 }
+// The peer owns the media and data channel after this one-shot exchange.
+// Never include provider response bodies or SDP in diagnostics.
+fn screen_offer(session_type: &str, offer: &str) -> Result<Value, String> {
+    if session_type.is_empty() {
+        return Err("Screen sessions are unavailable in this build".into());
+    }
+    if offer.len() > 256 * 1024
+        || !offer.starts_with("v=0")
+        || !offer.lines().any(|line| line.starts_with("m=video "))
+        || !offer.lines().any(|line| line.starts_with("m=application "))
+    {
+        return Err("A screen video and data channel offer is required".into());
+    }
+    Ok(json!({
+        "session": {
+            "type": session_type,
+            "model": "sd-fast",
+            "computer": {
+                "platform": "macos",
+                "reasoning_effort": "xhigh",
+                "command_extensions": ["confirm", "hangup"],
+                "timing": {"sleep_mode":"relative", "client_monotonic":true, "client_action_freshness":true},
+                "keyboard": {"keys": [], "symbolic_hotkeys": []},
+                "drawing": {"supported": []}, "previews": []
+            }
+        },
+        "transport": {"type":"webrtc", "dcid":0, "sdp":offer}
+    }))
+}
+
+async fn exchange_screen_offer(
+    source: &Provider,
+    params: &wire::RealtimeStartParams,
+) -> Result<wire::RealtimeStartResult, String> {
+    if params.auth_mode.as_deref() != Some("codex")
+        || source.source_id != "subscription:codex"
+        || params.transport.is_some()
+    {
+        return Err("Screen transport requires a new Codex subscription session".into());
+    }
+    let account = source
+        .account_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or("Sign in to the selected Codex subscription")?;
+    let mut body = screen_offer(
+        option_env!("KLAUS_CODEX_SCREEN_SESSION_TYPE").unwrap_or_default(),
+        params.offer_sdp.as_deref().unwrap_or_default(),
+    )?;
+    if params.protocol.as_deref() == Some("screen-reserve") {
+        body["transport"]["instant_connect"] = Value::Bool(true);
+    }
+    let response = http_client(source)
+        .post("https://chatgpt.com/realtime/sd")
+        .timeout(CONNECT_TIMEOUT)
+        .bearer_auth(&source.api_key)
+        .header("ChatGPT-Account-ID", account)
+        .header("OAI-Client-Version", env!("CARGO_PKG_VERSION"))
+        .header(
+            "User-Agent",
+            concat!("Klaus/", env!("CARGO_PKG_VERSION"), " (macOS)"),
+        )
+        .header("Accept", "application/json")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|_| "Could not connect to the screen service")?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "Screen service returned HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+    let answer: Value = response
+        .json()
+        .await
+        .map_err(|_| "Invalid screen service response")?;
+    let sdp = answer
+        .pointer("/transport/sdp")
+        .and_then(Value::as_str)
+        .filter(|s| s.starts_with("v=0") && s.len() <= 256 * 1024)
+        .ok_or("Missing screen transport answer")?;
+    Ok(wire::RealtimeStartResult {
+        protocol: "screen".into(),
+        transcript_source: "peer".into(),
+        answer_sdp: Some(sdp.into()),
+        call_id: params.request_id.clone(),
+    })
+}
+
 async fn start(
     state: Arc<AppServerState>,
     params: wire::RealtimeStartParams,
@@ -1076,6 +1166,16 @@ async fn start(
         params.model_provider_id.as_deref(),
     )
     .await?;
+    if matches!(
+        params.protocol.as_deref(),
+        Some("screen" | "screen-reserve")
+    ) {
+        let core = session.ps.realtime_session().await?;
+        if core.session_role() != Some(klaus_agent_core::schemas::rollout::SessionRole::Companion) {
+            return Err("Screen transport requires a screen companion session".into());
+        }
+        return exchange_screen_offer(&source, &params).await;
+    }
     let provider_ms = provider_started.elapsed().as_millis() as u64;
     if let Some(protocol) = params.protocol.as_deref() {
         let protocol = Protocol::parse(protocol)?;
@@ -3225,6 +3325,19 @@ mod observed_model_tests;
 #[cfg(test)]
 mod wire_contract_tests {
     use super::*;
+
+    #[test]
+    fn screen_offer_requires_media_and_negotiated_control() {
+        let offer = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
+        assert!(screen_offer("", offer).is_err());
+        assert!(screen_offer("test", "v=0\r\nm=audio 9").is_err());
+        let value = screen_offer("test", offer).unwrap();
+        assert_eq!(value["transport"]["dcid"], 0);
+        assert_eq!(value["session"]["model"], "sd-fast");
+        assert_eq!(value["session"]["computer"]["reasoning_effort"], "xhigh");
+        assert!(value["session"].get("input").is_none());
+    }
+
     fn params() -> wire::RealtimeStartParams {
         serde_json::from_value(json!({"sessionId":"selected-chat","requestId":"voice-one","authMode":"codex","offerSdp":"v=0\r\n"})).unwrap()
     }
