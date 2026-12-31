@@ -1112,6 +1112,27 @@ impl Session {
                 this.push_history(display_msg.clone());
             }
         }
+        if let Some(notice_text) = opts
+            .transcript_notice
+            .as_ref()
+            .map(|value| {
+                String::from_utf16_lossy(value.as_utf16())
+                    .trim()
+                    .to_string()
+            })
+            .filter(|value| !value.is_empty())
+        {
+            let notice_msg = Message::System(SystemMessage {
+                uuid: (this.deps.uuid)().into(),
+                text: RuntimeString::from_utf8(&notice_text),
+                subtype: SystemSubtype::HookNotice,
+            });
+            if let Some(record) = this.capture_review_message_record(&notice_msg, &turn_id) {
+                admission_records.push(record);
+            }
+            index_turn_message(&this, &notice_msg, &turn_id);
+            this.push_history(notice_msg);
+        }
         if let Err(error) = this.persistence.retain_admission_records(admission_records) {
             return this.rejected_input_turn(InputValidationError::new(
                 crate::types::errors::InputValidationErrorCode::QueueUnavailable,

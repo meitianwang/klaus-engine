@@ -196,6 +196,9 @@ pub struct RunOpOptions {
     pub display_metadata: Option<RuntimeJson>,
     /// Engine-authored input must remain model-visible without becoming a user turn.
     pub meta_input: Option<bool>,
+    /// Optional lightweight status notice persisted to transcript history as a
+    /// provider-invisible `hook_notice` record when this turn is admitted.
+    pub transcript_notice: Option<RuntimeString>,
 }
 
 /// A submission: a host-generated `id` plus a discriminated `op` payload. The

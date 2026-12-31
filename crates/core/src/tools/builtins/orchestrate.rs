@@ -62,6 +62,7 @@ const EXECUTOR_EXCLUDED_TOOLS: &[&str] = &[
     "create_thread",
     "fork_thread",
     "send_message_to_thread",
+    "continue_thread",
 ];
 
 const EXECUTOR_VERIFICATION_OR_EDIT_TOOLS: &[&str] = &[

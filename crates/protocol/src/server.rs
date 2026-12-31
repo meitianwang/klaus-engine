@@ -10858,6 +10858,11 @@ impl ServerInner {
             }
             turn_options.display_metadata = opts.display_metadata.clone();
             turn_options.meta_input = opts.meta_input.unwrap_or(false);
+            if let Some(notice) = &opts.transcript_notice {
+                if !notice.is_empty() {
+                    turn_options.transcript_notice = Some(notice.clone());
+                }
+            }
         }
 
         if let Some(decision) = submission_guard.goal_decision.clone() {

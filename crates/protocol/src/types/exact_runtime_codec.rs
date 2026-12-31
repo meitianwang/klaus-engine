@@ -264,6 +264,7 @@ impl_runtime_struct!(RunOpOptions, deny_unknown: false, {
     system_prompt_append => "systemPromptAppend": optional,
     display_metadata => "displayMetadata": optional,
     meta_input => "metaInput": optional,
+    transcript_notice => "transcriptNotice": optional,
 });
 
 impl_runtime_struct!(Op, deny_unknown: false, {

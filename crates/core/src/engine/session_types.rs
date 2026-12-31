@@ -156,6 +156,9 @@ pub struct TurnOptions {
     /// user typed. Engine-initiated turns (a goal continuation) set this: the
     /// text is an instruction the engine wrote to itself.
     pub meta_input: bool,
+    /// Optional lightweight transcript-only status notice persisted on turn
+    /// admission as `SystemSubtype::HookNotice` and never sent to providers.
+    pub transcript_notice: Option<RuntimeString>,
     /// Optional pre-allocated turn identifier so host-side pre-turn checkpointing
     /// and the turn's rollout/history boundary share one exact `turn_id`.
     pub turn_id: Option<RuntimeString>,
