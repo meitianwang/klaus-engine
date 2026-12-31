@@ -4475,6 +4475,8 @@ pub struct RealtimeStartParams {
     #[serde(default)]
     pub flush_transcript_tail_on_session_end: bool,
     pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -4484,6 +4486,8 @@ pub struct RealtimeStartResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer_sdp: Option<String>,
     pub call_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_expires_at_ms: Option<u64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

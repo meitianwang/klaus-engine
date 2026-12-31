@@ -914,6 +914,7 @@ async fn negotiate(
             .into(),
             answer_sdp: None,
             call_id: transport.call_id.clone(),
+            cache_expires_at_ms: None,
         });
     }
     if source.protocol.socket_audio() {
@@ -926,6 +927,7 @@ async fn negotiate(
             transcript_source: "engine".into(),
             answer_sdp: None,
             call_id: uuid::Uuid::new_v4().simple().to_string(),
+            cache_expires_at_ms: None,
         });
     }
     let sdp = params
@@ -1039,6 +1041,7 @@ async fn negotiate(
             .into(),
             answer_sdp: Some(answer_sdp),
             call_id,
+            cache_expires_at_ms: None,
         }),
         Err(error) => {
             let _ = hangup(source, &call_id).await;
@@ -1059,9 +1062,74 @@ async fn wait_value<T: Clone>(
             .map_err(|_| "The realtime lifecycle ended without a receipt".to_string())?;
     }
 }
+const SCREEN_REASONING_EFFORTS: &[&str] = &[
+    "none", "xlow", "low", "medium", "high", "xhigh", "2xhigh", "3xhigh", "max",
+];
+const SCREEN_KEYBOARD_KEYS: &[&str] = &[
+    "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13", "f14", "f15",
+    "f16", "f17", "f18", "f19", "f20", "help",
+];
+const SCREEN_SYMBOLIC_HOTKEYS: &[&str] = &["space_left", "space_right"];
+const SCREEN_DRAWING_SUPPORTED: &[&str] = &["canvas", "canvas.list", "ink", "annotations.clear"];
+const SCREEN_PREVIEWS: &[&str] = &["label_text"];
+const SCREEN_CONTEXT_MAX_BYTES: usize = 32_768;
+
+fn screen_platform() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
+}
+
+fn parse_cache_expires_at_ms(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        let ms = dt.timestamp_millis();
+        return (ms > 0).then_some(ms as u64);
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed) {
+        let ms = dt.timestamp_millis();
+        return (ms > 0).then_some(ms as u64);
+    }
+    if let Ok(num) = trimmed.parse::<f64>() {
+        if num.is_finite() && num > 0.0 {
+            if num >= 1_000_000_000_000.0 {
+                return Some(num.round() as u64);
+            }
+            if num >= 1_000_000_000.0 {
+                return Some((num * 1000.0).round() as u64);
+            }
+        }
+    }
+    None
+}
+
 // The peer owns the media and data channel after this one-shot exchange.
 // Never include provider response bodies or SDP in diagnostics.
-fn screen_offer(session_type: &str, offer: &str, reserve: bool) -> Result<Value, String> {
+fn screen_offer(
+    session_type: &str,
+    offer: &str,
+    reserve: bool,
+    reasoning_effort: Option<&str>,
+    context: Option<&str>,
+) -> Result<Value, String> {
     if session_type.is_empty() {
         return Err("Screen sessions are unavailable in this build".into());
     }
@@ -1072,25 +1140,50 @@ fn screen_offer(session_type: &str, offer: &str, reserve: bool) -> Result<Value,
     {
         return Err("A screen video and data channel offer is required".into());
     }
+    let effort = match reasoning_effort.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => SCREEN_REASONING_EFFORTS
+            .iter()
+            .copied()
+            .find(|candidate| candidate.eq_ignore_ascii_case(raw))
+            .ok_or_else(|| format!("Unsupported screen reasoning effort: {raw}"))?,
+        None => "xhigh",
+    };
     // Each replacement peer negotiates a new channel. User input belongs only
     // on the established data channel and must never be replayed during setup.
     let mut transport = json!({"type":"webrtc", "dcid":0, "sdp":offer});
     if reserve {
         transport["instant_connect"] = Value::Bool(true);
     }
+    let mut session = json!({
+        "type": session_type,
+        "frame_telemetry": true,
+        "model": "sd-fast",
+        "computer": {
+            "platform": screen_platform(),
+            "reasoning_effort": effort,
+            "command_extensions": ["confirm", "hangup"],
+            "timing": {
+                "sleep_mode": "elapsed_credit",
+                "client_monotonic": true,
+                "client_action_freshness": true
+            },
+            "keyboard": {
+                "keys": SCREEN_KEYBOARD_KEYS,
+                "symbolic_hotkeys": SCREEN_SYMBOLIC_HOTKEYS
+            },
+            "drawing": {
+                "supported": SCREEN_DRAWING_SUPPORTED
+            },
+            "previews": SCREEN_PREVIEWS,
+            "inspect": true
+        }
+    });
+    if let Some(ctx) = context.map(str::trim).filter(|s| !s.is_empty()) {
+        session["context"] =
+            Value::String(truncate_utf8_bytes(ctx, SCREEN_CONTEXT_MAX_BYTES).to_string());
+    }
     Ok(json!({
-        "session": {
-            "type": session_type,
-            "model": "sd-fast",
-            "computer": {
-                "platform": "macos",
-                "reasoning_effort": "xhigh",
-                "command_extensions": ["confirm", "hangup"],
-                "timing": {"sleep_mode":"relative", "client_monotonic":true, "client_action_freshness":true},
-                "keyboard": {"keys": [], "symbolic_hotkeys": []},
-                "drawing": {"supported": []}, "previews": []
-            }
-        },
+        "session": session,
         "transport": transport
     }))
 }
@@ -1114,6 +1207,8 @@ async fn exchange_screen_offer(
         option_env!("KLAUS_CODEX_SCREEN_SESSION_TYPE").unwrap_or_default(),
         params.offer_sdp.as_deref().unwrap_or_default(),
         params.protocol.as_deref() == Some("screen-reserve"),
+        params.reasoning_effort.as_deref(),
+        params.instructions.as_deref(),
     )?;
     let response = http_client(source)
         .post("https://chatgpt.com/realtime/sd")
@@ -1136,6 +1231,11 @@ async fn exchange_screen_offer(
             response.status().as_u16()
         ));
     }
+    let cache_expires_at_ms = response
+        .headers()
+        .get("OpenAI-Cache-Expires-At")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_cache_expires_at_ms);
     let answer: Value = response
         .json()
         .await
@@ -1150,6 +1250,7 @@ async fn exchange_screen_offer(
         transcript_source: "peer".into(),
         answer_sdp: Some(sdp.into()),
         call_id: params.request_id.clone(),
+        cache_expires_at_ms,
     })
 }
 
@@ -3333,19 +3434,93 @@ mod wire_contract_tests {
     #[test]
     fn screen_offer_requires_media_and_negotiated_control() {
         let offer = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
-        assert!(screen_offer("", offer, true).is_err());
-        assert!(screen_offer("test", "v=0\r\nm=audio 9", false).is_err());
-        let reserved = screen_offer("test", offer, true).unwrap();
+        assert!(screen_offer("", offer, true, None, None).is_err());
+        assert!(screen_offer("test", "v=0\r\nm=audio 9", false, None, None).is_err());
+        let reserved = screen_offer("test", offer, true, None, None).unwrap();
         assert_eq!(reserved["transport"]["instant_connect"], true);
         let replacement = format!("{offer}a=mid:replacement\r\n");
-        let value = screen_offer("test", &replacement, false).unwrap();
+        let value = screen_offer("test", &replacement, false, None, None).unwrap();
         assert!(value["transport"].get("instant_connect").is_none());
         assert_eq!(value["transport"]["sdp"], replacement);
         assert_eq!(reserved["session"], value["session"]);
         assert_eq!(value["transport"]["dcid"], 0);
+        assert_eq!(value["session"]["frame_telemetry"], true);
         assert_eq!(value["session"]["model"], "sd-fast");
+        assert!(value["session"].get("context").is_none());
         assert_eq!(value["session"]["computer"]["reasoning_effort"], "xhigh");
+        assert_eq!(
+            value["session"]["computer"]["command_extensions"],
+            json!(["confirm", "hangup"])
+        );
+        assert_eq!(
+            value["session"]["computer"]["timing"],
+            json!({
+                "sleep_mode": "elapsed_credit",
+                "client_monotonic": true,
+                "client_action_freshness": true
+            })
+        );
+        assert_eq!(
+            value["session"]["computer"]["keyboard"]["keys"],
+            json!([
+                "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13",
+                "f14", "f15", "f16", "f17", "f18", "f19", "f20", "help"
+            ])
+        );
+        assert_eq!(
+            value["session"]["computer"]["keyboard"]["symbolic_hotkeys"],
+            json!(["space_left", "space_right"])
+        );
+        assert_eq!(
+            value["session"]["computer"]["drawing"]["supported"],
+            json!(["canvas", "canvas.list", "ink", "annotations.clear"])
+        );
+        assert_eq!(
+            value["session"]["computer"]["previews"],
+            json!(["label_text"])
+        );
+        assert_eq!(value["session"]["computer"]["inspect"], true);
         assert!(value["session"].get("input").is_none());
+        assert!(value["session"]["computer"].get("display").is_none());
+        assert!(value["session"]["computer"].get("pointer").is_none());
+        assert!(value["session"]["computer"].get("tools").is_none());
+
+        for tier in [
+            "none", "xlow", "low", "medium", "high", "xhigh", "2xhigh", "3xhigh", "max",
+        ] {
+            let custom = screen_offer("test", offer, false, Some(tier), None).unwrap();
+            assert_eq!(custom["session"]["computer"]["reasoning_effort"], tier);
+        }
+        assert!(screen_offer("test", offer, false, Some("invalid"), None).is_err());
+
+        let oversized_ctx = "中".repeat(12_000);
+        let with_ctx =
+            screen_offer("test", offer, false, Some("medium"), Some(&oversized_ctx)).unwrap();
+        let ctx_str = with_ctx["session"]["context"].as_str().unwrap();
+        assert!(ctx_str.len() <= 32_768);
+        assert!(ctx_str.len() >= 32_766);
+    }
+
+    #[test]
+    fn screen_cache_expiry_header_supports_iso8601_rfc2822_and_epoch() {
+        assert_eq!(
+            parse_cache_expires_at_ms("2027-01-01T02:00:00.250Z"),
+            Some(1_798_768_800_250)
+        );
+        assert_eq!(
+            parse_cache_expires_at_ms("Fri, 01 Jan 2027 02:00:00 GMT"),
+            Some(1_798_768_800_000)
+        );
+        assert_eq!(
+            parse_cache_expires_at_ms("1798768800.5"),
+            Some(1_798_768_800_500)
+        );
+        assert_eq!(
+            parse_cache_expires_at_ms("1798768800250"),
+            Some(1_798_768_800_250)
+        );
+        assert_eq!(parse_cache_expires_at_ms(""), None);
+        assert_eq!(parse_cache_expires_at_ms("not-a-timestamp"), None);
     }
 
     fn params() -> wire::RealtimeStartParams {
@@ -4311,6 +4486,7 @@ mod wire_contract_tests {
             transport: None,
             voice: None,
             instructions: None,
+            reasoning_effort: None,
             auth_mode: None,
             model_provider_id: None,
             protocol: None,
