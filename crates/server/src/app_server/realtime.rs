@@ -1061,7 +1061,7 @@ async fn wait_value<T: Clone>(
 }
 // The peer owns the media and data channel after this one-shot exchange.
 // Never include provider response bodies or SDP in diagnostics.
-fn screen_offer(session_type: &str, offer: &str) -> Result<Value, String> {
+fn screen_offer(session_type: &str, offer: &str, reserve: bool) -> Result<Value, String> {
     if session_type.is_empty() {
         return Err("Screen sessions are unavailable in this build".into());
     }
@@ -1071,6 +1071,12 @@ fn screen_offer(session_type: &str, offer: &str) -> Result<Value, String> {
         || !offer.lines().any(|line| line.starts_with("m=application "))
     {
         return Err("A screen video and data channel offer is required".into());
+    }
+    // Each replacement peer negotiates a new channel. User input belongs only
+    // on the established data channel and must never be replayed during setup.
+    let mut transport = json!({"type":"webrtc", "dcid":0, "sdp":offer});
+    if reserve {
+        transport["instant_connect"] = Value::Bool(true);
     }
     Ok(json!({
         "session": {
@@ -1085,7 +1091,7 @@ fn screen_offer(session_type: &str, offer: &str) -> Result<Value, String> {
                 "drawing": {"supported": []}, "previews": []
             }
         },
-        "transport": {"type":"webrtc", "dcid":0, "sdp":offer}
+        "transport": transport
     }))
 }
 
@@ -1104,13 +1110,11 @@ async fn exchange_screen_offer(
         .as_deref()
         .filter(|s| !s.is_empty())
         .ok_or("Sign in to the selected Codex subscription")?;
-    let mut body = screen_offer(
+    let body = screen_offer(
         option_env!("KLAUS_CODEX_SCREEN_SESSION_TYPE").unwrap_or_default(),
         params.offer_sdp.as_deref().unwrap_or_default(),
+        params.protocol.as_deref() == Some("screen-reserve"),
     )?;
-    if params.protocol.as_deref() == Some("screen-reserve") {
-        body["transport"]["instant_connect"] = Value::Bool(true);
-    }
     let response = http_client(source)
         .post("https://chatgpt.com/realtime/sd")
         .timeout(CONNECT_TIMEOUT)
@@ -3329,9 +3333,15 @@ mod wire_contract_tests {
     #[test]
     fn screen_offer_requires_media_and_negotiated_control() {
         let offer = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
-        assert!(screen_offer("", offer).is_err());
-        assert!(screen_offer("test", "v=0\r\nm=audio 9").is_err());
-        let value = screen_offer("test", offer).unwrap();
+        assert!(screen_offer("", offer, true).is_err());
+        assert!(screen_offer("test", "v=0\r\nm=audio 9", false).is_err());
+        let reserved = screen_offer("test", offer, true).unwrap();
+        assert_eq!(reserved["transport"]["instant_connect"], true);
+        let replacement = format!("{offer}a=mid:replacement\r\n");
+        let value = screen_offer("test", &replacement, false).unwrap();
+        assert!(value["transport"].get("instant_connect").is_none());
+        assert_eq!(value["transport"]["sdp"], replacement);
+        assert_eq!(reserved["session"], value["session"]);
         assert_eq!(value["transport"]["dcid"], 0);
         assert_eq!(value["session"]["model"], "sd-fast");
         assert_eq!(value["session"]["computer"]["reasoning_effort"], "xhigh");
