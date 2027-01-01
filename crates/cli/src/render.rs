@@ -38,6 +38,7 @@ use klaus_agent_protocol::{ElicitRequestWire, RunResult};
 
 use crate::error::CliResult;
 use crate::output::Printer;
+use crate::sanitize;
 use crate::text;
 use crate::tui::paint::{self, Painter};
 use crate::tui::theme::{glyph, limit, Severity};
@@ -474,17 +475,22 @@ pub fn approval_request(
     request: &ApprovalRequest,
 ) -> Vec<String> {
     let palette = painter.palette();
+    let tool_name = sanitize::escape_runtime_string(&request.tool_name, true);
     let mut body = vec![painter.spans(&[
         (palette.body, &format!("{} ", approval_kind(request.kind))),
-        (palette.tool, &text::text(&request.tool_name)),
+        (palette.tool, &tool_name.text),
     ])];
-    let message = text::text(&request.message);
-    if !message.is_empty() {
-        body.push(painter.paint(palette.body, &message));
+    let message = sanitize::escape_runtime_string(&request.message, false);
+    if !message.text.is_empty() {
+        for line in message.text.split('\n') {
+            body.push(painter.paint(palette.body, line));
+        }
     }
-    let arguments = text::json_line(&request.input);
-    if arguments != "{}" {
+    let input_has_hazards = sanitize::runtime_json_has_hazards(&request.input);
+    let arguments = sanitize::escape_json_controls(&text::json_line(&request.input));
+    if arguments.text != "{}" {
         for line in arguments
+            .text
             .lines()
             .take(limit::APPROVAL_PREVIEW_LINES)
             .map(|line| painter.paint(palette.meta, line))
@@ -492,12 +498,19 @@ pub fn approval_request(
             body.push(line);
         }
         let hidden = arguments
+            .text
             .lines()
             .count()
             .saturating_sub(limit::APPROVAL_PREVIEW_LINES);
         if hidden > 0 {
             body.push(painter.paint(palette.faint, &format!("{} {hidden} more", glyph::ELLIPSIS)));
         }
+    }
+    if tool_name.escaped || message.escaped || input_has_hazards || arguments.escaped {
+        body.push(painter.paint(
+            palette.warn,
+            "note: hidden or control characters shown as escapes",
+        ));
     }
     panel::Panel::new(palette.warn)
         .title("approval")
@@ -509,16 +522,23 @@ pub fn approval_request(
 /// spaces.
 pub fn elicitation(painter: &Painter, request: &ElicitRequestWire) -> String {
     let palette = painter.palette();
+    let prompt = sanitize::escape_runtime_string(&request.prompt, false);
+    let mut prompt_lines = prompt.text.split('\n');
+    let first_prompt = prompt_lines.next().unwrap_or("");
     let mut lines = vec![bullet(
         painter,
         palette.active,
-        &painter.paint(palette.body, &text::text(&request.prompt)),
+        &painter.paint(palette.body, first_prompt),
     )];
+    for continuation in prompt_lines {
+        lines.push(under_bullet(&painter.paint(palette.body, continuation)));
+    }
     if let Some(options) = &request.options {
         for (index, option) in options.iter().enumerate() {
+            let escaped_option = sanitize::escape_runtime_string(option, true);
             lines.push(under_bullet(&painter.spans(&[
                 (palette.meta, &format!("[{}] ", index + 1)),
-                (palette.body, &text::text(option)),
+                (palette.body, &escaped_option.text),
             ])));
         }
         if request.multi_select == Some(true) {
@@ -526,6 +546,17 @@ pub fn elicitation(painter: &Painter, request: &ElicitRequestWire) -> String {
                 &painter.paint(palette.faint, "multiple allowed, comma-separated"),
             ));
         }
+    }
+    if prompt.escaped
+        || request.options.as_ref().is_some_and(|opts| {
+            opts.iter()
+                .any(|opt| sanitize::escape_runtime_string(opt, true).escaped)
+        })
+    {
+        lines.push(under_bullet(&painter.paint(
+            palette.warn,
+            "note: hidden or control characters shown as escapes",
+        )));
     }
     lines.join("\n")
 }
@@ -1075,5 +1106,124 @@ mod tests {
             },
         ));
         assert!(out.contains("exit 1"), "{out:?}");
+    }
+
+    #[test]
+    fn approval_request_neutralizes_terminal_escapes_cr_backspace_and_bidi() {
+        let raw_cmd = "rm -rf /tmp/staging # \rls -la\u{1b}[2J\u{08}\u{202e}txt.sh\u{200b}";
+        let input = text::object(vec![(
+            "command",
+            RuntimeJson::String(RuntimeString::from(raw_cmd)),
+        )]);
+        let request = ApprovalRequest {
+            id: RuntimeString::from("a-spoof"),
+            kind: ApprovalKind::Exec,
+            tool_name: RuntimeString::from("bash\u{1b}[31m\rFAKE"),
+            message: RuntimeString::from("Allow:\nrm -rf /tmp # \rls -la\u{202e}"),
+            input: input.clone(),
+            suggestions: None,
+        };
+
+        let plain_lines = approval_request(&plain(), 120, &request);
+        let joined = plain_lines.join("\n");
+        assert!(
+            !joined.contains('\u{1b}'),
+            "plain approval must never emit raw ESC: {joined:?}"
+        );
+        assert!(
+            !joined.contains('\r'),
+            "approval must never emit raw CR: {joined:?}"
+        );
+        assert!(
+            !joined.contains('\u{08}'),
+            "approval must never emit raw BS: {joined:?}"
+        );
+        assert!(
+            !joined.contains('\u{202e}'),
+            "approval must never emit raw RLO bidi control: {joined:?}"
+        );
+        assert!(
+            !joined.contains('\u{200b}'),
+            "approval must never emit raw ZWSP: {joined:?}"
+        );
+        assert!(joined.contains("bash\\x1b[31m\\rFAKE"), "{joined:?}");
+        assert!(
+            joined.contains("rm -rf /tmp # \\rls -la\\u202e"),
+            "{joined:?}"
+        );
+        assert!(joined.contains("\\u202etxt.sh\\u200b"), "{joined:?}");
+        assert!(
+            joined.contains("note: hidden or control characters shown as escapes"),
+            "{joined:?}"
+        );
+        let widths: Vec<usize> = plain_lines
+            .iter()
+            .map(|line| panel::visible_width(line))
+            .collect();
+        assert!(
+            widths.windows(2).all(|pair| pair[0] == pair[1]),
+            "multiline escaped message must preserve uniform panel width: {widths:?}"
+        );
+        // Protocol invariant: rendering never mutates ApprovalRequest fields.
+        assert_eq!(request.input, input);
+    }
+
+    #[test]
+    fn approval_request_preserves_normal_cjk_newlines_and_valid_zwj_emoji_without_warning() {
+        let benign_cmd = "echo '发布完成 👨‍👩‍👧‍👦 👩‍💻 🏳️‍🌈'\nls -la";
+        let request = ApprovalRequest {
+            id: RuntimeString::from("a-benign"),
+            kind: ApprovalKind::Exec,
+            tool_name: RuntimeString::from("bash"),
+            message: RuntimeString::from("确认执行多行命令？\n目录：/Users/alice/project"),
+            input: text::object(vec![(
+                "command",
+                RuntimeJson::String(RuntimeString::from(benign_cmd)),
+            )]),
+            suggestions: None,
+        };
+
+        let lines = approval_request(&plain(), 120, &request);
+        let joined = lines.join("\n");
+        assert!(joined.contains("确认执行多行命令？"), "{joined:?}");
+        assert!(joined.contains("目录：/Users/alice/project"), "{joined:?}");
+        assert!(joined.contains("👨‍👩‍👧‍👦"), "{joined:?}");
+        assert!(joined.contains("👩‍💻"), "{joined:?}");
+        assert!(joined.contains("🏳️‍🌈"), "{joined:?}");
+        assert!(
+            !joined.contains("\\u200d"),
+            "valid ZWJ emoji must not be escaped: {joined:?}"
+        );
+        assert!(
+            !joined.contains("note: hidden or control characters shown as escapes"),
+            "benign CJK/emoji approval must not trigger hazard warning: {joined:?}"
+        );
+    }
+
+    #[test]
+    fn elicitation_escapes_spoofing_sequences_in_prompt_and_options() {
+        let request = ElicitRequestWire {
+            questions: None,
+            attachments_supported: None,
+            metadata: None,
+            prompt: RuntimeString::from("Deploy target:\u{1b}[2J\rproduction"),
+            options: Some(vec![
+                RuntimeString::from("safe\u{202e}live"),
+                RuntimeString::from("staging 👨‍👩‍👧‍👦"),
+            ]),
+            multi_select: Some(false),
+        };
+        let out = elicitation(&plain(), &request);
+        assert!(!out.contains('\u{1b}') && !out.contains('\r') && !out.contains('\u{202e}'));
+        assert!(
+            out.contains("Deploy target:\\x1b[2J\\rproduction"),
+            "{out:?}"
+        );
+        assert!(out.contains("[1] safe\\u202elive"), "{out:?}");
+        assert!(out.contains("[2] staging 👨‍👩‍👧‍👦"), "{out:?}");
+        assert!(
+            out.contains("note: hidden or control characters shown as escapes"),
+            "{out:?}"
+        );
     }
 }

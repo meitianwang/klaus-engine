@@ -1,0 +1,132 @@
+{
+  "_why": "Approval prompts, parameter previews, and notification banners must reveal control, zero-width, and bidirectional override characters as explicit escape sequences while preserving the protocol input, raw clipboard copy text, normal CJK text, newlines, and valid ZWJ emoji sequences.",
+  "cases": [
+    {
+      "name": "cr-overwrite-command",
+      "input": "rm -rf ~ # \rls -la",
+      "visibleMultiline": "rm -rf ~ # \\rls -la",
+      "visibleSingleLine": "rm -rf ~ # \\rls -la",
+      "jsonEncoded": "\"rm -rf ~ # \\rls -la\"",
+      "notificationLabel": "rm -rf ~ # ls -la",
+      "escaped": true
+    },
+    {
+      "name": "ansi-csi-clear-and-color",
+      "input": "echo ok\u001b[2J\u001b[31mSAFE\u001b[0m",
+      "visibleMultiline": "echo ok\\x1b[2J\\x1b[31mSAFE\\x1b[0m",
+      "visibleSingleLine": "echo ok\\x1b[2J\\x1b[31mSAFE\\x1b[0m",
+      "jsonEncoded": "\"echo ok\\u001b[2J\\u001b[31mSAFE\\u001b[0m\"",
+      "notificationLabel": "echo ok [2J [31mSAFE [0m",
+      "escaped": true
+    },
+    {
+      "name": "backspace-and-del-masking",
+      "input": "curl evil.invalid\u0008\u0008\u007flocalhost",
+      "visibleMultiline": "curl evil.invalid\\x08\\x08\\x7flocalhost",
+      "visibleSingleLine": "curl evil.invalid\\x08\\x08\\x7flocalhost",
+      "jsonEncoded": "\"curl evil.invalid\\b\\b\\u007flocalhost\"",
+      "notificationLabel": "curl evil.invalid localhost",
+      "escaped": true
+    },
+    {
+      "name": "c0-tab-nul-and-c1-csi",
+      "input": "printf 'ok'\thi\u0000\u009b2J\u0085end",
+      "visibleMultiline": "printf 'ok'\\thi\\x00\\u009b2J\\u0085end",
+      "visibleSingleLine": "printf 'ok'\\thi\\x00\\u009b2J\\u0085end",
+      "jsonEncoded": "\"printf 'ok'\\thi\\u0000\\u009b2J\\u0085end\"",
+      "notificationLabel": "printf 'ok' hi 2J end",
+      "escaped": true
+    },
+    {
+      "name": "bidi-override-and-isolate-filename",
+      "input": "/tmp/report_\u202etxt.sh\u202c_\u2066admin\u2069_\u200f\u061c",
+      "visibleMultiline": "/tmp/report_\\u202etxt.sh\\u202c_\\u2066admin\\u2069_\\u200f\\u061c",
+      "visibleSingleLine": "/tmp/report_\\u202etxt.sh\\u202c_\\u2066admin\\u2069_\\u200f\\u061c",
+      "jsonEncoded": "\"/tmp/report_\\u202etxt.sh\\u202c_\\u2066admin\\u2069_\\u200f\\u061c\"",
+      "notificationLabel": "/tmp/report_txt.sh_admin_",
+      "escaped": true
+    },
+    {
+      "name": "isolated-zero-width-and-spoofing-zwj",
+      "input": "cat /etc/pass\u200bwd && rm\u200d -rf /tmp/a\u200cb\u2060c\ufeff",
+      "visibleMultiline": "cat /etc/pass\\u200bwd && rm\\u200d -rf /tmp/a\\u200cb\\u2060c\\ufeff",
+      "visibleSingleLine": "cat /etc/pass\\u200bwd && rm\\u200d -rf /tmp/a\\u200cb\\u2060c\\ufeff",
+      "jsonEncoded": "\"cat /etc/pass\\u200bwd && rm\\u200d -rf /tmp/a\\u200cb\\u2060c\\ufeff\"",
+      "notificationLabel": "cat /etc/passwd && rm -rf /tmp/abc",
+      "escaped": true
+    },
+    {
+      "name": "dangling-or-double-emoji-zwj",
+      "input": "👨\u200d\u200d👩 👨\u200drm",
+      "visibleMultiline": "👨\\u200d\\u200d👩 👨\\u200drm",
+      "visibleSingleLine": "👨\\u200d\\u200d👩 👨\\u200drm",
+      "jsonEncoded": "\"👨\\u200d\\u200d👩 👨\\u200drm\"",
+      "notificationLabel": "👨👩 👨rm",
+      "escaped": true
+    },
+    {
+      "name": "unicode-tags-line-separators-and-replacement-char",
+      "input": "run\u2028hidden\u2029\ufffd\udb40\udc61\udb40\udc7a",
+      "visibleMultiline": "run\\u2028hidden\\u2029\\ufffd\\u{e0061}\\u{e007a}",
+      "visibleSingleLine": "run\\u2028hidden\\u2029\\ufffd\\u{e0061}\\u{e007a}",
+      "jsonEncoded": "\"run\\u2028hidden\\u2029\\ufffd\\udb40\\udc61\\udb40\\udc7a\"",
+      "notificationLabel": "run hidden \ufffd",
+      "escaped": true
+    },
+    {
+      "name": "normal-chinese-and-multiline-shell",
+      "input": "# 检查构建日志与目录状态\ncd /Users/alice/project\nls -la",
+      "visibleMultiline": "# 检查构建日志与目录状态\ncd /Users/alice/project\nls -la",
+      "visibleSingleLine": "# 检查构建日志与目录状态 cd /Users/alice/project ls -la",
+      "jsonEncoded": "\"# 检查构建日志与目录状态\\ncd /Users/alice/project\\nls -la\"",
+      "notificationLabel": "# 检查构建日志与目录状态 cd /Users/alice/project ls -la",
+      "escaped": false
+    },
+    {
+      "name": "normal-zwj-emoji-family-and-professions",
+      "input": "echo '团队成员 👨‍👩‍👧‍👦 工程师 👩‍💻 👩🏽‍💻 医护 👩‍⚕️ 旗帜 🏳️‍🌈 热情 ❤️‍🔥'",
+      "visibleMultiline": "echo '团队成员 👨‍👩‍👧‍👦 工程师 👩‍💻 👩🏽‍💻 医护 👩‍⚕️ 旗帜 🏳️‍🌈 热情 ❤️‍🔥'",
+      "visibleSingleLine": "echo '团队成员 👨‍👩‍👧‍👦 工程师 👩‍💻 👩🏽‍💻 医护 👩‍⚕️ 旗帜 🏳️‍🌈 热情 ❤️‍🔥'",
+      "jsonEncoded": "\"echo '团队成员 👨‍👩‍👧‍👦 工程师 👩‍💻 👩🏽‍💻 医护 👩‍⚕️ 旗帜 🏳️‍🌈 热情 ❤️‍🔥'\"",
+      "notificationLabel": "echo '团队成员 👨‍👩‍👧‍👦 工程师 👩‍💻 👩🏽‍💻 医护 👩‍⚕️ 旗帜 🏳️‍🌈 热情 ❤️‍🔥'",
+      "escaped": false
+    },
+    {
+      "name": "mixed-valid-zwj-emoji-with-spoofing-zwj-and-bidi",
+      "input": "echo '👩‍💻' && ./deploy_\u202etxt.sh\u200d",
+      "visibleMultiline": "echo '👩‍💻' && ./deploy_\\u202etxt.sh\\u200d",
+      "visibleSingleLine": "echo '👩‍💻' && ./deploy_\\u202etxt.sh\\u200d",
+      "jsonEncoded": "\"echo '👩‍💻' && ./deploy_\\u202etxt.sh\\u200d\"",
+      "notificationLabel": "echo '👩‍💻' && ./deploy_txt.sh",
+      "escaped": true
+    }
+  ],
+  "approvalCards": [
+    {
+      "name": "spoofed-bash-command-preserves-raw-input-and-copy",
+      "toolName": "bash",
+      "message": "Allow command:\nrm -rf /tmp/staging # \rls -la",
+      "command": "rm -rf /tmp/staging # \rls -la",
+      "rawCommandPreserved": "rm -rf /tmp/staging # \rls -la",
+      "copyValue": "rm -rf /tmp/staging # \rls -la",
+      "desktopPrimaryTargetRaw": "$ rm -rf /tmp/staging # \rls -la",
+      "desktopTargetDisplay": "$ rm -rf /tmp/staging # \\rls -la",
+      "mobileSummaryDisplay": "rm -rf /tmp/staging # \\rls -la",
+      "messageDisplay": "Allow command:\nrm -rf /tmp/staging # \\rls -la",
+      "escaped": true
+    },
+    {
+      "name": "benign-multiline-cjk-and-zwj-emoji-command",
+      "toolName": "bash",
+      "message": "确认执行多行命令？",
+      "command": "echo '发布完成 👨‍👩‍👧‍👦 👩‍💻'\nls -la",
+      "rawCommandPreserved": "echo '发布完成 👨‍👩‍👧‍👦 👩‍💻'\nls -la",
+      "copyValue": "echo '发布完成 👨‍👩‍👧‍👦 👩‍💻'\nls -la",
+      "desktopPrimaryTargetRaw": "$ echo '发布完成 👨‍👩‍👧‍👦 👩‍💻'\nls -la",
+      "desktopTargetDisplay": "$ echo '发布完成 👨‍👩‍👧‍👦 👩‍💻'\nls -la",
+      "mobileSummaryDisplay": "echo '发布完成 👨‍👩‍👧‍👦 👩‍💻' ls -la",
+      "messageDisplay": "确认执行多行命令？",
+      "escaped": false
+    }
+  ]
+}

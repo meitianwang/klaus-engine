@@ -28,6 +28,7 @@ pub mod error;
 pub mod model;
 pub mod output;
 pub mod render;
+pub mod sanitize;
 pub mod session;
 pub mod text;
 pub mod tui;
