@@ -1069,10 +1069,89 @@ const SCREEN_KEYBOARD_KEYS: &[&str] = &[
     "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13", "f14", "f15",
     "f16", "f17", "f18", "f19", "f20", "help",
 ];
-const SCREEN_SYMBOLIC_HOTKEYS: &[&str] = &["space_left", "space_right"];
+const SCREEN_BASE_SYMBOLIC_HOTKEYS: &[&str] = &["space_left", "space_right"];
+#[cfg(target_os = "macos")]
+const MACOS_SYMBOLIC_HOTKEY_TABLE: &[(&str, i32)] = &[
+    ("focus_menu_bar", 7),
+    ("focus_dock", 8),
+    ("focus_floating_window", 9),
+    ("focus_toolbar", 10),
+    ("toggle_full_keyboard_access", 12),
+    ("focus_next_control", 13),
+    ("toggle_zoom", 15),
+    ("zoom_in", 17),
+    ("zoom_out", 19),
+    ("invert_screen", 21),
+    ("toggle_zoom_smoothing", 23),
+    ("increase_contrast", 25),
+    ("decrease_contrast", 26),
+    ("focus_next_window", 27),
+    ("screenshot", 28),
+    ("screenshot_to_clipboard", 29),
+    ("screenshot_region", 30),
+    ("screenshot_region_to_clipboard", 31),
+    ("mission_control", 32),
+    ("application_windows", 33),
+    ("show_desktop", 36),
+    ("focus_application_window", 51),
+    ("toggle_dock_autohide", 52),
+    ("focus_status_items", 57),
+    ("toggle_voice_over", 59),
+    ("previous_input_source", 60),
+    ("next_input_source", 61),
+    ("spotlight", 64),
+    ("spotlight_window", 65),
+    ("look_up_word", 70),
+    ("space_left", 79),
+    ("space_right", 81),
+    ("help", 98),
+    ("character_viewer", 186),
+];
 const SCREEN_DRAWING_SUPPORTED: &[&str] = &["canvas", "canvas.list", "ink", "annotations.clear"];
 const SCREEN_PREVIEWS: &[&str] = &["label_text"];
 const SCREEN_CONTEXT_MAX_BYTES: usize = 32_768;
+
+fn screen_symbolic_hotkeys() -> Vec<&'static str> {
+    #[cfg(target_os = "macos")]
+    {
+        type CgsIsSymbolicHotKeyEnabledFn = unsafe extern "C" fn(i32) -> bool;
+        let query_fn: Option<CgsIsSymbolicHotKeyEnabledFn> = unsafe {
+            let mut sym = libc::dlsym(libc::RTLD_DEFAULT, c"CGSIsSymbolicHotKeyEnabled".as_ptr());
+            if sym.is_null() {
+                let handle = libc::dlopen(
+                    c"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics".as_ptr(),
+                    libc::RTLD_LAZY | libc::RTLD_LOCAL,
+                );
+                if !handle.is_null() {
+                    sym = libc::dlsym(handle, c"CGSIsSymbolicHotKeyEnabled".as_ptr());
+                }
+            }
+            if sym.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<
+                    *mut libc::c_void,
+                    CgsIsSymbolicHotKeyEnabledFn,
+                >(sym))
+            }
+        };
+        if let Some(is_enabled) = query_fn {
+            let mut out = Vec::with_capacity(MACOS_SYMBOLIC_HOTKEY_TABLE.len());
+            for &(name, hotkey_id) in MACOS_SYMBOLIC_HOTKEY_TABLE {
+                if unsafe { is_enabled(hotkey_id) } {
+                    out.push(name);
+                }
+            }
+            for &base in SCREEN_BASE_SYMBOLIC_HOTKEYS {
+                if !out.contains(&base) {
+                    out.push(base);
+                }
+            }
+            return out;
+        }
+    }
+    SCREEN_BASE_SYMBOLIC_HOTKEYS.to_vec()
+}
 
 fn screen_platform() -> &'static str {
     if cfg!(target_os = "macos") {
@@ -1169,7 +1248,7 @@ fn screen_offer(
             },
             "keyboard": {
                 "keys": SCREEN_KEYBOARD_KEYS,
-                "symbolic_hotkeys": SCREEN_SYMBOLIC_HOTKEYS
+                "symbolic_hotkeys": screen_symbolic_hotkeys()
             },
             "drawing": {
                 "supported": SCREEN_DRAWING_SUPPORTED
@@ -3467,10 +3546,23 @@ mod wire_contract_tests {
                 "f14", "f15", "f16", "f17", "f18", "f19", "f20", "help"
             ])
         );
-        assert_eq!(
-            value["session"]["computer"]["keyboard"]["symbolic_hotkeys"],
-            json!(["space_left", "space_right"])
-        );
+        let symbolic = value["session"]["computer"]["keyboard"]["symbolic_hotkeys"]
+            .as_array()
+            .expect("symbolic_hotkeys array");
+        let symbolic_names: Vec<&str> = symbolic
+            .iter()
+            .map(|entry| entry.as_str().expect("symbolic hotkey string"))
+            .collect();
+        assert!(symbolic_names.contains(&"space_left"));
+        assert!(symbolic_names.contains(&"space_right"));
+        #[cfg(target_os = "macos")]
+        {
+            let allowed: Vec<&str> = MACOS_SYMBOLIC_HOTKEY_TABLE
+                .iter()
+                .map(|(name, _)| *name)
+                .collect();
+            assert!(symbolic_names.iter().all(|name| allowed.contains(name)));
+        }
         assert_eq!(
             value["session"]["computer"]["drawing"]["supported"],
             json!(["canvas", "canvas.list", "ink", "annotations.clear"])
