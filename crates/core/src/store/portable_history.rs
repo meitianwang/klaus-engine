@@ -19,7 +19,7 @@ const MAX_NATIVE_DEPTH: usize = 128;
 /// A native display summary is not its source. Missing or cyclic source evidence
 /// fails explicitly instead of silently passing an incomplete transcript onward.
 /// Tool pairing is deliberately left to the ordinary request normalization path.
-pub(crate) fn recover_portable_history(
+pub fn recover_portable_history(
     messages: &[Message],
     snapshots: &[Vec<RolloutItem>],
 ) -> Result<Vec<Message>, RuntimeString> {
@@ -31,6 +31,8 @@ pub(crate) fn recover_portable_history(
     let expanded = recovery.expand(messages)?;
     let mut portable = Vec::with_capacity(expanded.len());
     for mut message in expanded {
+        crate::store::media_pool::hydrate_message_media(&mut message);
+        verify_no_broken_media_refs(&message)?;
         if sanitize_message(&mut message) {
             portable.push(message);
         }
@@ -39,6 +41,69 @@ pub(crate) fn recover_portable_history(
         return Err("The stored context contains only opaque provider state; portable source messages are unavailable.".into());
     }
     Ok(portable)
+}
+
+fn verify_no_broken_media_refs(message: &Message) -> Result<(), RuntimeString> {
+    let check_blocks = |blocks: &[ContentBlock]| -> Result<(), RuntimeString> {
+        for block in blocks {
+            match block {
+                ContentBlock::Image(img) if img.base64.is_empty() && img.source_path.is_some() => {
+                    return Err(
+                        "Portable history references a missing externalized image asset.".into(),
+                    );
+                }
+                ContentBlock::Document(doc)
+                    if doc.base64.is_empty() && doc.source_path.is_some() =>
+                {
+                    return Err(
+                        "Portable history references a missing externalized document asset.".into(),
+                    );
+                }
+                ContentBlock::Media(media)
+                    if media.base64.is_empty() && media.source_path.is_some() =>
+                {
+                    return Err(
+                        "Portable history references a missing externalized media asset.".into(),
+                    );
+                }
+                ContentBlock::ToolResult(tr) => {
+                    for out in &tr.content {
+                        if let OutputBlock::Image(img) = out {
+                            if img.base64.is_empty() && img.source_path.is_some() {
+                                return Err(
+                                    "Portable history references a missing externalized tool image asset."
+                                        .into(),
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+    match message {
+        Message::User(u) => check_blocks(&u.content),
+        Message::Assistant(a) => check_blocks(&a.content),
+        Message::ToolResult(tr) => {
+            for out in &tr.content {
+                if let OutputBlock::Image(img) = out {
+                    if img.base64.is_empty() && img.source_path.is_some() {
+                        return Err(
+                            "Portable history references a missing externalized tool result image."
+                                .into(),
+                        );
+                    }
+                }
+            }
+            if let Some(extra) = &tr.extra_user_blocks {
+                check_blocks(extra)?;
+            }
+            Ok(())
+        }
+        Message::System(_) | Message::CompactBoundary(_) => Ok(()),
+    }
 }
 
 struct Recovery<'a> {
@@ -401,6 +466,738 @@ fn sanitize_output(blocks: &mut [OutputBlock]) {
             sanitize_text(text);
         }
     }
+}
+
+/// Current self-contained portable session bundle format version.
+pub const PORTABLE_BUNDLE_VERSION: u32 = 1;
+
+/// Bundle manifest file written at `<bundle_dir>/bundle-manifest.json`.
+pub const PORTABLE_BUNDLE_MANIFEST_FILE: &str = "bundle-manifest.json";
+
+/// One externalized media or CAS file packaged under `<bundle_dir>/assets/`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortableBundleAssetEntry {
+    pub relative_path: String,
+    pub byte_len: u64,
+    pub sha256: String,
+}
+
+/// Authoritative manifest for a self-contained portable session bundle
+/// encompassing the hot rollout, archived `.segments/<threadId>/` files, and
+/// every referenced media pool / CAS object.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PortableBundleManifest {
+    pub version: u32,
+    pub thread_id: String,
+    pub rollout_file_name: String,
+    pub rollout_byte_len: u64,
+    pub rollout_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments_manifest_sha256: Option<String>,
+    pub segment_count: u32,
+    pub assets: Vec<PortableBundleAssetEntry>,
+}
+
+fn validate_bundle_asset_rel_path(rel: &str) -> std::io::Result<()> {
+    let valid_prefix = rel.starts_with("media/") && !rel.contains("..") && !rel.contains('\\');
+    if !valid_prefix {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unsafe portable bundle asset path: {rel}"),
+        ));
+    }
+    let components: Vec<_> = std::path::Path::new(rel).components().collect();
+    if components.len() != 2 && components.len() != 3 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unexpected portable bundle asset depth: {rel}"),
+        ));
+    }
+    if components.len() == 3 && !rel.starts_with("media/cas/") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unexpected nested asset directory in bundle: {rel}"),
+        ));
+    }
+    Ok(())
+}
+
+fn rewrite_cold_anchor_manifest_sha(
+    hot_bytes: &[u8],
+    new_manifest_sha: &str,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::BufRead;
+    let mut reader = std::io::Cursor::new(hot_bytes);
+    let mut out = Vec::with_capacity(hot_bytes.len() + 64);
+    let mut line = Vec::new();
+    let mut line_idx = 0usize;
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        if line_idx == 1 {
+            let trimmed = line.trim_ascii_end();
+            if let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(trimmed) {
+                if val.get("kind").and_then(serde_json::Value::as_str) == Some("event")
+                    && val.get("event").and_then(serde_json::Value::as_str)
+                        == Some(crate::store::rollout_segments::COLD_ANCHOR_EVENT)
+                {
+                    if let Some(payload) = val
+                        .get_mut("payload")
+                        .and_then(serde_json::Value::as_object_mut)
+                    {
+                        payload.insert(
+                            "manifestSha256".to_string(),
+                            serde_json::Value::String(new_manifest_sha.to_string()),
+                        );
+                        let encoded = serde_json::to_vec(&val).map_err(|err| {
+                            std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string())
+                        })?;
+                        out.extend_from_slice(&encoded);
+                        out.push(b'\n');
+                        line_idx += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.extend_from_slice(&line);
+        line_idx += 1;
+    }
+    Ok(out)
+}
+
+fn rewrite_and_repack_segments(
+    source_segments_dir: &std::path::Path,
+    source_manifest: &crate::store::rollout_segments::ColdSegmentsManifest,
+    source_config_root: &std::path::Path,
+    target_config_root: &std::path::Path,
+    dest_segments_dir: &std::path::Path,
+    collected_refs: &mut std::collections::BTreeSet<String>,
+) -> std::io::Result<(crate::store::rollout_segments::ColdSegmentsManifest, String)> {
+    use crate::store::cas_pool::{
+        collect_line_asset_refs, rewrite_line_asset_paths_to_root, sha256_hex,
+    };
+    use crate::store::rollout_segments::{
+        stream_verified_segment, verify_manifest_segments, ColdSegmentEntry, ColdSegmentsManifest,
+        COLD_MANIFEST_FILE, COLD_MANIFEST_VERSION,
+    };
+    use sha2::{Digest, Sha256};
+    use std::io::{BufRead, Write};
+    use std::sync::atomic::AtomicBool;
+
+    let never_cancel = AtomicBool::new(false);
+    verify_manifest_segments(source_segments_dir, source_manifest, &never_cancel)?;
+    crate::fs::private_permissions::create_private_dir_all(dest_segments_dir)?;
+
+    let mut read_prefix_hasher = Sha256::new();
+    let mut write_prefix_hasher = Sha256::new();
+    let mut new_entries = Vec::with_capacity(source_manifest.segments.len());
+    let mut logical_offset = 0_u64;
+    let mut total_lines = 0_u64;
+    let mut total_stored_bytes = 0_u64;
+
+    for entry in &source_manifest.segments {
+        let mut raw_decompressed = Vec::with_capacity(entry.logical_byte_len as usize);
+        stream_verified_segment(
+            source_segments_dir,
+            entry,
+            &mut read_prefix_hasher,
+            &mut raw_decompressed,
+            &never_cancel,
+        )?;
+
+        let mut rewritten_plain = Vec::with_capacity(raw_decompressed.len());
+        let mut seg_refs = std::collections::BTreeSet::new();
+        let mut line_count = 0_u64;
+        let mut cursor = std::io::Cursor::new(&raw_decompressed);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let n = cursor.read_until(b'\n', &mut line)?;
+            if n == 0 {
+                break;
+            }
+            if line.trim_ascii().is_empty() {
+                continue;
+            }
+            for r in collect_line_asset_refs(&line, source_config_root)? {
+                seg_refs.insert(r.clone());
+                collected_refs.insert(r);
+            }
+            let rewritten_line = rewrite_line_asset_paths_to_root(&line, target_config_root)?;
+            rewritten_plain.extend_from_slice(&rewritten_line);
+            line_count += 1;
+        }
+
+        let content_sha256 = sha256_hex(&rewritten_plain);
+        write_prefix_hasher.update(&rewritten_plain);
+        let prefix_sha256: String = write_prefix_hasher
+            .clone()
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let file_name = format!("seg-{:06}-{}.jsonl.zst", entry.seq, &content_sha256[..16]);
+        let seg_dest = dest_segments_dir.join(&file_name);
+        {
+            let file = crate::fs::private_permissions::private_std_open_options()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&seg_dest)?;
+            let mut encoder = zstd::stream::write::Encoder::new(file, 3)?;
+            encoder.write_all(&rewritten_plain)?;
+            let finished = encoder.finish()?;
+            finished.sync_all()?;
+        }
+        let stored_bytes = std::fs::metadata(&seg_dest)?.len();
+        let logical_byte_len = rewritten_plain.len() as u64;
+
+        new_entries.push(ColdSegmentEntry {
+            seq: entry.seq,
+            file_name,
+            codec: "zstd".to_string(),
+            first_ordinal: entry.first_ordinal,
+            line_count,
+            logical_byte_offset: logical_offset,
+            logical_byte_len,
+            prefix_sha256,
+            content_sha256,
+            stored_bytes,
+            cas_refs: seg_refs.into_iter().collect(),
+        });
+        logical_offset += logical_byte_len;
+        total_lines += line_count;
+        total_stored_bytes += stored_bytes;
+    }
+
+    let cumulative_sha256: String = write_prefix_hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let new_manifest = ColdSegmentsManifest {
+        version: COLD_MANIFEST_VERSION,
+        thread_id: source_manifest.thread_id.clone(),
+        cursor_epoch: cumulative_sha256[..16].to_string(),
+        total_lines,
+        total_logical_bytes: logical_offset,
+        total_stored_bytes,
+        cumulative_sha256,
+        segments: new_entries,
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&new_manifest)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))?;
+    let manifest_sha = sha256_hex(&manifest_bytes);
+    let manifest_dest = dest_segments_dir.join(COLD_MANIFEST_FILE);
+    {
+        let mut f = crate::fs::private_permissions::private_std_open_options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&manifest_dest)?;
+        f.write_all(&manifest_bytes)?;
+        f.sync_all()?;
+    }
+    verify_manifest_segments(dest_segments_dir, &new_manifest, &never_cancel)?;
+    Ok((new_manifest, manifest_sha))
+}
+
+/// Export a rollout (including any `sessions/.segments/<threadId>/` cold segments
+/// and all referenced `<config_root>/media/` and `<config_root>/media/cas/`
+/// assets) into a self-contained, SHA-256-verified directory bundle.
+///
+/// Fails with `NotFound` or `InvalidData` if any referenced cold segment, pooled
+/// media file, or CAS object (including transitive `.blob.zst` blobs) is missing
+/// or corrupted so broken links can never be exported silently.
+pub fn export_portable_session_bundle(
+    rollout_path: &std::path::Path,
+    bundle_dir: &std::path::Path,
+) -> std::io::Result<PortableBundleManifest> {
+    use crate::store::cas_pool::{
+        collect_line_asset_refs, config_root_for_rollout, rewrite_line_asset_paths_to_root,
+        sha256_hex,
+    };
+    use crate::store::compression;
+    use crate::store::rollout_segments::{read_manifest_for_rollout, thread_id_from_rollout_path};
+    use std::io::{BufRead, Write};
+
+    let resolved = compression::resolve(rollout_path)?;
+    let plain_path = compression::plain_path(&resolved);
+    let rollout_file_name = plain_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid rollout filename")
+        })?
+        .to_string();
+    let thread_id = thread_id_from_rollout_path(&plain_path).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("cannot resolve thread id for {}", plain_path.display()),
+        )
+    })?;
+    let source_config_root = config_root_for_rollout(&plain_path);
+
+    if bundle_dir.exists() {
+        std::fs::remove_dir_all(bundle_dir)?;
+    }
+    let assets_root = bundle_dir.join("assets");
+    crate::fs::private_permissions::create_private_dir_all(&assets_root)?;
+
+    let mut asset_refs = std::collections::BTreeSet::new();
+    let hot_raw = {
+        let never_cancel = std::sync::atomic::AtomicBool::new(false);
+        let mut f = compression::open_seekable_cancelled(&resolved, &never_cancel)?;
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut f, &mut buf)?;
+        buf
+    };
+    let mut rewritten_hot = Vec::with_capacity(hot_raw.len());
+    {
+        let mut cursor = std::io::Cursor::new(&hot_raw);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let n = cursor.read_until(b'\n', &mut line)?;
+            if n == 0 {
+                break;
+            }
+            if line.trim_ascii().is_empty() {
+                continue;
+            }
+            for r in collect_line_asset_refs(&line, &source_config_root)? {
+                asset_refs.insert(r);
+            }
+            let rewritten = rewrite_line_asset_paths_to_root(&line, &assets_root)?;
+            rewritten_hot.extend_from_slice(&rewritten);
+        }
+    }
+
+    let (segments_manifest_sha256, segment_count) =
+        if let Some((src_seg_dir, src_manifest, _)) = read_manifest_for_rollout(&plain_path)? {
+            let bundle_seg_dir = bundle_dir.join("segments");
+            let (new_manifest, manifest_sha) = rewrite_and_repack_segments(
+                &src_seg_dir,
+                &src_manifest,
+                &source_config_root,
+                &assets_root,
+                &bundle_seg_dir,
+                &mut asset_refs,
+            )?;
+            rewritten_hot = rewrite_cold_anchor_manifest_sha(&rewritten_hot, &manifest_sha)?;
+            (Some(manifest_sha), new_manifest.segments.len() as u32)
+        } else {
+            (None, 0)
+        };
+
+    let mut packaged_assets = Vec::with_capacity(asset_refs.len());
+    for rel in &asset_refs {
+        validate_bundle_asset_rel_path(rel)?;
+        let src_asset = source_config_root.join(rel);
+        let bytes = std::fs::read(&src_asset).map_err(|err| {
+            std::io::Error::new(
+                err.kind(),
+                format!(
+                    "missing externalized asset {} required by portable bundle: {err}",
+                    src_asset.display()
+                ),
+            )
+        })?;
+        let sha256 = sha256_hex(&bytes);
+        let dst_asset = assets_root.join(rel);
+        if let Some(parent) = dst_asset.parent() {
+            crate::fs::private_permissions::create_private_dir_all(parent)?;
+        }
+        let mut f = crate::fs::private_permissions::private_std_open_options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&dst_asset)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        packaged_assets.push(PortableBundleAssetEntry {
+            relative_path: rel.clone(),
+            byte_len: bytes.len() as u64,
+            sha256,
+        });
+    }
+
+    let rollout_dest = bundle_dir.join("rollout.jsonl");
+    {
+        let mut f = crate::fs::private_permissions::private_std_open_options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&rollout_dest)?;
+        f.write_all(&rewritten_hot)?;
+        f.sync_all()?;
+    }
+    let rollout_sha256 = sha256_hex(&rewritten_hot);
+    let bundle_manifest = PortableBundleManifest {
+        version: PORTABLE_BUNDLE_VERSION,
+        thread_id,
+        rollout_file_name,
+        rollout_byte_len: rewritten_hot.len() as u64,
+        rollout_sha256,
+        segments_manifest_sha256,
+        segment_count,
+        assets: packaged_assets,
+    };
+    let manifest_json = serde_json::to_vec_pretty(&bundle_manifest)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err.to_string()))?;
+    {
+        let mut f = crate::fs::private_permissions::private_std_open_options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(bundle_dir.join(PORTABLE_BUNDLE_MANIFEST_FILE))?;
+        f.write_all(&manifest_json)?;
+        f.sync_all()?;
+    }
+
+    verify_portable_session_bundle(bundle_dir)
+}
+
+/// Verify that a portable session bundle has intact SHA-256 checksums across
+/// `rollout.jsonl`, `segments/`, and `assets/`, and zero broken externalized
+/// media or CAS links.
+pub fn verify_portable_session_bundle(
+    bundle_dir: &std::path::Path,
+) -> std::io::Result<PortableBundleManifest> {
+    use crate::store::cas_pool::{collect_line_asset_refs, sha256_hex};
+    use crate::store::rollout_segments::{
+        is_safe_segment_thread_id, read_manifest, stream_verified_segment,
+        verify_manifest_segments, COLD_MANIFEST_FILE,
+    };
+    use sha2::{Digest, Sha256};
+    use std::io::BufRead;
+    use std::sync::atomic::AtomicBool;
+
+    let raw_manifest = std::fs::read(bundle_dir.join(PORTABLE_BUNDLE_MANIFEST_FILE))?;
+    let manifest: PortableBundleManifest =
+        serde_json::from_slice(&raw_manifest).map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid portable bundle manifest: {err}"),
+            )
+        })?;
+    if manifest.version != PORTABLE_BUNDLE_VERSION {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            format!("unsupported portable bundle version {}", manifest.version),
+        ));
+    }
+    if !is_safe_segment_thread_id(&manifest.thread_id) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unsafe threadId in portable bundle: {}", manifest.thread_id),
+        ));
+    }
+    if std::path::Path::new(&manifest.rollout_file_name)
+        .components()
+        .count()
+        != 1
+        || !manifest.rollout_file_name.ends_with(".jsonl")
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "unsafe rolloutFileName in portable bundle: {}",
+                manifest.rollout_file_name
+            ),
+        ));
+    }
+
+    let hot_bytes = std::fs::read(bundle_dir.join("rollout.jsonl"))?;
+    if hot_bytes.len() as u64 != manifest.rollout_byte_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "portable bundle rollout.jsonl byte length mismatch",
+        ));
+    }
+    if sha256_hex(&hot_bytes) != manifest.rollout_sha256 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "portable bundle rollout.jsonl sha256 mismatch",
+        ));
+    }
+
+    let assets_root = bundle_dir.join("assets");
+    let mut verified_asset_set = std::collections::BTreeSet::new();
+    for entry in &manifest.assets {
+        validate_bundle_asset_rel_path(&entry.relative_path)?;
+        let bytes = std::fs::read(assets_root.join(&entry.relative_path)).map_err(|err| {
+            std::io::Error::new(
+                err.kind(),
+                format!("missing bundled asset {}: {err}", entry.relative_path),
+            )
+        })?;
+        if bytes.len() as u64 != entry.byte_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("bundled asset {} byte length mismatch", entry.relative_path),
+            ));
+        }
+        if sha256_hex(&bytes) != entry.sha256 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("bundled asset {} sha256 mismatch", entry.relative_path),
+            ));
+        }
+        verified_asset_set.insert(entry.relative_path.clone());
+    }
+
+    let mut referenced_assets = std::collections::BTreeSet::new();
+    {
+        let mut cursor = std::io::Cursor::new(&hot_bytes);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let n = cursor.read_until(b'\n', &mut line)?;
+            if n == 0 {
+                break;
+            }
+            if line.trim_ascii().is_empty() {
+                continue;
+            }
+            for r in collect_line_asset_refs(&line, &assets_root)? {
+                referenced_assets.insert(r);
+            }
+        }
+    }
+
+    if let Some(expected_seg_sha) = &manifest.segments_manifest_sha256 {
+        let seg_dir = bundle_dir.join("segments");
+        let seg_manifest_bytes = std::fs::read(seg_dir.join(COLD_MANIFEST_FILE))?;
+        if &sha256_hex(&seg_manifest_bytes) != expected_seg_sha {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "portable bundle segments/manifest.json sha256 mismatch",
+            ));
+        }
+        let seg_manifest = read_manifest(&seg_dir)?.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "portable bundle missing segments/manifest.json",
+            )
+        })?;
+        if seg_manifest.segments.len() as u32 != manifest.segment_count {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "portable bundle segment count mismatch",
+            ));
+        }
+        let never_cancel = AtomicBool::new(false);
+        verify_manifest_segments(&seg_dir, &seg_manifest, &never_cancel)?;
+        let mut rolling = Sha256::new();
+        for seg in &seg_manifest.segments {
+            let mut plain = Vec::with_capacity(seg.logical_byte_len as usize);
+            stream_verified_segment(&seg_dir, seg, &mut rolling, &mut plain, &never_cancel)?;
+            let mut cursor = std::io::Cursor::new(&plain);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                let n = cursor.read_until(b'\n', &mut line)?;
+                if n == 0 {
+                    break;
+                }
+                if line.trim_ascii().is_empty() {
+                    continue;
+                }
+                for r in collect_line_asset_refs(&line, &assets_root)? {
+                    referenced_assets.insert(r);
+                }
+            }
+        }
+    } else if manifest.segment_count != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "portable bundle reports non-zero segmentCount without segmentsManifestSha256",
+        ));
+    }
+
+    for required in &referenced_assets {
+        if !verified_asset_set.contains(required) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("portable bundle has dangling asset reference: {required}"),
+            ));
+        }
+    }
+
+    Ok(manifest)
+}
+
+/// Import a verified portable session bundle into `dest_config_root`,
+/// atomically restoring all media pool & CAS objects under
+/// `<dest_config_root>/media/`, rewriting all `sourcePath` and `casPath`
+/// references in both cold segments and the hot rollout to `dest_config_root`,
+/// and publishing `<dest_config_root>/sessions/.segments/<threadId>/` plus the
+/// hot rollout file.
+pub fn import_portable_session_bundle(
+    bundle_dir: &std::path::Path,
+    dest_config_root: &std::path::Path,
+    archived: bool,
+) -> std::io::Result<std::path::PathBuf> {
+    use crate::store::cas_pool::{rewrite_line_asset_paths_to_root, sha256_hex};
+    use crate::store::rollout_segments::{read_manifest, thread_segments_dir};
+    use std::io::{BufRead, Write};
+
+    let bundle_manifest = verify_portable_session_bundle(bundle_dir)?;
+    let sessions_root = dest_config_root.join("sessions");
+    let target_sessions_dir = if archived {
+        sessions_root.join("archived")
+    } else {
+        sessions_root.clone()
+    };
+    crate::fs::private_permissions::create_private_dir_all(&target_sessions_dir)?;
+
+    let dest_rollout = target_sessions_dir.join(&bundle_manifest.rollout_file_name);
+    if dest_rollout.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "destination rollout {} already exists",
+                dest_rollout.display()
+            ),
+        ));
+    }
+
+    // 1. Copy and verify every content-addressed asset into `<dest_config_root>/media/...`.
+    let bundle_assets_root = bundle_dir.join("assets");
+    for asset in &bundle_manifest.assets {
+        let src_bytes = std::fs::read(bundle_assets_root.join(&asset.relative_path))?;
+        let dst_path = dest_config_root.join(&asset.relative_path);
+        if dst_path.exists() {
+            let existing = std::fs::read(&dst_path)?;
+            if sha256_hex(&existing) == asset.sha256 {
+                continue;
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "destination asset {} exists with conflicting sha256",
+                    dst_path.display()
+                ),
+            ));
+        }
+        if let Some(parent) = dst_path.parent() {
+            crate::fs::private_permissions::create_private_dir_all(parent)?;
+        }
+        let tmp_asset = dst_path.with_extension(format!("import-{}.tmp", std::process::id()));
+        {
+            let mut f = crate::fs::private_permissions::private_std_open_options()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_asset)?;
+            f.write_all(&src_bytes)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp_asset, &dst_path)?;
+    }
+
+    // 2. Rewrite hot rollout asset paths to `dest_config_root`.
+    let hot_bundle_bytes = std::fs::read(bundle_dir.join("rollout.jsonl"))?;
+    let mut rewritten_hot = Vec::with_capacity(hot_bundle_bytes.len());
+    {
+        let mut cursor = std::io::Cursor::new(&hot_bundle_bytes);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let n = cursor.read_until(b'\n', &mut line)?;
+            if n == 0 {
+                break;
+            }
+            if line.trim_ascii().is_empty() {
+                continue;
+            }
+            let rewritten = rewrite_line_asset_paths_to_root(&line, dest_config_root)?;
+            rewritten_hot.extend_from_slice(&rewritten);
+        }
+    }
+
+    // 3. Rewrite and stage `.segments/<threadId>/` if present.
+    let mut staged_segments: Option<(std::path::PathBuf, std::path::PathBuf)> = None;
+    if bundle_manifest.segments_manifest_sha256.is_some() {
+        let bundle_seg_dir = bundle_dir.join("segments");
+        let src_seg_manifest = read_manifest(&bundle_seg_dir)?.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "bundle missing segments/manifest.json",
+            )
+        })?;
+        let final_seg_dir = thread_segments_dir(&sessions_root, &bundle_manifest.thread_id)
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid threadId")
+            })?;
+        if final_seg_dir.exists() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "destination cold segment directory {} already exists",
+                    final_seg_dir.display()
+                ),
+            ));
+        }
+        let staging_seg_dir = sessions_root
+            .join(crate::store::rollout_segments::COLD_SEGMENTS_DIR_NAME)
+            .join(format!(
+                ".import-{}-{}",
+                bundle_manifest.thread_id,
+                std::process::id()
+            ));
+        if staging_seg_dir.exists() {
+            std::fs::remove_dir_all(&staging_seg_dir)?;
+        }
+        let mut unused_refs = std::collections::BTreeSet::new();
+        let (_, new_manifest_sha) = rewrite_and_repack_segments(
+            &bundle_seg_dir,
+            &src_seg_manifest,
+            &bundle_assets_root,
+            dest_config_root,
+            &staging_seg_dir,
+            &mut unused_refs,
+        )?;
+        rewritten_hot = rewrite_cold_anchor_manifest_sha(&rewritten_hot, &new_manifest_sha)?;
+        staged_segments = Some((staging_seg_dir, final_seg_dir));
+    }
+
+    // 4. Atomically publish cold segments (if any) and the hot rollout file.
+    let tmp_rollout = dest_rollout.with_extension(format!("import-{}.tmp", std::process::id()));
+    {
+        let mut f = crate::fs::private_permissions::private_std_open_options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp_rollout)?;
+        f.write_all(&rewritten_hot)?;
+        f.sync_all()?;
+    }
+
+    if let Some((staging_seg_dir, final_seg_dir)) = staged_segments {
+        if let Err(err) = std::fs::rename(&staging_seg_dir, &final_seg_dir) {
+            let _ = std::fs::remove_dir_all(&staging_seg_dir);
+            let _ = std::fs::remove_file(&tmp_rollout);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&tmp_rollout, &dest_rollout) {
+            let _ = std::fs::remove_file(&tmp_rollout);
+            let _ = std::fs::remove_dir_all(&final_seg_dir);
+            return Err(err);
+        }
+    } else if let Err(err) = std::fs::rename(&tmp_rollout, &dest_rollout) {
+        let _ = std::fs::remove_file(&tmp_rollout);
+        return Err(err);
+    }
+
+    Ok(dest_rollout)
 }
 
 #[cfg(test)]

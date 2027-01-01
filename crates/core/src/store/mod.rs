@@ -1,18 +1,20 @@
 //! Persistence: the JSONL rollout store and its projection.
 
+pub mod cas_pool;
 pub mod compression;
 pub mod external_import;
 pub mod header_index;
 pub mod history_rewind;
 pub mod jsonl_store;
 pub mod media_pool;
-pub(crate) mod portable_history;
+pub mod portable_history;
 pub mod profile_activity;
 pub mod projection;
 pub(crate) mod receipt_broker;
 pub mod rollout;
 mod rollout_admission;
 pub mod rollout_migration;
+pub mod rollout_segments;
 pub mod runtime_resume;
 pub mod search;
 pub mod search_index;

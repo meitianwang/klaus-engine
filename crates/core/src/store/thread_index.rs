@@ -1029,7 +1029,11 @@ impl TurnIndexDb {
             let check_stamp = stamp > 1_000_000_000_000_000;
             match std::fs::metadata(&path) {
                 Ok(metadata)
-                    if metadata.len() as i64 == len
+                    if crate::store::rollout_segments::logical_rollout_len(
+                        Path::new(&path),
+                        metadata.len(),
+                    ) as i64
+                        == len
                         && (!check_stamp
                             || crate::store::jsonl_store::file_stamp(&metadata) == stamp) => {}
                 _ => return Ok(None),
@@ -1665,12 +1669,17 @@ impl TurnIndexDb {
         }) {
             return Ok(());
         }
-        let source = match crate::store::compression::open_seekable(Path::new(path)) {
+        let source = match crate::store::rollout_segments::open_logical_seekable(Path::new(path)) {
             Ok(source) => source,
             Err(error) => {
                 tracing::warn!(%error, %path, "history projection catch-up could not open source");
                 return Ok(());
             }
+        };
+        let len = if path.ends_with(".zst") {
+            source.metadata().map(|m| m.len()).unwrap_or(len)
+        } else {
+            crate::store::rollout_segments::logical_rollout_len(Path::new(path), len)
         };
         if let Err(error) = self.ensure(thread, path, len, stamp, &source) {
             if is_sqlite_corruption_error(&error) {
@@ -1774,11 +1783,11 @@ impl TurnIndexDb {
                 self.delete_thread_once(thread)?;
             }
             self.conn.execute("INSERT INTO history_legacy_imports(thread,source_len,source_stamp) VALUES(?1,?2,?3) ON CONFLICT(thread) DO UPDATE SET source_len=excluded.source_len,source_stamp=excluded.source_stamp",params![thread,revision.0,revision.1]).map_err(sql_error)?;
-            let source = crate::store::compression::open_seekable(Path::new(path))?;
+            let source = crate::store::rollout_segments::open_logical_seekable(Path::new(path))?;
             let len = if path.ends_with(".zst") {
                 source.metadata()?.len()
             } else {
-                len
+                crate::store::rollout_segments::logical_rollout_len(Path::new(path), len)
             };
             if let Err(error) = self.ensure(thread, path, len, stamp, &source) {
                 if !is_sqlite_corruption_error(&error) {

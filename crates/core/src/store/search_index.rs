@@ -1555,27 +1555,17 @@ where
     Ok(())
 }
 
-/// Stream a rollout file (`.jsonl` or `.jsonl.zst`) line-by-line without
-/// loading the entire file into memory.
+/// Stream a rollout file (`.jsonl`, `.jsonl.zst`, or cold-segmented rollout)
+/// line-by-line without loading the entire file into memory.
 fn for_each_rollout_line<F>(path: &Path, on_line: F) -> io::Result<()>
 where
     F: FnMut(&str) -> std::ops::ControlFlow<()>,
 {
-    let resolved = compression::resolve(path).unwrap_or_else(|_| path.to_path_buf());
-    let file = File::open(&resolved)?;
-    let is_zst = resolved
-        .file_name()
-        .and_then(|n| n.to_str())
-        .map(|n| n.ends_with(".zst"))
-        .unwrap_or(false);
-    if is_zst {
-        let decoder = zstd::stream::read::Decoder::new(file)?;
-        let mut reader = BufReader::with_capacity(SEARCH_STREAM_BUF_BYTES, decoder);
-        for_each_bounded_line(&mut reader, on_line)
-    } else {
-        let mut reader = BufReader::with_capacity(SEARCH_STREAM_BUF_BYTES, file);
-        for_each_bounded_line(&mut reader, on_line)
-    }
+    crate::store::rollout_segments::for_each_logical_rollout_line(
+        path,
+        MAX_SEARCH_LINE_BYTES,
+        on_line,
+    )
 }
 
 fn read_first_meta_streaming(path: &Path) -> io::Result<Option<SessionMeta>> {

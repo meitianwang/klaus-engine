@@ -261,7 +261,7 @@ impl TurnIndexDb {
 
     fn materialize_rollout_once(&mut self, thread: &str, path: &str) -> io::Result<()> {
         let _lease = self.projection_lease()?;
-        let source = crate::store::compression::open_seekable(Path::new(path))?;
+        let source = crate::store::rollout_segments::open_logical_seekable(Path::new(path))?;
         let metadata = source.metadata()?;
         let stamp = crate::store::jsonl_store::file_stamp(&metadata);
         self.ensure(thread, path, metadata.len(), stamp, &source)

@@ -166,6 +166,19 @@ impl ReviewParentCheckpoint {
     }
 
     pub fn from_runtime_value(value: &RuntimeJson) -> Result<Self, RuntimeString> {
+        Self::from_runtime_value_in(value, None)
+    }
+
+    pub fn from_runtime_value_in(
+        value: &RuntimeJson,
+        fallback_config_root: Option<&std::path::Path>,
+    ) -> Result<Self, RuntimeString> {
+        if let Some(hydrated) =
+            crate::store::cas_pool::hydrate_cas_runtime_json(value, fallback_config_root)?
+        {
+            return serde_json::from_str(&hydrated)
+                .map_err(|error| RuntimeString::from(format!("Invalid review history: {error}")));
+        }
         let text = runtime_json::stringify(value)
             .try_to_utf8()
             .map_err(|_| RuntimeString::from("Invalid review history checkpoint text."))?;

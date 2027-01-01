@@ -972,7 +972,6 @@ pub(crate) fn load(
     Ok(result)
 }
 
-#[cfg(any(test, feature = "testing"))]
 /// Return `(RuntimeResumeResult, model_start, evidence_start)` so tests can
 /// assert the exact fast-forward anchor row selected during runtime resume.
 pub fn load_with_anchors_for_test(
@@ -988,12 +987,29 @@ fn load_with_anchors(
     thread_id: &str,
     cancelled: &AtomicBool,
 ) -> io::Result<(RuntimeResumeResult, usize, usize)> {
-    let mut source =
-        crate::store::compression::open_seekable_cancelled(std::path::Path::new(file), cancelled)?;
-    let rows = rows(&source, cancelled)?;
-    let has_rollback = rows
+    let rollout_path = std::path::Path::new(file);
+    let config_root = crate::store::cas_pool::config_root_for_rollout(rollout_path);
+    let mut source = crate::store::compression::open_seekable_cancelled(rollout_path, cancelled)?;
+    let mut rows = rows(&source, cancelled)?;
+    let mut has_rollback = rows
         .iter()
         .any(|row| row.kind == "rollback" || row.kind.is_empty());
+    let mut expanded_cold_segments_for_rollback = false;
+    if has_rollback
+        && rows.iter().any(|row| {
+            row.event.as_deref() == Some(crate::store::rollout_segments::COLD_ANCHOR_EVENT)
+        })
+    {
+        source = crate::store::rollout_segments::open_logical_seekable_cancelled(
+            rollout_path,
+            cancelled,
+        )?;
+        rows = self::rows(&source, cancelled)?;
+        has_rollback = rows
+            .iter()
+            .any(|row| row.kind == "rollback" || row.kind.is_empty());
+        expanded_cold_segments_for_rollback = true;
+    }
     let has_approval_events = rows.iter().any(|row| {
         matches!(
             row.event.as_deref(),
@@ -1027,8 +1043,9 @@ fn load_with_anchors(
             {
                 if compacted.replacement_history.is_some() {
                     if let Some(checkpoint) = &compacted.approval_parent_history {
-                        crate::engine::approval_capture::ReviewParentCheckpoint::from_runtime_value(
+                        crate::engine::approval_capture::ReviewParentCheckpoint::from_runtime_value_in(
                             checkpoint,
+                            Some(&config_root),
                         )
                         .map_err(|error| {
                             io::Error::new(
@@ -1143,6 +1160,153 @@ fn load_with_anchors(
         let Some(item) = decoded else {
             continue;
         };
+        if let RolloutItem::Event(event) = &item {
+            if event.event == crate::store::rollout_segments::COLD_ANCHOR_EVENT {
+                if !expanded_cold_segments_for_rollback {
+                    if let Some(payload_val) = &event.payload {
+                        if let Ok(payload_str) =
+                            crate::runtime_values::runtime_json::stringify(payload_val)
+                                .try_to_utf8()
+                        {
+                            if let Ok(anchor) = serde_json::from_str::<
+                                crate::store::rollout_segments::ColdSegmentAnchorPayload,
+                            >(&payload_str)
+                            {
+                                if anchor.repl_used {
+                                    pre_window_repl_used = true;
+                                }
+                                for entry in anchor.entries {
+                                    match entry {
+                                        crate::store::rollout_segments::ColdAnchorEntry::Control {
+                                            line,
+                                        } => {
+                                            let Some(ctrl_item) = parse_rollout_line(&line) else {
+                                                continue;
+                                            };
+                                            if collect_prefix && index < evidence_start {
+                                                prefix.observe(&ctrl_item);
+                                            }
+                                            state.push(&ctrl_item);
+                                            collect_history_metadata(
+                                                &ctrl_item,
+                                                &mut billable,
+                                                &mut users,
+                                                &mut usage,
+                                            );
+                                            if index < model_start {
+                                                update_question_slots(
+                                                    &mut question_slots,
+                                                    &ctrl_item,
+                                                );
+                                            }
+                                            match &ctrl_item {
+                                                RolloutItem::Message {
+                                                    message: Message::User(user),
+                                                } if user.question_answer.is_some() => {
+                                                    recovery_items.push(ctrl_item);
+                                                }
+                                                RolloutItem::Message { .. }
+                                                | RolloutItem::Compacted(_)
+                                                | RolloutItem::Rollback(_) => {}
+                                                _ => {
+                                                    model_items.push(ctrl_item.clone());
+                                                    recovery_items.push(ctrl_item);
+                                                }
+                                            }
+                                        }
+                                        crate::store::rollout_segments::ColdAnchorEntry::Message {
+                                            id,
+                                            kind,
+                                            meta,
+                                            steer,
+                                        } => {
+                                            let rid = RuntimeString::from(id);
+                                            if collect_prefix && index < evidence_start {
+                                                match kind {
+                                                    crate::store::rollout_segments::ArchivedStubKind::ToolResult => {
+                                                        prefix.output(&rid);
+                                                    }
+                                                    crate::store::rollout_segments::ArchivedStubKind::User => {
+                                                        prefix.user(&rid, meta, steer);
+                                                    }
+                                                    crate::store::rollout_segments::ArchivedStubKind::Separator => {
+                                                        prefix.separator(&rid);
+                                                    }
+                                                }
+                                            }
+                                            state.push_message_id(&rid);
+                                            if kind
+                                                == crate::store::rollout_segments::ArchivedStubKind::User
+                                            {
+                                                users.insert(rid.clone());
+                                            }
+                                            question_slots.push(QuestionSlot {
+                                                id: rid,
+                                                answer: None,
+                                            });
+                                        }
+                                        crate::store::rollout_segments::ColdAnchorEntry::Compacted {
+                                            replaced_range,
+                                            source_ids,
+                                            replacement_ids,
+                                        } => {
+                                            if collect_prefix && index < evidence_start {
+                                                prefix.seal();
+                                            }
+                                            if index < model_start {
+                                                if let Some(ids) = replacement_ids {
+                                                    let mut next: Vec<QuestionSlot> = ids
+                                                        .into_iter()
+                                                        .map(|id| QuestionSlot {
+                                                            id: id.into(),
+                                                            answer: None,
+                                                        })
+                                                        .collect();
+                                                    if let Some(srcs) = source_ids {
+                                                        let source_set: HashSet<RuntimeString> =
+                                                            srcs.into_iter()
+                                                                .map(RuntimeString::from)
+                                                                .collect();
+                                                        let mut retained: HashSet<RuntimeString> =
+                                                            next.iter()
+                                                                .map(|s| s.id.clone())
+                                                                .collect();
+                                                        for slot in question_slots.drain(..) {
+                                                            if slot.answer.is_some()
+                                                                && !source_set.contains(&slot.id)
+                                                                && retained.insert(slot.id.clone())
+                                                            {
+                                                                next.push(slot);
+                                                            }
+                                                        }
+                                                    }
+                                                    question_slots = next;
+                                                } else if let Some((r0, r1)) = replaced_range {
+                                                    let start = usize::try_from(r0)
+                                                        .unwrap_or(usize::MAX)
+                                                        .min(question_slots.len());
+                                                    let end = usize::try_from(r1)
+                                                        .unwrap_or(usize::MAX)
+                                                        .clamp(start, question_slots.len());
+                                                    question_slots.splice(
+                                                        start..end,
+                                                        [QuestionSlot {
+                                                            id: format!("compact-{r0}-{r1}").into(),
+                                                            answer: None,
+                                                        }],
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+        }
         if !billing_meta_seen {
             if let RolloutItem::SessionMeta { meta, .. } = &item {
                 billable = meta.forked_from_id.is_none()
@@ -1428,7 +1592,42 @@ pub(crate) fn read_messages(
             "parent rollout has no session_meta header",
         ));
     }
-    Ok(ids.iter().filter_map(|id| found.get(id).cloned()).collect())
+    if found.len() < requested.len()
+        && crate::store::rollout_segments::read_manifest_for_rollout(std::path::Path::new(file))?
+            .is_some()
+    {
+        let mut logical = crate::store::rollout_segments::open_logical_seekable_cancelled(
+            std::path::Path::new(file),
+            cancelled,
+        )?;
+        let logical_rows = self::rows(&logical, cancelled)?;
+        for row in logical_rows {
+            check(cancelled)?;
+            let uncertain = row.kind.is_empty();
+            if !uncertain
+                && (row.kind != "message"
+                    || !row
+                        .message_id
+                        .as_ref()
+                        .is_some_and(|id| requested.contains(id) && !found.contains_key(id)))
+            {
+                continue;
+            }
+            if let Some(RolloutItem::Message { message }) = read_row(&mut logical, &row, cancelled)?
+            {
+                let id = message_uuid(&message);
+                if requested.contains(id) {
+                    found.entry(id.clone()).or_insert(message);
+                    if found.len() == requested.len() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let mut resolved: Vec<Message> = ids.iter().filter_map(|id| found.get(id).cloned()).collect();
+    crate::store::media_pool::hydrate_messages_media(&mut resolved);
+    Ok(resolved)
 }
 
 #[cfg(test)]

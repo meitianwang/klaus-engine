@@ -10,6 +10,9 @@
 //! - The file header records what broke, the one-line root cause, and the
 //!   fixing commit / work item for traceability.
 
+#[path = "regressions/r20270101_storage_slimming_phase3.rs"]
+mod r20270101_storage_slimming_phase3;
+
 #[path = "regressions/r20261231_continue_transcript_notice.rs"]
 mod r20261231_continue_transcript_notice;
 

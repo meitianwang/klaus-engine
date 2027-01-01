@@ -10937,6 +10937,81 @@
       }
     ]
   },
+  "crates/core/src/store/cas_pool.rs::CasEnvelope": {
+    "kind": "struct",
+    "shape": "named",
+    "canEncode": true,
+    "canDecode": true,
+    "renameAllSerialize": "camelCase",
+    "renameAllDeserialize": "camelCase",
+    "denyUnknownFields": false,
+    "transparent": false,
+    "containerDefault": false,
+    "taggingKind": "external",
+    "fields": [
+      {
+        "rustName": "schema",
+        "rustType": "String",
+        "wireSerialize": "$klausCas",
+        "wireDeserialize": "$klausCas",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "kind",
+        "rustType": "String",
+        "wireSerialize": "kind",
+        "wireDeserialize": "kind",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "sha256",
+        "rustType": "String",
+        "wireSerialize": "sha256",
+        "wireDeserialize": "sha256",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "cas_path",
+        "rustType": "Option < String >",
+        "wireSerialize": "casPath",
+        "wireDeserialize": "casPath",
+        "default": true,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "skipSerializeIf": "Option::is_none",
+        "flatten": false
+      },
+      {
+        "rustName": "raw_bytes",
+        "rustType": "u64",
+        "wireSerialize": "rawBytes",
+        "wireDeserialize": "rawBytes",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "stored_bytes",
+        "rustType": "u64",
+        "wireSerialize": "storedBytes",
+        "wireDeserialize": "storedBytes",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      }
+    ]
+  },
   "crates/core/src/store/header_index.rs::CachedFile": {
     "kind": "struct",
     "shape": "named",
@@ -11046,6 +11121,145 @@
         "rustType": "Vec < u64 >",
         "wireSerialize": "identity",
         "wireDeserialize": "identity",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      }
+    ]
+  },
+  "crates/core/src/store/portable_history.rs::PortableBundleAssetEntry": {
+    "kind": "struct",
+    "shape": "named",
+    "canEncode": true,
+    "canDecode": true,
+    "renameAllSerialize": "camelCase",
+    "renameAllDeserialize": "camelCase",
+    "denyUnknownFields": false,
+    "transparent": false,
+    "containerDefault": false,
+    "taggingKind": "external",
+    "fields": [
+      {
+        "rustName": "relative_path",
+        "rustType": "String",
+        "wireSerialize": "relativePath",
+        "wireDeserialize": "relativePath",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "byte_len",
+        "rustType": "u64",
+        "wireSerialize": "byteLen",
+        "wireDeserialize": "byteLen",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "sha256",
+        "rustType": "String",
+        "wireSerialize": "sha256",
+        "wireDeserialize": "sha256",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      }
+    ]
+  },
+  "crates/core/src/store/portable_history.rs::PortableBundleManifest": {
+    "kind": "struct",
+    "shape": "named",
+    "canEncode": true,
+    "canDecode": true,
+    "renameAllSerialize": "camelCase",
+    "renameAllDeserialize": "camelCase",
+    "denyUnknownFields": false,
+    "transparent": false,
+    "containerDefault": false,
+    "taggingKind": "external",
+    "fields": [
+      {
+        "rustName": "version",
+        "rustType": "u32",
+        "wireSerialize": "version",
+        "wireDeserialize": "version",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "thread_id",
+        "rustType": "String",
+        "wireSerialize": "threadId",
+        "wireDeserialize": "threadId",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "rollout_file_name",
+        "rustType": "String",
+        "wireSerialize": "rolloutFileName",
+        "wireDeserialize": "rolloutFileName",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "rollout_byte_len",
+        "rustType": "u64",
+        "wireSerialize": "rolloutByteLen",
+        "wireDeserialize": "rolloutByteLen",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "rollout_sha256",
+        "rustType": "String",
+        "wireSerialize": "rolloutSha256",
+        "wireDeserialize": "rolloutSha256",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "segments_manifest_sha256",
+        "rustType": "Option < String >",
+        "wireSerialize": "segmentsManifestSha256",
+        "wireDeserialize": "segmentsManifestSha256",
+        "default": true,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "skipSerializeIf": "Option::is_none",
+        "flatten": false
+      },
+      {
+        "rustName": "segment_count",
+        "rustType": "u32",
+        "wireSerialize": "segmentCount",
+        "wireDeserialize": "segmentCount",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "assets",
+        "rustType": "Vec < PortableBundleAssetEntry >",
+        "wireSerialize": "assets",
+        "wireDeserialize": "assets",
         "default": false,
         "skipSerialize": false,
         "skipDeserialize": false,
@@ -11908,6 +12122,28 @@
         "skipSerialize": false,
         "skipDeserialize": false,
         "flatten": false
+      },
+      {
+        "rustName": "staged_segment_file",
+        "rustType": "Option < String >",
+        "wireSerialize": "stagedSegmentFile",
+        "wireDeserialize": "stagedSegmentFile",
+        "default": true,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "skipSerializeIf": "Option::is_none",
+        "flatten": false
+      },
+      {
+        "rustName": "staged_manifest_tmp",
+        "rustType": "Option < String >",
+        "wireSerialize": "stagedManifestTmp",
+        "wireDeserialize": "stagedManifestTmp",
+        "default": true,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "skipSerializeIf": "Option::is_none",
+        "flatten": false
       }
     ]
   },
@@ -12252,6 +12488,56 @@
         "skipSerialize": false,
         "skipDeserialize": false,
         "flatten": false
+      },
+      {
+        "rustName": "archived_cold_records",
+        "rustType": "u64",
+        "wireSerialize": "archivedColdRecords",
+        "wireDeserialize": "archivedColdRecords",
+        "default": true,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "cold_segment_count",
+        "rustType": "u32",
+        "wireSerialize": "coldSegmentCount",
+        "wireDeserialize": "coldSegmentCount",
+        "default": true,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "cold_segment_raw_bytes",
+        "rustType": "u64",
+        "wireSerialize": "coldSegmentRawBytes",
+        "wireDeserialize": "coldSegmentRawBytes",
+        "default": true,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "cold_segment_stored_bytes",
+        "rustType": "u64",
+        "wireSerialize": "coldSegmentStoredBytes",
+        "wireDeserialize": "coldSegmentStoredBytes",
+        "default": true,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "cas_externalized_bytes",
+        "rustType": "u64",
+        "wireSerialize": "casExternalizedBytes",
+        "wireDeserialize": "casExternalizedBytes",
+        "default": true,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
       }
     ]
   },
@@ -12513,7 +12799,7 @@
       }
     ]
   },
-  "crates/core/src/store/rollout_migration.rs::fn:preview::AdmissionPayload": {
+  "crates/core/src/store/rollout_migration.rs::fn:preview_with_options::AdmissionPayload": {
     "kind": "struct",
     "shape": "named",
     "canEncode": false,
@@ -12535,7 +12821,7 @@
       }
     ]
   },
-  "crates/core/src/store/rollout_migration.rs::fn:preview::AdmissionRow": {
+  "crates/core/src/store/rollout_migration.rs::fn:preview_with_options::AdmissionRow": {
     "kind": "struct",
     "shape": "named",
     "canEncode": false,
@@ -12550,6 +12836,489 @@
         "rustType": "AdmissionPayload",
         "wireSerialize": "payload",
         "wireDeserialize": "payload",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      }
+    ]
+  },
+  "crates/core/src/store/rollout_segments.rs::ArchivedStubKind": {
+    "kind": "enum",
+    "shape": "enum",
+    "canEncode": true,
+    "canDecode": true,
+    "renameAllSerialize": "snake_case",
+    "renameAllDeserialize": "snake_case",
+    "denyUnknownFields": false,
+    "transparent": false,
+    "containerDefault": false,
+    "taggingKind": "external",
+    "variants": [
+      {
+        "rustName": "User",
+        "shape": "unit",
+        "wireSerialize": "user",
+        "wireDeserialize": "user",
+        "other": false,
+        "rustDefault": false
+      },
+      {
+        "rustName": "ToolResult",
+        "shape": "unit",
+        "wireSerialize": "tool_result",
+        "wireDeserialize": "tool_result",
+        "other": false,
+        "rustDefault": false
+      },
+      {
+        "rustName": "Separator",
+        "shape": "unit",
+        "wireSerialize": "separator",
+        "wireDeserialize": "separator",
+        "other": false,
+        "rustDefault": false
+      }
+    ]
+  },
+  "crates/core/src/store/rollout_segments.rs::ColdAnchorEntry": {
+    "kind": "enum",
+    "shape": "enum",
+    "canEncode": true,
+    "canDecode": true,
+    "renameAllSerialize": "snake_case",
+    "renameAllDeserialize": "snake_case",
+    "denyUnknownFields": false,
+    "transparent": false,
+    "containerDefault": false,
+    "taggingKind": "internal",
+    "taggingTag": "k",
+    "variants": [
+      {
+        "rustName": "Control",
+        "shape": "named",
+        "wireSerialize": "control",
+        "wireDeserialize": "control",
+        "other": false,
+        "rustDefault": false,
+        "fields": [
+          {
+            "rustName": "line",
+            "rustType": "String",
+            "wireSerialize": "line",
+            "wireDeserialize": "line",
+            "default": false,
+            "skipSerialize": false,
+            "skipDeserialize": false,
+            "flatten": false
+          }
+        ]
+      },
+      {
+        "rustName": "Message",
+        "shape": "named",
+        "wireSerialize": "message",
+        "wireDeserialize": "message",
+        "other": false,
+        "rustDefault": false,
+        "fields": [
+          {
+            "rustName": "id",
+            "rustType": "String",
+            "wireSerialize": "id",
+            "wireDeserialize": "id",
+            "default": false,
+            "skipSerialize": false,
+            "skipDeserialize": false,
+            "flatten": false
+          },
+          {
+            "rustName": "kind",
+            "rustType": "ArchivedStubKind",
+            "wireSerialize": "kind",
+            "wireDeserialize": "kind",
+            "default": false,
+            "skipSerialize": false,
+            "skipDeserialize": false,
+            "flatten": false
+          },
+          {
+            "rustName": "meta",
+            "rustType": "bool",
+            "wireSerialize": "meta",
+            "wireDeserialize": "meta",
+            "default": true,
+            "skipSerialize": false,
+            "skipDeserialize": false,
+            "skipSerializeIf": "std::ops::Not::not",
+            "flatten": false
+          },
+          {
+            "rustName": "steer",
+            "rustType": "bool",
+            "wireSerialize": "steer",
+            "wireDeserialize": "steer",
+            "default": true,
+            "skipSerialize": false,
+            "skipDeserialize": false,
+            "skipSerializeIf": "std::ops::Not::not",
+            "flatten": false
+          }
+        ]
+      },
+      {
+        "rustName": "Compacted",
+        "shape": "named",
+        "wireSerialize": "compacted",
+        "wireDeserialize": "compacted",
+        "other": false,
+        "rustDefault": false,
+        "fields": [
+          {
+            "rustName": "replaced_range",
+            "rustType": "Option < (u64 , u64) >",
+            "wireSerialize": "replaced_range",
+            "wireDeserialize": "replaced_range",
+            "default": true,
+            "skipSerialize": false,
+            "skipDeserialize": false,
+            "skipSerializeIf": "Option::is_none",
+            "flatten": false
+          },
+          {
+            "rustName": "source_ids",
+            "rustType": "Option < Vec < String > >",
+            "wireSerialize": "source_ids",
+            "wireDeserialize": "source_ids",
+            "default": true,
+            "skipSerialize": false,
+            "skipDeserialize": false,
+            "skipSerializeIf": "Option::is_none",
+            "flatten": false
+          },
+          {
+            "rustName": "replacement_ids",
+            "rustType": "Option < Vec < String > >",
+            "wireSerialize": "replacement_ids",
+            "wireDeserialize": "replacement_ids",
+            "default": true,
+            "skipSerialize": false,
+            "skipDeserialize": false,
+            "skipSerializeIf": "Option::is_none",
+            "flatten": false
+          }
+        ]
+      }
+    ]
+  },
+  "crates/core/src/store/rollout_segments.rs::ColdSegmentAnchorPayload": {
+    "kind": "struct",
+    "shape": "named",
+    "canEncode": true,
+    "canDecode": true,
+    "renameAllSerialize": "camelCase",
+    "renameAllDeserialize": "camelCase",
+    "denyUnknownFields": false,
+    "transparent": false,
+    "containerDefault": false,
+    "taggingKind": "external",
+    "fields": [
+      {
+        "rustName": "version",
+        "rustType": "u32",
+        "wireSerialize": "version",
+        "wireDeserialize": "version",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "thread_id",
+        "rustType": "String",
+        "wireSerialize": "threadId",
+        "wireDeserialize": "threadId",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "manifest_sha256",
+        "rustType": "String",
+        "wireSerialize": "manifestSha256",
+        "wireDeserialize": "manifestSha256",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "segment_count",
+        "rustType": "u32",
+        "wireSerialize": "segmentCount",
+        "wireDeserialize": "segmentCount",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "archived_records",
+        "rustType": "u64",
+        "wireSerialize": "archivedRecords",
+        "wireDeserialize": "archivedRecords",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "total_logical_bytes",
+        "rustType": "u64",
+        "wireSerialize": "totalLogicalBytes",
+        "wireDeserialize": "totalLogicalBytes",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "repl_used",
+        "rustType": "bool",
+        "wireSerialize": "replUsed",
+        "wireDeserialize": "replUsed",
+        "default": true,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "skipSerializeIf": "std::ops::Not::not",
+        "flatten": false
+      },
+      {
+        "rustName": "entries",
+        "rustType": "Vec < ColdAnchorEntry >",
+        "wireSerialize": "entries",
+        "wireDeserialize": "entries",
+        "default": true,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "skipSerializeIf": "Vec::is_empty",
+        "flatten": false
+      }
+    ]
+  },
+  "crates/core/src/store/rollout_segments.rs::ColdSegmentEntry": {
+    "kind": "struct",
+    "shape": "named",
+    "canEncode": true,
+    "canDecode": true,
+    "renameAllSerialize": "camelCase",
+    "renameAllDeserialize": "camelCase",
+    "denyUnknownFields": false,
+    "transparent": false,
+    "containerDefault": false,
+    "taggingKind": "external",
+    "fields": [
+      {
+        "rustName": "seq",
+        "rustType": "u32",
+        "wireSerialize": "seq",
+        "wireDeserialize": "seq",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "file_name",
+        "rustType": "String",
+        "wireSerialize": "fileName",
+        "wireDeserialize": "fileName",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "codec",
+        "rustType": "String",
+        "wireSerialize": "codec",
+        "wireDeserialize": "codec",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "first_ordinal",
+        "rustType": "u64",
+        "wireSerialize": "firstOrdinal",
+        "wireDeserialize": "firstOrdinal",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "line_count",
+        "rustType": "u64",
+        "wireSerialize": "lineCount",
+        "wireDeserialize": "lineCount",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "logical_byte_offset",
+        "rustType": "u64",
+        "wireSerialize": "logicalByteOffset",
+        "wireDeserialize": "logicalByteOffset",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "logical_byte_len",
+        "rustType": "u64",
+        "wireSerialize": "logicalByteLen",
+        "wireDeserialize": "logicalByteLen",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "prefix_sha256",
+        "rustType": "String",
+        "wireSerialize": "prefixSha256",
+        "wireDeserialize": "prefixSha256",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "content_sha256",
+        "rustType": "String",
+        "wireSerialize": "contentSha256",
+        "wireDeserialize": "contentSha256",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "stored_bytes",
+        "rustType": "u64",
+        "wireSerialize": "storedBytes",
+        "wireDeserialize": "storedBytes",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "cas_refs",
+        "rustType": "Vec < String >",
+        "wireSerialize": "casRefs",
+        "wireDeserialize": "casRefs",
+        "default": true,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "skipSerializeIf": "Vec::is_empty",
+        "flatten": false
+      }
+    ]
+  },
+  "crates/core/src/store/rollout_segments.rs::ColdSegmentsManifest": {
+    "kind": "struct",
+    "shape": "named",
+    "canEncode": true,
+    "canDecode": true,
+    "renameAllSerialize": "camelCase",
+    "renameAllDeserialize": "camelCase",
+    "denyUnknownFields": false,
+    "transparent": false,
+    "containerDefault": false,
+    "taggingKind": "external",
+    "fields": [
+      {
+        "rustName": "version",
+        "rustType": "u32",
+        "wireSerialize": "version",
+        "wireDeserialize": "version",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "thread_id",
+        "rustType": "String",
+        "wireSerialize": "threadId",
+        "wireDeserialize": "threadId",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "cursor_epoch",
+        "rustType": "String",
+        "wireSerialize": "cursorEpoch",
+        "wireDeserialize": "cursorEpoch",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "total_lines",
+        "rustType": "u64",
+        "wireSerialize": "totalLines",
+        "wireDeserialize": "totalLines",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "total_logical_bytes",
+        "rustType": "u64",
+        "wireSerialize": "totalLogicalBytes",
+        "wireDeserialize": "totalLogicalBytes",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "total_stored_bytes",
+        "rustType": "u64",
+        "wireSerialize": "totalStoredBytes",
+        "wireDeserialize": "totalStoredBytes",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "cumulative_sha256",
+        "rustType": "String",
+        "wireSerialize": "cumulativeSha256",
+        "wireDeserialize": "cumulativeSha256",
+        "default": false,
+        "skipSerialize": false,
+        "skipDeserialize": false,
+        "flatten": false
+      },
+      {
+        "rustName": "segments",
+        "rustType": "Vec < ColdSegmentEntry >",
+        "wireSerialize": "segments",
+        "wireDeserialize": "segments",
         "default": false,
         "skipSerialize": false,
         "skipDeserialize": false,

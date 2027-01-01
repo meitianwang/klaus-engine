@@ -388,7 +388,8 @@ impl JsonlSessionStore {
         };
         let metadata = tokio::fs::metadata(&path).await?;
         let stamp = file_stamp(&metadata);
-        let len = metadata.len();
+        let len =
+            crate::store::rollout_segments::logical_rollout_len(Path::new(&path), metadata.len());
         let db_path = join_path(&self.dir, "threads-index.sqlite3");
         let thread = thread_id.to_string();
         let cursor = cursor.map(str::to_string);
@@ -434,7 +435,8 @@ impl JsonlSessionStore {
         };
         let metadata = tokio::fs::metadata(&path).await?;
         let stamp = file_stamp(&metadata);
-        let len = metadata.len();
+        let len =
+            crate::store::rollout_segments::logical_rollout_len(Path::new(&path), metadata.len());
         let db_path = join_path(&self.dir, "threads-index.sqlite3");
         let thread = thread_id.to_string();
         let around = around_turn_id.to_string();
@@ -533,7 +535,8 @@ impl JsonlSessionStore {
         };
         let metadata = tokio::fs::metadata(&path).await?;
         let stamp = file_stamp(&metadata);
-        let len = metadata.len();
+        let len =
+            crate::store::rollout_segments::logical_rollout_len(Path::new(&path), metadata.len());
         let db_path = join_path(&self.dir, "threads-index.sqlite3");
         let thread = thread_id.to_string();
         let turn = turn_id.to_string();
@@ -3241,6 +3244,10 @@ impl SessionStore for JsonlSessionStore {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
+        let _ = crate::store::rollout_segments::delete_segments_for_thread(
+            Path::new(&self.dir),
+            thread_id,
+        );
         self.index.lock().await.delete(thread_id);
         self.delete_saved_authority(thread_id).await?;
         self.search_index.notify_deleted(thread_id);
@@ -3415,7 +3422,19 @@ impl SessionStore for JsonlSessionStore {
         } else {
             false
         };
+        let moved_segments = crate::store::rollout_segments::rename_segments_for_thread(
+            Path::new(&self.dir),
+            thread_id,
+            new_id,
+        )?;
         if let Err(publish_error) = tokio::fs::rename(&temp, &dest).await {
+            if moved_segments {
+                let _ = crate::store::rollout_segments::rename_segments_for_thread(
+                    Path::new(&self.dir),
+                    new_id,
+                    thread_id,
+                );
+            }
             if moved_processes {
                 if let Err(rollback_error) =
                     tokio::fs::rename(&dest_processes, &source_processes).await
@@ -4519,7 +4538,10 @@ fn load_items_streaming_cancelled(
     use std::io::{BufRead, Read};
     use std::sync::atomic::Ordering;
 
-    let file = compression::open_seekable_cancelled(Path::new(path), cancelled)?;
+    let file = crate::store::rollout_segments::open_logical_seekable_cancelled(
+        Path::new(path),
+        cancelled,
+    )?;
     let metadata = file.metadata()?;
     let updated_at = metadata
         .modified()
@@ -5987,8 +6009,12 @@ fn migrate_store_rollouts(
         });
     };
     let mut report = RolloutMigrationReport::default();
-    for original in compression::list_rollouts(root, archive)? {
+    let candidates = compression::list_rollouts(root, archive)?;
+    let multi_file_batch = candidates.len() > 1;
+    for original in candidates {
         compression::check(cancelled)?;
+        let step_started = std::time::Instant::now();
+        let mut applied_file = false;
         let result = (|| -> io::Result<RuntimeJson> {
             let (parent_id, parent_main) = compression::parent_identity(root, &original);
             let lock_root = root.join(".lifecycle-locks");
@@ -6073,6 +6099,7 @@ fn migrate_store_rollouts(
                 plan
             };
             let mut file_report = migration::apply_under_lease(&plain, &plan, cancelled)?;
+            applied_file = true;
             if file_report.needs_index_refresh {
                 invalidate_migration_indexes(root, archive)?;
                 migration::acknowledge(&plain)?;
@@ -6081,9 +6108,34 @@ fn migrate_store_rollouts(
             migration_value(&file_report, &plain)
         })();
         match result {
-            Ok(value) => report.files.push(value),
+            Ok(value) => {
+                report.files.push(value);
+                if applied_file && multi_file_batch {
+                    // Phase 2/3 low-disturbance pacing: cap background migration duty cycle
+                    // (`<= 10%` on heavy multi-file sweeps, bounded per slice and cancellable).
+                    let work_ms = step_started.elapsed().as_millis() as u64;
+                    if work_ms >= 20 {
+                        let mut remaining_sleep_ms = (work_ms.saturating_mul(9)).min(450);
+                        while remaining_sleep_ms > 0 {
+                            if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                                break;
+                            }
+                            let slice = remaining_sleep_ms.min(15);
+                            std::thread::sleep(Duration::from_millis(slice));
+                            remaining_sleep_ms -= slice;
+                        }
+                    }
+                }
+            }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
             Err(error) => {
+                if error.kind() != io::ErrorKind::WouldBlock {
+                    tracing::warn!(
+                        path = %original.display(),
+                        %error,
+                        "skipping rollout migration for corrupted or unsupported session rollout"
+                    );
+                }
                 let mut object = crate::runtime_values::RuntimeObject::new();
                 object.insert(
                     "path",

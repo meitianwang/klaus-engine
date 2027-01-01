@@ -937,7 +937,7 @@ fn parse_metric_item(line: &str) -> Option<RolloutItem> {
 }
 
 async fn read_metric_items(path: &Path) -> io::Result<(Vec<RolloutItem>, bool)> {
-    let file = crate::store::compression::open_async(path).await?;
+    let file = crate::store::rollout_segments::open_logical_async(path).await?;
     let length = file.metadata().await?.len();
     let mut reader = BufReader::with_capacity(1 << 20, file.take(length));
     let mut line = Vec::new();
