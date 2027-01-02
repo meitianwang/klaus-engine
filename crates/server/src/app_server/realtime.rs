@@ -4349,9 +4349,15 @@ mod wire_contract_tests {
                 }
                 assert!(audio);
             }
-            // Stream 3 compact DSL actions split mid-token on Qoder protocol (where TranscriptNormalizer
+            // Stream 4 compact DSL actions split mid-token on Qoder protocol (where TranscriptNormalizer
             // normally matches response.output_text.delta / done and issues `continue;`).
-            let chunks = ["move 310,", "220\ncli", "ck 310,220\n", "key super+q\n"];
+            let chunks = [
+                "move 310,",
+                "220\ncli",
+                "ck 310,220\n",
+                "key super+q\n",
+                "confirm 1500 310,220 Confirm quit\n",
+            ];
             for chunk in chunks {
                 ws.send(WsMessage::Text(
                     json!({
@@ -4371,7 +4377,7 @@ mod wire_contract_tests {
                 json!({
                     "type": "response.output_text.done",
                     "response_id": "run-qoder-1",
-                    "text": "move 310,220\nclick 310,220\nkey super+q\n",
+                    "text": "move 310,220\nclick 310,220\nkey super+q\nconfirm 1500 310,220 Confirm quit\n",
                 })
                 .to_string(),
             ))
@@ -4744,12 +4750,16 @@ mod wire_contract_tests {
         assert!(received_timings, "startup must include transport timings");
         assert_eq!(
             resp1_actions.len(),
-            3,
-            "run() on Qoder protocol must publish all 3 companion.dsl.action events before normalizer continue"
+            4,
+            "run() on Qoder protocol must publish all 4 companion.dsl.action events before normalizer continue"
         );
         assert_eq!(
-            resp1_actions[2]["requiresConfirmation"], true,
-            "key super+q must require confirmation end-to-end through run()"
+            resp1_actions[2]["requiresConfirmation"], false,
+            "key super+q must execute without local forced confirmation through run()"
+        );
+        assert_eq!(
+            resp1_actions[3]["requiresConfirmation"], true,
+            "explicit confirm command must require confirmation end-to-end through run()"
         );
         assert!(
             normalized_captions >= 1,

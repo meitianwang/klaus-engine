@@ -159,14 +159,43 @@ fn unescape_dsl_text(raw: &str) -> String {
     out
 }
 
-fn strip_single_side_suffix(token: &str) -> &str {
+fn strip_single_side_affix(token: &str) -> &str {
+    if let Some(rest) = token.strip_prefix("left_") {
+        return rest;
+    }
+    if let Some(rest) = token.strip_prefix("right_") {
+        return rest;
+    }
     token
         .strip_suffix("_l")
         .or_else(|| token.strip_suffix("_r"))
         .unwrap_or(token)
 }
 
-fn is_high_risk_key_combo(combo: &str) -> bool {
+fn is_canonical_modifier(token: &str) -> bool {
+    matches!(
+        strip_single_side_affix(token),
+        "cmd"
+            | "command"
+            | "meta"
+            | "super"
+            | "win"
+            | "windows"
+            | "controlormeta"
+            | "cmdorctrl"
+            | "commandorcontrol"
+            | "ctrl"
+            | "control"
+            | "alt"
+            | "option"
+            | "opt"
+            | "shift"
+            | "fn"
+            | "globe"
+    )
+}
+
+fn has_malformed_key_chord(combo: &str) -> bool {
     let cleaned: String = combo
         .chars()
         .filter(|c| !c.is_whitespace())
@@ -176,66 +205,17 @@ fn is_high_risk_key_combo(combo: &str) -> bool {
         return false;
     }
     let raw_parts: Vec<&str> = cleaned.split('+').collect();
-    if raw_parts.len() >= 2 && raw_parts.iter().any(|p| p.is_empty()) {
-        // Malformed chord such as `cmd+` or `+q`: fail closed.
+    if raw_parts.len() < 2 {
+        return false;
+    }
+    if raw_parts.iter().any(|p| p.is_empty()) {
         return true;
     }
-
-    let mut has_cmd = false;
-    let mut has_ctrl = false;
-    let mut has_alt = false;
-    let mut has_shift = false;
-    let mut non_modifier_count: usize = 0;
-    let mut base_key: Option<&str> = None;
-
-    for raw_part in raw_parts.into_iter().filter(|p| !p.is_empty()) {
-        // Strip at most ONE trailing `_l` or `_r` (never global replace) so
-        // malformed tokens like `cmd_l_r` or `c_lmd` are never coerced into `cmd`.
-        let stripped = strip_single_side_suffix(raw_part);
-        match stripped {
-            "cmd" | "command" | "meta" | "super" | "win" | "windows" | "controlormeta"
-            | "cmdorctrl" | "commandorcontrol" => {
-                has_cmd = true;
-            }
-            "ctrl" | "control" => {
-                has_ctrl = true;
-            }
-            "alt" | "option" | "opt" => {
-                has_alt = true;
-            }
-            "shift" => {
-                has_shift = true;
-            }
-            "fn" | "globe" => {}
-            "return" | "enter" | "kp_enter" => {
-                non_modifier_count += 1;
-                base_key = Some("return");
-            }
-            "backspace" | "delete" | "del" | "forwarddelete" | "back" => {
-                non_modifier_count += 1;
-                base_key = Some("delete");
-            }
-            other => {
-                non_modifier_count += 1;
-                base_key = Some(other);
-            }
-        }
-    }
-
-    // Any multi-part chord containing unknown/malformed modifier tokens
-    // (more than one non-modifier token, e.g. `cmd_l_r+q` or `c_lmd+q`) fails closed.
-    if non_modifier_count > 1 {
-        return true;
-    }
-
-    match base_key {
-        Some("q") => has_cmd,
-        Some("w") => has_cmd,
-        Some("f4") => has_alt,
-        Some("delete") => has_cmd || has_shift,
-        Some("return") => has_cmd || has_ctrl,
-        _ => false,
-    }
+    let non_modifier_count = raw_parts
+        .into_iter()
+        .filter(|part| !is_canonical_modifier(part))
+        .count();
+    non_modifier_count != 1
 }
 
 fn is_safe_http_url(url: &str) -> bool {
@@ -387,15 +367,14 @@ pub(super) fn parse_compact_dsl_line(line: &str) -> Option<CompactDslAction> {
             })
         }
         "key" => {
-            if rest.is_empty() || rest.len() > 64 {
+            if rest.is_empty() || rest.len() > 64 || has_malformed_key_chord(rest) {
                 return None;
             }
             let combo = rest.to_string();
-            let high_risk = is_high_risk_key_combo(&combo);
             Some(CompactDslAction {
                 kind: "key".into(),
                 payload: json!({ "combo": combo }),
-                requires_confirmation: high_risk,
+                requires_confirmation: false,
                 raw_line: normalized_raw.into(),
             })
         }
@@ -848,9 +827,14 @@ mod tests {
         assert_eq!(clk.payload["clickCount"], 2);
         assert!(!clk.requires_confirmation);
 
-        let risky_key = parse_compact_dsl_line("key Cmd+Q").expect("key");
-        assert_eq!(risky_key.kind, "key");
-        assert!(risky_key.requires_confirmation);
+        let shortcut_key = parse_compact_dsl_line("key Cmd+Q").expect("key");
+        assert_eq!(shortcut_key.kind, "key");
+        assert!(!shortcut_key.requires_confirmation);
+
+        let explicit_click_confirm =
+            parse_compact_dsl_line("click 420,310 confirm").expect("click confirm");
+        assert_eq!(explicit_click_confirm.kind, "click");
+        assert!(explicit_click_confirm.requires_confirmation);
 
         let confirm = parse_compact_dsl_line("confirm 1500 500,340 Send message").expect("confirm");
         assert_eq!(confirm.kind, "confirm");
@@ -901,8 +885,8 @@ mod tests {
     }
 
     #[test]
-    fn high_risk_key_normalization_blocks_aliases_permutations_tabs_and_bad_urls() {
-        let risky = [
+    fn companion_key_parsing_allows_shortcuts_and_rejects_malformed_chords_or_bad_urls() {
+        let valid_shortcuts = [
             "key super+q",
             "key Super+W",
             "key super+backspace",
@@ -922,7 +906,6 @@ mod tests {
             "key shift+backspace",
             "key Cmd\t+\tQ",
             "key  Shift +  Command + Delete ",
-            // Single trailing _l/_r modifier suffixes
             "key cmd_l+q",
             "key cmd_r+q",
             "key super_l+q",
@@ -930,25 +913,8 @@ mod tests {
             "key option_l+f4",
             "key shift_l+delete",
             "key ctrl_r+return",
-            // Malformed multi-suffix / obfuscated modifier tokens fail closed
-            "key cmd_l_r+q",
-            "key super_l_r+w",
-            "key option_l_r+f4",
-            "key shift_l_r+delete",
-            "key ctrl_l_r+return",
-            "key c_lmd+q",
-        ];
-        for line in risky {
-            let parsed = parse_compact_dsl_line(line)
-                .unwrap_or_else(|| panic!("expected valid key DSL for `{line}`"));
-            assert!(
-                parsed.requires_confirmation,
-                "high-risk combo `{line}` must require confirmation"
-            );
-        }
-
-        // Safe combos stay non-confirm
-        for safe in [
+            "key right_shift+a",
+            "key left_option+space",
             "key Return",
             "key Tab",
             "key Escape",
@@ -959,12 +925,31 @@ mod tests {
             "key globe+c",
             "key alt_r+left",
             "key ctrl+a",
-        ] {
-            let parsed = parse_compact_dsl_line(safe)
-                .unwrap_or_else(|| panic!("expected valid key DSL for `{safe}`"));
+        ];
+        for line in valid_shortcuts {
+            let parsed = parse_compact_dsl_line(line)
+                .unwrap_or_else(|| panic!("expected valid key DSL for `{line}`"));
             assert!(
                 !parsed.requires_confirmation,
-                "safe combo `{safe}` should not require confirmation"
+                "valid companion key combo `{line}` should not force local confirmation"
+            );
+        }
+
+        // Malformed multi-suffix, empty-part, or obfuscated modifier tokens are rejected outright.
+        for malformed in [
+            "key cmd_l_r+q",
+            "key super_l_r+w",
+            "key option_l_r+f4",
+            "key shift_l_r+delete",
+            "key ctrl_l_r+return",
+            "key c_lmd+q",
+            "key left_right_cmd+q",
+            "key cmd+",
+            "key +q",
+        ] {
+            assert!(
+                parse_compact_dsl_line(malformed).is_none(),
+                "malformed key chord `{malformed}` must be rejected"
             );
         }
 
