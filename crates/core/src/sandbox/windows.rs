@@ -272,13 +272,16 @@ mod imp {
         let metadata_write_allow = metadata_write_overrides(policy, &writable, &deny_write);
 
         let mut combined_env = host_env.clone();
-        for (key, value) in &inner_env {
-            combined_env.insert(key.clone(), value.clone());
-        }
+        combined_env.overlay(&inner_env);
         let mut deny_read = absolute_paths(
-            &crate::sandbox::policy::compute_read_denies(policy, &combined_env),
+            policy.deny_read_subpaths.as_deref().unwrap_or_default(),
             "Windows deny-read path",
         );
+        for candidate in crate::sandbox::policy::compute_read_denies(policy, &combined_env) {
+            if let Ok(abs) = AbsPath::new(runtime_text(&candidate)) {
+                push_unique(&mut deny_read, PathBuf::from(abs.as_str()));
+            }
+        }
         deny_write.sort();
         deny_write.dedup();
         deny_read.sort();
@@ -714,6 +717,54 @@ mod imp {
                 assert!(identities.insert(decoded.container_name));
                 assert!(inspect_request_from_spawn_args(&spawn.args).is_none());
             }
+        }
+
+        #[test]
+        fn host_credential_files_reach_the_windows_deny_read_boundary_without_blocking_ssh() {
+            let mut extra = RuntimeEnv::new();
+            extra.insert(
+                RuntimeString::from("USERPROFILE"),
+                RuntimeString::from(r"C:\Users\alice"),
+            );
+            extra.insert(
+                RuntimeString::from("HOME"),
+                RuntimeString::from("/c/Users/alice"),
+            );
+            let request = ExecRequest {
+                argv: vec!["DO_NOT_EXECUTE_CREDENTIAL_DENY_FIXTURE".into()],
+                cwd: r"C:\ws\credential-deny".into(),
+                env: Some(extra),
+                timeout_ms: None,
+            };
+            let policy = SandboxPolicy {
+                protected_metadata_names: Some(Vec::new()),
+                ..Default::default()
+            };
+            let (decoded, _) = resolved_request(&request, &policy, false);
+            assert!(
+                decoded.filesystem.deny_read.contains(
+                    &AbsPath::new(r"C:\Users\alice\.klaus\antigravity-auth.json").unwrap()
+                ),
+                "host OAuth credentials under USERPROFILE must be read-denied: {:?}",
+                decoded.filesystem.deny_read
+            );
+            assert!(
+                decoded
+                    .filesystem
+                    .deny_read
+                    .contains(&AbsPath::new(r"C:\Users\alice\.klaus\cred.key").unwrap()),
+                "host credential key must be read-denied: {:?}",
+                decoded.filesystem.deny_read
+            );
+            assert!(
+                !decoded
+                    .filesystem
+                    .deny_read
+                    .iter()
+                    .any(|p| p.as_str().to_ascii_lowercase().contains(".ssh")),
+                "user .ssh directory must remain readable: {:?}",
+                decoded.filesystem.deny_read
+            );
         }
     }
 }
