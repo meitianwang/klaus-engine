@@ -106,6 +106,7 @@ fn structured_questions(input: &Json) -> Option<Vec<RuntimeObject>> {
 fn structured_output(
     questions: &[RuntimeObject],
     answers: &RuntimeMap<RuntimeString>,
+    answered_by: Option<&crate::engine::questions::QuestionAnsweredBy>,
 ) -> RuntimeJson {
     let mut output = RuntimeObject::new();
     output.insert(
@@ -116,6 +117,13 @@ fn structured_output(
         "answers",
         runtime_codec::encode_value(answers).expect("string answer map is encodable"),
     );
+    if let Some(actor) = answered_by {
+        output.insert(
+            "answeredBy",
+            runtime_codec::encode_value(actor).expect("question answer attribution is encodable"),
+        );
+        output.insert("note", RuntimeJson::String(actor.coordinator_note()));
+    }
     RuntimeJson::Object(output)
 }
 
@@ -304,13 +312,24 @@ impl AskUserTool {
     }
 }
 
-fn answer_output(answered: bool, values: Vec<RuntimeString>) -> RuntimeJson {
+fn answer_output(
+    answered: bool,
+    values: Vec<RuntimeString>,
+    answered_by: Option<&crate::engine::questions::QuestionAnsweredBy>,
+) -> RuntimeJson {
     let mut output = RuntimeObject::new();
     output.insert("answered", RuntimeJson::Bool(answered));
     output.insert(
         "values",
         RuntimeJson::Array(values.into_iter().map(RuntimeJson::String).collect()),
     );
+    if let Some(actor) = answered_by {
+        output.insert(
+            "answeredBy",
+            runtime_codec::encode_value(actor).expect("question answer attribution is encodable"),
+        );
+        output.insert("note", RuntimeJson::String(actor.coordinator_note()));
+    }
     RuntimeJson::Object(output)
 }
 
@@ -447,14 +466,14 @@ impl Tool for AskUserTool {
             let empty = RuntimeMap::new();
             let Some(elicit) = &ctx.elicit else {
                 return Ok(text_result(
-                    structured_output(&questions, &empty),
+                    structured_output(&questions, &empty, None),
                     "No elicitation handler is available; cannot ask the user.",
                     true,
                 ));
             };
             if ctx.signal.is_cancelled() {
                 return Ok(text_result(
-                    structured_output(&questions, &empty),
+                    structured_output(&questions, &empty, None),
                     "User declined to answer.",
                     false,
                 ));
@@ -479,7 +498,7 @@ impl Tool for AskUserTool {
                 .await;
             if ctx.signal.is_cancelled() {
                 return Ok(text_result(
-                    structured_output(&questions, &empty),
+                    structured_output(&questions, &empty, None),
                     "User declined to answer.",
                     false,
                 ));
@@ -490,11 +509,14 @@ impl Tool for AskUserTool {
                     attachments,
                 } => {
                     let answers = canonical_question_map(&questions, answers)?;
-                    let attachments = attachments.map(|values| canonical_question_map(&questions, *values).map(Box::new)).transpose()?;
+                    let attachments = attachments
+                        .map(|values| canonical_question_map(&questions, *values).map(Box::new))
+                        .transpose()?;
                     for (question, answer) in answers.entries() {
-                        if !questions.iter().any(|item| {
-                            question_answer_key(item) == Some(&question)
-                        }) {
+                        if !questions
+                            .iter()
+                            .any(|item| question_answer_key(item) == Some(&question))
+                        {
                             return Err(ToolError::new(
                                 "The user response contains an unknown question",
                             ));
@@ -507,7 +529,40 @@ impl Tool for AskUserTool {
                     }
                     let extra_user_blocks =
                         validated_attachments(&questions, &answers, attachments)?;
-                    let output = structured_output(&questions, &answers);
+                    let output = structured_output(&questions, &answers, None);
+                    let text = crate::runtime_values::runtime_json::stringify(&output);
+                    let mut result = text_result(output, text, false);
+                    result.serializable.extra_user_blocks = extra_user_blocks;
+                    Ok(result)
+                }
+                ElicitResponse::AnswersAttributed {
+                    answers,
+                    attachments,
+                    answered_by,
+                } => {
+                    answered_by.validate().map_err(ToolError::new)?;
+                    let answers = canonical_question_map(&questions, answers)?;
+                    let attachments = attachments
+                        .map(|values| canonical_question_map(&questions, *values).map(Box::new))
+                        .transpose()?;
+                    for (question, answer) in answers.entries() {
+                        if !questions
+                            .iter()
+                            .any(|item| question_answer_key(item) == Some(&question))
+                        {
+                            return Err(ToolError::new(
+                                "The user response contains an unknown question",
+                            ));
+                        }
+                        if runtime_is_blank(answer) {
+                            return Err(ToolError::new(
+                                "The user response contains an empty answer",
+                            ));
+                        }
+                    }
+                    let extra_user_blocks =
+                        validated_attachments(&questions, &answers, attachments)?;
+                    let output = structured_output(&questions, &answers, Some(&answered_by));
                     let text = crate::runtime_values::runtime_json::stringify(&output);
                     let mut result = text_result(output, text, false);
                     result.serializable.extra_user_blocks = extra_user_blocks;
@@ -519,13 +574,16 @@ impl Tool for AskUserTool {
                         text = text.concat(&RuntimeString::from(": ")).concat(&reason);
                     }
                     Ok(text_result(
-                        structured_output(&questions, &empty),
+                        structured_output(&questions, &empty, None),
                         text.concat(&RuntimeString::from(".")),
                         false,
                     ))
                 }
-                ElicitResponse::Accept { .. } | ElicitResponse::UserInput { .. } => Ok(text_result(
-                    structured_output(&questions, &empty),
+                ElicitResponse::Accept { .. }
+                | ElicitResponse::AcceptAttributed { .. }
+                | ElicitResponse::UserInput { .. }
+                | ElicitResponse::UserInputAttributed { .. } => Ok(text_result(
+                    structured_output(&questions, &empty, None),
                     "The client did not return structured answers; no user answers were recorded.",
                     true,
                 )),
@@ -536,7 +594,7 @@ impl Tool for AskUserTool {
             Some(e) => e,
             None => {
                 return Ok(text_result(
-                    answer_output(false, Vec::new()),
+                    answer_output(false, Vec::new(), None),
                     "No elicitation handler is available; cannot ask the user.",
                     true,
                 ));
@@ -566,15 +624,18 @@ impl Tool for AskUserTool {
         let resp = elicit.elicit(req, ctx.signal.clone()).await;
         if ctx.signal.is_cancelled() {
             return Ok(text_result(
-                answer_output(false, Vec::new()),
+                answer_output(false, Vec::new(), None),
                 "User declined to answer.",
                 false,
             ));
         }
 
         match resp {
-            ElicitResponse::Answers { .. } | ElicitResponse::UserInput { .. } => Ok(text_result(
-                answer_output(false, Vec::new()),
+            ElicitResponse::Answers { .. }
+            | ElicitResponse::AnswersAttributed { .. }
+            | ElicitResponse::UserInput { .. }
+            | ElicitResponse::UserInputAttributed { .. } => Ok(text_result(
+                answer_output(false, Vec::new(), None),
                 "The client returned structured answers for a legacy question.",
                 true,
             )),
@@ -584,7 +645,11 @@ impl Tool for AskUserTool {
                     text = text.concat(&RuntimeString::from(": ")).concat(&reason);
                 }
                 text = text.concat(&RuntimeString::from("."));
-                Ok(text_result(answer_output(false, Vec::new()), text, false))
+                Ok(text_result(
+                    answer_output(false, Vec::new(), None),
+                    text,
+                    false,
+                ))
             }
             ElicitResponse::Accept { values } => {
                 let joined = join_runtime_strings(&values, "\n");
@@ -593,7 +658,28 @@ impl Tool for AskUserTool {
                 } else {
                     joined
                 };
-                Ok(text_result(answer_output(true, values), text, false))
+                Ok(text_result(answer_output(true, values, None), text, false))
+            }
+            ElicitResponse::AcceptAttributed {
+                values,
+                answered_by,
+            } => {
+                answered_by.validate().map_err(ToolError::new)?;
+                let joined = join_runtime_strings(&values, "\n");
+                let body = if joined.is_empty() {
+                    RuntimeString::from("(no answer)")
+                } else {
+                    joined
+                };
+                let text = answered_by
+                    .coordinator_note()
+                    .concat(&RuntimeString::from("\n"))
+                    .concat(&body);
+                Ok(text_result(
+                    answer_output(true, values, Some(&answered_by)),
+                    text,
+                    false,
+                ))
             }
         }
     }

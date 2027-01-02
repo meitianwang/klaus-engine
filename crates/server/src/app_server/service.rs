@@ -2865,15 +2865,17 @@ async fn handle_request(state: Arc<AppServerState>, id: Value, method: String, p
                         klaus_agent_core::runtime_values::runtime_codec::decode_value(&value.0)
                     })
                     .transpose();
+                let answered_by = p.answered_by.map(Into::into);
                 let result = match (answers, attachments) {
                     (Ok(answers), Ok(attachments)) => {
                         session
-                            .answer_question(
+                            .answer_question_with_actor(
                                 p.turn_id.into(),
                                 p.request_id.into(),
                                 p.client_response_id.into(),
                                 answers,
                                 attachments,
+                                answered_by,
                             )
                             .await
                     }

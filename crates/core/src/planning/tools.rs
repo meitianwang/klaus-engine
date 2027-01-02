@@ -216,6 +216,15 @@ fn question_result(
     answers: &RuntimeMap<Vec<RuntimeString>>,
     status: RuntimeString,
 ) -> Result<ToolResult, ToolError> {
+    question_result_with_actor(questions, answers, status, None)
+}
+
+fn question_result_with_actor(
+    questions: &[RuntimeObject],
+    answers: &RuntimeMap<Vec<RuntimeString>>,
+    status: RuntimeString,
+    answered_by: Option<&crate::engine::questions::QuestionAnsweredBy>,
+) -> Result<ToolResult, ToolError> {
     if !["answered", "skipped", "cancelled", "expired"]
         .iter()
         .any(|allowed| status == *allowed)
@@ -259,6 +268,14 @@ fn question_result(
     let mut output = RuntimeObject::new();
     output.insert("answers", Json::Object(answer_object));
     output.insert("status", Json::String(status));
+    if let Some(actor) = answered_by {
+        output.insert(
+            "answeredBy",
+            crate::runtime_values::runtime_codec::encode_value(actor)
+                .expect("question answer attribution is encodable"),
+        );
+        output.insert("note", Json::String(actor.coordinator_note()));
+    }
     let output = Json::Object(output);
     let text = crate::runtime_values::runtime_json::stringify(&output);
     Ok(text_result(output, text, false))
@@ -330,6 +347,15 @@ impl RequestUserInputTool {
             ElicitResponse::UserInput { answers, status } => {
                 question_result(&questions, &answers, status)
             }
+            ElicitResponse::UserInputAttributed {
+                answers,
+                status,
+                answered_by,
+            } => {
+                answered_by.validate().map_err(ToolError::new)?;
+                let actor = (status == "answered").then_some(&answered_by);
+                question_result_with_actor(&questions, &answers, status, actor)
+            }
             ElicitResponse::Answers {
                 answers,
                 attachments,
@@ -350,15 +376,40 @@ impl RequestUserInputTool {
                 };
                 question_result(&questions, &arrays, status.into())
             }
+            ElicitResponse::AnswersAttributed {
+                answers,
+                attachments,
+                answered_by,
+            } => {
+                answered_by.validate().map_err(ToolError::new)?;
+                if attachments.is_some_and(|attachments| !attachments.is_empty()) {
+                    return Err(ToolError::new(
+                        "request_user_input does not accept question attachments",
+                    ));
+                }
+                let mut arrays = RuntimeMap::new();
+                for (id, value) in answers.entries() {
+                    arrays.insert(id, vec![value.clone()]);
+                }
+                let status = if arrays.is_empty() {
+                    "skipped"
+                } else {
+                    "answered"
+                };
+                let actor = (!arrays.is_empty()).then_some(&answered_by);
+                question_result_with_actor(&questions, &arrays, status.into(), actor)
+            }
             ElicitResponse::Decline { reason } => {
                 let status = reason
                     .filter(|reason| reason == "expired" || reason == "skipped")
                     .unwrap_or_else(|| "cancelled".into());
                 question_result(&questions, &empty, status)
             }
-            ElicitResponse::Accept { .. } => Err(ToolError::new(
-                "The client must return structured answers keyed by question identifier",
-            )),
+            ElicitResponse::Accept { .. } | ElicitResponse::AcceptAttributed { .. } => {
+                Err(ToolError::new(
+                    "The client must return structured answers keyed by question identifier",
+                ))
+            }
         }
     }
 }

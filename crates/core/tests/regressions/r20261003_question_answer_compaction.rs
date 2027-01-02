@@ -59,6 +59,7 @@ fn user(uuid: &str, value: &str, typed: bool) -> Message {
                 client_response_id: uuid.into(),
                 questions: Vec::new(),
                 answers: RuntimeMap::new(),
+                answered_by: None,
             })
         }),
     })

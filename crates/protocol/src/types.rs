@@ -482,6 +482,7 @@ pub enum OpKind {
         tool_call_id: RuntimeString,
         answers: RuntimeMap<Vec<RuntimeString>>,
         status: RuntimeString,
+        answered_by: Option<klaus_agent_core::engine::questions::QuestionAnsweredBy>,
     },
     SetPermissionMode {
         mode: ExternalPermissionMode,
@@ -769,8 +770,17 @@ pub enum ElicitResponseWire {
         answers: RuntimeMap<RuntimeString>,
         attachments: Option<Box<RuntimeMap<Vec<ContentBlock>>>>,
     },
+    AnswersAttributed {
+        answers: RuntimeMap<RuntimeString>,
+        attachments: Option<Box<RuntimeMap<Vec<ContentBlock>>>>,
+        answered_by: klaus_agent_core::engine::questions::QuestionAnsweredBy,
+    },
     Accept {
         values: Vec<RuntimeString>,
+    },
+    AcceptAttributed {
+        values: Vec<RuntimeString>,
+        answered_by: klaus_agent_core::engine::questions::QuestionAnsweredBy,
     },
     Decline {
         reason: Option<RuntimeString>,
@@ -789,7 +799,37 @@ impl TryFrom<ElicitResponseWire> for ElicitResponse {
                 answers,
                 attachments,
             },
+            ElicitResponseWire::AnswersAttributed {
+                answers,
+                attachments,
+                answered_by,
+            } => {
+                answered_by.validate().map_err(|msg| {
+                    RuntimeCodecError::new(
+                        klaus_agent_core::runtime_values::RuntimeCodecErrorKind::Custom(msg),
+                    )
+                })?;
+                ElicitResponse::AnswersAttributed {
+                    answers,
+                    attachments,
+                    answered_by,
+                }
+            }
             ElicitResponseWire::Accept { values } => ElicitResponse::Accept { values },
+            ElicitResponseWire::AcceptAttributed {
+                values,
+                answered_by,
+            } => {
+                answered_by.validate().map_err(|msg| {
+                    RuntimeCodecError::new(
+                        klaus_agent_core::runtime_values::RuntimeCodecErrorKind::Custom(msg),
+                    )
+                })?;
+                ElicitResponse::AcceptAttributed {
+                    values,
+                    answered_by,
+                }
+            }
             ElicitResponseWire::Decline { reason } => ElicitResponse::Decline { reason },
         })
     }

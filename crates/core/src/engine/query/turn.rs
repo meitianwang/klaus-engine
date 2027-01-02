@@ -5399,9 +5399,11 @@ async fn confirm_empty_closing(
         }
         // A declined or cancelled prompt means "do not keep going", which is the
         // safe reading: failing the turn is recoverable, looping is not.
-        ElicitResponse::Decline { .. } | ElicitResponse::UserInput { .. } => {
-            EmptyClosingDecision::Stop
-        }
+        ElicitResponse::Decline { .. }
+        | ElicitResponse::UserInput { .. }
+        | ElicitResponse::UserInputAttributed { .. }
+        | ElicitResponse::AnswersAttributed { .. }
+        | ElicitResponse::AcceptAttributed { .. } => EmptyClosingDecision::Stop,
     }
 }
 

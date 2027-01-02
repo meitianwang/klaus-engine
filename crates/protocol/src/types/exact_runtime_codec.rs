@@ -1162,8 +1162,28 @@ impl RuntimeEncode for ElicitResponseWire {
                 }
                 "answers"
             }
+            Self::AnswersAttributed {
+                answers,
+                attachments,
+                answered_by,
+            } => {
+                fields.field("answers", answers)?;
+                if let Some(attachments) = attachments {
+                    fields.field("attachments", attachments)?;
+                }
+                fields.field("answeredBy", answered_by)?;
+                "answers"
+            }
             Self::Accept { values } => {
                 fields.field("values", values)?;
+                "accept"
+            }
+            Self::AcceptAttributed {
+                values,
+                answered_by,
+            } => {
+                fields.field("values", values)?;
+                fields.field("answeredBy", answered_by)?;
                 "accept"
             }
             Self::Decline { reason } => {
@@ -1190,16 +1210,42 @@ impl RuntimeDecode for ElicitResponseWire {
                 RuntimeEnumVariant::new("answers", &[]),
             ],
             |variant, object| match variant {
-                0 => Ok(Self::Accept {
-                    values: object.required("values", &[])?,
-                }),
+                0 => {
+                    let values = object.required("values", &[])?;
+                    match object
+                        .optional::<klaus_agent_core::engine::questions::QuestionAnsweredBy>(
+                            "answeredBy",
+                            &[],
+                        )? {
+                        Some(answered_by) => Ok(Self::AcceptAttributed {
+                            values,
+                            answered_by,
+                        }),
+                        None => Ok(Self::Accept { values }),
+                    }
+                }
                 1 => Ok(Self::Decline {
                     reason: object.optional("reason", &[])?,
                 }),
-                2 => Ok(Self::Answers {
-                    answers: object.required("answers", &[])?,
-                    attachments: object.optional("attachments", &[])?,
-                }),
+                2 => {
+                    let answers = object.required("answers", &[])?;
+                    let attachments = object.optional("attachments", &[])?;
+                    match object
+                        .optional::<klaus_agent_core::engine::questions::QuestionAnsweredBy>(
+                            "answeredBy",
+                            &[],
+                        )? {
+                        Some(answered_by) => Ok(Self::AnswersAttributed {
+                            answers,
+                            attachments,
+                            answered_by,
+                        }),
+                        None => Ok(Self::Answers {
+                            answers,
+                            attachments,
+                        }),
+                    }
+                }
                 _ => unreachable!(),
             },
         )
@@ -2215,12 +2261,16 @@ impl RuntimeEncode for OpKind {
                 tool_call_id,
                 answers,
                 status,
+                answered_by,
             } => {
                 fields.field("requestId", request_id)?;
                 fields.field("turnId", turn_id)?;
                 fields.field("toolCallId", tool_call_id)?;
                 fields.field("answers", answers)?;
                 fields.field("status", status)?;
+                if let Some(answered_by) = answered_by {
+                    fields.field("answeredBy", answered_by)?;
+                }
                 "answer_user_input"
             }
             Self::SetPermissionMode { mode } => {
@@ -3122,6 +3172,7 @@ impl RuntimeDecode for OpKind {
                     tool_call_id: object.required("toolCallId", &[])?,
                     answers: object.required("answers", &[])?,
                     status: object.required("status", &[])?,
+                    answered_by: object.optional("answeredBy", &[])?,
                 }),
                 96 => Ok(Self::ListApprovalReviewDenials),
                 97 => Ok(Self::ApproveApprovalReviewDenial {

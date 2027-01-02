@@ -112,7 +112,7 @@ async fn async_question_named_facade_accepts_partial_answers_and_projects_user_p
             .len(),
         2
     );
-    client.send(json!({"id":8,"method":"session/answerQuestion","params":{"sessionId":"async-facade","requestId":question["requestId"],"turnId":question["turnId"],"clientResponseId":"second","answers":{"Language?":"Chinese"}}})).await;
+    client.send(json!({"id":8,"method":"session/answerQuestion","params":{"sessionId":"async-facade","requestId":question["requestId"],"turnId":question["turnId"],"clientResponseId":"second","answers":{"Language?":"Chinese"},"answeredBy":{"kind":"bot","botId":"bot-dev","botName":"Dev Coordinator"}}})).await;
     let (second, observed) = client.response_for(8).await;
     answer_events.extend(observed);
     assert_eq!(second["result"]["state"], "answered", "{second}");
@@ -130,7 +130,16 @@ async fn async_question_named_facade_accepts_partial_answers_and_projects_user_p
         .any(|event| event["method"] == "question/resolved"
             && event["params"]["questionResolved"]["userMessage"]["questionAnswer"]
                 ["clientResponseId"]
-                == "first"));
+                == "first"
+            && event["params"]["questionResolved"]["answeredBy"].is_null()));
+    assert!(answer_events
+        .iter()
+        .any(|event| event["method"] == "question/resolved"
+            && event["params"]["questionResolved"]["answeredBy"]["botId"] == "bot-dev"
+            && event["params"]["questionResolved"]["answeredBy"]["botName"] == "Dev Coordinator"
+            && event["params"]["questionResolved"]["userMessage"]["questionAnswer"]["answeredBy"]
+                ["botName"]
+                == "Dev Coordinator"));
     client.send(json!({"id":9,"method":"session/getPendingQuestions","params":{"sessionId":"async-facade"}})).await;
     let (pending, _) = client.response_for(9).await;
     assert_eq!(pending["result"]["questions"], json!([]));
@@ -140,6 +149,7 @@ async fn async_question_named_facade_accepts_partial_answers_and_projects_user_p
     let (history, _) = client.response_for(10).await;
     assert!(history.to_string().contains("questionAnswer"), "{history}");
     assert!(history.to_string().contains("Dense"), "{history}");
+    assert!(history.to_string().contains("Dev Coordinator"), "{history}");
     client.send(json!({"id":11,"method":"session/answerQuestion","params":{"sessionId":"async-facade","requestId":question["requestId"],"turnId":question["turnId"],"clientResponseId":"stale","answers":{"Layout?":"Spacious"}}})).await;
     let (stale, _) = client.response_for(11).await;
     assert!(stale["error"].is_object());

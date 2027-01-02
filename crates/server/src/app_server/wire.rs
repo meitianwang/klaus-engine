@@ -2932,6 +2932,25 @@ pub struct SessionSteerParams {
     pub submission_id: Option<String>,
 }
 
+/// Verified attribution when a coordinator answers a question on the user's behalf.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct QuestionAnsweredByWire {
+    pub kind: String,
+    pub bot_id: String,
+    pub bot_name: String,
+}
+
+impl From<QuestionAnsweredByWire> for klaus_agent_core::engine::questions::QuestionAnsweredBy {
+    fn from(value: QuestionAnsweredByWire) -> Self {
+        Self {
+            kind: value.kind.into(),
+            bot_id: value.bot_id.into(),
+            bot_name: value.bot_name.into(),
+        }
+    }
+}
+
 /// Optional clarification answers target the request's exact admitted turn.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2945,6 +2964,8 @@ pub struct SessionAnswerQuestionParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "any_schema")]
     pub attachments: Option<RuntimeValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<QuestionAnsweredByWire>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -4729,6 +4750,8 @@ pub struct SessionAnswerUserInputParams {
     pub tool_call_id: String,
     pub answers: std::collections::BTreeMap<String, UserInputAnswer>,
     pub status: UserInputResponseStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<QuestionAnsweredByWire>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

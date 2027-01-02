@@ -822,6 +822,16 @@ impl PlanningRuntime {
         status: RuntimeString,
         answers: Option<RuntimeJson>,
     ) -> Result<(), RuntimeString> {
+        self.resolve_question_with_actor(request_id, status, answers, None)
+    }
+
+    pub fn resolve_question_with_actor(
+        &self,
+        request_id: &RuntimeString,
+        status: RuntimeString,
+        answers: Option<RuntimeJson>,
+        answered_by: Option<RuntimeJson>,
+    ) -> Result<(), RuntimeString> {
         self.mutate(|s| {
             for q in &mut s.questions {
                 if q.get("requestId").and_then(RuntimeJson::as_str) == Some(request_id) {
@@ -829,6 +839,9 @@ impl PlanningRuntime {
                         obj.insert("status", RuntimeJson::String(status.clone()));
                         if let Some(answers) = &answers {
                             obj.insert("answers", answers.clone());
+                        }
+                        if let Some(answered_by) = &answered_by {
+                            obj.insert("answeredBy", answered_by.clone());
                         }
                     }
                 }

@@ -1289,6 +1289,7 @@ mod tests {
             client_response_id: "response".into(),
             questions: Vec::new(),
             answers: RuntimeMap::default(),
+            answered_by: None,
         }));
         Message::User(message)
     }

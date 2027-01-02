@@ -60,6 +60,48 @@ pub struct AsyncQuestion {
 }
 question_codec!(AsyncQuestion, {request_id => "requestId", turn_id => "turnId", tool_call_id => "toolCallId", request => "request", state => "state", answers => "answers"});
 
+/// Verified attribution when a coordinator answers a pending question on the user's behalf.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestionAnsweredBy {
+    pub kind: RuntimeString,
+    pub bot_id: RuntimeString,
+    pub bot_name: RuntimeString,
+}
+question_codec!(QuestionAnsweredBy, {kind => "kind", bot_id => "botId", bot_name => "botName"});
+
+impl QuestionAnsweredBy {
+    pub fn validate(&self) -> Result<(), RuntimeString> {
+        if self.kind != "bot" {
+            return Err("answeredBy.kind must be \"bot\"".into());
+        }
+        if crate::tools::builtins::ask_user::runtime_is_blank(&self.bot_id)
+            || self.bot_id.len_utf16() > 256
+        {
+            return Err(
+                "answeredBy.botId must be a nonempty identifier of at most 256 characters".into(),
+            );
+        }
+        if crate::tools::builtins::ask_user::runtime_is_blank(&self.bot_name)
+            || self.bot_name.len_utf16() > 256
+        {
+            return Err(
+                "answeredBy.botName must be a nonempty name of at most 256 characters".into(),
+            );
+        }
+        Ok(())
+    }
+
+    pub fn coordinator_note(&self) -> RuntimeString {
+        let sanitized = String::from_utf16_lossy(self.bot_name.as_utf16())
+            .replace(['\r', '\n', '"'], " ")
+            .trim()
+            .to_string();
+        RuntimeString::from(format!(
+            "[Answered by Resident Bot Coordinator \"{sanitized}\"]"
+        ))
+    }
+}
+
 /// Typed provenance remains on the actual user message in durable history.
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuestionAnswer {
@@ -69,8 +111,40 @@ pub struct QuestionAnswer {
     pub client_response_id: RuntimeString,
     pub questions: Vec<RuntimeObject>,
     pub answers: RuntimeMap<RuntimeString>,
+    pub answered_by: Option<QuestionAnsweredBy>,
 }
-question_codec!(QuestionAnswer, {request_id => "requestId", turn_id => "turnId", tool_call_id => "toolCallId", client_response_id => "clientResponseId", questions => "questions", answers => "answers"});
+
+impl RuntimeEncode for QuestionAnswer {
+    fn encode_runtime(&self, out: &mut RuntimeEncoder) -> Result<(), RuntimeCodecError> {
+        let mut object = RuntimeObjectEncoder::new();
+        object.field("requestId", &self.request_id)?;
+        object.field("turnId", &self.turn_id)?;
+        object.field("toolCallId", &self.tool_call_id)?;
+        object.field("clientResponseId", &self.client_response_id)?;
+        object.field("questions", &self.questions)?;
+        object.field("answers", &self.answers)?;
+        if let Some(answered_by) = &self.answered_by {
+            object.field("answeredBy", answered_by)?;
+        }
+        out.emit(RuntimeJson::Object(object.finish()))
+    }
+}
+
+impl RuntimeDecode for QuestionAnswer {
+    fn decode_runtime(value: &RuntimeJson) -> Result<Self, RuntimeCodecError> {
+        runtime_codec::decode_object(value, false, |object| {
+            Ok(Self {
+                request_id: object.required("requestId", &[])?,
+                turn_id: object.required("turnId", &[])?,
+                tool_call_id: object.required("toolCallId", &[])?,
+                client_response_id: object.required("clientResponseId", &[])?,
+                questions: object.required("questions", &[])?,
+                answers: object.required("answers", &[])?,
+                answered_by: object.optional("answeredBy", &[])?,
+            })
+        })
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuestionAnswerReceipt {
@@ -93,8 +167,42 @@ pub struct QuestionResolution {
     pub client_response_id: Option<RuntimeString>,
     /// A live client receives the same user message that history will project.
     pub user_message: Option<UserMessage>,
+    pub answered_by: Option<QuestionAnsweredBy>,
 }
-question_codec!(QuestionResolution, {request_id => "requestId", turn_id => "turnId", state => "state", answers => "answers", user_message_id => "userMessageId", client_response_id => "clientResponseId", user_message => "userMessage"});
+
+impl RuntimeEncode for QuestionResolution {
+    fn encode_runtime(&self, out: &mut RuntimeEncoder) -> Result<(), RuntimeCodecError> {
+        let mut object = RuntimeObjectEncoder::new();
+        object.field("requestId", &self.request_id)?;
+        object.field("turnId", &self.turn_id)?;
+        object.field("state", &self.state)?;
+        object.field("answers", &self.answers)?;
+        object.field("userMessageId", &self.user_message_id)?;
+        object.field("clientResponseId", &self.client_response_id)?;
+        object.field("userMessage", &self.user_message)?;
+        if let Some(answered_by) = &self.answered_by {
+            object.field("answeredBy", answered_by)?;
+        }
+        out.emit(RuntimeJson::Object(object.finish()))
+    }
+}
+
+impl RuntimeDecode for QuestionResolution {
+    fn decode_runtime(value: &RuntimeJson) -> Result<Self, RuntimeCodecError> {
+        runtime_codec::decode_object(value, false, |object| {
+            Ok(Self {
+                request_id: object.required("requestId", &[])?,
+                turn_id: object.required("turnId", &[])?,
+                state: object.required("state", &[])?,
+                answers: object.required("answers", &[])?,
+                user_message_id: object.required("userMessageId", &[])?,
+                client_response_id: object.required("clientResponseId", &[])?,
+                user_message: object.required("userMessage", &[])?,
+                answered_by: object.optional("answeredBy", &[])?,
+            })
+        })
+    }
+}
 
 type EventSink = Arc<dyn Fn(EngineEvent) + Send + Sync>;
 type PersistQuestion =
@@ -304,6 +412,31 @@ impl AsyncQuestionRegistry {
         attachments: Option<Box<RuntimeMap<Vec<ContentBlock>>>>,
         message_id: RuntimeString,
     ) -> Result<PrepareAnswer, RuntimeString> {
+        self.prepare_with_actor(
+            turn_id,
+            request_id,
+            client_response_id,
+            answers,
+            attachments,
+            message_id,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_with_actor(
+        &self,
+        turn_id: &RuntimeString,
+        request_id: &RuntimeString,
+        client_response_id: &RuntimeString,
+        answers: RuntimeMap<RuntimeString>,
+        attachments: Option<Box<RuntimeMap<Vec<ContentBlock>>>>,
+        message_id: RuntimeString,
+        answered_by: Option<QuestionAnsweredBy>,
+    ) -> Result<PrepareAnswer, RuntimeString> {
+        if let Some(actor) = &answered_by {
+            actor.validate()?;
+        }
         if client_response_id.is_empty() || client_response_id.len_utf16() > 256 {
             return Err(
                 "clientResponseId must be a nonempty identifier of at most 256 characters".into(),
@@ -333,7 +466,10 @@ impl AsyncQuestionRegistry {
             .transpose()
             .map_err(|error| error.message)?;
         if let Some(previous) = turn.submissions.get(client_response_id) {
-            if previous.metadata.request_id != *request_id || previous.metadata.answers != answers {
+            if previous.metadata.request_id != *request_id
+                || previous.metadata.answers != answers
+                || previous.metadata.answered_by != answered_by
+            {
                 return Err("clientResponseId was already used for a different answer".into());
             }
             let images = crate::tools::builtins::ask_user::validated_attachments(
@@ -401,8 +537,12 @@ impl AsyncQuestionRegistry {
             client_response_id: client_response_id.clone(),
             questions: request.request.questions.clone(),
             answers,
+            answered_by,
         };
         let mut text = RuntimeString::default();
+        if let Some(actor) = &metadata.answered_by {
+            text = actor.coordinator_note();
+        }
         for entry in &metadata.questions {
             let question = entry
                 .get("question")
@@ -532,6 +672,7 @@ impl AsyncQuestionRegistry {
                 user_message_id: Some(answer.message.uuid.clone()),
                 client_response_id: Some(client_response_id.clone()),
                 user_message: Some(answer.message.clone()),
+                answered_by: answer.metadata.answered_by.clone(),
             };
             (answer.receipt.clone(), turn.emit.clone(), resolution)
         };
@@ -573,6 +714,7 @@ impl AsyncQuestionRegistry {
                                 user_message_id: None,
                                 client_response_id: None,
                                 user_message: None,
+                                answered_by: None,
                             },
                         ));
                     }
@@ -714,6 +856,7 @@ impl AsyncQuestionRegistry {
                         user_message_id: None,
                         client_response_id: None,
                         user_message: None,
+                        answered_by: None,
                     });
                 }
             }
@@ -736,6 +879,7 @@ impl AsyncQuestionRegistry {
                     user_message_id: Some(answer.message.uuid.clone()),
                     client_response_id: Some(answer.metadata.client_response_id.clone()),
                     user_message: Some(answer.message.clone()),
+                    answered_by: answer.metadata.answered_by.clone(),
                 });
             }
         }
@@ -768,6 +912,7 @@ impl AsyncQuestionRegistry {
                         user_message_id: None,
                         client_response_id: None,
                         user_message: None,
+                        answered_by: None,
                     }
                 })
                 .collect::<Vec<_>>();
@@ -958,6 +1103,7 @@ mod tests {
                 user_message_id: Some("user".into()),
                 client_response_id: Some("response".into()),
                 user_message: Some(pending[0].clone()),
+                answered_by: None,
             },
         };
         let encoded = runtime_codec::encode_value(&event).unwrap();
@@ -1053,5 +1199,102 @@ mod tests {
         assert!(
             matches!(events.lock().unwrap().last(), Some(EngineEvent::QuestionResolved { question_resolved }) if question_resolved.state == "pending" && question_resolved.answers.is_empty() && question_resolved.user_message.is_none())
         );
+    }
+
+    #[tokio::test]
+    async fn async_question_coordinator_attribution_round_trips_and_remains_backward_compatible() {
+        let registry = Arc::new(AsyncQuestionRegistry::default());
+        registry.open("turn".into(), 1, CancellationToken::new());
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let context = AsyncQuestionContext {
+            registry: registry.clone(),
+            turn_id: "turn".into(),
+            generation: 1,
+            tool_call_id: "call".into(),
+            emit: Some(Arc::new({
+                let events = events.clone();
+                move |event| events.lock().unwrap().push(event)
+            })),
+            persist: Arc::new(|_| Box::pin(async { Ok(()) })),
+        };
+        context.ask(request(), "question".into()).await.unwrap();
+
+        let mut answers = RuntimeMap::new();
+        answers.insert("Pick?".into(), "A".into());
+
+        // Reject invalid actor kind.
+        assert!(registry
+            .prepare_with_actor(
+                &"turn".into(),
+                &"question".into(),
+                &"bad-actor".into(),
+                answers.clone(),
+                None,
+                "user-bad".into(),
+                Some(QuestionAnsweredBy {
+                    kind: "human".into(),
+                    bot_id: "bot-1".into(),
+                    bot_name: "Coordinator".into(),
+                }),
+            )
+            .is_err());
+
+        let actor = QuestionAnsweredBy {
+            kind: "bot".into(),
+            bot_id: "bot-dev".into(),
+            bot_name: "Dev Coordinator".into(),
+        };
+        let PrepareAnswer::New(user_msg) = registry
+            .prepare_with_actor(
+                &"turn".into(),
+                &"question".into(),
+                &"response-bot".into(),
+                answers,
+                None,
+                "user-bot".into(),
+                Some(actor.clone()),
+            )
+            .unwrap()
+        else {
+            panic!("expected new answer admission");
+        };
+        let ContentBlock::Text(text_block) = &user_msg.content[0] else {
+            panic!("expected text block");
+        };
+        assert_eq!(
+            text_block.text,
+            RuntimeString::from(
+                "[Answered by Resident Bot Coordinator \"Dev Coordinator\"]\n\nPick?\nA"
+            )
+        );
+        assert_eq!(
+            user_msg
+                .question_answer
+                .as_ref()
+                .and_then(|qa| qa.answered_by.clone()),
+            Some(actor.clone())
+        );
+
+        registry
+            .commit(&"turn".into(), &"response-bot".into())
+            .unwrap();
+        let emitted = events.lock().unwrap().pop().unwrap();
+        let EngineEvent::QuestionResolved { question_resolved } = &emitted else {
+            panic!("expected QuestionResolved");
+        };
+        assert_eq!(question_resolved.answered_by, Some(actor));
+        let encoded = runtime_codec::encode_value(&emitted).unwrap();
+        let decoded = runtime_codec::decode_value::<EngineEvent>(&encoded).unwrap();
+        assert_eq!(runtime_codec::encode_value(&decoded).unwrap(), encoded);
+
+        // Historical payloads without answeredBy decode to None and omit answeredBy on re-encode.
+        let legacy_raw = RuntimeString::from(
+            r#"{"requestId":"q1","turnId":"t1","toolCallId":"tc1","clientResponseId":"cr1","questions":[],"answers":{"Pick?":"A"}}"#,
+        );
+        let legacy_json = crate::runtime_values::runtime_json::parse(&legacy_raw).unwrap();
+        let legacy = runtime_codec::decode_value::<QuestionAnswer>(&legacy_json).unwrap();
+        assert_eq!(legacy.answered_by, None);
+        let reencoded = runtime_codec::encode_value(&legacy).unwrap();
+        assert!(reencoded.get("answeredBy").is_none());
     }
 }

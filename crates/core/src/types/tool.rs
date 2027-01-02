@@ -531,14 +531,28 @@ pub enum ElicitResponse {
         answers: RuntimeMap<Vec<RuntimeString>>,
         status: RuntimeString,
     },
+    UserInputAttributed {
+        answers: RuntimeMap<Vec<RuntimeString>>,
+        status: RuntimeString,
+        answered_by: crate::engine::questions::QuestionAnsweredBy,
+    },
     /// Answers keyed by stable question ID, or by text for historical definitions.
     Answers {
         answers: RuntimeMap<RuntimeString>,
         /// User-supplied images keyed by an answered question.
         attachments: Option<Box<RuntimeMap<Vec<ContentBlock>>>>,
     },
+    AnswersAttributed {
+        answers: RuntimeMap<RuntimeString>,
+        attachments: Option<Box<RuntimeMap<Vec<ContentBlock>>>>,
+        answered_by: crate::engine::questions::QuestionAnsweredBy,
+    },
     Accept {
         values: Vec<RuntimeString>,
+    },
+    AcceptAttributed {
+        values: Vec<RuntimeString>,
+        answered_by: crate::engine::questions::QuestionAnsweredBy,
     },
     Decline {
         reason: Option<RuntimeString>,

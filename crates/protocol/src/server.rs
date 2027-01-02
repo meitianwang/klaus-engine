@@ -6003,7 +6003,11 @@ impl ServerInner {
                     tool_call_id,
                     answers,
                     status,
+                    answered_by,
                 } => {
+                    if let Some(actor) = &answered_by {
+                        actor.validate()?;
+                    }
                     if !["answered", "skipped", "cancelled"]
                         .iter()
                         .any(|s| status == *s)
@@ -6080,10 +6084,19 @@ impl ServerInner {
                         if !pending.elicitations.contains_key(&key) {
                             return Err("Structured input is no longer pending".into());
                         }
-                        runtime.resolve_question(
+                        let encoded_actor = if status == "answered" {
+                            answered_by.as_ref().map(|actor| {
+                                runtime_codec::encode_value(actor)
+                                    .expect("question answer attribution codec")
+                            })
+                        } else {
+                            None
+                        };
+                        runtime.resolve_question_with_actor(
                             &request_id,
                             status.clone(),
                             Some(RuntimeJson::Object(answer_objects)),
+                            encoded_actor,
                         )?;
                         pending
                             .elicitations
@@ -6091,15 +6104,20 @@ impl ServerInner {
                             .expect("request exists while prompt lock is held")
                             .1
                     };
-                    tx.send(PromptResolution::Resolved(ElicitResponse::UserInput {
-                        answers,
-                        status,
-                    }))
-                    .map_err(|_| {
-                        RuntimeString::from(
-                            "Structured input request expired before answer delivery",
-                        )
-                    })?;
+                    let prompt_response = match answered_by.filter(|_| status == "answered") {
+                        Some(answered_by) => ElicitResponse::UserInputAttributed {
+                            answers,
+                            status,
+                            answered_by,
+                        },
+                        None => ElicitResponse::UserInput { answers, status },
+                    };
+                    tx.send(PromptResolution::Resolved(prompt_response))
+                        .map_err(|_| {
+                            RuntimeString::from(
+                                "Structured input request expired before answer delivery",
+                            )
+                        })?;
                     reply.accepted = Some(true);
                 }
                 _ => unreachable!("planning dispatcher owns named planning operations"),

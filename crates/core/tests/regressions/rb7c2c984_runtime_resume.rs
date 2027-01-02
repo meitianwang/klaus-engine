@@ -40,6 +40,7 @@ fn user(id: &str, answer: bool) -> Message {
                 client_response_id: "response".into(),
                 questions: Vec::new(),
                 answers: Default::default(),
+                answered_by: None,
             })
         }),
     })

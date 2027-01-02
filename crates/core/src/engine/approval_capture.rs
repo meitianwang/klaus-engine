@@ -1276,7 +1276,9 @@ impl ReviewParentHistory {
         }
         if let Message::User(user) = message {
             if let Some(answer) = &user.question_answer {
-                self.record_answer(answer, order)?;
+                if answer.answered_by.is_none() {
+                    self.record_answer(answer, order)?;
+                }
             }
         }
         for item in &mut items {
@@ -1935,6 +1937,7 @@ mod tests {
                 question("second", "Same question"),
             ],
             answers,
+            answered_by: None,
         }));
         Message::User(user)
     }

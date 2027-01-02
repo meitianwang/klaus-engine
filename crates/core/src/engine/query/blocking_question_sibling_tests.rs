@@ -183,7 +183,8 @@ impl Tool for ScriptedQuestionTool {
                 )
                 .await;
             let text = match response {
-                ElicitResponse::Accept { values } => {
+                ElicitResponse::Accept { values }
+                | ElicitResponse::AcceptAttributed { values, .. } => {
                     let joined = values
                         .iter()
                         .map(|v| v.try_to_utf8().unwrap_or_default())
@@ -192,8 +193,11 @@ impl Tool for ScriptedQuestionTool {
                     format!("answered:{joined}")
                 }
                 ElicitResponse::Decline { .. } => "declined".to_string(),
-                ElicitResponse::Answers { .. } => "answered:multi".to_string(),
-                ElicitResponse::UserInput { status, .. } => {
+                ElicitResponse::Answers { .. } | ElicitResponse::AnswersAttributed { .. } => {
+                    "answered:multi".to_string()
+                }
+                ElicitResponse::UserInput { status, .. }
+                | ElicitResponse::UserInputAttributed { status, .. } => {
                     format!("status:{}", status.try_to_utf8().unwrap_or_default())
                 }
             };

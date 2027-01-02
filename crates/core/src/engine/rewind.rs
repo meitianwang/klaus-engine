@@ -1084,6 +1084,7 @@ mod tests {
                 client_response_id: "resp1".into(),
                 questions: Vec::new(),
                 answers: crate::runtime_values::RuntimeMap::new(),
+                answered_by: None,
             })),
         });
         let steer1 = Message::User(UserMessage {

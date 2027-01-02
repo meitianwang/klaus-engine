@@ -56,13 +56,34 @@ impl Session {
         answers: RuntimeMap<RuntimeString>,
         attachments: Option<Box<RuntimeMap<Vec<ContentBlock>>>>,
     ) -> Result<QuestionAnswerReceipt, RuntimeString> {
-        let admission = self.async_questions.prepare(
+        self.answer_question_with_actor(
+            turn_id,
+            request_id,
+            client_response_id,
+            answers,
+            attachments,
+            None,
+        )
+        .await
+    }
+
+    pub async fn answer_question_with_actor(
+        &self,
+        turn_id: RuntimeString,
+        request_id: RuntimeString,
+        client_response_id: RuntimeString,
+        answers: RuntimeMap<RuntimeString>,
+        attachments: Option<Box<RuntimeMap<Vec<ContentBlock>>>>,
+        answered_by: Option<crate::engine::questions::QuestionAnsweredBy>,
+    ) -> Result<QuestionAnswerReceipt, RuntimeString> {
+        let admission = self.async_questions.prepare_with_actor(
             &turn_id,
             &request_id,
             &client_response_id,
             answers,
             attachments,
             (self.deps.uuid)().into(),
+            answered_by,
         )?;
         let user = match admission {
             PrepareAnswer::Existing(_) => {

@@ -6506,6 +6506,7 @@ mod tests {
                 client_response_id: "response".into(),
                 questions: vec![question],
                 answers,
+                answered_by: None,
             }));
         }
         let mut context = super::super::approval_capture::ReviewParentHistory::default();
