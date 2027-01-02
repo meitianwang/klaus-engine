@@ -53,11 +53,11 @@
   "browser": {
     "bundledLock": {
       "file": "bundled-browser-assets.lock.json",
-      "length": 3666,
-      "sha256": "f455e5ca91730b39cd5b470530c4256c7893398784216e1ff775c08764b10f6a",
+      "length": 3667,
+      "sha256": "732b18dd3c24375c8b1ac18ac742d420fc925d00d722607a9ad61d8b9b088220",
       "files": 24,
       "pathSetSha256": "b938818431e87f521efeb5a84579f9929ac5409c7d3dc53d4d3ebd0f89c6e5a6",
-      "treeSha256": "d14feef3d0b58092f603b1609312e0ae884e3ab6287facaaf51aec8846b71a7f"
+      "treeSha256": "33fd340e33765d659ecc9f0f706e0a7e04e07e6a9a5ab3c9f08f449370f84588"
     },
     "runtimeLock": {
       "file": "crates/sdk/assets/exact-browser-runtime-assets-v1/exact-browser-runtime-assets.lock.json",
